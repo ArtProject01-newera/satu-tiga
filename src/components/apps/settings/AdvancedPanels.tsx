@@ -95,6 +95,15 @@ export function RuntimePanel({
   const bridgeAvailable =
     typeof window !== 'undefined' && Boolean(window.NexoraAndroidBridge);
 
+  const [runtimeEventTick, setRuntimeEventTick] = useState(0);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onState = () => setRuntimeEventTick((t) => t + 1);
+    window.addEventListener('nexora:runtime-state', onState);
+    return () => window.removeEventListener('nexora:runtime-state', onState);
+  }, []);
+
   const nativeSnapshot = useMemo(() => {
     try {
       const raw = typeof window !== 'undefined' ? window.NexoraAndroidBridge?.getRuntimeSnapshotJson?.() : null;
@@ -102,7 +111,7 @@ export function RuntimePanel({
     } catch {
       return null;
     }
-  }, [runtimeActionMsg, manageFeedback]);
+  }, [runtimeActionMsg, manageFeedback, runtimeEventTick]);
 
   const storageBytes = Number(nativeSnapshot?.storageUsedBytes) || 0;
   const downloadedBytes = Number(nativeSnapshot?.downloadedBytes) || 0;
@@ -433,7 +442,7 @@ export function RuntimePanel({
                   </span>
                 ) : (
                   <span className="font-mono text-[11px] text-sky-600 dark:text-sky-300 shrink-0">
-                    {verifiedIds.length > 0 && b.id === 'wine-android-contract' ? 'INSTALLED' : b.statusLabel}
+                    {verifiedIds.includes('wine-arm64') && b.id === 'wine-android-contract' ? 'INSTALLED' : b.statusLabel}
                   </span>
                 )}
               </div>
@@ -445,10 +454,13 @@ export function RuntimePanel({
           settings={settings}
           nativeSnapshot={nativeSnapshot}
           graphicsPreference={gfxPref}
+          sessionLogs={runtimeLogs}
           onUpdateSettings={onUpdateSettings}
           onUpdateGraphicsPreference={handlePrefChange}
           onLog={pushRuntimeLog}
           onStatusChange={handleBox64StatusChange}
+          onReinstallComponents={() => triggerRuntimeAction('reinstall')}
+          onOpenRuntimeInstaller={() => onLaunchApp('runtime')}
         />
       </SettingsCard>
 

@@ -789,9 +789,27 @@ test('GitHub Actions workflows stay synced, hardened, and npm dependencies match
   );
   assert.ok(fs.existsSync('package-lock.json'), 'package-lock.json must exist for deterministic npm ci');
   const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8')) as {
-    packages: Record<string, { version?: string }>;
+    packages: Record<string, { version?: string; integrity?: string; optional?: boolean }>;
   };
   assert.equal(lock.packages['node_modules/esbuild']?.version, '0.28.2', 'package-lock.json must resolve esbuild 0.28.2');
+  for (const binding of [
+    'node_modules/@rolldown/binding-win32-x64-msvc',
+    'node_modules/@rolldown/binding-linux-x64-gnu',
+    'node_modules/@esbuild/win32-x64',
+    'node_modules/@esbuild/linux-x64',
+    'node_modules/@tailwindcss/oxide-win32-x64-msvc',
+    'node_modules/lightningcss-win32-x64-msvc',
+  ]) {
+    const entry = lock.packages[binding];
+    assert.ok(entry, `package-lock.json must include cross-platform optional binding ${binding}`);
+    assert.ok(entry.integrity?.startsWith('sha512-'), `${binding} must include a SHA-512 integrity hash`);
+  }
+  assert.ok(fs.existsSync('electron/package-lock.json'), 'electron/package-lock.json must exist for deterministic Electron Builder ci');
+  const exportWf = fs.readFileSync('.github/workflows/nexora-export-builds.yml', 'utf8');
+  assert.ok(exportWf.includes('build-android-apk:') && exportWf.includes('build-windows-exe:'));
+  assert.ok(exportWf.includes('npm ci --include=optional --no-audit --no-fund'));
+  assert.ok(exportWf.includes('@rolldown/binding-win32-x64-msvc'));
+  assert.ok(!exportWf.includes('needs: build-android-apk'), 'Windows EXE job must remain independent from Android APK job');
 
   const workflows = [
     {

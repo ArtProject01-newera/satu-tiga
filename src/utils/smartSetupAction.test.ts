@@ -112,17 +112,17 @@ test('resolves all 5 dynamic Setup Wizard button states honestly', () => {
   assert.equal(errorSnap.state, 'COMPONENT_ERROR');
   assert.equal(errorSnap.label, 'Perbaiki Runtime');
 
-  const box64Invalid = resolveSmartSetupAction({
+  const box64Failed = resolveSmartSetupAction({
     nativeSnapshot: makeSnapshot({
       state: 'READY',
       canOpenRuntime: true,
       verifiedComponentIds: ['wine-arm64', 'box64-dynarec', 'mesa-fallback'],
     }),
-    box64Status: 'INVALID',
+    box64Status: 'FAILED',
     bridgeAvailable: true,
   });
-  assert.equal(box64Invalid.state, 'COMPONENT_ERROR');
-  assert.equal(box64Invalid.label, 'Perbaiki Runtime');
+  assert.equal(box64Failed.state, 'COMPONENT_ERROR');
+  assert.equal(box64Failed.label, 'Perbaiki Runtime');
 });
 
 test('buildManagedRuntimeComponents exposes all 5 required components with honest status', () => {

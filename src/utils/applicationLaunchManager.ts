@@ -42,6 +42,9 @@ export interface NexoraAndroidBridge {
   downloadComponentRuntime?: (componentId: string) => boolean;
   checkRuntimeUpdates?: () => boolean;
   runComponentTestsJson?: () => string;
+  runBox64ValidationJson?: () => string;
+  clearRuntimeCache?: () => boolean;
+  getRuntimeLogsJson?: () => string;
   launchWindowsExe?: (exePath: string) => string;
   getInstalledAndroidAppsJson?: () => string;
   getAndroidStorageSummaryJson?: () => string;

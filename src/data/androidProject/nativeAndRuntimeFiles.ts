@@ -1203,6 +1203,70 @@ class Box64CompatibilityValidator : CpuTranslationAdapter {
         )
     }
 
+    /**
+     * Menghasilkan laporan JSON terstruktur untuk binary Box64: keberadaan, ukuran,
+     * SHA-256, header ELF64 EM_AARCH64, linker PT_INTERP, dan izin baca/eksekusi.
+     * Tidak pernah melaporkan READY tanpa validasi penuh di perangkat.
+     */
+    fun inspectBinaryReportJson(binaryFile: java.io.File): String {
+        val exists = binaryFile.exists() && binaryFile.isFile
+        val sizeBytes = if (exists) binaryFile.length() else 0L
+        val canRead = exists && binaryFile.canRead()
+        val canExecute = exists && binaryFile.canExecute()
+        var isElf64Arm64 = false
+        var interp: String? = null
+        var isGlibc = false
+        var sha256: String? = null
+        var detail = "Binary Box64 belum tersedia atau berkas terlalu kecil."
+        if (exists && sizeBytes >= 64L && canRead) {
+            sha256 = runCatching {
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                binaryFile.inputStream().buffered().use { input ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        md.update(buf, 0, n)
+                    }
+                }
+                md.digest().joinToString("") { "%02x".format(it) }
+            }.getOrNull()
+            val maxRead = minOf(sizeBytes, 1024L * 1024L).toInt()
+            val bytes = ByteArray(maxRead)
+            binaryFile.inputStream().use { input ->
+                var off = 0
+                while (off < bytes.size) {
+                    val r = input.read(bytes, off, bytes.size - off)
+                    if (r <= 0) break
+                    off += r
+                }
+            }
+            val isElf = bytes[0] == 0x7F.toByte() && bytes[1] == 'E'.code.toByte() && bytes[2] == 'L'.code.toByte() && bytes[3] == 'F'.code.toByte()
+            val elfClass = bytes[4].toInt() and 0xFF
+            val endian = bytes[5].toInt() and 0xFF
+            val machine = (bytes[18].toInt() and 0xFF) or ((bytes[19].toInt() and 0xFF) shl 8)
+            isElf64Arm64 = isElf && elfClass == 2 && endian == 1 && machine == 183
+            if (isElf64Arm64) {
+                interp = readPtInterp(bytes)
+                isGlibc = interp != null && interp.contains("ld-linux-aarch64")
+                detail = when {
+                    isGlibc -> "Binary Box64 menarget Linux glibc ($interp) — tidak berjalan langsung pada Android Bionic."
+                    !canExecute -> "ELF64 EM_AARCH64 valid, tetapi izin eksekusi (+x) belum aktif."
+                    else -> "ELF64 EM_AARCH64 valid (linker=\${interp ?: "static/shared"}). Tetap wajib lulus uji eksekusi & lingkungan."
+                }
+            } else {
+                detail = "Binary Box64 ditolak: bukan ELF64 little-endian EM_AARCH64 (183)."
+            }
+        } else if (exists && !canRead) {
+            detail = "Binary Box64 ditemukan tetapi tidak memiliki izin baca."
+        }
+        val escapedDetail = detail.replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"")
+        val escapedInterp = interp?.replace("\\\\", "\\\\\\\\")?.replace("\\"", "\\\\\\"")
+        val interpJson = if (escapedInterp != null) "\\"" + escapedInterp + "\\"" else "null"
+        val shaJson = if (sha256 != null) "\\"" + sha256 + "\\"" else "null"
+        return "{\\"exists\\":$exists,\\"sizeBytes\\":$sizeBytes,\\"canRead\\":$canRead,\\"canExecute\\":$canExecute,\\"isElf64Arm64\\":$isElf64Arm64,\\"isGlibc\\":$isGlibc,\\"interpreter\\":$interpJson,\\"sha256\\":$shaJson,\\"detail\\":\\"$escapedDetail\\"}"
+    }
+
     private fun readPtInterp(bytes: ByteArray): String? = runCatching {
         fun u16(o: Int) = (bytes[o].toInt() and 0xFF) or ((bytes[o + 1].toInt() and 0xFF) shl 8)
         fun u32(o: Int) = (bytes[o].toLong() and 0xFFL) or ((bytes[o + 1].toLong() and 0xFFL) shl 8) or ((bytes[o + 2].toLong() and 0xFFL) shl 16) or ((bytes[o + 3].toLong() and 0xFFL) shl 24)

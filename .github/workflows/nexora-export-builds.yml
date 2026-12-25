@@ -59,7 +59,7 @@ jobs:
           elif [ -f "src/data/androidProject/index.ts" ]; then
             PROJECT_DIR="$RUNNER_TEMP/nexora-android"
             LAYOUT="hybrid-web-source"
-            npm ci
+            npm ci --include=optional --no-audit --no-fund
             rm -rf "$PROJECT_DIR"
             mkdir -p "$PROJECT_DIR"
             OUT_DIR="$PROJECT_DIR" npx tsx -e '
@@ -126,6 +126,16 @@ jobs:
           bash scripts/verify_apk_arm64.sh "$DEBUG_APK" false | tee "$GITHUB_WORKSPACE/export-artifacts/android/reports/abi-debug-report.txt"
           (cd "$GITHUB_WORKSPACE/export-artifacts/android/apks" && sha256sum *.apk > "$GITHUB_WORKSPACE/export-artifacts/android/reports/SHA256SUMS-android.txt")
 
+          APK_SIZE=$(stat -c%s "$GITHUB_WORKSPACE/export-artifacts/android/apks/NEXORA-debug.apk")
+          APK_SHA=$(awk '{print $1}' "$GITHUB_WORKSPACE/export-artifacts/android/reports/SHA256SUMS-android.txt" | head -n1)
+          {
+            echo "### Android APK Build (arm64-v8a)"
+            echo "- File: \`NEXORA-debug.apk\`"
+            echo "- Size: \`${APK_SIZE} bytes\`"
+            echo "- SHA-256: \`${APK_SHA}\`"
+            echo "- Status: Validated & ready to download from artifact \`NEXORA-android-apk\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v6
         with:
@@ -139,67 +149,192 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'exe'
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      npm_config_include: "optional"
+      npm_config_audit: "false"
+      npm_config_fund: "false"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 22 (clean Windows environment, no cross-OS node_modules cache)
         uses: actions/setup-node@v6
         with:
           node-version: "22"
 
-      - name: Install web dependencies & build NEXORA bundle
-        shell: bash
+      - name: Verify Node.js compatibility & clean Windows environment
+        shell: pwsh
         run: |
-          set -euo pipefail
-          npm ci
-          npm run build
-          test -f dist/index.html
-          rm -rf electron/app
-          mkdir -p electron/app
-          cp -R dist/. electron/app/
+          $ErrorActionPreference = "Stop"
+          $nodeVer = (node -v).Trim()
+          $npmVer = (npm -v).Trim()
+          Write-Host "Runner OS: $env:RUNNER_OS | Arch: $env:RUNNER_ARCH | Node: $nodeVer | npm: $npmVer"
+          $ver = [Version]($nodeVer.TrimStart('v'))
+          if ($ver.Major -lt 22 -or ($ver.Major -eq 22 -and $ver.Minor -lt 12)) {
+            throw "Node.js >= 22.12.0 is required for Vite 8 / Rolldown 1.6 (detected $nodeVer)."
+          }
+          if (Test-Path "node_modules") {
+            Remove-Item -Recurse -Force "node_modules"
+          }
+          if (Test-Path "electron/node_modules") {
+            Remove-Item -Recurse -Force "electron/node_modules"
+          }
 
-      - name: Package Windows EXE with Electron Builder
-        shell: bash
+      - name: Install web dependencies cleanly (including Windows optional native bindings)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm ci --include=optional --no-audit --no-fund
+          node -e "
+            const fs = require('node:fs');
+            const requiredBindings = [
+              '@rolldown/binding-win32-x64-msvc',
+              '@esbuild/win32-x64',
+              '@tailwindcss/oxide-win32-x64-msvc',
+              'lightningcss-win32-x64-msvc',
+            ];
+            for (const pkg of requiredBindings) {
+              try {
+                const resolved = require.resolve(pkg + '/package.json');
+                console.log('OK native binding:', pkg, '->', resolved);
+              } catch (err) {
+                console.error('MISSING required Windows native binding:', pkg);
+                console.error('Verify package-lock.json includes Windows optionalDependencies with integrity hashes.');
+                process.exit(1);
+              }
+            }
+            const rolldown = require('rolldown');
+            console.log('OK rolldown loaded cleanly:', Object.keys(rolldown).length, 'exports');
+            const vitePkg = JSON.parse(fs.readFileSync('node_modules/vite/package.json', 'utf8'));
+            console.log('OK vite version:', vitePkg.version);
+          "
+
+      - name: Build NEXORA web bundle with Vite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "dist") {
+            Remove-Item -Recurse -Force "dist"
+          }
+          npm run build
+          if (-not (Test-Path "dist/index.html")) {
+            throw "Vite build completed without generating dist/index.html."
+          }
+          $assetCount = (Get-ChildItem -Path "dist" -Recurse -File).Count
+          if ($assetCount -lt 2) {
+            throw "dist/ contains unexpectedly few files ($assetCount). Check Vite build output."
+          }
+          Write-Host "Vite bundle verified: $assetCount files in dist/"
+          if (Test-Path "electron/app") {
+            Remove-Item -Recurse -Force "electron/app"
+          }
+          New-Item -ItemType Directory -Path "electron/app" | Out-Null
+          Copy-Item -Path "dist/*" -Destination "electron/app/" -Recurse -Force
+          if (-not (Test-Path "electron/app/index.html")) {
+            throw "Failed to copy dist/index.html into electron/app/."
+          }
+          $copiedCount = (Get-ChildItem -Path "electron/app" -Recurse -File).Count
+          Write-Host "Copied $copiedCount NEXORA web asset files into electron/app/"
+
+      - name: Install Electron Builder dependencies cleanly
+        shell: pwsh
         working-directory: electron
         run: |
-          set -euo pipefail
-          npm install --no-audit --no-fund
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "package-lock.json") {
+            npm ci --include=optional --no-audit --no-fund
+          } else {
+            npm install --include=optional --no-audit --no-fund
+          }
+
+      - name: Package Windows x64 EXE with Electron Builder
+        shell: pwsh
+        working-directory: electron
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "release-windows"
+          if (Test-Path $outDir) {
+            Remove-Item -Recurse -Force $outDir
+          }
           npm run build:win
 
-      - name: Verify valid Windows PE EXE header (MZ) and generate SHA-256
+      - name: Validate Windows PE EXE headers, size, and SHA-256 checksums
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $outDir = Join-Path $env:GITHUB_WORKSPACE "release-windows"
+          if (-not (Test-Path $outDir)) {
+            throw "Output directory not found: $outDir"
+          }
           $exes = Get-ChildItem -Path $outDir -Filter "*.exe" -File
           if ($exes.Count -eq 0) {
             throw "No .exe files generated in $outDir"
           }
-          $reportLines = @()
-          $sumLines = @()
-          foreach ($exe in $exes) {
-            if ($exe.Length -lt 1024) {
-              throw "EXE file is unexpectedly small/empty: $($exe.Name) ($($exe.Length) bytes)"
-            }
-            $fs = [System.IO.File]::OpenRead($exe.FullName)
+
+          function Test-PeHeader([string]$filePath) {
+            $fs = [System.IO.File]::OpenRead($filePath)
             try {
-              $header = New-Object byte[] 2
-              $null = $fs.Read($header, 0, 2)
+              if ($fs.Length -lt 1048576) {
+                throw "EXE file is unexpectedly small (< 1 MB): $filePath ($($fs.Length) bytes)"
+              }
+              $dos = New-Object byte[] 64
+              if ($fs.Read($dos, 0, 64) -lt 64) {
+                throw "Unable to read DOS header: $filePath"
+              }
+              if ($dos[0] -ne 0x4D -or $dos[1] -ne 0x5A) {
+                throw "Invalid DOS MZ header on $filePath"
+              }
+              $peOffset = [System.BitConverter]::ToUInt32($dos, 60)
+              if ($peOffset -lt 64 -or ($peOffset + 6) -gt $fs.Length) {
+                throw "Invalid PE e_lfanew offset ($peOffset) on $filePath"
+              }
+              $null = $fs.Seek($peOffset, [System.IO.SeekOrigin]::Begin)
+              $pe = New-Object byte[] 6
+              if ($fs.Read($pe, 0, 6) -lt 6) {
+                throw "Unable to read PE signature/COFF header: $filePath"
+              }
+              if ($pe[0] -ne 0x50 -or $pe[1] -ne 0x45 -or $pe[2] -ne 0x00 -or $pe[3] -ne 0x00) {
+                throw "Invalid PE\\0\\0 signature on $filePath"
+              }
+              $machine = [System.BitConverter]::ToUInt16($pe, 4)
+              if ($machine -eq 0x8664) { return "x64 (AMD64)" }
+              if ($machine -eq 0x014C) { return "x86 stub (NSIS/SFX packaging x64 payload)" }
+              throw "Unexpected PE COFF machine type 0x$($machine.ToString('X4')) on $filePath"
             } finally {
               $fs.Dispose()
             }
-            if ($header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
-              throw "Invalid Windows PE MZ header on $($exe.Name)"
+          }
+
+          $unpackedExe = Join-Path $outDir "win-unpacked\NEXORA.exe"
+          if (Test-Path $unpackedExe) {
+            $unpackedArch = Test-PeHeader $unpackedExe
+            if ($unpackedArch -ne "x64 (AMD64)") {
+              throw "Expected unpacked NEXORA.exe to be x64 (AMD64), got: $unpackedArch"
             }
+            Write-Host "Verified unpacked app binary: win-unpacked\NEXORA.exe ($unpackedArch)"
+          }
+
+          $reportLines = @()
+          $sumLines = @()
+          $summaryLines = @(
+            "### Windows EXE Build (Electron Builder x64)",
+            "| File | Size | PE Verification | SHA-256 |",
+            "| --- | ---: | --- | --- |"
+          )
+          foreach ($exe in $exes) {
+            $arch = Test-PeHeader $exe.FullName
             $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sizeMb = [Math]::Round($exe.Length / 1MB, 2)
             $sumLines += "$hash  $($exe.Name)"
-            $reportLines += "$($exe.Name) | $($exe.Length) bytes | PE=MZ valid | sha256=$hash"
+            $reportLines += "$($exe.Name) | $($exe.Length) bytes ($sizeMb MB) | PE=MZ+PE00 valid ($arch) | sha256=$hash"
+            $summaryLines += "| ``$($exe.Name)`` | $sizeMb MB ($($exe.Length) B) | $arch | ``$hash`` |"
           }
           $sumLines | Out-File -FilePath (Join-Path $outDir "SHA256SUMS-windows.txt") -Encoding utf8
           $reportLines | Out-File -FilePath (Join-Path $outDir "windows-exe-report.txt") -Encoding utf8
           Get-Content (Join-Path $outDir "windows-exe-report.txt")
+          $summaryLines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@v6

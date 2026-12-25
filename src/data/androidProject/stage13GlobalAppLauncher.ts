@@ -293,6 +293,14 @@ class NexoraWebViewBridge(
     private val onUninstallBuiltInRuntime: () -> Boolean = { false },
     private val onValidateBuiltInRuntime: () -> Boolean = { false },
     private val onDownloadComponentRuntime: (String) -> Boolean = { false },
+    private val onRunComponentTestsJson: () -> String = {
+        """{"environment":"android_native","passedCount":0,"failedCount":0,"unsupportedCount":0,"allPassed":false,"results":[]}"""
+    },
+    private val onRunBox64ValidationJson: () -> String = {
+        """{"environment":"android_native","status":"NEEDS_VALIDATION","statusLabel":"NEEDS VALIDATION","passedCount":0,"failedCount":0,"skippedCount":10,"summary":"Box64 validator belum terhubung.","checks":[],"manualActions":[]}"""
+    },
+    private val onClearRuntimeCache: () -> Boolean = { false },
+    private val onGetRuntimeLogsJson: () -> String = { "[]" },
     private val onLaunchWindowsExe: (String) -> String = {
         """{"status":"blocked","reasons":["Native EXE launcher belum terhubung."],"alternatives":["Jalankan pada APK Android 10+ arm64-v8a."]}"""
     },
@@ -403,6 +411,22 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun downloadComponentRuntime(componentId: String): Boolean =
         onDownloadComponentRuntime(componentId)
+
+    @JavascriptInterface
+    fun runComponentTestsJson(): String =
+        onRunComponentTestsJson()
+
+    @JavascriptInterface
+    fun runBox64ValidationJson(): String =
+        onRunBox64ValidationJson()
+
+    @JavascriptInterface
+    fun clearRuntimeCache(): Boolean =
+        onClearRuntimeCache()
+
+    @JavascriptInterface
+    fun getRuntimeLogsJson(): String =
+        onGetRuntimeLogsJson()
 
     @JavascriptInterface
     fun launchWindowsExe(exePath: String): String =

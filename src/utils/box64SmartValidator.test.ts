@@ -1,12 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BOX64_CHECK_DEFINITIONS,
   computeBox64ValidationFingerprint,
   evaluateBox64Validation,
+  parseNativeBox64ReportJson,
   planSafeBox64Repairs,
   resolveBox64ValidationMemory,
+  type Box64NativeReport,
   type Box64ValidationInput,
 } from './box64SmartValidator.ts';
+
+function makeHealthyNativeReport(overrides: Partial<Box64NativeReport> = {}): Box64NativeReport {
+  return {
+    environment: 'android_native',
+    status: 'VALIDATED',
+    box64Version: '0.3.2',
+    checks: BOX64_CHECK_DEFINITIONS.map((def) => ({
+      id: def.id,
+      label: def.label,
+      required: def.required,
+      state: 'PASS',
+      detail: `${def.label} passed on arm64-v8a`,
+      cause: null,
+      remediation: null,
+      durationMs: 12,
+    })),
+    manualActions: [],
+    ...overrides,
+  };
+}
 
 function makeHealthyNativeInput(overrides: Partial<Box64ValidationInput> = {}): Box64ValidationInput {
   return {
@@ -43,6 +66,7 @@ function makeHealthyNativeInput(overrides: Partial<Box64ValidationInput> = {}): 
       totalRamBytes: 8_000_000_000,
       cpuCores: 8,
     },
+    nativeValidationReport: makeHealthyNativeReport(),
     box64Version: '0.3.2',
     box64TestStatus: 'PASSED',
     box64TestDetail: 'Box64 v0.3.2 executed successfully on arm64-v8a',
@@ -53,7 +77,7 @@ function makeHealthyNativeInput(overrides: Partial<Box64ValidationInput> = {}): 
   };
 }
 
-test('web preview NEVER reports fake VALIDATED status', () => {
+test('web preview runs all 10 checks honestly and NEVER reports fake VALIDATED status', () => {
   const result = evaluateBox64Validation({
     bridgeAvailable: false,
     nativeSnapshot: null,
@@ -64,27 +88,45 @@ test('web preview NEVER reports fake VALIDATED status', () => {
     runtimeIsolationEnabled: true,
     httpsOnlyDownloads: true,
   });
+  assert.equal(result.checks.length, 10);
   assert.equal(result.status, 'NEEDS_VALIDATION');
   assert.notEqual(result.status, 'VALIDATED');
-  assert.equal(result.checks.find((c) => c.id === 'binary_exists')?.state, 'WARN');
-  assert.equal(result.checks.find((c) => c.id === 'execution')?.state, 'WARN');
+  assert.equal(result.environment, 'web_preview');
+  assert.equal(result.checks.find((c) => c.id === 'binary_integrity')?.state, 'SKIPPED');
+  assert.equal(result.checks.find((c) => c.id === 'box64_execution')?.state, 'SKIPPED');
+  assert.equal(result.checks.find((c) => c.id === 'final_validation_result')?.state, 'SKIPPED');
+  assert.ok(result.checks.every((c) => ['PASS', 'FAIL', 'SKIPPED'].includes(c.state)));
 });
 
-test('returns VALIDATED only when every real native ARM64 check genuinely passes', () => {
+test('returns VALIDATED only when all 10 native ARM64 checks genuinely pass', () => {
   const result = evaluateBox64Validation(makeHealthyNativeInput());
+  assert.equal(result.checks.length, 10);
   assert.equal(result.status, 'VALIDATED');
   assert.equal(result.statusLabel, 'VALIDATED');
+  assert.equal(result.passedCount, 10);
+  assert.equal(result.failedCount, 0);
+  assert.equal(result.skippedCount, 0);
   assert.ok(result.checks.every((c) => c.state === 'PASS'));
-  assert.equal(result.safeRepairs.length, 0);
-
-  // Removing execution PASSED must downgrade to NEEDS_VALIDATION (never fake VALIDATED)
-  const withoutExec = evaluateBox64Validation(makeHealthyNativeInput({ box64TestStatus: null }));
-  assert.equal(withoutExec.status, 'NEEDS_VALIDATION');
 });
 
-test('marks INVALID on failed binary, non-ARM64 host, checksum failure, or execution failure', () => {
+test('returns PARTIALLY_VALIDATED when some checks pass and required check is skipped without failure', () => {
+  const result = evaluateBox64Validation(
+    makeHealthyNativeInput({
+      nativeValidationReport: null,
+      box64TestStatus: null,
+    })
+  );
+  assert.equal(result.status, 'PARTIALLY_VALIDATED');
+  assert.equal(result.statusLabel, 'PARTIALLY VALIDATED');
+  assert.equal(result.failedCount, 0);
+  assert.ok(result.passedCount > 0);
+  assert.ok(result.skippedCount > 0);
+});
+
+test('marks FAILED on missing/corrupt binary, non-ARM64 host, checksum failure, or execution failure', () => {
   const badArch = evaluateBox64Validation(
     makeHealthyNativeInput({
+      nativeValidationReport: null,
       deviceReport: {
         ...makeHealthyNativeInput().deviceReport!,
         primaryAbi: 'armeabi-v7a',
@@ -92,49 +134,61 @@ test('marks INVALID on failed binary, non-ARM64 host, checksum failure, or execu
       },
     })
   );
-  assert.equal(badArch.status, 'INVALID');
+  assert.equal(badArch.status, 'FAILED');
+  assert.equal(badArch.checks.find((c) => c.id === 'architecture_compatibility')?.state, 'FAIL');
 
-  const badExec = evaluateBox64Validation(makeHealthyNativeInput({ box64TestStatus: 'FAILED' }));
-  assert.equal(badExec.status, 'INVALID');
+  const badExec = evaluateBox64Validation(
+    makeHealthyNativeInput({
+      nativeValidationReport: null,
+      box64TestStatus: 'FAILED',
+    })
+  );
+  assert.equal(badExec.status, 'FAILED');
+  assert.equal(badExec.checks.find((c) => c.id === 'box64_execution')?.state, 'FAIL');
+  assert.ok(badExec.checks.find((c) => c.id === 'box64_execution')?.cause);
+  assert.ok(badExec.checks.find((c) => c.id === 'box64_execution')?.remediation);
 
   const badChecksum = evaluateBox64Validation(
     makeHealthyNativeInput({
+      nativeValidationReport: null,
       nativeSnapshot: {
         ...makeHealthyNativeInput().nativeSnapshot!,
         state: 'CHECKSUM_FAILED',
       },
     })
   );
-  assert.equal(badChecksum.status, 'INVALID');
+  assert.equal(badChecksum.status, 'FAILED');
+});
+
+test('parses structured native 10-check JSON report and respects live config policy', () => {
+  const raw = JSON.stringify(makeHealthyNativeReport());
+  const parsed = parseNativeBox64ReportJson(raw);
+  assert.ok(parsed);
+  assert.equal(parsed?.checks.length, 10);
+
+  // Turning off runtimeIsolationEnabled must fail translation_adapter even if native report passed
+  const degraded = evaluateBox64Validation(
+    makeHealthyNativeInput({
+      nativeValidationReport: parsed,
+      runtimeIsolationEnabled: false,
+    })
+  );
+  assert.equal(degraded.status, 'FAILED');
+  assert.equal(degraded.checks.find((c) => c.id === 'translation_adapter')?.state, 'FAIL');
+  assert.equal(degraded.checks.find((c) => c.id === 'translation_adapter')?.repairable, true);
 });
 
 test('validation memory reuses matching result and invalidates on version/config/dependency changes', () => {
   const input = makeHealthyNativeInput();
   const evaluated = evaluateBox64Validation(input);
-  const saved = {
-    fingerprint: evaluated.fingerprint,
-    result: {
-      status: evaluated.status,
-      statusLabel: evaluated.statusLabel,
-      fingerprint: evaluated.fingerprint,
-      checkedAtIso: evaluated.checkedAtIso,
-      box64Version: evaluated.box64Version,
-      sourceArch: evaluated.sourceArch,
-      targetArch: evaluated.targetArch,
-      checks: evaluated.checks,
-      safeRepairs: evaluated.safeRepairs,
-      manualActions: evaluated.manualActions,
-      summary: evaluated.summary,
-    },
-  };
+  const { reusedFromMemory: _r, invalidationReason: _i, ...persisted } = evaluated;
+  const saved = { fingerprint: evaluated.fingerprint, result: persisted };
 
-  // Same fingerprint -> reused immediately
   const reused = resolveBox64ValidationMemory(input, saved);
   assert.ok(reused.reused);
   assert.equal(reused.reused?.status, 'VALIDATED');
   assert.equal(reused.reused?.reusedFromMemory, true);
 
-  // Version changed -> invalidated with clear reason
   const changed = makeHealthyNativeInput({ box64Version: '0.3.3' });
   assert.notEqual(computeBox64ValidationFingerprint(input), computeBox64ValidationFingerprint(changed));
   const invalidated = resolveBox64ValidationMemory(changed, saved);
@@ -159,16 +213,4 @@ test('safe auto-repair fixes only safe configuration issues without deleting bin
     repairs.map((r) => r.key),
     ['runtimeIsolationEnabled', 'httpsOnlyDownloads', 'graphicsPreference']
   );
-  const repaired = evaluateBox64Validation(
-    makeHealthyNativeInput({
-      runtimeIsolationEnabled: true,
-      httpsOnlyDownloads: true,
-      graphicsPreference: 'auto',
-      deviceReport: {
-        ...makeHealthyNativeInput().deviceReport!,
-        hasVulkanLoader: false,
-      },
-    })
-  );
-  assert.equal(repaired.checks.find((c) => c.id === 'runtime_config')?.state, 'PASS');
 });

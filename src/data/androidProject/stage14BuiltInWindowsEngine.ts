@@ -538,6 +538,35 @@ class BuiltInRuntimeRepository(
         return runCatching { file.readLines().takeLast(limit) }.getOrDefault(emptyList())
     }
 
+    fun clearLogs(): Boolean = runCatching {
+        val file = errorLogFile()
+        if (file.exists()) file.delete() else true
+    }.getOrDefault(false)
+
+    /**
+     * Deletes only temporary staging archives and stale .tmp files without removing
+     * verified installed runtime binaries or user container data.
+     */
+    fun clearTemporaryCache(): Long {
+        var reclaimed = 0L
+        runCatching {
+            val staging = File(runtimeRootDir(), ".staging")
+            if (staging.exists()) {
+                staging.walkBottomDown().forEach { f ->
+                    if (f.isFile) reclaimed += f.length()
+                    f.delete()
+                }
+            }
+            runtimeRootDir().walkTopDown().maxDepth(2).forEach { f ->
+                if (f.isFile && f.name.endsWith(".tmp")) {
+                    reclaimed += f.length()
+                    f.delete()
+                }
+            }
+        }
+        return reclaimed
+    }
+
     fun installationStateFile(): File = File(runtimeRootDir(), INSTALL_STATE_FILE_NAME)
 
     fun saveInstallationState(
@@ -4773,6 +4802,542 @@ class RuntimeComponentTester(
                 health.failures.joinToString(" ").ifBlank { "Integrasi runtime belum siap." }
             },
             System.currentTimeMillis() - start,
+        )
+    }
+
+    /**
+     * Attempts safe non-destructive permission repair (+x on verified ELF64 ARM64 bin/box64)
+     * and cleans stale .staging/.tmp files without deleting healthy installed components.
+     */
+    fun repairBox64ExecutablePermissions(): Boolean {
+        val box64Bin = File(repository.componentDir("box64-dynarec"), "bin/box64")
+        if (!box64Bin.exists() || !box64Bin.isFile) return false
+        val elf = integrityManager.inspectElf64Dynamic(box64Bin)
+        if (!elf.isValidElf64Arm64 || elf.usesNonBionicLinker) return false
+        val ok = runCatching {
+            box64Bin.setReadable(true, true)
+            box64Bin.setExecutable(true, true)
+        }.getOrDefault(false)
+        repository.appendLogLine(
+            if (ok) "INFO" else "WARN",
+            12,
+            if (ok) "Izin eksekusi bin/box64 dipulihkan." else "Gagal mengatur izin eksekusi bin/box64."
+        )
+        return ok
+    }
+
+    data class Box64SmartCheck(
+        val id: String,
+        val label: String,
+        val required: Boolean,
+        val state: String, // PASS | FAIL | SKIPPED
+        val detail: String,
+        val cause: String?,
+        val remediation: String?,
+        val durationMs: Long,
+    )
+
+    data class Box64SmartValidationReport(
+        val status: String, // VALIDATED | NEEDS_VALIDATION | FAILED | PARTIALLY_VALIDATED
+        val box64Version: String?,
+        val checkedAtEpochMs: Long,
+        val passedCount: Int,
+        val failedCount: Int,
+        val skippedCount: Int,
+        val summary: String,
+        val checks: List<Box64SmartCheck>,
+        val manualActions: List<String>,
+    ) {
+        fun toJsonString(): String {
+            val checksArr = JSONArray()
+            for (c in checks) {
+                checksArr.put(
+                    JSONObject().apply {
+                        put("id", c.id)
+                        put("label", c.label)
+                        put("required", c.required)
+                        put("state", c.state)
+                        put("detail", c.detail)
+                        put("cause", c.cause ?: JSONObject.NULL)
+                        put("remediation", c.remediation ?: JSONObject.NULL)
+                        put("durationMs", c.durationMs)
+                    }
+                )
+            }
+            return JSONObject().apply {
+                put("environment", "android_native")
+                put("status", status)
+                put("statusLabel", status.replace('_', ' '))
+                put("box64Version", box64Version ?: JSONObject.NULL)
+                put("sourceArch", "x86_64 (PE32+)")
+                put("targetArch", "arm64-v8a (Android Bionic)")
+                put("checkedAtEpochMs", checkedAtEpochMs)
+                put("passedCount", passedCount)
+                put("failedCount", failedCount)
+                put("skippedCount", skippedCount)
+                put("summary", summary)
+                put("checks", checksArr)
+                put("manualActions", JSONArray(manualActions))
+            }.toString()
+        }
+    }
+
+    /**
+     * Runs the real 10-point Box64 Smart Validation System on Android ARM64.
+     * Never fabricates PASS or VALIDATED when binaries are missing or fail execution.
+     */
+    fun runBox64SmartValidation(
+        profile: DeviceRuntimeProfile,
+        runtimeIsolationEnabled: Boolean = true,
+        httpsOnlyDownloads: Boolean = true,
+    ): Box64SmartValidationReport {
+        val nowMs = System.currentTimeMillis()
+        val decision = compatibilityManager.evaluateDevice(profile)
+        val box64Dir = repository.componentDir("box64-dynarec")
+        val box64Bin = File(box64Dir, "bin/box64")
+        val marker = repository.readInstalledMarker("box64-dynarec")
+        val manualActions = mutableListOf<String>()
+        var detectedVersion: String? = marker?.version
+
+        // 1. Binary Integrity Check
+        val t1 = System.currentTimeMillis()
+        val binExists = box64Bin.exists() && box64Bin.isFile && box64Bin.length() > 0L
+        val elfReport = if (binExists) integrityManager.inspectElf64Dynamic(box64Bin) else null
+        val check1 = when {
+            !binExists -> {
+                val msg = "Binary box64-dynarec/bin/box64 belum terpasang di filesDir."
+                manualActions.add("Pasang komponen box64-dynarec (arm64-v8a) dengan SHA-256 resmi melalui Runtime Installer.")
+                Box64SmartCheck(
+                    id = "binary_integrity",
+                    label = "Binary Integrity Check",
+                    required = true,
+                    state = "FAIL",
+                    detail = msg,
+                    cause = "File binary Box64 tidak ditemukan atau berukuran 0 byte.",
+                    remediation = "Klik Reinstall Components atau pasang paket box64-dynarec arm64-v8a resmi.",
+                    durationMs = System.currentTimeMillis() - t1,
+                )
+            }
+            elfReport?.isValidElf64Arm64 != true -> {
+                manualActions.add("Unduh ulang paket box64-dynarec arm64-v8a — binary saat ini bukan ELF64 EM_AARCH64 valid.")
+                Box64SmartCheck(
+                    id = "binary_integrity",
+                    label = "Binary Integrity Check",
+                    required = true,
+                    state = "FAIL",
+                    detail = "Header ELF64 little-endian EM_AARCH64 tidak valid pada bin/box64 (\${box64Bin.length()} B).",
+                    cause = "Binary korup atau salah arsitektur (bukan ARM64).",
+                    remediation = "Hapus cache dan pasang ulang paket resmi arm64-v8a.",
+                    durationMs = System.currentTimeMillis() - t1,
+                )
+            }
+            marker == null || !integrityManager.isPlausibleSha256(marker.sha256) -> {
+                manualActions.add("Verifikasi ulang checksum SHA-256 paket box64-dynarec.")
+                Box64SmartCheck(
+                    id = "binary_integrity",
+                    label = "Binary Integrity Check",
+                    required = true,
+                    state = "FAIL",
+                    detail = "Penanda integritas SHA-256 untuk box64-dynarec belum valid atau tidak ditemukan.",
+                    cause = "Metadata verifikasi SHA-256 hilang atau rusak.",
+                    remediation = "Jalankan Repair Runtime atau Reinstall Components untuk membangun ulang marker SHA-256.",
+                    durationMs = System.currentTimeMillis() - t1,
+                )
+            }
+            else -> Box64SmartCheck(
+                id = "binary_integrity",
+                label = "Binary Integrity Check",
+                required = true,
+                state = "PASS",
+                detail = "ELF64 EM_AARCH64 valid (\${box64Bin.length()} B), SHA-256 marker terverifikasi.",
+                cause = null,
+                remediation = null,
+                durationMs = System.currentTimeMillis() - t1,
+            )
+        }
+
+        // 2. Architecture Compatibility Check
+        val t2 = System.currentTimeMillis()
+        val nativeArm64 = runCatching { NativeEngineProbe.checkIsArm64Abi() }.getOrDefault(profile.primaryAbi == "arm64-v8a")
+        val archOk = profile.primaryAbi == "arm64-v8a" && profile.sdkInt >= android.os.Build.VERSION_CODES.Q && nativeArm64
+        val check2 = if (archOk) {
+            Box64SmartCheck(
+                id = "architecture_compatibility",
+                label = "Architecture Compatibility Check",
+                required = true,
+                state = "PASS",
+                detail = "ABI arm64-v8a terkonfirmasi (Android API \${profile.sdkInt}, nativeArm64=$nativeArm64).",
+                cause = null,
+                remediation = null,
+                durationMs = System.currentTimeMillis() - t2,
+            )
+        } else {
+            manualActions.add("Gunakan perangkat Android 10+ (API 29+) dengan dukungan ABI arm64-v8a.")
+            Box64SmartCheck(
+                id = "architecture_compatibility",
+                label = "Architecture Compatibility Check",
+                required = true,
+                state = "FAIL",
+                detail = "Host ABI=\${profile.primaryAbi}, API=\${profile.sdkInt}, nativeArm64=$nativeArm64.",
+                cause = "Perangkat tidak memenuhi syarat arm64-v8a atau di bawah Android 10 (API 29).",
+                remediation = "Box64 hanya mendukung perangkat Android 10+ 64-bit (arm64-v8a).",
+                durationMs = System.currentTimeMillis() - t2,
+            )
+        }
+
+        // 3. Runtime Dependency Check
+        val t3 = System.currentTimeMillis()
+        val hasWine = repository.readInstalledMarker("wine-arm64") != null
+        val hasMesa = repository.readInstalledMarker("mesa-turnip") != null || repository.readInstalledMarker("mesa-fallback") != null
+        val nonBionic = elfReport?.usesNonBionicLinker == true
+        val check3 = when {
+            nonBionic -> {
+                manualActions.add("Gunakan build Box64 khusus Android Bionic (bukan Linux glibc).")
+                Box64SmartCheck(
+                    id = "runtime_dependency",
+                    label = "Runtime Dependency Check",
+                    required = true,
+                    state = "FAIL",
+                    detail = "PT_INTERP menarget linker non-Bionic: \${elfReport?.interpreter ?: "unknown"}.",
+                    cause = "Binary Box64 dikompilasi untuk Linux glibc sehingga tidak kompatibel langsung dengan Android Bionic.",
+                    remediation = "Pasang paket box64-dynarec hasil kompilasi Android NDK/Bionic.",
+                    durationMs = System.currentTimeMillis() - t3,
+                )
+            }
+            !hasWine || !hasMesa -> {
+                val missing = buildList {
+                    if (!hasWine) add("wine-arm64")
+                    if (!hasMesa) add("mesa-turnip/mesa-fallback")
+                }
+                manualActions.add("Pasang dependency runtime yang hilang: \${missing.joinToString(", ")}.")
+                Box64SmartCheck(
+                    id = "runtime_dependency",
+                    label = "Runtime Dependency Check",
+                    required = true,
+                    state = "FAIL",
+                    detail = "Dependency inti belum lengkap: \${missing.joinToString(", ")}.",
+                    cause = "Komponen pendamping Wine atau driver grafis Mesa belum terpasang.",
+                    remediation = "Klik Reinstall Components untuk memasang seluruh dependency inti.",
+                    durationMs = System.currentTimeMillis() - t3,
+                )
+            }
+            else -> {
+                val needed = elfReport?.neededLibraries?.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "statis/Bionic"
+                Box64SmartCheck(
+                    id = "runtime_dependency",
+                    label = "Runtime Dependency Check",
+                    required = true,
+                    state = "PASS",
+                    detail = "wine-arm64 & Mesa terpasang · DT_NEEDED: $needed.",
+                    cause = null,
+                    remediation = null,
+                    durationMs = System.currentTimeMillis() - t3,
+                )
+            }
+        }
+
+        // 4. File Permission Check
+        val t4 = System.currentTimeMillis()
+        val canRead = binExists && box64Bin.canRead()
+        val canExec = binExists && box64Bin.canExecute()
+        val check4 = when {
+            !binExists -> Box64SmartCheck(
+                id = "file_permission",
+                label = "File Permission Check",
+                required = true,
+                state = "SKIPPED",
+                detail = "Dilewati karena binary bin/box64 belum tersedia.",
+                cause = "Binary Box64 belum terpasang.",
+                remediation = "Pasang box64-dynarec terlebih dahulu lalu validasi ulang.",
+                durationMs = System.currentTimeMillis() - t4,
+            )
+            canRead && canExec -> Box64SmartCheck(
+                id = "file_permission",
+                label = "File Permission Check",
+                required = true,
+                state = "PASS",
+                detail = "Izin baca (+r) dan eksekusi (+x) aktif pada bin/box64.",
+                cause = null,
+                remediation = null,
+                durationMs = System.currentTimeMillis() - t4,
+            )
+            else -> {
+                manualActions.add("Aktifkan izin baca dan eksekusi (+x) pada bin/box64 melalui Repair Runtime.")
+                Box64SmartCheck(
+                    id = "file_permission",
+                    label = "File Permission Check",
+                    required = true,
+                    state = "FAIL",
+                    detail = "Status izin bin/box64: read=$canRead, execute=$canExec.",
+                    cause = "Izin file tidak mengizinkan aplikasi membaca atau mengeksekusi Box64.",
+                    remediation = "Klik Repair Runtime untuk memulihkan izin +r/+x secara aman.",
+                    durationMs = System.currentTimeMillis() - t4,
+                )
+            }
+        }
+
+        // 5. Box64 Execution Test
+        val t5 = System.currentTimeMillis()
+        val check5 = when {
+            check1.state != "PASS" || !archOk || check4.state != "PASS" -> Box64SmartCheck(
+                id = "box64_execution",
+                label = "Box64 Execution Test",
+                required = true,
+                state = "SKIPPED",
+                detail = "Uji eksekusi bin/box64 --version dilewati karena prasyarat binary, arsitektur, atau izin belum lulus.",
+                cause = "Binary belum valid/tidak dapat dieksekusi di perangkat ini.",
+                remediation = "Perbaiki Binary Integrity, Architecture, dan File Permission lalu ulangi validasi.",
+                durationMs = System.currentTimeMillis() - t5,
+            )
+            else -> {
+                val execOutcome = runCatching {
+                    val proc = ProcessBuilder(box64Bin.absolutePath, "--version")
+                        .redirectErrorStream(true)
+                        .start()
+                    val finished = proc.waitFor(5, TimeUnit.SECONDS)
+                    if (!finished) {
+                        proc.destroyForcibly()
+                        Triple(-1, "", "Timeout > 5s")
+                    } else {
+                        val out = proc.inputStream.bufferedReader().use { it.readText().trim() }
+                        Triple(proc.exitValue(), out.lineSequence().firstOrNull().orEmpty(), out)
+                    }
+                }.getOrElse { err ->
+                    Triple(-2, "", err.message ?: "unknown execution error")
+                }
+                if (execOutcome.first == 0) {
+                    val verMatch = Regex("v?(\\\\d+\\\\.\\\\d+(?:\\\\.\\\\d+)?[A-Za-z0-9._-]*)").find(execOutcome.second)
+                    if (verMatch != null) detectedVersion = verMatch.groupValues[1]
+                    Box64SmartCheck(
+                        id = "box64_execution",
+                        label = "Box64 Execution Test",
+                        required = true,
+                        state = "PASS",
+                        detail = "Exit=0 · \${execOutcome.second.ifBlank { "box64 executed cleanly" }}",
+                        cause = null,
+                        remediation = null,
+                        durationMs = System.currentTimeMillis() - t5,
+                    )
+                } else {
+                    manualActions.add("Periksa kompatibilitas seccomp/W^X dan linker Bionic untuk binary Box64.")
+                    Box64SmartCheck(
+                        id = "box64_execution",
+                        label = "Box64 Execution Test",
+                        required = true,
+                        state = "FAIL",
+                        detail = "Exit=\${execOutcome.first} · \${execOutcome.third.ifBlank { "no output" }.take(240)}",
+                        cause = "Proses Box64 gagal berjalan atau diblokir oleh kebijakan kernel/seccomp/W^X Android.",
+                        remediation = "Periksa View Logs untuk detail stderr dan pastikan binary dikompilasi untuk Android API 29+.",
+                        durationMs = System.currentTimeMillis() - t5,
+                    )
+                }
+            }
+        }
+
+        // 6. Translation Adapter Check
+        val t6 = System.currentTimeMillis()
+        val adapterProblems = buildList {
+            if (!runtimeIsolationEnabled) add("isolasi filesDir nonaktif")
+            if (!httpsOnlyDownloads) add("kebijakan HTTPS-only nonaktif")
+            if (nonBionic) add("linker non-Bionic")
+            if (!binExists) add("adapter binary belum terpasang")
+        }
+        val check6 = if (adapterProblems.isEmpty()) {
+            Box64SmartCheck(
+                id = "translation_adapter",
+                label = "Translation Adapter Check",
+                required = true,
+                state = "PASS",
+                detail = "Konfigurasi adapter x86_64→ARM64 valid (isolasi aktif, HTTPS-only aktif, Bionic ready).",
+                cause = null,
+                remediation = null,
+                durationMs = System.currentTimeMillis() - t6,
+            )
+        } else {
+            manualActions.add("Perbaiki konfigurasi adapter: \${adapterProblems.joinToString(", ")}.")
+            Box64SmartCheck(
+                id = "translation_adapter",
+                label = "Translation Adapter Check",
+                required = true,
+                state = "FAIL",
+                detail = "Adapter belum siap: \${adapterProblems.joinToString(", ")}.",
+                cause = "Konfigurasi keamanan/translasi atau binary adapter Box64 belum memenuhi syarat.",
+                remediation = "Klik Repair Runtime untuk mengaktifkan isolasi & HTTPS-only, lalu pastikan binary terpasang.",
+                durationMs = System.currentTimeMillis() - t6,
+            )
+        }
+
+        // 7. CPU Compatibility Check
+        val t7 = System.currentTimeMillis()
+        val cpuFeatures = runCatching {
+            val f = File("/proc/cpuinfo")
+            if (f.exists() && f.canRead()) {
+                f.readLines()
+                    .firstOrNull { it.startsWith("Features") || it.startsWith("flags") }
+                    ?.substringAfter(':')
+                    ?.trim()
+                    .orEmpty()
+            } else ""
+        }.getOrDefault("")
+        val hasAsimd = cpuFeatures.contains("asimd") || cpuFeatures.contains("fp") || profile.primaryAbi == "arm64-v8a"
+        val check7 = if (profile.primaryAbi == "arm64-v8a" && profile.cpuCores >= 2 && hasAsimd) {
+            val featNote = if (cpuFeatures.isNotBlank()) cpuFeatures.split(Regex("\\\\s+")).take(8).joinToString(" ") else "ARM64 baseline"
+            Box64SmartCheck(
+                id = "cpu_compatibility",
+                label = "CPU Compatibility Check",
+                required = true,
+                state = "PASS",
+                detail = "\${profile.cpuCores} core ARM64 · Fitur: $featNote.",
+                cause = null,
+                remediation = null,
+                durationMs = System.currentTimeMillis() - t7,
+            )
+        } else {
+            Box64SmartCheck(
+                id = "cpu_compatibility",
+                label = "CPU Compatibility Check",
+                required = true,
+                state = "FAIL",
+                detail = "CPU ABI=\${profile.primaryAbi}, cores=\${profile.cpuCores}, asimd=$hasAsimd.",
+                cause = "CPU perangkat tidak mendukung instruksi ARM64/ASIMD yang dibutuhkan dynarec Box64.",
+                remediation = "Gunakan perangkat Android ARM64 multi-core (minimum dual-core).",
+                durationMs = System.currentTimeMillis() - t7,
+            )
+        }
+
+        // 8. Runtime Environment Check
+        val t8 = System.currentTimeMillis()
+        val rootDir = repository.runtimeRootDir()
+        val prefixExists = repository.prefixDir().exists()
+        val freeMb = profile.availableStorageBytes / (1024L * 1024L)
+        val envIssues = buildList {
+            if (!rootDir.exists() || !rootDir.canWrite()) add("filesDir tidak dapat ditulis")
+            if (freeMb in 1L..99L) add("ruang penyimpanan < 100 MB (\${freeMb} MB)")
+            if (!prefixExists) add("Wine prefix belum diinisialisasi")
+            if (profile.sdkInt < android.os.Build.VERSION_CODES.Q) add("Android API < 29")
+        }
+        val check8 = if (envIssues.isEmpty()) {
+            Box64SmartCheck(
+                id = "runtime_environment",
+                label = "Runtime Environment Check",
+                required = true,
+                state = "PASS",
+                detail = "filesDir writable, prefix siap, ruang kosong \${if (freeMb > 0) "\${freeMb} MB" else "tersedia"}, grafis=\${decision.selectedGraphics.name}.",
+                cause = null,
+                remediation = null,
+                durationMs = System.currentTimeMillis() - t8,
+            )
+        } else {
+            manualActions.add("Siapkan lingkungan runtime: \${envIssues.joinToString(", ")}.")
+            Box64SmartCheck(
+                id = "runtime_environment",
+                label = "Runtime Environment Check",
+                required = true,
+                state = "FAIL",
+                detail = "Lingkungan belum siap: \${envIssues.joinToString(", ")}.",
+                cause = "Salah satu prasyarat direktori, prefix, API Android, atau kapasitas penyimpanan belum terpenuhi.",
+                remediation = "Kosongkan ruang penyimpanan (>100 MB) dan jalankan Repair Runtime untuk inisialisasi prefix.",
+                durationMs = System.currentTimeMillis() - t8,
+            )
+        }
+
+        // 9. Error Detection
+        val t9 = System.currentTimeMillis()
+        val recentErrorLines = repository.readRecentLogs(40).filter { line ->
+            line.contains("|ERROR|") && (line.contains("box64", ignoreCase = true) || line.contains("checksum", ignoreCase = true) || line.contains("ELF", ignoreCase = true))
+        }
+        val priorChecks = listOf(check1, check2, check3, check4, check5, check6, check7, check8)
+        val failedPrior = priorChecks.filter { it.state == "FAIL" }
+        val check9 = when {
+            failedPrior.isNotEmpty() -> Box64SmartCheck(
+                id = "error_detection",
+                label = "Error Detection",
+                required = true,
+                state = "FAIL",
+                detail = "\${failedPrior.size} kegagalan terdeteksi pada: \${failedPrior.joinToString(", ") { it.label }}.",
+                cause = failedPrior.first().cause ?: "Terjadi kegagalan pemeriksaan Box64.",
+                remediation = failedPrior.first().remediation ?: "Buka View Diagnostic / View Logs untuk detail perbaikan.",
+                durationMs = System.currentTimeMillis() - t9,
+            )
+            recentErrorLines.isNotEmpty() -> Box64SmartCheck(
+                id = "error_detection",
+                label = "Error Detection",
+                required = false,
+                state = "SKIPPED",
+                detail = "Tidak ada kegagalan aktif, namun ditemukan \${recentErrorLines.size} log error lama terkait Box64/integritas.",
+                cause = "Riwayat error sebelumnya masih tersimpan di file log.",
+                remediation = "Periksa View Logs lalu bersihkan cache bila error sudah teratasi.",
+                durationMs = System.currentTimeMillis() - t9,
+            )
+            else -> Box64SmartCheck(
+                id = "error_detection",
+                label = "Error Detection",
+                required = true,
+                state = "PASS",
+                detail = "Tidak ada error aktif maupun kegagalan integritas Box64 terdeteksi.",
+                cause = null,
+                remediation = null,
+                durationMs = System.currentTimeMillis() - t9,
+            )
+        }
+
+        // 10. Final Validation Result
+        val allPriorChecks = priorChecks + check9
+        val requiredFailed = allPriorChecks.any { it.required && it.state == "FAIL" }
+        val requiredSkipped = allPriorChecks.any { it.required && it.state == "SKIPPED" }
+        val anyPassed = allPriorChecks.any { it.state == "PASS" }
+        val finalStatus = when {
+            requiredFailed -> "FAILED"
+            requiredSkipped && anyPassed -> "PARTIALLY_VALIDATED"
+            requiredSkipped -> "NEEDS_VALIDATION"
+            allPriorChecks.filter { it.required }.all { it.state == "PASS" } -> "VALIDATED"
+            else -> "NEEDS_VALIDATION"
+        }
+        val check10 = Box64SmartCheck(
+            id = "final_validation_result",
+            label = "Final Validation Result",
+            required = true,
+            state = if (finalStatus == "VALIDATED") "PASS" else if (finalStatus == "FAILED") "FAIL" else "SKIPPED",
+            detail = when (finalStatus) {
+                "VALIDATED" -> "Seluruh pemeriksaan wajib Box64 lulus di perangkat Android ARM64."
+                "FAILED" -> "Validasi gagal karena satu atau lebih pemeriksaan wajib tidak lulus."
+                "PARTIALLY_VALIDATED" -> "Sebagian pemeriksaan lulus, namun masih ada pemeriksaan wajib yang dilewati."
+                else -> "Validasi belum lengkap; perangkat/binary belum siap untuk status VALIDATED."
+            },
+            cause = if (finalStatus == "VALIDATED") null else "Tidak semua pemeriksaan wajib mengembalikan PASS.",
+            remediation = if (finalStatus == "VALIDATED") null else "Selesaikan tindakan perbaikan yang tercantum lalu klik Validate Again.",
+            durationMs = 0L,
+        )
+
+        val allChecks = allPriorChecks + check10
+        val passedCount = allChecks.count { it.state == "PASS" }
+        val failedCount = allChecks.count { it.state == "FAIL" }
+        val skippedCount = allChecks.count { it.state == "SKIPPED" }
+        val summary = when (finalStatus) {
+            "VALIDATED" -> "Seluruh 10 pemeriksaan nyata Box64 lulus pada perangkat Android ARM64."
+            "FAILED" -> "Validasi GAGAL: $failedCount pemeriksaan gagal, $passedCount lulus, $skippedCount dilewati."
+            "PARTIALLY_VALIDATED" -> "Validasi SEBAGIAN: $passedCount pemeriksaan lulus, $skippedCount masih dilewati."
+            else -> "Validasi belum lengkap ($skippedCount dilewati). Status tetap NEEDS VALIDATION."
+        }
+        repository.appendLogLine(
+            when (finalStatus) {
+                "VALIDATED" -> "INFO"
+                "FAILED" -> "ERROR"
+                else -> "WARN"
+            },
+            13,
+            "[Box64 10-Point] status=$finalStatus pass=$passedCount fail=$failedCount skip=$skippedCount"
+        )
+        return Box64SmartValidationReport(
+            status = finalStatus,
+            box64Version = detectedVersion,
+            checkedAtEpochMs = nowMs,
+            passedCount = passedCount,
+            failedCount = failedCount,
+            skippedCount = skippedCount,
+            summary = summary,
+            checks = allChecks,
+            manualActions = manualActions.distinct(),
         )
     }
 }

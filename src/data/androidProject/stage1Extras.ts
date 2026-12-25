@@ -20,6 +20,7 @@ import com.nexora.runtime.box64.Box64CompatibilityValidator
 import com.nexora.runtime.builtin.BuiltInRuntimeRepository
 import com.nexora.runtime.builtin.RuntimeBootstrapper
 import com.nexora.runtime.builtin.RuntimeCompatibilityManager
+import com.nexora.runtime.builtin.RuntimeComponentTester
 import com.nexora.runtime.builtin.RuntimeHealthChecker
 import com.nexora.runtime.builtin.RuntimeIntegrityManager
 import com.nexora.runtime.builtin.RuntimePackageManager
@@ -53,6 +54,7 @@ interface NexoraContainer {
     val runtimeIntegrityManager: RuntimeIntegrityManager
     val runtimePackageManager: RuntimePackageManager
     val runtimeHealthChecker: RuntimeHealthChecker
+    val runtimeComponentTester: RuntimeComponentTester
     val runtimeBootstrapper: RuntimeBootstrapper
     val windowsExeLauncher: WindowsExeLauncher
 }
@@ -130,6 +132,15 @@ class DefaultNexoraContainer(context: Context) : NexoraContainer {
 
     override val runtimeHealthChecker: RuntimeHealthChecker by lazy {
         RuntimeHealthChecker(builtInRuntimeRepository, runtimeIntegrityManager)
+    }
+
+    override val runtimeComponentTester: RuntimeComponentTester by lazy {
+        RuntimeComponentTester(
+            repository = builtInRuntimeRepository,
+            integrityManager = runtimeIntegrityManager,
+            compatibilityManager = runtimeCompatibilityManager,
+            healthChecker = runtimeHealthChecker,
+        )
     }
 
     override val runtimeBootstrapper: RuntimeBootstrapper by lazy {

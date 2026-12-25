@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
+  Activity,
   CheckCircle2,
-  Clock,
   Cpu,
+  Download,
+  FileText,
   History,
   Loader2,
   RefreshCw,
   ShieldAlert,
+  SkipForward,
+  Trash2,
   Wrench,
   XCircle,
 } from 'lucide-react';
@@ -18,31 +21,47 @@ import type {
 } from '../../../utils/applicationLaunchManager';
 import type { GraphicsPreference } from '../../../utils/gpuManager';
 import {
+  appendBox64ValidationHistory,
+  BOX64_CHECK_DEFINITIONS,
   BOX64_STATUS_META,
+  clearBox64ValidationCache,
   computeBox64ValidationFingerprint,
   evaluateBox64Validation,
   extractBox64VersionFromLogs,
+  loadBox64ValidationHistory,
   loadPersistedBox64Validation,
   parseBox64TestFromBridgeJson,
+  parseNativeBox64ReportJson,
   resolveBox64ValidationMemory,
   savePersistedBox64Validation,
   type Box64CheckState,
+  type Box64NativeReport,
+  type Box64SmartStatus,
+  type Box64ValidationHistoryEntry,
   type Box64ValidationInput,
   type Box64ValidationResult,
-  type Box64SmartStatus,
 } from '../../../utils/box64SmartValidator';
+
+interface SessionLogItem {
+  time: string;
+  level: string;
+  message: string;
+}
 
 interface Box64SmartValidatorCardProps {
   settings: DesktopSettings;
   nativeSnapshot: NativeRuntimeSnapshot | null;
   graphicsPreference: GraphicsPreference;
+  sessionLogs?: SessionLogItem[];
   onUpdateSettings: (patch: Partial<DesktopSettings>) => void;
   onUpdateGraphicsPreference: (pref: GraphicsPreference) => void;
   onLog?: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
   onStatusChange?: (status: Box64SmartStatus, version: string | null) => void;
+  onReinstallComponents?: () => void;
+  onOpenRuntimeInstaller?: () => void;
 }
 
-function readBridgeDeviceReport(): NativeRuntimeDeviceReport | null {
+function readFreshDeviceReport(): NativeRuntimeDeviceReport | null {
   try {
     const raw =
       typeof window !== 'undefined'
@@ -54,38 +73,76 @@ function readBridgeDeviceReport(): NativeRuntimeDeviceReport | null {
   }
 }
 
+function readFreshRuntimeSnapshot(fallback: NativeRuntimeSnapshot | null): NativeRuntimeSnapshot | null {
+  try {
+    const raw =
+      typeof window !== 'undefined'
+        ? window.NexoraAndroidBridge?.getRuntimeSnapshotJson?.()
+        : null;
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as NativeRuntimeSnapshot;
+    return parsed && typeof parsed.state === 'string' ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function readNativeLogs(): string[] {
+  try {
+    const raw =
+      typeof window !== 'undefined'
+        ? window.NexoraAndroidBridge?.getRuntimeLogsJson?.()
+        : null;
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String).slice(-40).reverse() : [];
+  } catch {
+    return [];
+  }
+}
+
 function CheckStateIcon({ state }: { state: Box64CheckState }) {
-  if (state === 'PASS') return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />;
-  if (state === 'FAIL') return <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />;
-  if (state === 'WARN') return <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />;
-  return <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />;
+  if (state === 'PASS') return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />;
+  if (state === 'FAIL') return <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0 mt-0.5" />;
+  return <SkipForward className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />;
 }
 
 export function Box64SmartValidatorCard({
   settings,
   nativeSnapshot,
   graphicsPreference,
+  sessionLogs = [],
   onUpdateSettings,
   onUpdateGraphicsPreference,
   onLog,
   onStatusChange,
+  onReinstallComponents,
+  onOpenRuntimeInstaller,
 }: Box64SmartValidatorCardProps) {
   const isId = settings.language === 'id';
-  const bridge =
-    typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
-  const bridgeAvailable = Boolean(bridge);
-
-  const deviceReport = useMemo(() => readBridgeDeviceReport(), [bridgeAvailable]);
-  const box64Version = useMemo(
-    () => extractBox64VersionFromLogs(nativeSnapshot, null),
-    [nativeSnapshot]
-  );
+  const bridgeAvailable =
+    typeof window !== 'undefined' && Boolean(window.NexoraAndroidBridge);
 
   const [isValidating, setIsValidating] = useState(false);
   const [validationProgress, setValidationProgress] = useState(0);
+  const [activeCheckIndex, setActiveCheckIndex] = useState(-1);
   const [validationPhase, setValidationPhase] = useState('');
   const [result, setResult] = useState<Box64ValidationResult | null>(null);
-  const [repairFeedback, setRepairFeedback] = useState<string | null>(null);
+  const [history, setHistory] = useState<Box64ValidationHistoryEntry[]>(() =>
+    loadBox64ValidationHistory()
+  );
+  const [actionFeedback, setActionFeedback] = useState<{
+    tone: 'info' | 'success' | 'warn';
+    message: string;
+  } | null>(null);
+  const [showDiagnostic, setShowDiagnostic] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
+  const [nativeLogs, setNativeLogs] = useState<string[]>([]);
+  const [latestDeviceReport, setLatestDeviceReport] = useState<NativeRuntimeDeviceReport | null>(
+    () => readFreshDeviceReport()
+  );
+
+  const isValidatingRef = useRef(false);
   const lastValidatedFpRef = useRef<string | null>(null);
   const timerIdsRef = useRef<number[]>([]);
 
@@ -98,18 +155,28 @@ export function Box64SmartValidatorCard({
 
   useEffect(() => () => clearTimers(), []);
 
-  const buildInput = useCallback(
+  const buildFreshInput = useCallback(
     (
       overrideSettings?: Partial<DesktopSettings>,
       overrideGfx?: GraphicsPreference,
-      testJson?: string | null
+      testJson?: string | null,
+      nativeReport?: Box64NativeReport | null,
+      snapshotOverride?: NativeRuntimeSnapshot | null,
+      deviceOverride?: NativeRuntimeDeviceReport | null
     ): Box64ValidationInput => {
+      const freshSnap = snapshotOverride ?? readFreshRuntimeSnapshot(nativeSnapshot);
+      const freshReport = deviceOverride ?? readFreshDeviceReport();
       const parsedTest = parseBox64TestFromBridgeJson(testJson);
+      const version =
+        nativeReport?.box64Version ||
+        extractBox64VersionFromLogs(freshSnap, null);
+
       return {
-        bridgeAvailable,
-        nativeSnapshot,
-        deviceReport,
-        box64Version,
+        bridgeAvailable: typeof window !== 'undefined' && Boolean(window.NexoraAndroidBridge),
+        nativeSnapshot: freshSnap,
+        deviceReport: freshReport,
+        nativeValidationReport: nativeReport ?? null,
+        box64Version: version,
         box64TestStatus: parsedTest.status,
         box64TestDetail: parsedTest.detail,
         graphicsPreference: overrideGfx ?? graphicsPreference,
@@ -120,10 +187,7 @@ export function Box64SmartValidatorCard({
       };
     },
     [
-      bridgeAvailable,
       nativeSnapshot,
-      deviceReport,
-      box64Version,
       graphicsPreference,
       settings.runtimeIsolationEnabled,
       settings.httpsOnlyDownloads,
@@ -136,69 +200,108 @@ export function Box64SmartValidatorCard({
       overrideSettings?: Partial<DesktopSettings>,
       overrideGfx?: GraphicsPreference
     ) => {
+      if (isValidatingRef.current) return;
+      isValidatingRef.current = true;
       clearTimers();
+
+      const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+      const freshSnap = readFreshRuntimeSnapshot(nativeSnapshot);
+      const freshReport = readFreshDeviceReport();
+      setLatestDeviceReport(freshReport);
+
       setIsValidating(true);
-      setValidationProgress(15);
-      setValidationPhase(
-        isId ? 'Memeriksa keberadaan binary Box64...' : 'Checking Box64 binary...'
+      setValidationProgress(5);
+      setActiveCheckIndex(0);
+      setValidationPhase(BOX64_CHECK_DEFINITIONS[0].label);
+      onStatusChange?.('VALIDATING', extractBox64VersionFromLogs(freshSnap, null));
+
+      // Execute real native checks safely up front inside try/catch (non-fake results)
+      let nativeReport: Box64NativeReport | null = null;
+      let testJson: string | null = null;
+
+      if (bridge) {
+        if (typeof bridge.runBox64ValidationJson === 'function') {
+          try {
+            nativeReport = parseNativeBox64ReportJson(bridge.runBox64ValidationJson());
+          } catch (err) {
+            onLog?.(
+              'ERROR',
+              `[Box64 Bridge] runBox64ValidationJson gagal: ${err instanceof Error ? err.message : 'unknown error'}`
+            );
+          }
+        }
+        if (typeof bridge.runComponentTestsJson === 'function') {
+          try {
+            testJson = bridge.runComponentTestsJson();
+          } catch (err) {
+            onLog?.(
+              'ERROR',
+              `[Box64 Bridge] runComponentTestsJson gagal: ${err instanceof Error ? err.message : 'unknown error'}`
+            );
+          }
+        }
+      }
+
+      const evalInput = buildFreshInput(
+        overrideSettings,
+        overrideGfx,
+        testJson,
+        nativeReport,
+        freshSnap,
+        freshReport
       );
-      onStatusChange?.('VALIDATING', box64Version);
+      const evaluated = evaluateBox64Validation(evalInput);
 
-      const phases: Array<[number, number, string]> = [
-        [120, 35, isId ? 'Memverifikasi arsitektur ARM64-v8a...' : 'Verifying ARM64-v8a architecture...'],
-        [240, 58, isId ? 'Memeriksa dependency Wine, Mesa & Bionic...' : 'Checking Wine, Mesa & Bionic dependencies...'],
-        [360, 78, isId ? 'Memverifikasi integritas SHA-256 & konfigurasi...' : 'Checking SHA-256 integrity & config...'],
-        [480, 92, isId ? 'Menjalankan probe kemampuan eksekusi...' : 'Running execution capability check...'],
-      ];
+      // Step through all 10 checks smoothly so the user sees live progress & active check
+      const totalSteps = BOX64_CHECK_DEFINITIONS.length;
+      const stepDelayMs = reason === 'auto' ? 45 : 75;
 
-      for (const [delay, pct, label] of phases) {
+      for (let i = 0; i < totalSteps; i++) {
+        const def = BOX64_CHECK_DEFINITIONS[i];
         timerIdsRef.current.push(
           window.setTimeout(() => {
-            setValidationProgress(pct);
-            setValidationPhase(label);
-          }, delay)
+            setActiveCheckIndex(i);
+            setValidationPhase(def.label);
+            setValidationProgress(Math.round(((i + 1) / totalSteps) * 100));
+          }, i * stepDelayMs)
         );
       }
 
       timerIdsRef.current.push(
         window.setTimeout(() => {
-          let testJson: string | null = null;
-          if (bridge && typeof bridge.runComponentTestsJson === 'function') {
-            try {
-              testJson = bridge.runComponentTestsJson();
-            } catch {
-              testJson = null;
-            }
-          }
-          const evalInput = buildInput(overrideSettings, overrideGfx, testJson);
-          const evaluated = evaluateBox64Validation(evalInput);
           lastValidatedFpRef.current = evaluated.fingerprint;
           savePersistedBox64Validation(evaluated);
+          const nextHistory = appendBox64ValidationHistory(evaluated, reason);
+          setHistory(nextHistory);
           setResult(evaluated);
+          setNativeLogs(readNativeLogs());
+          setActiveCheckIndex(-1);
           setValidationProgress(100);
           setValidationPhase('');
           setIsValidating(false);
+          isValidatingRef.current = false;
           onStatusChange?.(evaluated.status, evaluated.box64Version);
+
           const logLevel =
             evaluated.status === 'VALIDATED'
               ? 'INFO'
-              : evaluated.status === 'INVALID'
+              : evaluated.status === 'FAILED'
                 ? 'ERROR'
                 : 'WARN';
           onLog?.(
             logLevel,
-            `[Box64 Validator · ${reason}] Status=${evaluated.statusLabel}: ${evaluated.summary}`
+            `[Box64 Validator · ${reason}] Status=${evaluated.statusLabel} (${evaluated.passedCount} PASS / ${evaluated.failedCount} FAIL / ${evaluated.skippedCount} SKIPPED): ${evaluated.summary}`
           );
-        }, 620)
+        }, totalSteps * stepDelayMs + 60)
       );
     },
-    [bridge, box64Version, buildInput, isId, onLog, onStatusChange]
+    [buildFreshInput, nativeSnapshot, onLog, onStatusChange]
   );
 
-  // Validation memory check: reuse matching result without redundant re-validation,
-  // auto-run ONLY when never validated or fingerprint changed.
+  // Initial load & validation memory check (auto-revalidates only if missing or fingerprint changed)
   useEffect(() => {
-    const baseInput = buildInput();
+    if (isValidatingRef.current) return;
+    const baseInput = buildFreshInput();
     const saved = loadPersistedBox64Validation();
     const { reused, invalidationReason } = resolveBox64ValidationMemory(baseInput, saved);
     if (reused) {
@@ -215,35 +318,145 @@ export function Box64SmartValidatorCard({
       onLog?.('INFO', `[Box64 Validator] ${invalidationReason}`);
     }
     runValidation('auto');
-  }, [buildInput, onLog, onStatusChange, runValidation]);
+  }, [buildFreshInput, onLog, onStatusChange, runValidation]);
 
-  const handleSafeRepair = () => {
-    if (!result || result.safeRepairs.length === 0) return;
+  // Listen to native runtime state events so status refreshes automatically on Android APK
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onRuntimeEvent = () => {
+      if (!isValidatingRef.current) {
+        setLatestDeviceReport(readFreshDeviceReport());
+        setNativeLogs(readNativeLogs());
+      }
+    };
+    window.addEventListener('nexora:runtime-state', onRuntimeEvent);
+    return () => window.removeEventListener('nexora:runtime-state', onRuntimeEvent);
+  }, []);
+
+  const handleValidateAgain = () => {
+    if (isValidatingRef.current) return;
+    setActionFeedback(null);
+    runValidation('manual');
+  };
+
+  const handleRepairRuntime = () => {
+    if (isValidatingRef.current) return;
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
     const settingsPatch: Partial<DesktopSettings> = {};
     let nextGfx: GraphicsPreference | undefined;
-    const appliedLabels: string[] = [];
+    const appliedNotes: string[] = [];
 
-    for (const action of result.safeRepairs) {
-      if (action.key === 'runtimeIsolationEnabled') {
-        settingsPatch.runtimeIsolationEnabled = true;
-      } else if (action.key === 'httpsOnlyDownloads') {
-        settingsPatch.httpsOnlyDownloads = true;
-      } else if (action.key === 'graphicsPreference') {
-        nextGfx = action.newValue as GraphicsPreference;
+    if (result && result.safeRepairs.length > 0) {
+      for (const action of result.safeRepairs) {
+        if (action.key === 'runtimeIsolationEnabled') {
+          settingsPatch.runtimeIsolationEnabled = true;
+        } else if (action.key === 'httpsOnlyDownloads') {
+          settingsPatch.httpsOnlyDownloads = true;
+        } else if (action.key === 'graphicsPreference') {
+          nextGfx = action.newValue as GraphicsPreference;
+        }
+        appliedNotes.push(action.label);
       }
-      appliedLabels.push(action.label);
+      if (Object.keys(settingsPatch).length > 0) {
+        onUpdateSettings(settingsPatch);
+      }
+      if (nextGfx) {
+        onUpdateGraphicsPreference(nextGfx);
+      }
     }
 
-    if (Object.keys(settingsPatch).length > 0) {
-      onUpdateSettings(settingsPatch);
+    let nativeRepairStarted = false;
+    if (bridge?.repairBuiltInRuntime) {
+      try {
+        nativeRepairStarted = Boolean(bridge.repairBuiltInRuntime());
+      } catch {
+        nativeRepairStarted = false;
+      }
     }
-    if (nextGfx) {
-      onUpdateGraphicsPreference(nextGfx);
+
+    if (appliedNotes.length > 0 || nativeRepairStarted) {
+      const msg = [
+        appliedNotes.length > 0 ? `Konfigurasi diperbaiki: ${appliedNotes.join(', ')}.` : '',
+        nativeRepairStarted ? 'Perbaikan non-destruktif runtime native Android dimulai.' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      setActionFeedback({ tone: 'success', message: msg });
+      onLog?.('INFO', `[Box64 Repair] ${msg}`);
+    } else {
+      const msg = bridgeAvailable
+        ? 'Tidak ada perbaikan konfigurasi otomatis yang diperlukan. Menjalankan validasi ulang untuk memeriksa status terbaru.'
+        : 'Pengaturan keamanan lokal sudah optimal. Perbaikan binary/izin native hanya dapat dijalankan pada APK Android 10+ arm64-v8a.';
+      setActionFeedback({ tone: 'info', message: msg });
+      onLog?.('WARN', `[Box64 Repair] ${msg}`);
     }
-    const msg = `Perbaikan konfigurasi aman diterapkan: ${appliedLabels.join(', ')}. Binary Box64 dan engine tidak diubah.`;
-    setRepairFeedback(msg);
-    onLog?.('INFO', `[Box64 Auto-Repair] ${msg}`);
+
     runValidation('repair', settingsPatch, nextGfx);
+  };
+
+  const handleClearCache = () => {
+    if (isValidatingRef.current) return;
+    clearBox64ValidationCache();
+    lastValidatedFpRef.current = null;
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    let nativeCleared = false;
+    if (bridge?.clearRuntimeCache) {
+      try {
+        nativeCleared = Boolean(bridge.clearRuntimeCache());
+      } catch {
+        nativeCleared = false;
+      }
+    }
+    setResult(null);
+    setHistory([]);
+    setNativeLogs(readNativeLogs());
+    onStatusChange?.('NEEDS_VALIDATION', null);
+    const msg = isId
+      ? `Cache validasi & riwayat Box64 dibersihkan${nativeCleared ? ' (termasuk cache sementara native Android)' : ''}. Klik Validate Again untuk pemeriksaan baru.`
+      : `Box64 validation cache & history cleared${nativeCleared ? ' (including native temp cache)' : ''}. Click Validate Again to run a fresh check.`;
+    setActionFeedback({ tone: 'info', message: msg });
+    onLog?.('INFO', `[Box64 Cache] ${msg}`);
+  };
+
+  const handleReinstall = () => {
+    if (isValidatingRef.current) return;
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge?.installBuiltInRuntime) {
+      try {
+        if (bridge.installBuiltInRuntime()) {
+          const msg = isId
+            ? 'Pemasangan ulang komponen runtime arm64-v8a dimulai melalui native installer...'
+            : 'Reinstalling arm64-v8a runtime components via native installer...';
+          setActionFeedback({ tone: 'info', message: msg });
+          onLog?.('INFO', `[Box64 Reinstall] ${msg}`);
+          return;
+        }
+      } catch {
+        // fall through
+      }
+    }
+    if (onReinstallComponents) {
+      onReinstallComponents();
+      return;
+    }
+    if (onOpenRuntimeInstaller) {
+      onOpenRuntimeInstaller();
+      return;
+    }
+    setActionFeedback({
+      tone: 'warn',
+      message: isId
+        ? 'Reinstall komponen membutuhkan paket resmi arm64-v8a dengan SHA-256 valid pada APK Android 10+.'
+        : 'Reinstalling components requires official arm64-v8a packages with valid SHA-256 inside the Android 10+ APK.',
+    });
+  };
+
+  const handleToggleLogs = () => {
+    const next = !showLogs;
+    if (next) {
+      setNativeLogs(readNativeLogs());
+    }
+    setShowLogs(next);
   };
 
   const displayStatus: Box64SmartStatus = isValidating
@@ -257,11 +470,11 @@ export function Box64SmartValidatorCard({
     : null;
 
   return (
-    <div className="rounded-xl border border-slate-200/80 dark:border-blue-400/20 bg-slate-50/70 dark:bg-[#070f2b]/70 p-3.5 space-y-3">
+    <div className="rounded-xl border border-slate-200/80 dark:border-blue-400/25 bg-slate-50/75 dark:bg-[#060d24]/85 p-3.5 space-y-3 shadow-[0_0_24px_rgba(37,99,235,0.08)]">
       {/* Header row */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
         <div className="flex items-start gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
+          <div className="w-8.5 h-8.5 rounded-lg bg-blue-500/15 border border-blue-400/35 flex items-center justify-center shrink-0">
             <Cpu className="w-4 h-4 text-sky-600 dark:text-sky-300" />
           </div>
           <div className="min-w-0">
@@ -280,60 +493,141 @@ export function Box64SmartValidatorCard({
               {result?.sourceArch || 'x86_64 (PE32+)'} → {result?.targetArch || 'arm64-v8a (Android Bionic)'}
               {' · '}
               {isId ? 'Versi' : 'Version'}: {result?.box64Version || (isId ? 'Belum terdeteksi' : 'Not detected')}
+              {' · '}
+              {bridgeAvailable ? 'Android Native' : 'Web Preview'}
             </div>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {!isValidating && result && result.safeRepairs.length > 0 && (
-            <button
-              type="button"
-              onClick={handleSafeRepair}
-              className="h-8 px-2.5 rounded-lg border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-200 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Wrench className="w-3.5 h-3.5" />
-              {isId ? 'Perbaiki Konfigurasi' : 'Repair Config'}
-            </button>
+        {/* Summary counters */}
+        {result && !isValidating && (
+          <div className="flex items-center gap-1.5 font-mono text-[10.5px] shrink-0">
+            <span className="px-2 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 tabular-nums">
+              {result.passedCount} PASS
+            </span>
+            <span className="px-2 py-0.5 rounded-md bg-rose-500/12 border border-rose-500/30 text-rose-700 dark:text-rose-300 tabular-nums">
+              {result.failedCount} FAIL
+            </span>
+            <span className="px-2 py-0.5 rounded-md bg-amber-500/12 border border-amber-500/30 text-amber-700 dark:text-amber-300 tabular-nums">
+              {result.skippedCount} SKIP
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* 6 Diagnostic Action Buttons */}
+      <div className="flex flex-wrap gap-1.5">
+        <button
+          type="button"
+          disabled={isValidating}
+          onClick={handleValidateAgain}
+          className="h-8 px-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+        >
+          {isValidating ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <RefreshCw className="w-3.5 h-3.5" />
           )}
-          <button
-            type="button"
-            disabled={isValidating}
-            onClick={() => {
-              setRepairFeedback(null);
-              runValidation('manual');
-            }}
-            className="h-8 px-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            {isValidating ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="w-3.5 h-3.5" />
-            )}
-            {isId ? 'Validasi Ulang' : 'Re-validate'}
-          </button>
-        </div>
+          {isId ? 'Validate Again' : 'Validate Again'}
+        </button>
+
+        <button
+          type="button"
+          disabled={isValidating}
+          onClick={handleRepairRuntime}
+          className="h-8 px-2.5 rounded-lg border border-sky-400/40 bg-sky-500/12 hover:bg-sky-500/20 disabled:opacity-60 text-sky-800 dark:text-sky-200 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+        >
+          <Wrench className="w-3.5 h-3.5" />
+          Repair Runtime
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setShowDiagnostic((v) => !v)}
+          className={`h-8 px-2.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+            showDiagnostic
+              ? 'border-blue-400/60 bg-blue-500/20 text-blue-800 dark:text-blue-200'
+              : 'border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/10 text-slate-700 dark:text-slate-200'
+          }`}
+        >
+          <Activity className="w-3.5 h-3.5" />
+          View Diagnostic
+        </button>
+
+        <button
+          type="button"
+          onClick={handleToggleLogs}
+          className={`h-8 px-2.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+            showLogs
+              ? 'border-blue-400/60 bg-blue-500/20 text-blue-800 dark:text-blue-200'
+              : 'border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/10 text-slate-700 dark:text-slate-200'
+          }`}
+        >
+          <FileText className="w-3.5 h-3.5" />
+          View Logs
+        </button>
+
+        <button
+          type="button"
+          disabled={isValidating}
+          onClick={handleClearCache}
+          className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/10 disabled:opacity-60 text-slate-700 dark:text-slate-200 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+          Clear Cache
+        </button>
+
+        <button
+          type="button"
+          disabled={isValidating}
+          onClick={handleReinstall}
+          className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/10 disabled:opacity-60 text-slate-700 dark:text-slate-200 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+        >
+          <Download className="w-3.5 h-3.5" />
+          Reinstall Components
+        </button>
       </div>
 
       {/* Live validation progress */}
       {isValidating && (
-        <div className="space-y-1">
-          <div className="flex items-center justify-between text-[11px] text-sky-700 dark:text-sky-300">
-            <span>{validationPhase || (isId ? 'Menjalankan validasi...' : 'Validating...')}</span>
-            <span className="font-mono tabular-nums">{validationProgress}%</span>
+        <div className="space-y-1.5 rounded-lg border border-blue-400/25 bg-blue-500/8 p-2.5">
+          <div className="flex items-center justify-between gap-2 text-[11px] text-sky-700 dark:text-sky-300">
+            <span className="truncate font-medium">
+              {isId ? 'Memeriksa' : 'Running'}: {validationPhase || 'Initializing...'}
+            </span>
+            <span className="font-mono tabular-nums shrink-0 font-semibold">
+              {activeCheckIndex >= 0 ? `${activeCheckIndex + 1}/10 · ` : ''}
+              {validationProgress}%
+            </span>
           </div>
           <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
             <div
-              className="h-full bg-sky-500 transition-all duration-150"
-              style={{ width: `${validationProgress}%` }}
+              className="h-full bg-gradient-to-r from-blue-500 to-sky-400 transition-all duration-150"
+              style={{ width: `${Math.max(5, validationProgress)}%` }}
             />
           </div>
         </div>
       )}
 
+      {/* Action feedback */}
+      {actionFeedback && (
+        <div
+          className={`p-2.5 rounded-lg border text-[11px] ${
+            actionFeedback.tone === 'success'
+              ? 'bg-emerald-500/10 border-emerald-400/35 text-emerald-800 dark:text-emerald-200'
+              : actionFeedback.tone === 'warn'
+                ? 'bg-amber-500/10 border-amber-400/35 text-amber-800 dark:text-amber-200'
+                : 'bg-sky-500/10 border-sky-400/35 text-sky-800 dark:text-sky-200'
+          }`}
+        >
+          {actionFeedback.message}
+        </div>
+      )}
+
       {/* Summary & validation memory metadata */}
       {result && !isValidating && (
-        <div className="space-y-2">
-          <p className="text-[11.5px] text-slate-600 dark:text-slate-300 leading-relaxed">
+        <div className="space-y-1.5">
+          <p className="text-[11.5px] text-slate-700 dark:text-slate-200 leading-relaxed">
             {result.summary}
           </p>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-slate-500 dark:text-slate-400">
@@ -341,61 +635,195 @@ export function Box64SmartValidatorCard({
               <History className="w-3 h-3" />
               {result.reusedFromMemory
                 ? isId
-                  ? 'Dipulihkan dari memori validasi (tanpa uji ulang)'
+                  ? 'Dipulihkan dari memori validasi'
                   : 'Loaded from validation memory'
                 : isId
-                  ? 'Hasil validasi terbaru tersimpan'
-                  : 'Fresh validation saved'}
+                  ? 'Riwayat validasi terbaru tersimpan'
+                  : 'Latest validation saved to history'}
             </span>
-            {checkedAtLabel && (
-              <span className="font-mono tabular-nums">{checkedAtLabel}</span>
-            )}
+            {checkedAtLabel && <span className="font-mono tabular-nums">{checkedAtLabel}</span>}
           </div>
         </div>
       )}
 
-      {/* Safe auto-repair feedback */}
-      {repairFeedback && (
-        <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-400/35 text-[11px] text-emerald-800 dark:text-emerald-200">
-          {repairFeedback}
-        </div>
-      )}
-
-      {/* 6-point check matrix */}
-      {result && (
-        <div className="divide-y divide-slate-200/70 dark:divide-blue-400/15 rounded-lg border border-slate-200/70 dark:border-blue-400/15 bg-white/60 dark:bg-[#050b20]/60">
-          {result.checks.map((chk) => (
-            <div key={chk.id} className="px-3 py-2 flex items-start gap-2.5 text-[11px]">
-              <CheckStateIcon state={chk.state} />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-slate-900 dark:text-slate-100">
-                    {chk.label}
-                  </span>
-                  <span
-                    className={`font-mono text-[10px] font-semibold shrink-0 ${
-                      chk.state === 'PASS'
-                        ? 'text-emerald-600 dark:text-emerald-300'
-                        : chk.state === 'FAIL'
-                          ? 'text-rose-600 dark:text-rose-300'
-                          : chk.state === 'WARN'
-                            ? 'text-amber-600 dark:text-amber-300'
-                            : 'text-slate-500'
-                    }`}
-                  >
-                    {chk.state}
-                  </span>
-                </div>
-                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                  {chk.detail}
-                </p>
+      {/* Expandable Diagnostic Panel */}
+      {showDiagnostic && (
+        <div className="rounded-lg border border-blue-400/25 bg-white/75 dark:bg-[#040a1d]/90 p-3 space-y-2.5 text-[11px]">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-slate-900 dark:text-white">
+              {isId ? 'Diagnostik Runtime & Riwayat Validasi' : 'Runtime Diagnostics & Validation History'}
+            </span>
+            <span className="font-mono text-[10px] text-sky-600 dark:text-sky-300">
+              {bridgeAvailable ? 'BRIDGE CONNECTED' : 'WEB PREVIEW (NO NATIVE BRIDGE)'}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[10.5px]">
+            <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Primary ABI</div>
+              <div className="text-slate-900 dark:text-white font-semibold mt-0.5">
+                {latestDeviceReport?.primaryAbi || 'browser-js'}
               </div>
             </div>
-          ))}
+            <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Android API</div>
+              <div className="text-slate-900 dark:text-white font-semibold mt-0.5">
+                {latestDeviceReport?.sdkInt ? `API ${latestDeviceReport.sdkInt}` : 'N/A'}
+              </div>
+            </div>
+            <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Vulkan Loader</div>
+              <div className="text-slate-900 dark:text-white font-semibold mt-0.5">
+                {latestDeviceReport
+                  ? latestDeviceReport.hasVulkanLoader
+                    ? 'DETECTED'
+                    : 'NOT FOUND'
+                  : 'N/A'}
+              </div>
+            </div>
+            <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Graphics Policy</div>
+              <div className="text-slate-900 dark:text-white font-semibold mt-0.5">
+                {graphicsPreference.toUpperCase()}
+              </div>
+            </div>
+          </div>
+          {history.length > 0 && (
+            <div className="space-y-1">
+              <div className="text-[10.5px] font-medium text-slate-600 dark:text-slate-300">
+                {isId ? 'Riwayat Validasi Terbaru' : 'Recent Validation History'} ({history.length})
+              </div>
+              <div className="max-h-28 overflow-y-auto nexora-scrollbar divide-y divide-slate-200/70 dark:divide-blue-400/10 rounded-md border border-slate-200/70 dark:border-blue-400/15 bg-slate-50/70 dark:bg-[#050b20]/70 font-mono text-[10px]">
+                {history.slice(0, 8).map((entry) => (
+                  <div key={entry.id} className="px-2.5 py-1.5 flex items-center justify-between gap-2">
+                    <span className="truncate text-slate-600 dark:text-slate-300">
+                      {new Date(entry.checkedAtIso).toLocaleTimeString(isId ? 'id-ID' : 'en-US', {
+                        hour12: false,
+                      })}{' '}
+                      · {entry.trigger} · {entry.passedCount}P/{entry.failedCount}F/{entry.skippedCount}S
+                    </span>
+                    <span className={`font-semibold shrink-0 ${BOX64_STATUS_META[entry.status].textClass}`}>
+                      {BOX64_STATUS_META[entry.status].shortLabel}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Non-auto-repairable guidance */}
+      {/* Expandable Logs Panel */}
+      {showLogs && (
+        <div className="rounded-lg border border-blue-400/25 bg-slate-950/90 p-3 space-y-2 text-[10.5px] font-mono">
+          <div className="flex items-center justify-between text-sky-300">
+            <span className="font-semibold">
+              {isId ? 'Log Validasi & Runtime Native' : 'Validation & Native Runtime Logs'}
+            </span>
+            <span className="text-slate-400">
+              {sessionLogs.length + nativeLogs.length} lines
+            </span>
+          </div>
+          {sessionLogs.length === 0 && nativeLogs.length === 0 ? (
+            <p className="text-slate-400">
+              {isId ? 'Belum ada log validasi pada sesi ini.' : 'No validation logs recorded yet.'}
+            </p>
+          ) : (
+            <div className="max-h-40 overflow-y-auto nexora-scrollbar space-y-1 text-slate-200">
+              {sessionLogs.slice(0, 20).map((log, i) => (
+                <div key={`sess-${i}`} className="flex items-start gap-2">
+                  <span className="text-slate-500 shrink-0 tabular-nums">{log.time}</span>
+                  <span
+                    className={
+                      log.level === 'ERROR'
+                        ? 'text-rose-400 shrink-0'
+                        : log.level === 'WARN'
+                          ? 'text-amber-300 shrink-0'
+                          : 'text-sky-300 shrink-0'
+                    }
+                  >
+                    {log.level}
+                  </span>
+                  <span className="break-words">{log.message}</span>
+                </div>
+              ))}
+              {nativeLogs.map((line, i) => (
+                <div key={`nat-${i}`} className="text-slate-300 break-words">
+                  {line}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 10-point validation matrix */}
+      {result && (
+        <div className="divide-y divide-slate-200/70 dark:divide-blue-400/15 rounded-lg border border-slate-200/70 dark:border-blue-400/20 bg-white/70 dark:bg-[#04091b]/75">
+          {result.checks.map((chk, idx) => {
+            const isActive = isValidating && activeCheckIndex === idx;
+            return (
+              <div
+                key={chk.id}
+                className={`px-3 py-2 flex items-start gap-2.5 text-[11px] transition-colors ${
+                  isActive ? 'bg-blue-500/12' : ''
+                }`}
+              >
+                {isActive ? (
+                  <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0 mt-0.5" />
+                ) : (
+                  <CheckStateIcon state={chk.state} />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-slate-900 dark:text-slate-100">
+                      <span className="font-mono text-[10px] text-slate-400 mr-1.5">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      {chk.label}
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] font-semibold shrink-0 px-1.5 py-0.5 rounded ${
+                        chk.state === 'PASS'
+                          ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300'
+                          : chk.state === 'FAIL'
+                            ? 'bg-rose-500/12 text-rose-600 dark:text-rose-300'
+                            : 'bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                      }`}
+                    >
+                      {chk.state}
+                    </span>
+                  </div>
+                  <p className="text-[10.5px] text-slate-600 dark:text-slate-400 mt-0.5 leading-relaxed">
+                    {chk.detail}
+                  </p>
+                  {chk.state !== 'PASS' && (chk.cause || chk.remediation) && (
+                    <div className="mt-1 pl-2 border-l-2 border-blue-400/35 space-y-0.5 text-[10px]">
+                      {chk.cause && (
+                        <div className="text-slate-500 dark:text-slate-400">
+                          <span className="font-semibold text-slate-700 dark:text-slate-300">
+                            {isId ? 'Penyebab: ' : 'Cause: '}
+                          </span>
+                          {chk.cause}
+                        </div>
+                      )}
+                      {chk.remediation && (
+                        <div className="text-sky-700 dark:text-sky-300">
+                          <span className="font-semibold">
+                            {isId ? 'Solusi: ' : 'Solution: '}
+                          </span>
+                          {chk.remediation}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Required actions summary */}
       {result && !isValidating && result.manualActions.length > 0 && (
         <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-400/30 space-y-1">
           <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 dark:text-amber-200">

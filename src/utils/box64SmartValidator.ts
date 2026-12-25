@@ -7,23 +7,35 @@ import type { GraphicsPreference } from './gpuManager';
 export type Box64SmartStatus =
   | 'VALIDATED'
   | 'NEEDS_VALIDATION'
-  | 'INVALID'
+  | 'FAILED'
+  | 'PARTIALLY_VALIDATED'
   | 'VALIDATING';
 
-export type Box64CheckState = 'PASS' | 'WARN' | 'FAIL' | 'PENDING';
+export type Box64CheckState = 'PASS' | 'FAIL' | 'SKIPPED';
+
+export type Box64CheckId =
+  | 'binary_integrity'
+  | 'architecture_compatibility'
+  | 'runtime_dependency'
+  | 'file_permission'
+  | 'box64_execution'
+  | 'translation_adapter'
+  | 'cpu_compatibility'
+  | 'runtime_environment'
+  | 'error_detection'
+  | 'final_validation_result';
 
 export interface Box64ValidationCheckItem {
-  id:
-    | 'binary_exists'
-    | 'arm64_arch'
-    | 'dependencies'
-    | 'integrity'
-    | 'execution'
-    | 'runtime_config';
+  id: Box64CheckId;
   label: string;
+  labelEn: string;
+  required: boolean;
   state: Box64CheckState;
   detail: string;
+  cause: string | null;
+  remediation: string | null;
   repairable: boolean;
+  durationMs: number;
 }
 
 export interface Box64SafeRepairAction {
@@ -35,10 +47,36 @@ export interface Box64SafeRepairAction {
   reason: string;
 }
 
+export interface Box64NativeReport {
+  environment: string;
+  status: string;
+  statusLabel?: string;
+  box64Version?: string | null;
+  sourceArch?: string;
+  targetArch?: string;
+  checkedAtEpochMs?: number;
+  passedCount?: number;
+  failedCount?: number;
+  skippedCount?: number;
+  summary?: string;
+  checks: Array<{
+    id: string;
+    label?: string;
+    required?: boolean;
+    state?: string;
+    detail?: string;
+    cause?: string | null;
+    remediation?: string | null;
+    durationMs?: number;
+  }>;
+  manualActions?: string[];
+}
+
 export interface Box64ValidationInput {
   bridgeAvailable: boolean;
   nativeSnapshot: NativeRuntimeSnapshot | null;
   deviceReport: NativeRuntimeDeviceReport | null;
+  nativeValidationReport?: Box64NativeReport | null;
   box64Version: string | null;
   box64TestStatus: 'PASSED' | 'FAILED' | 'SKIPPED' | 'UNSUPPORTED' | null;
   box64TestDetail?: string | null;
@@ -55,6 +93,10 @@ export interface Box64ValidationResult {
   box64Version: string | null;
   sourceArch: string;
   targetArch: string;
+  environment: 'android_native' | 'web_preview';
+  passedCount: number;
+  failedCount: number;
+  skippedCount: number;
   checks: Box64ValidationCheckItem[];
   safeRepairs: Box64SafeRepairAction[];
   manualActions: string[];
@@ -68,7 +110,40 @@ export interface Box64PersistedValidation {
   result: Omit<Box64ValidationResult, 'reusedFromMemory' | 'invalidationReason'>;
 }
 
-export const BOX64_VALIDATION_STORAGE_KEY = 'nexora.box64.validation.v1';
+export interface Box64ValidationHistoryEntry {
+  id: string;
+  checkedAtIso: string;
+  status: Box64SmartStatus;
+  box64Version: string | null;
+  passedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  environment: 'android_native' | 'web_preview';
+  trigger: string;
+  summary: string;
+}
+
+export const BOX64_VALIDATION_STORAGE_KEY = 'nexora.box64.validation.v2';
+export const BOX64_HISTORY_STORAGE_KEY = 'nexora.box64.history.v2';
+const MAX_HISTORY_ENTRIES = 15;
+
+export const BOX64_CHECK_DEFINITIONS: ReadonlyArray<{
+  id: Box64CheckId;
+  label: string;
+  labelEn: string;
+  required: boolean;
+}> = [
+  { id: 'binary_integrity', label: 'Binary Integrity Check', labelEn: 'Binary Integrity Check', required: true },
+  { id: 'architecture_compatibility', label: 'Architecture Compatibility Check', labelEn: 'Architecture Compatibility Check', required: true },
+  { id: 'runtime_dependency', label: 'Runtime Dependency Check', labelEn: 'Runtime Dependency Check', required: true },
+  { id: 'file_permission', label: 'File Permission Check', labelEn: 'File Permission Check', required: true },
+  { id: 'box64_execution', label: 'Box64 Execution Test', labelEn: 'Box64 Execution Test', required: true },
+  { id: 'translation_adapter', label: 'Translation Adapter Check', labelEn: 'Translation Adapter Check', required: true },
+  { id: 'cpu_compatibility', label: 'CPU Compatibility Check', labelEn: 'CPU Compatibility Check', required: true },
+  { id: 'runtime_environment', label: 'Runtime Environment Check', labelEn: 'Runtime Environment Check', required: true },
+  { id: 'error_detection', label: 'Error Detection', labelEn: 'Error Detection', required: true },
+  { id: 'final_validation_result', label: 'Final Validation Result', labelEn: 'Final Validation Result', required: true },
+];
 
 export const BOX64_STATUS_META: Record<
   Box64SmartStatus,
@@ -82,6 +157,14 @@ export const BOX64_STATUS_META: Record<
     bgClass: 'bg-emerald-500/12',
     borderClass: 'border-emerald-500/35',
   },
+  PARTIALLY_VALIDATED: {
+    label: 'PARTIALLY VALIDATED',
+    shortLabel: 'PARTIAL',
+    dotClass: 'bg-sky-500',
+    textClass: 'text-sky-700 dark:text-sky-300',
+    bgClass: 'bg-sky-500/12',
+    borderClass: 'border-sky-500/35',
+  },
   NEEDS_VALIDATION: {
     label: 'NEEDS VALIDATION',
     shortLabel: 'NEEDS VALIDATION',
@@ -90,9 +173,9 @@ export const BOX64_STATUS_META: Record<
     bgClass: 'bg-amber-500/12',
     borderClass: 'border-amber-500/35',
   },
-  INVALID: {
-    label: 'INVALID',
-    shortLabel: 'INVALID',
+  FAILED: {
+    label: 'FAILED',
+    shortLabel: 'FAILED',
     dotClass: 'bg-rose-500',
     textClass: 'text-rose-700 dark:text-rose-300',
     bgClass: 'bg-rose-500/12',
@@ -101,10 +184,10 @@ export const BOX64_STATUS_META: Record<
   VALIDATING: {
     label: 'VALIDATING',
     shortLabel: 'VALIDATING',
-    dotClass: 'bg-sky-500 animate-pulse',
-    textClass: 'text-sky-700 dark:text-sky-300',
-    bgClass: 'bg-sky-500/12',
-    borderClass: 'border-sky-500/35',
+    dotClass: 'bg-blue-500 animate-pulse',
+    textClass: 'text-blue-700 dark:text-blue-300',
+    bgClass: 'bg-blue-500/12',
+    borderClass: 'border-blue-500/35',
   },
 };
 
@@ -113,9 +196,25 @@ function stableSort(list: readonly string[] | undefined | null): string[] {
   return Array.from(new Set(list.map((v) => String(v).trim()))).sort();
 }
 
+function normalizeCheckState(raw: string | undefined | null): Box64CheckState {
+  const upper = String(raw || '').toUpperCase();
+  if (upper === 'PASS' || upper === 'PASSED') return 'PASS';
+  if (upper === 'FAIL' || upper === 'FAILED') return 'FAIL';
+  return 'SKIPPED';
+}
+
+export function normalizeBox64Status(raw: string | undefined | null): Box64SmartStatus {
+  const upper = String(raw || '').toUpperCase();
+  if (upper === 'VALIDATED') return 'VALIDATED';
+  if (upper === 'FAILED' || upper === 'INVALID') return 'FAILED';
+  if (upper === 'PARTIALLY_VALIDATED') return 'PARTIALLY_VALIDATED';
+  if (upper === 'VALIDATING') return 'VALIDATING';
+  return 'NEEDS_VALIDATION';
+}
+
 /**
  * Deterministic fingerprint covering binary presence/state, Box64 version,
- * dependencies, host ABI/GPU probe, and runtime security/graphics config.
+ * dependencies, host ABI/GPU probe, native check summary, and runtime security/graphics config.
  * Any change automatically invalidates validation memory.
  */
 export function computeBox64ValidationFingerprint(input: Box64ValidationInput): string {
@@ -128,9 +227,11 @@ export function computeBox64ValidationFingerprint(input: Box64ValidationInput): 
     failed: stableSort(input.nativeSnapshot?.failedComponentIds),
     primaryAbi: input.deviceReport?.primaryAbi || 'unknown',
     supportedAbis: stableSort(input.deviceReport?.supportedAbis),
+    sdkInt: input.deviceReport?.sdkInt ?? null,
     nativeArm64Probe: Boolean(input.deviceReport?.nativeArm64Probe),
     hasVulkanLoader: input.deviceReport?.hasVulkanLoader ?? null,
     testStatus: input.box64TestStatus || 'NONE',
+    nativeReportStatus: input.nativeValidationReport?.status || 'NONE',
     graphicsPreference: input.graphicsPreference,
     runtimeIsolationEnabled: input.runtimeIsolationEnabled,
     httpsOnlyDownloads: input.httpsOnlyDownloads,
@@ -183,6 +284,33 @@ export function parseBox64TestFromBridgeJson(rawJson: string | null | undefined)
   }
 }
 
+export function parseNativeBox64ReportJson(rawJson: string | null | undefined): Box64NativeReport | null {
+  if (!rawJson) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<Box64NativeReport>;
+    if (!parsed || !Array.isArray(parsed.checks) || parsed.checks.length === 0) {
+      return null;
+    }
+    return {
+      environment: typeof parsed.environment === 'string' ? parsed.environment : 'android_native',
+      status: typeof parsed.status === 'string' ? parsed.status : 'NEEDS_VALIDATION',
+      statusLabel: typeof parsed.statusLabel === 'string' ? parsed.statusLabel : undefined,
+      box64Version: typeof parsed.box64Version === 'string' ? parsed.box64Version : null,
+      sourceArch: typeof parsed.sourceArch === 'string' ? parsed.sourceArch : undefined,
+      targetArch: typeof parsed.targetArch === 'string' ? parsed.targetArch : undefined,
+      checkedAtEpochMs: typeof parsed.checkedAtEpochMs === 'number' ? parsed.checkedAtEpochMs : undefined,
+      passedCount: typeof parsed.passedCount === 'number' ? parsed.passedCount : undefined,
+      failedCount: typeof parsed.failedCount === 'number' ? parsed.failedCount : undefined,
+      skippedCount: typeof parsed.skippedCount === 'number' ? parsed.skippedCount : undefined,
+      summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
+      checks: parsed.checks,
+      manualActions: Array.isArray(parsed.manualActions) ? parsed.manualActions.map(String) : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function planSafeBox64Repairs(input: Box64ValidationInput): Box64SafeRepairAction[] {
   const actions: Box64SafeRepairAction[] = [];
   if (!input.runtimeIsolationEnabled) {
@@ -222,277 +350,90 @@ export function planSafeBox64Repairs(input: Box64ValidationInput): Box64SafeRepa
   return actions;
 }
 
-/**
- * Evaluates all 6 real Box64 validation checks honestly.
- * Status becomes VALIDATED ONLY when every check genuinely returns PASS on a native ARM64 host.
- */
-export function evaluateBox64Validation(
+function finalizeChecksAndStatus(
+  priorChecks: Box64ValidationCheckItem[],
+  safeRepairs: Box64SafeRepairAction[],
+  manualActions: string[],
   input: Box64ValidationInput,
-  nowIso: string = new Date().toISOString()
+  nowIso: string,
+  fingerprint: string,
+  detectedVersion: string | null
 ): Box64ValidationResult {
-  const fingerprint = computeBox64ValidationFingerprint(input);
-  const verifiedIds = stableSort(input.nativeSnapshot?.verifiedComponentIds);
-  const missingIds = stableSort(input.nativeSnapshot?.missingRequired);
-  const failedIds = stableSort(input.nativeSnapshot?.failedComponentIds);
-  const runtimeState = input.nativeSnapshot?.state || 'NOT_INSTALLED';
-  const hasBox64Verified = verifiedIds.includes('box64-dynarec');
-  const box64Failed = failedIds.includes('box64-dynarec');
-  const box64Missing = missingIds.includes('box64-dynarec');
-  const hasWineVerified = verifiedIds.includes('wine-arm64');
-  const hasMesaVerified =
-    verifiedIds.includes('mesa-fallback') || verifiedIds.includes('mesa-turnip');
-
-  const safeRepairs = planSafeBox64Repairs(input);
-  const manualActions: string[] = [];
-
-  // 1) Binary existence
-  let binaryCheck: Box64ValidationCheckItem;
-  if (!input.bridgeAvailable) {
-    binaryCheck = {
-      id: 'binary_exists',
-      label: 'Keberadaan Binary Box64',
-      state: 'WARN',
-      detail:
-        'Mode Web Preview tidak memiliki akses filesDir Android; verifikasi binary box64-dynarec hanya bisa dilakukan di APK Android ARM64.',
-      repairable: false,
-    };
-    manualActions.push('Jalankan halaman Runtime & Components di APK Android 10+ arm64-v8a untuk memeriksa binary box64-dynarec nyata.');
-  } else if (box64Failed) {
-    binaryCheck = {
-      id: 'binary_exists',
-      label: 'Keberadaan Binary Box64',
-      state: 'FAIL',
-      detail: 'Komponen box64-dynarec dilaporkan gagal dipasang atau korup oleh native installer.',
-      repairable: false,
-    };
-    manualActions.push('Jalankan Repair Installation atau pasang ulang paket resmi box64-dynarec (arm64-v8a) dengan SHA-256 valid.');
-  } else if (hasBox64Verified) {
-    binaryCheck = {
-      id: 'binary_exists',
-      label: 'Keberadaan Binary Box64',
-      state: 'PASS',
-      detail: `Binary box64-dynarec terpasang dan terdaftar pada filesDir${input.box64Version ? ` (v${input.box64Version})` : ''}.`,
-      repairable: false,
-    };
-  } else {
-    binaryCheck = {
-      id: 'binary_exists',
-      label: 'Keberadaan Binary Box64',
-      state: box64Missing || runtimeState === 'RUNTIME_MISSING' ? 'WARN' : 'PENDING',
-      detail: 'Binary box64-dynarec belum terdeteksi terpasang di penyimpanan privat aplikasi.',
-      repairable: false,
-    };
-    manualActions.push('Pasang paket resmi box64-dynarec ber-ABI arm64-v8a melalui Runtime Installer.');
-  }
-
-  // 2) Architecture ARM64
-  let archCheck: Box64ValidationCheckItem;
-  if (!input.bridgeAvailable || !input.deviceReport) {
-    archCheck = {
-      id: 'arm64_arch',
-      label: 'Arsitektur Host & Target ARM64',
-      state: 'WARN',
-      detail: 'Target translasi x86_64 → arm64-v8a, namun probe JNI/ABI host belum tersedia pada sesi browser.',
-      repairable: false,
-    };
-  } else if (
-    input.deviceReport.primaryAbi !== 'arm64-v8a' ||
-    input.deviceReport.nativeArm64Probe === false ||
-    input.deviceReport.sdkInt < 29
-  ) {
-    archCheck = {
-      id: 'arm64_arch',
-      label: 'Arsitektur Host & Target ARM64',
-      state: 'FAIL',
-      detail: `Host ABI=${input.deviceReport.primaryAbi}, API=${input.deviceReport.sdkInt}, probeArm64=${input.deviceReport.nativeArm64Probe}. Wajib arm64-v8a & Android 10+ (API 29).`,
-      repairable: false,
-    };
-    manualActions.push('Gunakan perangkat Android 10+ (API 29) dengan dukungan ABI arm64-v8a.');
-  } else {
-    archCheck = {
-      id: 'arm64_arch',
-      label: 'Arsitektur Host & Target ARM64',
-      state: 'PASS',
-      detail: `Host arm64-v8a terkonfirmasi (API ${input.deviceReport.sdkInt}) siap untuk target translasi x86_64 → ARM64.`,
-      repairable: false,
-    };
-  }
-
-  // 3) Dependencies (Wine + Mesa/Vulkan + Bionic)
-  let depsCheck: Box64ValidationCheckItem;
-  if (!input.bridgeAvailable) {
-    depsCheck = {
-      id: 'dependencies',
-      label: 'Dependencies Runtime (Wine / Mesa / Bionic)',
-      state: 'WARN',
-      detail: 'Pemeriksaan dependency Wine ARM64, Mesa/Vulkan, dan linker Bionic memerlukan runtime Android native.',
-      repairable: false,
-    };
-  } else if (hasWineVerified && hasMesaVerified) {
-    const gfxLabel = input.deviceReport?.hasVulkanLoader ? 'Vulkan + Mesa' : 'Mesa/GLES fallback';
-    depsCheck = {
-      id: 'dependencies',
-      label: 'Dependencies Runtime (Wine / Mesa / Bionic)',
-      state: 'PASS',
-      detail: `Dependency inti terverifikasi: wine-arm64 dan ${gfxLabel} tersedia untuk integrasi Bionic.`,
-      repairable: false,
-    };
-  } else if (failedIds.includes('wine-arm64') || failedIds.includes('mesa-fallback')) {
-    depsCheck = {
-      id: 'dependencies',
-      label: 'Dependencies Runtime (Wine / Mesa / Bionic)',
-      state: 'FAIL',
-      detail: 'Salah satu dependency inti (wine-arm64 / mesa-fallback) gagal verifikasi atau korup.',
-      repairable: false,
-    };
-    manualActions.push('Perbaiki komponen Wine ARM64 dan Mesa/Vulkan sebelum memvalidasi ulang Box64.');
-  } else {
-    const absent: string[] = [];
-    if (!hasWineVerified) absent.push('wine-arm64');
-    if (!hasMesaVerified) absent.push('mesa-fallback/mesa-turnip');
-    depsCheck = {
-      id: 'dependencies',
-      label: 'Dependencies Runtime (Wine / Mesa / Bionic)',
-      state: 'WARN',
-      detail: `Dependency belum lengkap: ${absent.join(', ')}.`,
-      repairable: false,
-    };
-    manualActions.push(`Pasang komponen dependency yang hilang: ${absent.join(', ')}.`);
-  }
-
-  // 4) Integrity (SHA-256 marker & extraction health)
-  let integrityCheck: Box64ValidationCheckItem;
-  if (!input.bridgeAvailable) {
-    integrityCheck = {
-      id: 'integrity',
-      label: 'Integritas File & SHA-256',
-      state: 'WARN',
-      detail: 'Marker SHA-256 dan validasi ELF64 EM_AARCH64 tidak dapat dibaca dari mode Web Preview.',
-      repairable: false,
-    };
-  } else if (runtimeState === 'CHECKSUM_FAILED' || (runtimeState === 'INSTALLATION_FAILED' && box64Failed)) {
-    integrityCheck = {
-      id: 'integrity',
-      label: 'Integritas File & SHA-256',
-      state: 'FAIL',
-      detail: input.nativeSnapshot?.message || 'Verifikasi checksum SHA-256 atau ekstraksi arsip Box64 gagal.',
-      repairable: false,
-    };
-    manualActions.push('Unduh ulang arsip resmi box64-dynarec hingga lolos SHA-256 dan ekstraksi .tar.xz tanpa error.');
-  } else if (hasBox64Verified && runtimeState === 'READY') {
-    integrityCheck = {
-      id: 'integrity',
-      label: 'Integritas File & SHA-256',
-      state: 'PASS',
-      detail: 'Marker SHA-256, ukuran file, dan header ELF64 EM_AARCH64 Box64 terkonfirmasi sehat oleh native verifier.',
-      repairable: false,
-    };
-  } else {
-    integrityCheck = {
-      id: 'integrity',
-      label: 'Integritas File & SHA-256',
-      state: hasBox64Verified ? 'WARN' : 'PENDING',
-      detail: hasBox64Verified
-        ? 'Binary terdeteksi namun status runtime belum READY — jalankan validasi penuh.'
-        : 'Menunggu binary Box64 terpasang dan terverifikasi SHA-256.',
-      repairable: false,
-    };
-  }
-
-  // 5) Execution capability
-  let execCheck: Box64ValidationCheckItem;
-  if (!input.bridgeAvailable) {
-    execCheck = {
-      id: 'execution',
-      label: 'Kemampuan Eksekusi (Bionic / seccomp / W^X)',
-      state: 'WARN',
-      detail: 'Uji eksekusi nyata `box64 --version` dan kebijakan seccomp/W^X tidak dapat dijalankan di browser.',
-      repairable: false,
-    };
-  } else if (input.box64TestStatus === 'PASSED') {
-    execCheck = {
-      id: 'execution',
-      label: 'Kemampuan Eksekusi (Bionic / seccomp / W^X)',
-      state: 'PASS',
-      detail: input.box64TestDetail || 'Self-test eksekusi Box64 (`box64_execution`) lulus di perangkat ARM64.',
-      repairable: false,
-    };
-  } else if (input.box64TestStatus === 'FAILED') {
-    execCheck = {
-      id: 'execution',
-      label: 'Kemampuan Eksekusi (Bionic / seccomp / W^X)',
-      state: 'FAIL',
-      detail: input.box64TestDetail || 'Uji eksekusi Box64 gagal (kemungkinan ketidakcocokan Bionic/glibc, seccomp, atau izin eksekusi).',
-      repairable: false,
-    };
-    manualActions.push('Periksa log Box64 untuk memastikan binary dikompilasi untuk Android Bionic dan mematuhi kebijakan W^X.');
-  } else {
-    execCheck = {
-      id: 'execution',
-      label: 'Kemampuan Eksekusi (Bionic / seccomp / W^X)',
-      state: 'WARN',
-      detail: input.box64TestDetail || 'Belum ada hasil self-test eksekusi `box64_execution` dari perangkat.',
-      repairable: false,
-    };
-    manualActions.push('Jalankan self-test runtime native untuk memverifikasi eksekusi Box64 di perangkat ini.');
-  }
-
-  // 6) Runtime configuration (safe auto-repairable!)
-  let configCheck: Box64ValidationCheckItem;
-  if (safeRepairs.length > 0) {
-    configCheck = {
-      id: 'runtime_config',
-      label: 'Konfigurasi Runtime & Keamanan',
-      state: 'FAIL',
-      detail: `${safeRepairs.length} konfigurasi perlu diperbaiki: ${safeRepairs.map((r) => r.label).join('; ')}.`,
-      repairable: true,
-    };
-  } else {
-    configCheck = {
-      id: 'runtime_config',
-      label: 'Konfigurasi Runtime & Keamanan',
-      state: 'PASS',
-      detail: `Isolasi filesDir aktif, HTTPS-only aktif, backend grafis=${input.graphicsPreference.toUpperCase()}.`,
-      repairable: false,
-    };
-  }
-
-  const checks: Box64ValidationCheckItem[] = [
-    binaryCheck,
-    archCheck,
-    depsCheck,
-    integrityCheck,
-    execCheck,
-    configCheck,
-  ];
-
-  const hasFail = checks.some((c) => c.state === 'FAIL');
-  const allPass = checks.every((c) => c.state === 'PASS');
+  const requiredPrior = priorChecks.filter((c) => c.required);
+  const anyRequiredFail = requiredPrior.some((c) => c.state === 'FAIL');
+  const anyRequiredSkipped = requiredPrior.some((c) => c.state === 'SKIPPED');
+  const anyPass = priorChecks.some((c) => c.state === 'PASS');
 
   let status: Box64SmartStatus;
   let summary: string;
-  if (allPass) {
+  if (anyRequiredFail) {
+    status = 'FAILED';
+    const failedLabels = requiredPrior.filter((c) => c.state === 'FAIL').map((c) => c.label);
+    summary = `Validasi gagal pada: ${failedLabels.join(', ')}. Periksa penyebab dan solusi pada setiap item.`;
+  } else if (anyRequiredSkipped && anyPass && input.bridgeAvailable) {
+    status = 'PARTIALLY_VALIDATED';
+    const skippedCount = requiredPrior.filter((c) => c.state === 'SKIPPED').length;
+    const passedCount = requiredPrior.filter((c) => c.state === 'PASS').length;
+    summary = `${passedCount} pemeriksaan wajib lulus, namun ${skippedCount} pemeriksaan wajib masih dilewati. Status belum VALIDATED.`;
+  } else if (!anyRequiredFail && !anyRequiredSkipped && input.bridgeAvailable) {
     status = 'VALIDATED';
-    summary = 'Seluruh pemeriksaan nyata Box64 lulus pada perangkat Android ARM64. Hasil disimpan ke memori validasi.';
-  } else if (hasFail) {
-    status = 'INVALID';
-    const failedLabels = checks.filter((c) => c.state === 'FAIL').map((c) => c.label);
-    summary = `Ditemukan masalah pada: ${failedLabels.join(', ')}. Periksa detail dan gunakan perbaikan aman bila tersedia.`;
+    summary = 'Seluruh 10 pemeriksaan nyata Box64 lulus pada perangkat Android ARM64. Status VALIDATED tersimpan.';
   } else {
     status = 'NEEDS_VALIDATION';
     summary = input.bridgeAvailable
-      ? 'Beberapa pemeriksaan nyata Box64 belum selesai atau binary belum lengkap. Status belum dapat diubah ke VALIDATED.'
-      : 'Berjalan di mode Web Preview — validasi binary, SHA-256, dan eksekusi nyata hanya dapat lulus pada APK Android ARM64.';
+      ? 'Pemeriksaan validasi belum lengkap atau hasil pengujian belum tersedia. Status tetap NEEDS VALIDATION.'
+      : 'Berjalan di mode Web Preview — browser tidak dapat mengeksekusi binary ARM64/Linux. Jalankan pada APK Android 10+ arm64-v8a untuk validasi penuh.';
   }
+
+  const finalCheck: Box64ValidationCheckItem = {
+    id: 'final_validation_result',
+    label: 'Final Validation Result',
+    labelEn: 'Final Validation Result',
+    required: true,
+    state: status === 'VALIDATED' ? 'PASS' : status === 'FAILED' ? 'FAIL' : 'SKIPPED',
+    detail:
+      status === 'VALIDATED'
+        ? 'Semua pemeriksaan wajib lulus (10/10).'
+        : status === 'FAILED'
+          ? 'Satu atau lebih pemeriksaan wajib mengembalikan FAIL.'
+          : status === 'PARTIALLY_VALIDATED'
+            ? 'Sebagian pemeriksaan lulus, namun pemeriksaan wajib belum lengkap.'
+            : 'Validasi belum dapat diselesaikan di environment saat ini.',
+    cause:
+      status === 'VALIDATED'
+        ? null
+        : !input.bridgeAvailable
+          ? 'Environment Web Preview tidak menyediakan bridge Android native.'
+          : status === 'FAILED'
+            ? 'Terdapat pemeriksaan wajib yang gagal.'
+            : 'Tidak semua pemeriksaan wajib menghasilkan PASS.',
+    remediation:
+      status === 'VALIDATED'
+        ? null
+        : !input.bridgeAvailable
+          ? 'Bangun dan jalankan APK NEXORA pada perangkat Android 10+ arm64-v8a.'
+          : 'Selesaikan tindakan perbaikan yang disarankan lalu tekan Validate Again.',
+    repairable: false,
+    durationMs: 0,
+  };
+
+  const checks = [...priorChecks, finalCheck];
+  const passedCount = checks.filter((c) => c.state === 'PASS').length;
+  const failedCount = checks.filter((c) => c.state === 'FAIL').length;
+  const skippedCount = checks.filter((c) => c.state === 'SKIPPED').length;
 
   return {
     status,
     statusLabel: BOX64_STATUS_META[status].label,
     fingerprint,
     checkedAtIso: nowIso,
-    box64Version: input.box64Version,
+    box64Version: detectedVersion,
     sourceArch: 'x86_64 (PE32+)',
     targetArch: 'arm64-v8a (Android Bionic)',
+    environment: input.bridgeAvailable ? 'android_native' : 'web_preview',
+    passedCount,
+    failedCount,
+    skippedCount,
     checks,
     safeRepairs,
     manualActions: Array.from(new Set(manualActions)),
@@ -500,6 +441,572 @@ export function evaluateBox64Validation(
     reusedFromMemory: false,
     invalidationReason: null,
   };
+}
+
+/**
+ * Evaluates all 10 real Box64 validation checks honestly.
+ * Prefers live structured JSON from native Android RuntimeComponentTester.runBox64SmartValidation()
+ * when available. Never fabricates VALIDATED in Web Preview or when checks are incomplete.
+ */
+export function evaluateBox64Validation(
+  input: Box64ValidationInput,
+  nowIso: string = new Date().toISOString()
+): Box64ValidationResult {
+  const fingerprint = computeBox64ValidationFingerprint(input);
+  const safeRepairs = planSafeBox64Repairs(input);
+  const manualActions: string[] = [];
+
+  // Path A: Merge authoritative 10-check native Android report when present
+  if (input.bridgeAvailable && input.nativeValidationReport && input.nativeValidationReport.checks.length > 0) {
+    const native = input.nativeValidationReport;
+    const byId = new Map(native.checks.map((c) => [c.id, c]));
+    const priorChecks: Box64ValidationCheckItem[] = BOX64_CHECK_DEFINITIONS
+      .filter((def) => def.id !== 'final_validation_result')
+      .map((def) => {
+        const hit = byId.get(def.id);
+        let state = normalizeCheckState(hit?.state);
+        let detail = hit?.detail || 'Pemeriksaan belum mengembalikan hasil dari native bridge.';
+        let cause = hit?.cause ?? null;
+        let remediation = hit?.remediation ?? null;
+        let repairable = false;
+
+        // Incorporate live UI config policy into translation_adapter check
+        if (def.id === 'translation_adapter' && safeRepairs.length > 0) {
+          state = 'FAIL';
+          detail = `Konfigurasi adapter perlu diperbaiki: ${safeRepairs.map((r) => r.label).join('; ')}.`;
+          cause = 'Pengaturan isolasi runtime, HTTPS-only, atau backend grafis belum optimal.';
+          remediation = 'Klik Repair Runtime untuk menerapkan perbaikan konfigurasi aman secara otomatis.';
+          repairable = true;
+        }
+        if (def.id === 'file_permission' && state === 'FAIL') {
+          repairable = true;
+        }
+
+        return {
+          id: def.id,
+          label: def.label,
+          labelEn: def.labelEn,
+          required: hit?.required !== false && def.required,
+          state,
+          detail,
+          cause,
+          remediation,
+          repairable,
+          durationMs: Number(hit?.durationMs) || 0,
+        };
+      });
+
+    if (safeRepairs.length > 0) {
+      manualActions.push(`Jalankan Repair Runtime untuk memperbaiki: ${safeRepairs.map((r) => r.label).join(', ')}.`);
+    }
+    if (Array.isArray(native.manualActions)) {
+      manualActions.push(...native.manualActions);
+    }
+
+    return finalizeChecksAndStatus(
+      priorChecks,
+      safeRepairs,
+      manualActions,
+      input,
+      nowIso,
+      fingerprint,
+      native.box64Version ?? input.box64Version
+    );
+  }
+
+  // Path B: Honest evaluation from bridge snapshot/deviceReport or Web Preview
+  const verifiedIds = stableSort(input.nativeSnapshot?.verifiedComponentIds);
+  const failedIds = stableSort(input.nativeSnapshot?.failedComponentIds);
+  const runtimeState = input.nativeSnapshot?.state || 'NOT_INSTALLED';
+  const hasBox64Verified = verifiedIds.includes('box64-dynarec');
+  const box64Failed = failedIds.includes('box64-dynarec');
+  const hasWineVerified = verifiedIds.includes('wine-arm64');
+  const hasMesaVerified =
+    verifiedIds.includes('mesa-fallback') || verifiedIds.includes('mesa-turnip');
+
+  const priorChecks: Box64ValidationCheckItem[] = [];
+
+  // 1. Binary Integrity Check
+  if (!input.bridgeAvailable) {
+    priorChecks.push({
+      id: 'binary_integrity',
+      label: 'Binary Integrity Check',
+      labelEn: 'Binary Integrity Check',
+      required: true,
+      state: 'SKIPPED',
+      detail: 'Mode Web Preview tidak memiliki akses filesDir Android untuk memeriksa binary box64 dan checksum SHA-256.',
+      cause: 'Tidak berjalan di dalam container APK Android native.',
+      remediation: 'Jalankan aplikasi di perangkat Android 10+ arm64-v8a untuk memverifikasi ELF64 & SHA-256.',
+      repairable: false,
+      durationMs: 0,
+    });
+    manualActions.push('Jalankan halaman Runtime & Components di APK Android 10+ arm64-v8a untuk memeriksa binary Box64 nyata.');
+  } else if (box64Failed || runtimeState === 'CHECKSUM_FAILED') {
+    priorChecks.push({
+      id: 'binary_integrity',
+      label: 'Binary Integrity Check',
+      labelEn: 'Binary Integrity Check',
+      required: true,
+      state: 'FAIL',
+      detail: input.nativeSnapshot?.message || 'Komponen box64-dynarec gagal verifikasi SHA-256 atau ELF64 EM_AARCH64.',
+      cause: 'Binary korup, terpotong, atau checksum tidak sesuai manifest resmi.',
+      remediation: 'Klik Reinstall Components untuk mengunduh ulang paket resmi box64-dynarec.',
+      repairable: false,
+      durationMs: 0,
+    });
+    manualActions.push('Pasang ulang paket resmi box64-dynarec arm64-v8a dengan SHA-256 valid.');
+  } else if (hasBox64Verified && runtimeState === 'READY') {
+    priorChecks.push({
+      id: 'binary_integrity',
+      label: 'Binary Integrity Check',
+      labelEn: 'Binary Integrity Check',
+      required: true,
+      state: 'PASS',
+      detail: `Binary box64-dynarec terpasang dan terverifikasi SHA-256${input.box64Version ? ` (v${input.box64Version})` : ''}.`,
+      cause: null,
+      remediation: null,
+      repairable: false,
+      durationMs: 0,
+    });
+  } else {
+    priorChecks.push({
+      id: 'binary_integrity',
+      label: 'Binary Integrity Check',
+      labelEn: 'Binary Integrity Check',
+      required: true,
+      state: hasBox64Verified ? 'SKIPPED' : 'FAIL',
+      detail: hasBox64Verified
+        ? 'Binary terdeteksi namun status runtime belum READY — jalankan validasi penuh.'
+        : 'Binary box64-dynarec belum terpasang di penyimpanan privat aplikasi.',
+      cause: hasBox64Verified ? 'Validasi native belum tuntas.' : 'Paket box64-dynarec belum diunduh/diekstrak.',
+      remediation: 'Gunakan Reinstall Components atau Runtime Installer untuk memasang box64-dynarec.',
+      repairable: false,
+      durationMs: 0,
+    });
+    manualActions.push('Pasang paket box64-dynarec arm64-v8a melalui Runtime Installer.');
+  }
+
+  // 2. Architecture Compatibility Check
+  if (!input.bridgeAvailable || !input.deviceReport) {
+    priorChecks.push({
+      id: 'architecture_compatibility',
+      label: 'Architecture Compatibility Check',
+      labelEn: 'Architecture Compatibility Check',
+      required: true,
+      state: 'SKIPPED',
+      detail: 'Target translasi x86_64 → arm64-v8a; probe JNI/ABI Android belum tersedia pada sesi browser.',
+      cause: 'WebView Android bridge tidak terdeteksi.',
+      remediation: 'Buka aplikasi melalui APK Android 10+ untuk mendeteksi ABI perangkat.',
+      repairable: false,
+      durationMs: 0,
+    });
+  } else if (
+    input.deviceReport.primaryAbi !== 'arm64-v8a' ||
+    input.deviceReport.nativeArm64Probe === false ||
+    input.deviceReport.sdkInt < 29
+  ) {
+    priorChecks.push({
+      id: 'architecture_compatibility',
+      label: 'Architecture Compatibility Check',
+      labelEn: 'Architecture Compatibility Check',
+      required: true,
+      state: 'FAIL',
+      detail: `Host ABI=${input.deviceReport.primaryAbi}, API=${input.deviceReport.sdkInt}, probeArm64=${input.deviceReport.nativeArm64Probe}.`,
+      cause: 'Perangkat tidak mendukung ABI arm64-v8a atau versi Android < 10 (API 29).',
+      remediation: 'Gunakan perangkat Android 10+ 64-bit (arm64-v8a).',
+      repairable: false,
+      durationMs: 0,
+    });
+    manualActions.push('Gunakan perangkat Android 10+ (API 29) dengan dukungan arm64-v8a.');
+  } else {
+    priorChecks.push({
+      id: 'architecture_compatibility',
+      label: 'Architecture Compatibility Check',
+      labelEn: 'Architecture Compatibility Check',
+      required: true,
+      state: 'PASS',
+      detail: `Host arm64-v8a terkonfirmasi (Android API ${input.deviceReport.sdkInt}).`,
+      cause: null,
+      remediation: null,
+      repairable: false,
+      durationMs: 0,
+    });
+  }
+
+  // 3. Runtime Dependency Check
+  if (!input.bridgeAvailable) {
+    priorChecks.push({
+      id: 'runtime_dependency',
+      label: 'Runtime Dependency Check',
+      labelEn: 'Runtime Dependency Check',
+      required: true,
+      state: 'SKIPPED',
+      detail: 'Pemeriksaan dependency wine-arm64, Mesa/Vulkan, dan linker Bionic memerlukan runtime Android native.',
+      cause: 'Mode Web Preview tidak dapat membaca library native .so.',
+      remediation: 'Lakukan validasi pada APK Android 10+ arm64-v8a.',
+      repairable: false,
+      durationMs: 0,
+    });
+  } else if (hasWineVerified && hasMesaVerified) {
+    const gfxLabel = input.deviceReport?.hasVulkanLoader ? 'Vulkan + Mesa' : 'Mesa/GLES fallback';
+    priorChecks.push({
+      id: 'runtime_dependency',
+      label: 'Runtime Dependency Check',
+      labelEn: 'Runtime Dependency Check',
+      required: true,
+      state: 'PASS',
+      detail: `Dependency inti terverifikasi: wine-arm64 dan ${gfxLabel}.`,
+      cause: null,
+      remediation: null,
+      repairable: false,
+      durationMs: 0,
+    });
+  } else if (failedIds.includes('wine-arm64') || failedIds.includes('mesa-fallback')) {
+    priorChecks.push({
+      id: 'runtime_dependency',
+      label: 'Runtime Dependency Check',
+      labelEn: 'Runtime Dependency Check',
+      required: true,
+      state: 'FAIL',
+      detail: 'Dependency inti (wine-arm64 / mesa-fallback) dilaporkan gagal verifikasi.',
+      cause: 'Salah satu library runtime rusak atau hilang.',
+      remediation: 'Klik Repair Runtime atau Reinstall Components.',
+      repairable: false,
+      durationMs: 0,
+    });
+    manualActions.push('Perbaiki komponen Wine ARM64 dan Mesa/Vulkan.');
+  } else {
+    const absent: string[] = [];
+    if (!hasWineVerified) absent.push('wine-arm64');
+    if (!hasMesaVerified) absent.push('mesa-fallback/mesa-turnip');
+    priorChecks.push({
+      id: 'runtime_dependency',
+      label: 'Runtime Dependency Check',
+      labelEn: 'Runtime Dependency Check',
+      required: true,
+      state: 'FAIL',
+      detail: `Dependency belum lengkap: ${absent.join(', ')}.`,
+      cause: 'Komponen pendukung Box64 belum terpasang.',
+      remediation: `Pasang komponen yang hilang: ${absent.join(', ')}.`,
+      repairable: false,
+      durationMs: 0,
+    });
+    manualActions.push(`Pasang komponen dependency yang hilang: ${absent.join(', ')}.`);
+  }
+
+  // 4. File Permission Check
+  if (!input.bridgeAvailable) {
+    priorChecks.push({
+      id: 'file_permission',
+      label: 'File Permission Check',
+      labelEn: 'File Permission Check',
+      required: true,
+      state: 'SKIPPED',
+      detail: 'Izin baca (+r) dan eksekusi (+x) pada bin/box64 tidak dapat diperiksa dari browser.',
+      cause: 'Web Preview tidak memiliki akses filesystem Linux/Android.',
+      remediation: 'Periksa izin melalui APK Android 10+ arm64-v8a.',
+      repairable: false,
+      durationMs: 0,
+    });
+  } else if (hasBox64Verified && input.box64TestStatus === 'PASSED') {
+    priorChecks.push({
+      id: 'file_permission',
+      label: 'File Permission Check',
+      labelEn: 'File Permission Check',
+      required: true,
+      state: 'PASS',
+      detail: 'Izin baca (+r) dan eksekusi (+x) aktif (terkonfirmasi oleh self-test eksekusi).',
+      cause: null,
+      remediation: null,
+      repairable: false,
+      durationMs: 0,
+    });
+  } else if (
+    input.box64TestStatus === 'FAILED' &&
+    input.box64TestDetail &&
+    /izin eksekusi|permission denied|not executable|belum memiliki izin|cannot execute/i.test(
+      input.box64TestDetail
+    )
+  ) {
+    priorChecks.push({
+      id: 'file_permission',
+      label: 'File Permission Check',
+      labelEn: 'File Permission Check',
+      required: true,
+      state: 'FAIL',
+      detail: input.box64TestDetail,
+      cause: 'Bit izin eksekusi (+x) tidak aktif pada binary bin/box64.',
+      remediation: 'Klik Repair Runtime untuk memulihkan izin file.',
+      repairable: true,
+      durationMs: 0,
+    });
+  } else {
+    priorChecks.push({
+      id: 'file_permission',
+      label: 'File Permission Check',
+      labelEn: 'File Permission Check',
+      required: true,
+      state: 'SKIPPED',
+      detail: 'Menunggu hasil inspeksi izin file dari native bridge runBox64ValidationJson().',
+      cause: 'Bridge native versi lama belum mengirim status canRead/canExecute.',
+      remediation: 'Perbarui APK dengan bridge validasi 10-poin atau tekan Validate Again.',
+      repairable: true,
+      durationMs: 0,
+    });
+  }
+
+  // 5. Box64 Execution Test
+  if (!input.bridgeAvailable) {
+    priorChecks.push({
+      id: 'box64_execution',
+      label: 'Box64 Execution Test',
+      labelEn: 'Box64 Execution Test',
+      required: true,
+      state: 'SKIPPED',
+      detail: 'Uji eksekusi nyata `box64 --version` tidak dapat dijalankan dari JavaScript browser.',
+      cause: 'Browser tidak mengizinkan eksekusi binary native Linux/ARM64.',
+      remediation: 'Jalankan di APK Android 10+ arm64-v8a setelah Box64 terpasang.',
+      repairable: false,
+      durationMs: 0,
+    });
+  } else if (input.box64TestStatus === 'PASSED') {
+    priorChecks.push({
+      id: 'box64_execution',
+      label: 'Box64 Execution Test',
+      labelEn: 'Box64 Execution Test',
+      required: true,
+      state: 'PASS',
+      detail: input.box64TestDetail || 'Self-test eksekusi Box64 (`box64_execution`) lulus di perangkat ARM64.',
+      cause: null,
+      remediation: null,
+      repairable: false,
+      durationMs: 0,
+    });
+  } else if (input.box64TestStatus === 'FAILED') {
+    priorChecks.push({
+      id: 'box64_execution',
+      label: 'Box64 Execution Test',
+      labelEn: 'Box64 Execution Test',
+      required: true,
+      state: 'FAIL',
+      detail: input.box64TestDetail || 'Uji eksekusi Box64 gagal (ketidakcocokan Bionic/glibc, seccomp, atau izin).',
+      cause: 'Proses Box64 mengembalikan exit code non-zero atau diblokir oleh kebijakan Android.',
+      remediation: 'Periksa View Logs untuk stderr dan pastikan binary dikompilasi untuk Android Bionic.',
+      repairable: false,
+      durationMs: 0,
+    });
+    manualActions.push('Periksa kompatibilitas seccomp/W^X dan linker Bionic pada log Box64.');
+  } else {
+    priorChecks.push({
+      id: 'box64_execution',
+      label: 'Box64 Execution Test',
+      labelEn: 'Box64 Execution Test',
+      required: true,
+      state: 'SKIPPED',
+      detail: input.box64TestDetail || 'Belum ada hasil self-test eksekusi `box64_execution` dari perangkat.',
+      cause: 'Hasil uji eksekusi belum diterima dari bridge native.',
+      remediation: 'Klik Validate Again setelah komponen Box64 terpasang.',
+      repairable: false,
+      durationMs: 0,
+    });
+    manualActions.push('Jalankan self-test runtime native untuk memverifikasi eksekusi Box64.');
+  }
+
+  // 6. Translation Adapter Check
+  if (safeRepairs.length > 0) {
+    priorChecks.push({
+      id: 'translation_adapter',
+      label: 'Translation Adapter Check',
+      labelEn: 'Translation Adapter Check',
+      required: true,
+      state: 'FAIL',
+      detail: `${safeRepairs.length} konfigurasi perlu diperbaiki: ${safeRepairs.map((r) => r.label).join('; ')}.`,
+      cause: 'Pengaturan keamanan atau backend grafis adapter belum sesuai kebijakan aman.',
+      remediation: 'Klik Repair Runtime untuk mengaktifkan konfigurasi aman secara otomatis.',
+      repairable: true,
+      durationMs: 0,
+    });
+  } else if (!input.bridgeAvailable) {
+    priorChecks.push({
+      id: 'translation_adapter',
+      label: 'Translation Adapter Check',
+      labelEn: 'Translation Adapter Check',
+      required: true,
+      state: 'SKIPPED',
+      detail: `Kebijakan UI aman (isolasi aktif, HTTPS-only aktif, grafis=${input.graphicsPreference.toUpperCase()}), namun adapter native belum terhubung.`,
+      cause: 'Binary adapter Box64 tidak tersedia di Web Preview.',
+      remediation: 'Validasi ulang pada APK Android 10+ arm64-v8a.',
+      repairable: false,
+      durationMs: 0,
+    });
+  } else if (hasBox64Verified) {
+    priorChecks.push({
+      id: 'translation_adapter',
+      label: 'Translation Adapter Check',
+      labelEn: 'Translation Adapter Check',
+      required: true,
+      state: 'PASS',
+      detail: `Adapter Box64 aktif, isolasi filesDir aktif, HTTPS-only aktif, grafis=${input.graphicsPreference.toUpperCase()}.`,
+      cause: null,
+      remediation: null,
+      repairable: false,
+      durationMs: 0,
+    });
+  } else {
+    priorChecks.push({
+      id: 'translation_adapter',
+      label: 'Translation Adapter Check',
+      labelEn: 'Translation Adapter Check',
+      required: true,
+      state: 'FAIL',
+      detail: 'Konfigurasi UI aman, tetapi komponen binary adapter Box64 belum terpasang.',
+      cause: 'Paket box64-dynarec belum tersedia.',
+      remediation: 'Pasang paket box64-dynarec melalui Reinstall Components.',
+      repairable: false,
+      durationMs: 0,
+    });
+  }
+
+  // 7. CPU Compatibility Check
+  if (!input.bridgeAvailable || !input.deviceReport) {
+    priorChecks.push({
+      id: 'cpu_compatibility',
+      label: 'CPU Compatibility Check',
+      labelEn: 'CPU Compatibility Check',
+      required: true,
+      state: 'SKIPPED',
+      detail: 'Inspeksi instruksi CPU ARM64 (ASIMD/FP/AES) memerlukan /proc/cpuinfo pada perangkat Android.',
+      cause: 'Browser membatasi akses fitur CPU tingkat kernel.',
+      remediation: 'Lakukan validasi pada perangkat Android 10+ arm64-v8a.',
+      repairable: false,
+      durationMs: 0,
+    });
+  } else if (input.deviceReport.primaryAbi === 'arm64-v8a' && input.deviceReport.cpuCores >= 2) {
+    priorChecks.push({
+      id: 'cpu_compatibility',
+      label: 'CPU Compatibility Check',
+      labelEn: 'CPU Compatibility Check',
+      required: true,
+      state: 'PASS',
+      detail: `CPU ARM64 multi-core terdeteksi (${input.deviceReport.cpuCores} core).`,
+      cause: null,
+      remediation: null,
+      repairable: false,
+      durationMs: 0,
+    });
+  } else {
+    priorChecks.push({
+      id: 'cpu_compatibility',
+      label: 'CPU Compatibility Check',
+      labelEn: 'CPU Compatibility Check',
+      required: true,
+      state: 'FAIL',
+      detail: `CPU tidak memenuhi syarat: ABI=${input.deviceReport.primaryAbi}, cores=${input.deviceReport.cpuCores}.`,
+      cause: 'Arsitektur CPU bukan ARM64 atau core kurang dari minimum.',
+      remediation: 'Gunakan perangkat Android ARM64 minimal dual-core.',
+      repairable: false,
+      durationMs: 0,
+    });
+  }
+
+  // 8. Runtime Environment Check
+  if (!input.bridgeAvailable || !input.deviceReport) {
+    priorChecks.push({
+      id: 'runtime_environment',
+      label: 'Runtime Environment Check',
+      labelEn: 'Runtime Environment Check',
+      required: true,
+      state: 'SKIPPED',
+      detail: 'Pemeriksaan filesDir, Wine prefix, ruang penyimpanan, dan kebijakan W^X Android hanya tersedia di APK native.',
+      cause: 'Tidak berjalan di runtime Android native.',
+      remediation: 'Gunakan APK Android 10+ arm64-v8a untuk memeriksa lingkungan eksekusi.',
+      repairable: false,
+      durationMs: 0,
+    });
+  } else {
+    const freeMb = Math.floor(input.deviceReport.availableStorageBytes / (1024 * 1024));
+    const lowDisk = freeMb > 0 && freeMb < 100;
+    if (input.deviceReport.sdkInt < 29 || lowDisk) {
+      priorChecks.push({
+        id: 'runtime_environment',
+        label: 'Runtime Environment Check',
+        labelEn: 'Runtime Environment Check',
+        required: true,
+        state: 'FAIL',
+        detail: `API=${input.deviceReport.sdkInt}, ruang kosong=${freeMb} MB.`,
+        cause: lowDisk ? 'Ruang penyimpanan tersisa di bawah 100 MB.' : 'Versi Android di bawah API 29.',
+        remediation: lowDisk ? 'Bebaskan minimal 100 MB penyimpanan internal.' : 'Gunakan Android 10 (API 29) atau lebih baru.',
+        repairable: false,
+        durationMs: 0,
+      });
+    } else {
+      priorChecks.push({
+        id: 'runtime_environment',
+        label: 'Runtime Environment Check',
+        labelEn: 'Runtime Environment Check',
+        required: true,
+        state: 'PASS',
+        detail: `API ${input.deviceReport.sdkInt}, ruang kosong ~${freeMb} MB, RAM ~${(input.deviceReport.totalRamBytes / (1024 * 1024 * 1024)).toFixed(1)} GB.`,
+        cause: null,
+        remediation: null,
+        repairable: false,
+        durationMs: 0,
+      });
+    }
+  }
+
+  // 9. Error Detection
+  const failedPrior = priorChecks.filter((c) => c.state === 'FAIL');
+  if (failedPrior.length > 0) {
+    priorChecks.push({
+      id: 'error_detection',
+      label: 'Error Detection',
+      labelEn: 'Error Detection',
+      required: true,
+      state: 'FAIL',
+      detail: `${failedPrior.length} masalah terdeteksi: ${failedPrior.map((c) => c.label).join(', ')}.`,
+      cause: failedPrior[0].cause || 'Terdapat kegagalan pada pemeriksaan runtime Box64.',
+      remediation: failedPrior[0].remediation || 'Buka View Diagnostic atau View Logs untuk detail perbaikan.',
+      repairable: false,
+      durationMs: 0,
+    });
+  } else if (!input.bridgeAvailable) {
+    priorChecks.push({
+      id: 'error_detection',
+      label: 'Error Detection',
+      labelEn: 'Error Detection',
+      required: true,
+      state: 'SKIPPED',
+      detail: 'Pemindaian error log native dilewati di mode Web Preview.',
+      cause: 'File log native tidak tersedia di browser.',
+      remediation: 'Periksa View Logs di APK Android untuk riwayat error perangkat.',
+      repairable: false,
+      durationMs: 0,
+    });
+  } else {
+    priorChecks.push({
+      id: 'error_detection',
+      label: 'Error Detection',
+      labelEn: 'Error Detection',
+      required: true,
+      state: 'PASS',
+      detail: 'Tidak ada kegagalan aktif yang terdeteksi pada pemeriksaan Box64.',
+      cause: null,
+      remediation: null,
+      repairable: false,
+      durationMs: 0,
+    });
+  }
+
+  return finalizeChecksAndStatus(
+    priorChecks,
+    safeRepairs,
+    manualActions,
+    input,
+    nowIso,
+    fingerprint,
+    input.box64Version
+  );
 }
 
 export function loadPersistedBox64Validation(): Box64PersistedValidation | null {
@@ -511,7 +1018,13 @@ export function loadPersistedBox64Validation(): Box64PersistedValidation | null 
     if (!parsed?.fingerprint || !parsed?.result || parsed.result.status === 'VALIDATING') {
       return null;
     }
-    return parsed;
+    return {
+      ...parsed,
+      result: {
+        ...parsed.result,
+        status: normalizeBox64Status(parsed.result.status),
+      },
+    };
   } catch {
     return null;
   }
@@ -531,6 +1044,63 @@ export function savePersistedBox64Validation(result: Box64ValidationResult): voi
   }
 }
 
+export function loadBox64ValidationHistory(): Box64ValidationHistoryEntry[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(BOX64_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is Box64ValidationHistoryEntry => Boolean(item && typeof item.checkedAtIso === 'string'))
+      .map((item) => ({
+        ...item,
+        status: normalizeBox64Status(item.status),
+      }))
+      .slice(0, MAX_HISTORY_ENTRIES);
+  } catch {
+    return [];
+  }
+}
+
+export function appendBox64ValidationHistory(
+  result: Box64ValidationResult,
+  trigger: string
+): Box64ValidationHistoryEntry[] {
+  const entry: Box64ValidationHistoryEntry = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    checkedAtIso: result.checkedAtIso,
+    status: result.status,
+    box64Version: result.box64Version,
+    passedCount: result.passedCount,
+    failedCount: result.failedCount,
+    skippedCount: result.skippedCount,
+    environment: result.environment,
+    trigger,
+    summary: result.summary,
+  };
+  const next = [entry, ...loadBox64ValidationHistory()].slice(0, MAX_HISTORY_ENTRIES);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(BOX64_HISTORY_STORAGE_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // ignore quota errors
+  }
+  return next;
+}
+
+export function clearBox64ValidationCache(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(BOX64_VALIDATION_STORAGE_KEY);
+    localStorage.removeItem(BOX64_HISTORY_STORAGE_KEY);
+    localStorage.removeItem('nexora.box64.validation.v1');
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function resolveBox64ValidationMemory(
   input: Box64ValidationInput,
   saved: Box64PersistedValidation | null
@@ -539,7 +1109,11 @@ export function resolveBox64ValidationMemory(
     return { reused: null, invalidationReason: null };
   }
   const currentFingerprint = computeBox64ValidationFingerprint(input);
-  if (saved.fingerprint === currentFingerprint && saved.result.status !== 'NEEDS_VALIDATION') {
+  if (
+    saved.fingerprint === currentFingerprint &&
+    saved.result.status !== 'NEEDS_VALIDATION' &&
+    saved.result.checks?.length === BOX64_CHECK_DEFINITIONS.length
+  ) {
     return {
       reused: {
         ...saved.result,
@@ -556,7 +1130,10 @@ export function resolveBox64ValidationMemory(
       const curr = JSON.parse(currentFingerprint) as Record<string, unknown>;
       const diffs: string[] = [];
       if (prev.version !== curr.version) diffs.push('versi Box64');
-      if (JSON.stringify(prev.verified) !== JSON.stringify(curr.verified) || JSON.stringify(prev.failed) !== JSON.stringify(curr.failed)) {
+      if (
+        JSON.stringify(prev.verified) !== JSON.stringify(curr.verified) ||
+        JSON.stringify(prev.failed) !== JSON.stringify(curr.failed)
+      ) {
         diffs.push('binary/dependency');
       }
       if (
@@ -566,10 +1143,16 @@ export function resolveBox64ValidationMemory(
       ) {
         diffs.push('konfigurasi runtime');
       }
-      if (prev.primaryAbi !== curr.primaryAbi || prev.nativeArm64Probe !== curr.nativeArm64Probe) {
+      if (
+        prev.primaryAbi !== curr.primaryAbi ||
+        prev.nativeArm64Probe !== curr.nativeArm64Probe ||
+        prev.sdkInt !== curr.sdkInt
+      ) {
         diffs.push('arsitektur host');
       }
-      if (prev.testStatus !== curr.testStatus) diffs.push('hasil uji eksekusi');
+      if (prev.testStatus !== curr.testStatus || prev.nativeReportStatus !== curr.nativeReportStatus) {
+        diffs.push('hasil uji eksekusi');
+      }
       if (diffs.length > 0) {
         reason = `Validasi ulang otomatis diperlukan karena perubahan pada: ${diffs.join(', ')}.`;
       }

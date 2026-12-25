@@ -26,7 +26,14 @@ export interface ManagedRuntimeComponent {
   architecture: string;
   license: string;
   installStatus: 'INSTALLED' | 'DOWNLOADING' | 'MISSING' | 'ERROR' | 'CONTRACT_READY';
-  validationStatus: 'VALIDATED' | 'NEEDS_VALIDATION' | 'INVALID' | 'VALIDATING' | 'CONTRACT_ONLY';
+  validationStatus:
+    | 'VALIDATED'
+    | 'NEEDS_VALIDATION'
+    | 'FAILED'
+    | 'PARTIALLY_VALIDATED'
+    | 'INVALID'
+    | 'VALIDATING'
+    | 'CONTRACT_ONLY';
   sourceNote: string;
   canDownloadIndividually: boolean;
   componentIdForBridge?: string;
@@ -96,14 +103,14 @@ export function resolveSmartSetupAction(input: {
     };
   }
 
-  // 2) Component error / checksum failure / extraction failure / Box64 invalid
-  if (ERROR_STATES.has(rawState) || failed.length > 0 || input.box64Status === 'INVALID') {
+  // 2) Component error / checksum failure / extraction failure / Box64 failed
+  if (ERROR_STATES.has(rawState) || failed.length > 0 || input.box64Status === 'FAILED') {
     return {
       state: 'COMPONENT_ERROR',
       label: 'Perbaiki Runtime',
       labelEn: 'Repair Runtime',
       description:
-        input.box64Status === 'INVALID'
+        input.box64Status === 'FAILED'
           ? 'Validasi Box64 menemukan masalah atau konfigurasi tidak valid.'
           : snap?.message || 'Ditemukan error komponen runtime yang perlu diperbaiki.',
       progressPercent: null,

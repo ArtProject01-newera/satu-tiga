@@ -49,6 +49,10 @@ const VALIDATION_BADGE: Record<ManagedRuntimeComponent['validationStatus'], { la
     label: 'VALIDATED',
     cls: 'text-emerald-600 dark:text-emerald-300',
   },
+  PARTIALLY_VALIDATED: {
+    label: 'PARTIALLY VALIDATED',
+    cls: 'text-sky-600 dark:text-sky-300',
+  },
   VALIDATING: {
     label: 'VALIDATING',
     cls: 'text-sky-600 dark:text-sky-300',
@@ -57,8 +61,12 @@ const VALIDATION_BADGE: Record<ManagedRuntimeComponent['validationStatus'], { la
     label: 'NEEDS VALIDATION',
     cls: 'text-amber-600 dark:text-amber-300',
   },
+  FAILED: {
+    label: 'FAILED',
+    cls: 'text-rose-600 dark:text-rose-300',
+  },
   INVALID: {
-    label: 'INVALID',
+    label: 'FAILED',
     cls: 'text-rose-600 dark:text-rose-300',
   },
   CONTRACT_ONLY: {
@@ -69,8 +77,9 @@ const VALIDATION_BADGE: Record<ManagedRuntimeComponent['validationStatus'], { la
 
 function ValidationIcon({ status }: { status: ManagedRuntimeComponent['validationStatus'] }) {
   if (status === 'VALIDATED') return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />;
-  if (status === 'INVALID') return <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />;
+  if (status === 'FAILED' || status === 'INVALID') return <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />;
   if (status === 'VALIDATING') return <RefreshCw className="w-3.5 h-3.5 text-sky-500 animate-spin shrink-0" />;
+  if (status === 'PARTIALLY_VALIDATED') return <ShieldAlert className="w-3.5 h-3.5 text-sky-500 shrink-0" />;
   return <ShieldAlert className="w-3.5 h-3.5 text-amber-500 shrink-0" />;
 }
 

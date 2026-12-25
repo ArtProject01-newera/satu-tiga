@@ -850,6 +850,42 @@ class MainActivity : ComponentActivity() {
                     onUninstallBuiltInRuntime = { scheduleRuntimeOperation("uninstall") },
                     onValidateBuiltInRuntime = { scheduleRuntimeOperation("validate") },
                     onDownloadComponentRuntime = { componentId -> scheduleRuntimeComponentRepair(componentId) },
+                    onRunComponentTestsJson = {
+                        runCatching {
+                            appContainer?.runtimeComponentTester?.runAll(buildDeviceRuntimeProfile())?.toJsonString()
+                                ?: """{"environment":"android_native","passedCount":0,"failedCount":0,"unsupportedCount":0,"allPassed":false,"results":[]}"""
+                        }.getOrElse { err ->
+                            NexoraLogger.error("Runtime", "runComponentTestsJson gagal", err)
+                            """{"environment":"android_native","passedCount":0,"failedCount":1,"unsupportedCount":0,"allPassed":false,"results":[]}"""
+                        }
+                    },
+                    onRunBox64ValidationJson = {
+                        runCatching {
+                            appContainer?.runtimeComponentTester?.runBox64SmartValidation(
+                                profile = buildDeviceRuntimeProfile(),
+                                runtimeIsolationEnabled = true,
+                                httpsOnlyDownloads = true,
+                            )?.toJsonString()
+                                ?: """{"environment":"android_native","status":"NEEDS_VALIDATION","statusLabel":"NEEDS VALIDATION","passedCount":0,"failedCount":0,"skippedCount":10,"summary":"Runtime container belum siap.","checks":[],"manualActions":[]}"""
+                        }.getOrElse { err ->
+                            NexoraLogger.error("Box64", "runBox64ValidationJson gagal", err)
+                            val safeMsg = (err.message ?: "unknown error").replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"")
+                            """{"environment":"android_native","status":"FAILED","statusLabel":"FAILED","passedCount":0,"failedCount":1,"skippedCount":9,"summary":"Error native validator: $safeMsg","checks":[],"manualActions":["Periksa View Logs untuk detail exception native."]}"""
+                        }
+                    },
+                    onClearRuntimeCache = {
+                        runCatching {
+                            val bytes = appContainer?.builtInRuntimeRepository?.clearTemporaryCache() ?: 0L
+                            NexoraLogger.info("Runtime", "Cache sementara dibersihkan (\${bytes} B).")
+                            true
+                        }.getOrDefault(false)
+                    },
+                    onGetRuntimeLogsJson = {
+                        runCatching {
+                            val lines = appContainer?.builtInRuntimeRepository?.readRecentLogs(80).orEmpty()
+                            JSONArray(lines).toString()
+                        }.getOrDefault("[]")
+                    },
                     onLaunchWindowsExe = { path -> executeWindowsExe(path) },
                     isNativeBrowserAvailable = { browserEngine != null },
                     onBrowserSyncViewport = { tabId, url, xCss, yCss, wCss, hCss, visible, desktopMode, zoomPct, cookies ->
