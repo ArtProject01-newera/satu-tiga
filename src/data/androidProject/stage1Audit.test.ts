@@ -1223,6 +1223,18 @@ test('Persistent installation restoration uses atomic writes, SharedPreferences 
   assert.ok(repo.content.includes('fun loadBestCatalog('), 'BuiltInRuntimeRepository must prefer cached verified manifest');
   assert.ok(repo.content.includes('nexora_runtime_installation'), 'BuiltInRuntimeRepository must mirror state to SharedPreferences');
   assert.ok(repo.content.includes('fun loadPersistedInstallationState('), 'BuiltInRuntimeRepository must parse full persisted installation state');
+  assert.ok(
+    !repo.content.includes('walkBottomDown'),
+    'BuiltInRuntimeRepository must not call nonexistent walkBottomDown()'
+  );
+  assert.ok(
+    repo.content.includes('staging.walkBottomUp()'),
+    'BuiltInRuntimeRepository.clearTemporaryCache must use Kotlin stdlib walkBottomUp()'
+  );
+  assert.ok(
+    repo.content.includes('if (f == staging) return@forEach'),
+    'BuiltInRuntimeRepository.clearTemporaryCache must not delete the .staging parent directory'
+  );
 
   const bootstrapper = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeBootstrapper.kt')!;
   assert.ok(bootstrapper.content.includes('fun primeFromPersistedMetadata('), 'RuntimeBootstrapper must hydrate synchronously from verified persisted files');

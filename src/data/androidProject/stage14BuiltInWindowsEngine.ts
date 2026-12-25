@@ -550,17 +550,23 @@ class BuiltInRuntimeRepository(
     fun clearTemporaryCache(): Long {
         var reclaimed = 0L
         runCatching {
-            val staging = File(runtimeRootDir(), ".staging")
-            if (staging.exists()) {
-                staging.walkBottomDown().forEach { f ->
-                    if (f.isFile) reclaimed += f.length()
-                    f.delete()
+            val root = runtimeRootDir()
+            val staging = File(root, ".staging")
+            if (staging.exists() && staging.isDirectory) {
+                staging.walkBottomUp().forEach { f: File ->
+                    if (f == staging) return@forEach
+                    val size = if (f.isFile) f.length() else 0L
+                    if (f.delete()) {
+                        reclaimed += size
+                    }
                 }
             }
-            runtimeRootDir().walkTopDown().maxDepth(2).forEach { f ->
-                if (f.isFile && f.name.endsWith(".tmp")) {
-                    reclaimed += f.length()
-                    f.delete()
+            root.walkTopDown().maxDepth(2).forEach { f: File ->
+                if (f != root && f.isFile && f.name.endsWith(".tmp")) {
+                    val size = f.length()
+                    if (f.delete()) {
+                        reclaimed += size
+                    }
                 }
             }
         }
