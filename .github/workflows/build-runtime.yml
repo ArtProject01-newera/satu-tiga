@@ -492,6 +492,83 @@ jobs:
             fi
             echo "PASS: Generated build.gradle bebas dari jcenter()."
           fi
+          # Opsi B: lewati target opsional dlls/wineandroid.drv/wine-debug.apk (AGP 2.2.1 lawas tidak kompatibel dengan Gradle 9 / JDK 25).
+          # Driver native & DLL wineandroid.drv serta seluruh binary/library Wine ARM64 tetap dikompilasi dan di-install penuh.
+          python3 - "$RUNNER_TEMP/wine-android-build/Makefile" <<'PY'
+          import pathlib, re, sys
+
+          makefile_path = pathlib.Path(sys.argv[1])
+          if not makefile_path.is_file():
+              print(f"SKIP: {makefile_path} tidak ditemukan.")
+              sys.exit(0)
+
+          target = "dlls/wineandroid.drv/wine-debug.apk"
+          token_re = re.compile(r"(?<!\S)" + re.escape(target) + r"(?!\S)")
+          target_rule_re = re.compile(r"^" + re.escape(target) + r"\s*:")
+          lines = makefile_path.read_text(encoding="utf-8").splitlines(keepends=True)
+
+          out = []
+          removed_refs = 0
+          skipped_rules = 0
+          skipped_installs = 0
+          in_apk_rule = False
+          in_continued_apk_rule_header = False
+
+          for line in lines:
+              stripped = line.rstrip("\r\n")
+              eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+
+              if in_continued_apk_rule_header:
+                  if not stripped.endswith("\\"):
+                      in_continued_apk_rule_header = False
+                  continue
+
+              if in_apk_rule:
+                  if stripped.startswith("\t"):
+                      continue
+                  if stripped == "" or stripped.startswith("#"):
+                      out.append(line)
+                      continue
+                  in_apk_rule = False
+
+              if target_rule_re.match(stripped):
+                  skipped_rules += 1
+                  out.append(f".PHONY: {target}{eol}")
+                  out.append(f"{target}:{eol}")
+                  out.append(chr(9) + f'@echo "Skipping optional {target} (not required for Wine ARM64 runtime tarball)"{eol}')
+                  if stripped.endswith("\\"):
+                      in_continued_apk_rule_header = True
+                  in_apk_rule = True
+                  continue
+
+              if stripped.startswith("\t") and token_re.search(stripped):
+                  skipped_installs += 1
+                  out.append(chr(9) + f'@echo "Skipping optional install/action for {target}"{eol}')
+                  continue
+
+              if token_re.search(stripped):
+                  # Hapus hanya token dlls/wineandroid.drv/wine-debug.apk tanpa merusak target lain atau line continuation '\'.
+                  had_cont = stripped.endswith("\\")
+                  body = stripped[:-1] if had_cont else stripped
+                  new_body = token_re.sub("", body)
+                  new_body = re.sub(r"[ \t]{2,}", " ", new_body).rstrip(" \t")
+                  # Jika baris menjadi assignment kosong atau hanya spasi sebelum '\', pertahankan struktur valid Make.
+                  if had_cont:
+                      new_line = f"{new_body} \\{eol}" if new_body else f"\\{eol}"
+                  else:
+                      new_line = f"{new_body}{eol}"
+                  out.append(new_line)
+                  removed_refs += 1
+                  continue
+
+              out.append(line)
+
+          makefile_path.write_text("".join(out), encoding="utf-8")
+          print(
+              f"Patched {makefile_path}: skipped_rules={skipped_rules}, "
+              f"removed_refs={removed_refs}, skipped_installs={skipped_installs}"
+          )
+          PY
           mkdir -p "$RUNNER_TEMP/wine-android-build/nls"
           cp -f "$RUNNER_TEMP/wine-tools/nls/locale.nls" "$RUNNER_TEMP/wine-android-build/nls/locale.nls"
           make -j"$(nproc)"
