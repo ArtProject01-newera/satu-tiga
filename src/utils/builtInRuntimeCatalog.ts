@@ -256,7 +256,7 @@ export const BUILT_IN_ENGINE_COMPONENTS: BuiltInEngineComponent[] = [
     summary:
       'Target lapisan kompatibilitas Wine 32-bit (i386 PE) khusus host armeabi-v7a (ELF32 EM_ARM=40). Belum dibundel sampai build Android Bionic selesai dan lolos uji perangkat ARMv7.',
     complianceNote: 'LGPL-2.1: wajib atribusi WineHQ, source code, dan pemberitahuan modifikasi.',
-    upstreamLatestRef: 'Workflow eksperimental: .github/workflows/build-runtime-armv7.yml (wine-9.22, --enable-archs=i386).',
+    upstreamLatestRef: 'Workflow opt-in: .github/workflows/build-runtime.yml (include_armv7=true, wine-9.22, --enable-archs=i386).',
   },
   {
     id: 'box86-dynarec',
@@ -280,7 +280,7 @@ export const BUILT_IN_ENGINE_COMPONENTS: BuiltInEngineComponent[] = [
     summary:
       'Translator user-space Linux x86 32-bit ke ARMv7 (ELF32 EM_ARM=40) untuk dipasangkan dengan Wine 32-bit di perangkat armeabi-v7a.',
     complianceNote: 'MIT License: wajib menyertakan hak cipta & teks izin MIT dari upstream Box86.',
-    upstreamLatestRef: 'Workflow eksperimental: .github/workflows/build-runtime-armv7.yml (v0.3.8 — upstream Linux glibc memerlukan validasi Bionic).',
+    upstreamLatestRef: 'Workflow opt-in: .github/workflows/build-runtime.yml (include_armv7=true, v0.3.8 — upstream Linux glibc memerlukan validasi Bionic).',
   },
   {
     id: 'mesa-turnip',

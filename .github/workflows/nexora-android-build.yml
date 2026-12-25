@@ -219,7 +219,7 @@ jobs:
             echo "INFO: Release signing secrets incomplete or absent; building unsigned release APKs."
           fi
 
-      - name: Build & verify Release APKs (NEXORA-ARM64.apk & NEXORA-ARMv7-32bit.apk)
+      - name: Assemble Release APKs (arm64-v8a & armeabi-v7a)
         id: build_release
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
@@ -231,25 +231,66 @@ jobs:
           set -euo pipefail
           $GRADLE_CMD :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-release-build.log"
           if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
-            REL_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
-            REL_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"
-            VERIFY_SIG="true"
+            echo "rel_arm64=app/build/outputs/apk/release/app-arm64-v8a-release.apk" >> "$GITHUB_OUTPUT"
+            echo "rel_arm32=app/build/outputs/apk/release/app-armeabi-v7a-release.apk" >> "$GITHUB_OUTPUT"
+            echo "verify_sig=true" >> "$GITHUB_OUTPUT"
           else
-            REL_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release-unsigned.apk"
-            REL_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release-unsigned.apk"
-            VERIFY_SIG="false"
+            echo "rel_arm64=app/build/outputs/apk/release/app-arm64-v8a-release-unsigned.apk" >> "$GITHUB_OUTPUT"
+            echo "rel_arm32=app/build/outputs/apk/release/app-armeabi-v7a-release-unsigned.apk" >> "$GITHUB_OUTPUT"
+            echo "verify_sig=false" >> "$GITHUB_OUTPUT"
           fi
-          for f in "$REL_ARM64" "$REL_ARM32"; do
-            if [ ! -f "$f" ]; then
-              echo "ERROR: Expected Release APK not found: $f"
-              ls -la app/build/outputs/apk/release/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
-              exit 1
-            fi
-          done
+
+      - name: Verify NEXORA-ARM64.apk (unzip ABI & runtime status check)
+        id: verify_arm64
+        if: steps.build_release.outcome == 'success'
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          REL_ARM64="${{ steps.build_release.outputs.rel_arm64 }}"
+          VERIFY_SIG="${{ steps.build_release.outputs.verify_sig }}"
+          if [ ! -f "$REL_ARM64" ]; then
+            echo "ERROR: Expected ARM64 Release APK not found: $REL_ARM64"
+            exit 1
+          fi
           cp "$REL_ARM64" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-ARM64.apk"
+          {
+            echo "=== unzip lib/ contents (NEXORA-ARM64.apk) ==="
+            unzip -Z1 "$REL_ARM64" "lib/*" || true
+            echo ""
+            echo "=== Runtime ARM64 manifest check (v0.1.0-runtime) ==="
+            ARM64_MANIFEST_URL="https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-runtime/manifest.json"
+            HTTP_CODE=$(curl -sS -o "$RUNNER_TEMP/manifest-arm64.json" -w "%{http_code}" -L "$ARM64_MANIFEST_URL" || echo "000")
+            echo "URL: $ARM64_MANIFEST_URL -> HTTP $HTTP_CODE"
+            echo ""
+            bash scripts/verify_apk_arm64.sh "$REL_ARM64" "$VERIFY_SIG" "arm64-v8a"
+          } 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-arm64-report.txt"
+          (cd "$GITHUB_WORKSPACE/ci-artifacts/apks" && sha256sum NEXORA-ARM64.apk > "$GITHUB_WORKSPACE/ci-artifacts/reports/SHA256-ARM64.txt")
+
+      - name: Verify NEXORA-ARMv7-32bit.apk (unzip ABI & reject ARM64 contamination)
+        id: verify_armv7
+        if: steps.build_release.outcome == 'success'
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          REL_ARM32="${{ steps.build_release.outputs.rel_arm32 }}"
+          VERIFY_SIG="${{ steps.build_release.outputs.verify_sig }}"
+          if [ ! -f "$REL_ARM32" ]; then
+            echo "ERROR: Expected ARMv7 32-bit Release APK not found: $REL_ARM32"
+            exit 1
+          fi
           cp "$REL_ARM32" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-ARMv7-32bit.apk"
-          bash scripts/verify_apk_arm64.sh "$REL_ARM64" "$VERIFY_SIG" "arm64-v8a" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-arm64-report.txt"
-          bash scripts/verify_apk_arm64.sh "$REL_ARM32" "$VERIFY_SIG" "armeabi-v7a" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-armv7-report.txt"
+          {
+            echo "=== unzip lib/ contents (NEXORA-ARMv7-32bit.apk) ==="
+            unzip -Z1 "$REL_ARM32" "lib/*" || true
+            echo ""
+            echo "=== ARMv7 runtime availability check ==="
+            echo "NOTE: Box86 + Wine 32-bit Bionic runtime must be built via build-runtime.yml (include_armv7=true) and device-tested before claiming Wine ARMv7 works."
+            echo ""
+            bash scripts/verify_apk_arm64.sh "$REL_ARM32" "$VERIFY_SIG" "armeabi-v7a"
+          } 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-armv7-report.txt"
+          (cd "$GITHUB_WORKSPACE/ci-artifacts/apks" && sha256sum NEXORA-ARMv7-32bit.apk > "$GITHUB_WORKSPACE/ci-artifacts/reports/SHA256-ARMv7-32bit.txt")
 
       - name: Securely delete temporary keystore
         if: always()
@@ -299,14 +340,21 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Release APK artifacts (NEXORA-ARM64.apk & NEXORA-ARMv7-32bit.apk)
-        if: steps.build_release.outcome == 'success'
+      - name: Upload ARM64 Release APK artifact (NEXORA-ARM64-APK)
+        if: always() && steps.verify_arm64.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
-          name: NEXORA-release-apks
-          path: |
-            ci-artifacts/apks/NEXORA-ARM64.apk
-            ci-artifacts/apks/NEXORA-ARMv7-32bit.apk
+          name: NEXORA-ARM64-APK
+          path: ci-artifacts/apks/NEXORA-ARM64.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload ARMv7 32-bit Release APK artifact (NEXORA-ARMv7-32bit-APK)
+        if: always() && steps.verify_armv7.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-ARMv7-32bit-APK
+          path: ci-artifacts/apks/NEXORA-ARMv7-32bit.apk
           if-no-files-found: error
           retention-days: 30
 

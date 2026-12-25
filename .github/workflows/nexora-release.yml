@@ -291,16 +291,21 @@ jobs:
           } > "$GITHUB_WORKSPACE/release-artifacts/reports/release-status.txt"
           cat "$GITHUB_WORKSPACE/release-artifacts/reports/release-status.txt"
 
-      - name: Upload Release APK artifacts
+      - name: Upload ARM64 Release APK artifact (NEXORA-ARM64-APK)
         if: steps.assemble_release.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
-          name: NEXORA-release-artifacts
-          path: |
-            release-artifacts/apks/NEXORA-ARM64.apk
-            release-artifacts/apks/NEXORA-ARMv7-32bit.apk
-            release-artifacts/reports/version-info.json
-            release-artifacts/reports/SHA256SUMS.txt
+          name: NEXORA-ARM64-APK
+          path: release-artifacts/apks/NEXORA-ARM64.apk
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload ARMv7 32-bit Release APK artifact (NEXORA-ARMv7-32bit-APK)
+        if: steps.assemble_release.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-ARMv7-32bit-APK
+          path: release-artifacts/apks/NEXORA-ARMv7-32bit.apk
           if-no-files-found: error
           retention-days: 90
 
