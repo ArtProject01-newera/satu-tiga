@@ -372,7 +372,9 @@ export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
     lower.includes('belum dibundel') ||
     lower.includes('wine-arm64') ||
     lower.includes('box64-dynarec') ||
+    lower.includes('mesa-turnip-adreno') ||
     lower.includes('mesa-fallback') ||
+    lower.includes('dxvk-vulkan') ||
     lower.includes('belum dirilis') ||
     lower.includes('status ready ditahan')
   ) {

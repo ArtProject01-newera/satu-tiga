@@ -396,9 +396,15 @@ export function InitialSetupScreen({
       return remoteManifest;
     }
     setLocalActiveLabel('Mengambil manifest.json dari GitHub Releases…');
-    appendLog('INFO', `Memeriksa manifest: ${targetUrl}`);
+    appendLog('INFO', `[Check Updates] Target URL: ${targetUrl}`);
     const res = await fetchGitHubReleaseManifest(targetUrl);
+    for (const line of res.diagnostics ?? []) {
+      const isErrLine =
+        !res.ok && (line.includes('HTTP 4') || line.includes('HTTP 5') || line.includes('Parse error') || line.includes('Exception') || line.includes('ditolak') || line.includes('gagal'));
+      appendLog(isErrLine ? 'ERROR' : 'INFO', `[Manifest] ${line}`);
+    }
     if (!res.ok || !res.manifest) {
+      const statusTag = typeof res.httpStatus === 'number' ? ` [HTTP ${res.httpStatus}]` : '';
       const msg = res.errorMessage || 'Gagal mengambil manifest.json dari GitHub Releases.';
       setRemoteManifest(null);
       setLocalActiveLabel(null);
@@ -410,22 +416,26 @@ export function InitialSetupScreen({
             : 'DOWNLOAD_FAILED';
       const title =
         res.errorCode === 'REPO_PRIVATE'
-          ? 'Repositori GitHub masih Private / akses ditolak'
+          ? `Repositori GitHub masih Private / akses ditolak${statusTag}`
           : res.errorCode === 'NOT_FOUND'
-            ? 'Manifest rilis belum terbit atau repo masih Private'
+            ? `Manifest rilis belum terbit atau repo masih Private${statusTag}`
             : res.errorCode === 'CHECKSUM_INVALID'
               ? 'Checksum SHA-256 manifest tidak valid'
-              : res.errorCode === 'NETWORK_ERROR'
-                ? 'Koneksi ke GitHub Releases gagal'
-                : 'Gagal memuat manifest.json';
+              : res.errorCode === 'INVALID_MANIFEST'
+                ? 'Format/JSON manifest.json tidak valid'
+                : res.errorCode === 'NETWORK_ERROR'
+                  ? 'Koneksi ke GitHub Releases gagal'
+                  : 'Gagal memuat manifest.json';
       const solution =
         res.errorCode === 'REPO_PRIVATE'
           ? 'Ubah visibility repositori ArtProject01-newera/satu-tiga menjadi Public di GitHub Settings agar aplikasi dapat mengunduh manifest.json dan arsip rilis tanpa token.'
           : res.errorCode === 'NOT_FOUND'
             ? 'Pastikan workflow build-runtime.yml sudah menerbitkan tag v0.1.0-runtime beserta asset manifest.json, dan pastikan repositori bersifat Public (bukan Private).'
-            : res.errorCode === 'NETWORK_ERROR'
-              ? 'Periksa koneksi internet Anda. Jika menguji lewat browser, pastikan GitHub Releases tidak terblokir CORS/firewall lalu tekan Repair untuk mencoba ulang.'
-              : 'Periksa URL HTTPS manifest.json atau tekan Repair untuk mencoba ulang.';
+            : res.errorCode === 'INVALID_MANIFEST'
+              ? 'Periksa tab Logs untuk melihat detail error parsing JSON dan cuplikan isi respons server.'
+              : res.errorCode === 'NETWORK_ERROR'
+                ? 'Periksa koneksi internet Anda. Jika menguji lewat browser, pastikan GitHub Releases tidak terblokir CORS/firewall lalu tekan Repair untuk mencoba ulang.'
+                : 'Periksa URL HTTPS manifest.json atau tekan Repair untuk mencoba ulang.';
       const info: SetupErrorInfo = {
         code,
         title,
@@ -433,7 +443,7 @@ export function InitialSetupScreen({
         solution,
       };
       setErrorInfo(info);
-      appendLog(res.errorCode === 'NOT_FOUND' ? 'WARN' : 'ERROR', `[${res.errorCode}] ${msg}`);
+      appendLog(res.errorCode === 'NOT_FOUND' ? 'WARN' : 'ERROR', `[${res.errorCode}]${statusTag} ${msg}`);
       commitMemory({
         status: res.errorCode === 'NOT_FOUND' ? 'RUNTIME_MISSING' : 'DOWNLOAD_FAILED',
         setupCompleted: false,
@@ -448,9 +458,10 @@ export function InitialSetupScreen({
     setFailedIds([]);
     const fmtVer = (v: string) => (/^[vV]/.test(v) ? v : `v${v}`);
     const tagLabel = res.manifest.releaseTag ? ` (${res.manifest.releaseTag})` : '';
+    const httpLabel = typeof res.httpStatus === 'number' ? ` [HTTP ${res.httpStatus}]` : '';
     appendLog(
       'INFO',
-      `manifest.json valid${tagLabel}: ${res.manifest.components.length} komponen siap unduh.`
+      `manifest.json valid${tagLabel}${httpLabel}: ${res.manifest.components.length} komponen siap unduh (${res.manifest.components.map((c) => c.id).join(', ')}).`
     );
 
     const wine = res.manifest.components.find((c) => c.id === 'wine-arm64');
@@ -556,6 +567,10 @@ export function InitialSetupScreen({
       const newVerified: string[] = [];
 
       for (const comp of manifest.components) {
+        appendLog(
+          'INFO',
+          `[Download] ${comp.id} (${comp.version}, ${formatBytes(comp.fileSizeBytes)}) -> GET ${comp.downloadUrl} (SHA-256: ${comp.sha256.slice(0, 12)}…)`
+        );
         setLocalActiveLabel(`Mengunduh ${comp.name} (${comp.version})…`);
         if (comp.id === 'wine-arm64') setStage(2, 'running', `Mengunduh ${comp.fileName}…`);
         if (comp.id === 'box64-dynarec') setStage(3, 'running', `Mengunduh ${comp.fileName}…`);

@@ -131,16 +131,32 @@ test('fetchGitHubReleaseManifest resolves manifest.json asset and reports 404/Pr
     async () => new Response('Not Found', { status: 404 })
   );
   assert.equal(notFound.ok, false);
+  assert.equal(notFound.httpStatus, 404);
   assert.equal(notFound.errorCode, 'NOT_FOUND');
   assert.match(notFound.errorMessage ?? '', /Private/i);
+  assert.ok(notFound.diagnostics?.some((d) => d.includes('HTTP 404')));
 
   const privateRepo = await fetchGitHubReleaseManifest(
     directUrl,
     async () => new Response('Forbidden', { status: 403 })
   );
   assert.equal(privateRepo.ok, false);
+  assert.equal(privateRepo.httpStatus, 403);
   assert.equal(privateRepo.errorCode, 'REPO_PRIVATE');
   assert.match(privateRepo.errorMessage ?? '', /Private/i);
+
+  const invalidJson = await fetchGitHubReleaseManifest(
+    directUrl,
+    async () =>
+      new Response('<html>Not Found</html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      })
+  );
+  assert.equal(invalidJson.ok, false);
+  assert.equal(invalidJson.httpStatus, 200);
+  assert.equal(invalidJson.errorCode, 'INVALID_MANIFEST');
+  assert.ok(invalidJson.diagnostics?.some((d) => d.includes('Parse error')));
 
   const ok = await fetchGitHubReleaseManifest(
     'https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases/latest',
@@ -166,7 +182,9 @@ test('fetchGitHubReleaseManifest resolves manifest.json asset and reports 404/Pr
     }
   );
   assert.equal(ok.ok, true);
+  assert.equal(ok.httpStatus, 200);
   assert.equal(ok.manifest?.releaseTag, 'v0.1.0-runtime');
+  assert.ok(ok.diagnostics?.some((d) => d.includes('mesa-turnip-adreno')));
 });
 
 test('downloadAndVerifyArchiveWeb verifies SHA-256 and catches corrupted downloads', async () => {

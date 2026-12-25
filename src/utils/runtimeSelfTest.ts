@@ -74,7 +74,7 @@ export function runBrowserComponentTests(
   results.push({
     id: 'mesa_driver_init',
     name: 'Mesa Driver Initialization Test',
-    componentId: autoGpu.isAdreno ? 'mesa-turnip' : 'mesa-fallback',
+    componentId: autoGpu.isAdreno ? 'mesa-turnip-adreno' : 'mesa-fallback',
     status: 'UNSUPPORTED',
     detail: autoGpu.isAdreno
       ? 'GPU Adreno terdeteksi, tetapi library Turnip (libvulkan_freedreno.so) belum dibundel/dimuat di browser.'
@@ -88,7 +88,7 @@ export function runBrowserComponentTests(
   results.push({
     id: 'vulkan_capability',
     name: 'Vulkan Capability Test',
-    componentId: 'mesa-turnip',
+    componentId: 'mesa-turnip-adreno',
     status: 'UNSUPPORTED',
     detail: isSoftware
       ? `Software renderer terdeteksi (${gpu.renderer}); Vulkan hardware tidak dapat dikonfirmasi dari browser.`
@@ -112,10 +112,11 @@ export function runBrowserComponentTests(
 
   // 6. Runtime integration test
   const t5 = performance.now();
+  const mesaReady = verifiedSet.has('mesa-turnip-adreno') || verifiedSet.has('mesa-fallback');
   const coreReady =
     verifiedSet.has('wine-arm64') &&
     verifiedSet.has('box64-dynarec') &&
-    verifiedSet.has('mesa-fallback');
+    mesaReady;
   const hostAndroidArm64 = Boolean(
     preflight && preflight.isAndroid && preflight.isArm64 && (preflight.androidVersion ?? 0) >= 10
   );
@@ -125,7 +126,7 @@ export function runBrowserComponentTests(
     componentId: 'runtime-engine',
     status: coreReady && hostAndroidArm64 ? 'SKIPPED' : 'UNSUPPORTED',
     detail: !coreReady
-      ? 'Ditahan: seluruh komponen inti (wine-arm64, box64-dynarec, mesa-fallback) belum terverifikasi SHA-256.'
+      ? 'Ditahan: seluruh komponen inti (wine-arm64, box64-dynarec, mesa-turnip-adreno) belum terverifikasi SHA-256.'
       : 'Eksekusi integrasi prefix terisolasi & Wine launcher hanya tersedia pada APK Android 10+ arm64-v8a.',
     durationMs: Math.max(0, Math.round(performance.now() - t5)),
   });

@@ -1542,17 +1542,30 @@ class RuntimePackageManager(
             requestMethod = "GET"
             connectTimeout = 15_000
             readTimeout = 30_000
+            setRequestProperty("Accept", "application/json")
             instanceFollowRedirects = true
         }
         val rawJson = try {
-            if (conn.responseCode !in 200..299) {
-                throw IllegalStateException("HTTP \${conn.responseCode} saat mengunduh manifest runtime.")
+            val code = conn.responseCode
+            if (code == 401 || code == 403) {
+                throw IllegalStateException("HTTP \$code saat GET \$manifestUrl — repositori mungkin masih Private atau akses ditolak.")
+            }
+            if (code == 404) {
+                throw IllegalStateException("HTTP 404 saat GET \$manifestUrl — manifest.json belum terbit atau repositori masih Private.")
+            }
+            if (code !in 200..299) {
+                throw IllegalStateException("HTTP \$code saat mengunduh manifest runtime (\$manifestUrl).")
             }
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } finally {
             conn.disconnect()
         }
-        val doc = RuntimeCatalog.parseJson(rawJson)
+        val doc = try {
+            RuntimeCatalog.parseJson(rawJson)
+        } catch (err: Exception) {
+            val snippet = rawJson.take(120).replace(Regex("\\\\s+"), " ")
+            throw IllegalStateException("Gagal parsing JSON manifest.json: \${err.message} (cuplikan: \$snippet)", err)
+        }
         val invalidComponents = doc.components.filter { comp ->
             comp.required && (
                 comp.androidAbi != "arm64-v8a" ||
@@ -1990,7 +2003,22 @@ class RuntimeBootstrapper(
         profile: DeviceRuntimeProfile,
         mode: BootstrapOperationMode = BootstrapOperationMode.INSTALL,
     ): BootstrapSnapshot {
-        val catalog = repository.loadBuiltInCatalog()
+        val manifestUrl = "https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-runtime/manifest.json"
+        recordLog("INFO", 1, "Mengambil manifest.json dari \$manifestUrl (mode=\$mode)...")
+        val fetchResult = packageManager.fetchLatestGitHubReleaseManifest(manifestUrl)
+        var manifestFetchError: String? = null
+        val catalog = fetchResult.getOrElse { err ->
+            manifestFetchError = err.message ?: "Gagal mengambil manifest.json"
+            recordLog("ERROR", 1, "Fetch manifest gagal: \$manifestFetchError")
+            repository.loadBuiltInCatalog()
+        }
+        if (fetchResult.isSuccess) {
+            recordLog(
+                "INFO",
+                1,
+                "Manifest valid (HTTP 200): \${catalog.components.joinToString { "\${it.id}@\${it.version ?: "?"}" }}"
+            )
+        }
         val required = catalog.components.filter { it.required }
         val totalRequired = required.size
         val expectedTotalBytes = required.sumOf { (it.fileSizeBytes ?: 0L).coerceAtLeast(0L) }
@@ -2107,11 +2135,12 @@ class RuntimeBootstrapper(
 
         if (missing.isNotEmpty()) {
             val realVerifiedPct = if (totalRequired > 0) (acquired.size * 100) / totalRequired else 0
+            val fetchDetail = manifestFetchError?.let { " Detail manifest: \$it" } ?: ""
             return emit(
                 state = BuiltInEngineState.RUNTIME_MISSING,
                 step = 6,
                 progressPercent = realVerifiedPct,
-                msg = "Perangkat mendukung ARM64-v8a (DEVICE_SUPPORTED), namun komponen runtime belum tersedia: \${missing.joinToString(", ")}.",
+                msg = "Perangkat mendukung ARM64-v8a (DEVICE_SUPPORTED), namun komponen runtime belum tersedia: \${missing.joinToString(", ")}.\$fetchDetail",
                 gfx = decision.selectedGraphics,
                 missing = missing,
                 verifiedIds = acquired.toList(),

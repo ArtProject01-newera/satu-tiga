@@ -43,6 +43,8 @@ export interface GitHubReleaseManifest {
 export interface ManifestFetchResult {
   ok: boolean;
   manifest: GitHubReleaseManifest | null;
+  httpStatus?: number;
+  diagnostics?: string[];
   errorCode?:
     | 'INVALID_URL'
     | 'NOT_FOUND'
@@ -279,26 +281,56 @@ export async function fetchGitHubReleaseManifest(
   sourceUrl: string = DEFAULT_GITHUB_MANIFEST_URL,
   fetchImpl: typeof fetch = fetch
 ): Promise<ManifestFetchResult> {
+  const diagnostics: string[] = [];
   const urlCheck = validateManifestHttpsUrl(sourceUrl);
   if (!urlCheck.valid || !urlCheck.url) {
+    diagnostics.push(`URL ditolak: ${sourceUrl} (${urlCheck.reason})`);
     return {
       ok: false,
       manifest: null,
+      diagnostics,
       errorCode: 'INVALID_URL',
       errorMessage: urlCheck.reason,
     };
   }
 
+  const targetUrl = urlCheck.url.toString();
+  diagnostics.push(`GET ${targetUrl}`);
+
+  const parseJsonText = (rawText: string, label: string): { ok: true; data: Record<string, unknown> } | { ok: false; error: string } => {
+    try {
+      const parsed = JSON.parse(rawText) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return {
+          ok: false,
+          error: `Isi ${label} bukan objek JSON yang valid (cuplikan: ${rawText.slice(0, 120).replace(/\s+/g, ' ')}).`,
+        };
+      }
+      return { ok: true, data: parsed as Record<string, unknown> };
+    } catch (parseErr) {
+      const msg = parseErr instanceof Error ? parseErr.message : 'JSON parse error';
+      const snippet = rawText.slice(0, 120).replace(/\s+/g, ' ');
+      return {
+        ok: false,
+        error: `Gagal parsing JSON dari ${label}: ${msg} (cuplikan: "${snippet}")`,
+      };
+    }
+  };
+
   try {
-    const res = await fetchImpl(urlCheck.url.toString(), {
+    const res = await fetchImpl(targetUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
     });
+    const contentType = res.headers.get('content-type') || 'unknown';
+    diagnostics.push(`HTTP ${res.status} (Content-Type: ${contentType})`);
 
     if (res.status === 401 || res.status === 403) {
       return {
         ok: false,
         manifest: null,
+        httpStatus: res.status,
+        diagnostics,
         errorCode: 'REPO_PRIVATE',
         errorMessage: `Akses ditolak (HTTP ${res.status}). Repositori ${DEFAULT_GITHUB_MANIFEST_REPO} kemungkinan masih Private atau batas permintaan GitHub tercapai.`,
       };
@@ -307,6 +339,8 @@ export async function fetchGitHubReleaseManifest(
       return {
         ok: false,
         manifest: null,
+        httpStatus: res.status,
+        diagnostics,
         errorCode: 'NOT_FOUND',
         errorMessage: `File manifest.json belum ditemukan (HTTP 404). Pastikan rilis ${DEFAULT_GITHUB_RELEASE_TAG} sudah dipublikasikan oleh build-runtime.yml dan repositori ${DEFAULT_GITHUB_MANIFEST_REPO} bersifat Public (bukan Private).`,
       };
@@ -315,12 +349,28 @@ export async function fetchGitHubReleaseManifest(
       return {
         ok: false,
         manifest: null,
+        httpStatus: res.status,
+        diagnostics,
         errorCode: 'NETWORK_ERROR',
         errorMessage: `Gagal mengambil manifest dari GitHub (HTTP ${res.status}).`,
       };
     }
 
-    const payload = (await res.json()) as Record<string, unknown>;
+    const rawText = await res.text();
+    diagnostics.push(`Ukuran respons: ${rawText.length} karakter`);
+    const parsedTop = parseJsonText(rawText, 'manifest.json');
+    if (!parsedTop.ok) {
+      diagnostics.push(`Parse error: ${parsedTop.error}`);
+      return {
+        ok: false,
+        manifest: null,
+        httpStatus: res.status,
+        diagnostics,
+        errorCode: 'INVALID_MANIFEST',
+        errorMessage: parsedTop.error,
+      };
+    }
+    const payload = parsedTop.data;
 
     // If the response is a GitHub Releases API object, locate the manifest.json asset URL.
     if (Array.isArray(payload.assets) && !Array.isArray(payload.components)) {
@@ -332,20 +382,27 @@ export async function fetchGitHubReleaseManifest(
           typeof a.browser_download_url === 'string'
       );
       if (!manifestAsset) {
+        diagnostics.push(`Asset manifest.json tidak ada (ditemukan ${assets.length} asset lain).`);
         return {
           ok: false,
           manifest: null,
+          httpStatus: res.status,
+          diagnostics,
           errorCode: 'NOT_FOUND',
           errorMessage:
             'Rilis GitHub ditemukan, tetapi tidak menyertakan asset manifest.json.',
         };
       }
       const assetUrl = String(manifestAsset.browser_download_url);
+      diagnostics.push(`Asset manifest.json ditemukan: GET ${assetUrl}`);
       const assetCheck = validateManifestHttpsUrl(assetUrl);
       if (!assetCheck.valid) {
+        diagnostics.push(`Asset URL ditolak: ${assetCheck.reason}`);
         return {
           ok: false,
           manifest: null,
+          httpStatus: res.status,
+          diagnostics,
           errorCode: 'INVALID_URL',
           errorMessage: assetCheck.reason,
         };
@@ -354,10 +411,14 @@ export async function fetchGitHubReleaseManifest(
         method: 'GET',
         headers: { Accept: 'application/json' },
       });
+      const assetContentType = manifestRes.headers.get('content-type') || 'unknown';
+      diagnostics.push(`Asset HTTP ${manifestRes.status} (Content-Type: ${assetContentType})`);
       if (manifestRes.status === 401 || manifestRes.status === 403) {
         return {
           ok: false,
           manifest: null,
+          httpStatus: manifestRes.status,
+          diagnostics,
           errorCode: 'REPO_PRIVATE',
           errorMessage: `Akses ke asset manifest.json ditolak (HTTP ${manifestRes.status}). Pastikan repositori bersifat Public.`,
         };
@@ -366,20 +427,52 @@ export async function fetchGitHubReleaseManifest(
         return {
           ok: false,
           manifest: null,
+          httpStatus: manifestRes.status,
+          diagnostics,
           errorCode: 'NETWORK_ERROR',
           errorMessage: `Gagal mengunduh asset manifest.json (HTTP ${manifestRes.status}).`,
         };
       }
-      const manifestJson = await manifestRes.json();
-      return parseAndValidateReleaseManifest(manifestJson, assetUrl);
+      const assetText = await manifestRes.text();
+      const parsedAsset = parseJsonText(assetText, 'asset manifest.json');
+      if (!parsedAsset.ok) {
+        diagnostics.push(`Parse error: ${parsedAsset.error}`);
+        return {
+          ok: false,
+          manifest: null,
+          httpStatus: manifestRes.status,
+          diagnostics,
+          errorCode: 'INVALID_MANIFEST',
+          errorMessage: parsedAsset.error,
+        };
+      }
+      const result = parseAndValidateReleaseManifest(parsedAsset.data, assetUrl);
+      if (result.ok && result.manifest) {
+        diagnostics.push(
+          `Validasi OK: [${result.manifest.components.map((c) => `${c.id}@${c.version}`).join(', ')}]`
+        );
+      } else if (result.errorMessage) {
+        diagnostics.push(`Validasi gagal: ${result.errorMessage}`);
+      }
+      return { ...result, httpStatus: manifestRes.status, diagnostics };
     }
 
-    return parseAndValidateReleaseManifest(payload, urlCheck.url.toString());
+    const result = parseAndValidateReleaseManifest(payload, targetUrl);
+    if (result.ok && result.manifest) {
+      diagnostics.push(
+        `Validasi OK: [${result.manifest.components.map((c) => `${c.id}@${c.version}`).join(', ')}]`
+      );
+    } else if (result.errorMessage) {
+      diagnostics.push(`Validasi gagal: ${result.errorMessage}`);
+    }
+    return { ...result, httpStatus: res.status, diagnostics };
   } catch (err) {
     const detail = err instanceof Error ? err.message : 'Kesalahan jaringan tidak diketahui';
+    diagnostics.push(`Exception jaringan/fetch: ${detail}`);
     return {
       ok: false,
       manifest: null,
+      diagnostics,
       errorCode: 'NETWORK_ERROR',
       errorMessage: `Gagal terhubung ke GitHub Releases (${detail}). Periksa koneksi internet, pastikan repositori bersifat Public, dan pada browser pastikan tidak terblokir kebijakan CORS.`,
     };
