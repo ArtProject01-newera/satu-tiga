@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -10,10 +10,13 @@ import {
   Download,
   Gauge,
   Info,
+  Loader2,
   Lock,
   RefreshCw,
   Shield,
   ShieldCheck,
+  SlidersHorizontal,
+  Wrench,
 } from 'lucide-react';
 import { getSourceProjectStats } from '../../../data/androidProject';
 import { RUNTIME_BACKENDS } from '../../../data/desktopApps';
@@ -30,6 +33,17 @@ import {
   type GraphicsPreference,
 } from '../../../utils/gpuManager';
 import { probeBrowserGpu } from '../../../utils/gpuProbe';
+import {
+  BOX64_STATUS_META,
+  type Box64SmartStatus,
+} from '../../../utils/box64SmartValidator';
+import {
+  buildManagedRuntimeComponents,
+  resolveSmartSetupAction,
+  savePersistedSmartSetupState,
+} from '../../../utils/smartSetupAction';
+import { Box64SmartValidatorCard } from './Box64SmartValidatorCard';
+import { RuntimeComponentsManageView } from './RuntimeComponentsManageView';
 import {
   SettingsCard,
   SettingsRow,
@@ -62,12 +76,24 @@ export function RuntimePanel({
   const [diagMessage, setDiagMessage] = useState<string | null>(null);
   const [runtimeActionMsg, setRuntimeActionMsg] = useState<string | null>(null);
   const [runtimeLogs, setRuntimeLogs] = useState<Array<{ time: string; level: string; message: string }>>([]);
+  const [box64Status, setBox64Status] = useState<Box64SmartStatus>('NEEDS_VALIDATION');
+  const [box64Version, setBox64Version] = useState<string | null>(null);
+  const [manageViewOpen, setManageViewOpen] = useState(false);
+  const [manageFeedback, setManageFeedback] = useState<string | null>(null);
   const gpu = useMemo(() => probeBrowserGpu(), []);
 
-  const pushRuntimeLog = (level: 'INFO' | 'WARN' | 'ERROR', message: string) => {
+  const pushRuntimeLog = useCallback((level: 'INFO' | 'WARN' | 'ERROR', message: string) => {
     const time = new Date().toLocaleTimeString('id-ID', { hour12: false });
     setRuntimeLogs((prev) => [{ time, level, message }, ...prev].slice(0, 30));
-  };
+  }, []);
+
+  const handleBox64StatusChange = useCallback((status: Box64SmartStatus, version: string | null) => {
+    setBox64Status(status);
+    setBox64Version(version);
+  }, []);
+
+  const bridgeAvailable =
+    typeof window !== 'undefined' && Boolean(window.NexoraAndroidBridge);
 
   const nativeSnapshot = useMemo(() => {
     try {
@@ -76,7 +102,7 @@ export function RuntimePanel({
     } catch {
       return null;
     }
-  }, [runtimeActionMsg]);
+  }, [runtimeActionMsg, manageFeedback]);
 
   const storageBytes = Number(nativeSnapshot?.storageUsedBytes) || 0;
   const downloadedBytes = Number(nativeSnapshot?.downloadedBytes) || 0;
@@ -95,6 +121,37 @@ export function RuntimePanel({
             : nativeSnapshot?.state
               ? 'FAILED'
               : 'NOT_INSTALLED';
+
+  const smartAction = useMemo(
+    () =>
+      resolveSmartSetupAction({
+        nativeSnapshot,
+        box64Status,
+        bridgeAvailable,
+      }),
+    [nativeSnapshot, box64Status, bridgeAvailable]
+  );
+
+  const managedComponents = useMemo(
+    () =>
+      buildManagedRuntimeComponents({
+        nativeSnapshot,
+        box64Status,
+        box64Version,
+      }),
+    [nativeSnapshot, box64Status, box64Version]
+  );
+
+  useEffect(() => {
+    const now = new Date().toISOString();
+    savePersistedSmartSetupState({
+      buttonState: smartAction.state,
+      verifiedComponentIds: verifiedIds,
+      box64Validated: box64Status === 'VALIDATED',
+      completedAtIso: smartAction.wizardCompleted ? now : null,
+      updatedAtIso: now,
+    });
+  }, [smartAction.state, smartAction.wizardCompleted, verifiedIds.join(','), box64Status]);
 
   const triggerRuntimeAction = (action: 'update' | 'repair' | 'reinstall') => {
     const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
@@ -158,24 +215,142 @@ export function RuntimePanel({
     }
   };
 
+  const handleSmartSetupAction = () => {
+    switch (smartAction.state) {
+      case 'NOT_INSTALLED':
+        if (onOpenInitialSetup) {
+          onOpenInitialSetup();
+        } else {
+          onLaunchApp('runtime');
+        }
+        break;
+      case 'DOWNLOADING':
+        onLaunchApp('runtime');
+        break;
+      case 'DOWNLOADED_NOT_CONFIGURED':
+        if (onOpenInitialSetup) {
+          onOpenInitialSetup();
+        } else {
+          onLaunchApp('runtime');
+        }
+        break;
+      case 'READY_MANAGED':
+        setManageFeedback(null);
+        setManageViewOpen(true);
+        break;
+      case 'COMPONENT_ERROR':
+        triggerRuntimeAction('repair');
+        break;
+    }
+  };
+
+  const handleValidateAllRuntime = () => {
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge?.validateBuiltInRuntime?.()) {
+      const msg = isId
+        ? 'Validasi penuh seluruh komponen runtime dimulai pada backend native Android...'
+        : 'Full runtime validation started on native Android backend...';
+      setManageFeedback(msg);
+      pushRuntimeLog('INFO', msg);
+      return;
+    }
+    const msg = isId
+      ? 'Validasi binary native hanya dapat dijalankan pada APK Android 10+ arm64-v8a.'
+      : 'Native binary validation requires the Android 10+ arm64-v8a APK.';
+    setManageFeedback(msg);
+    pushRuntimeLog('WARN', msg);
+  };
+
+  const handleRepairManagedComponent = (componentId: string, componentName: string) => {
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge?.downloadComponentRuntime?.(componentId)) {
+      const msg = isId
+        ? `Mengunduh / memperbaiki ${componentName} (${componentId}) dari rilis resmi...`
+        : `Downloading / repairing ${componentName} (${componentId}) from official release...`;
+      setManageFeedback(msg);
+      pushRuntimeLog('INFO', msg);
+      return;
+    }
+    if (bridge?.repairBuiltInRuntime?.()) {
+      const msg = isId
+        ? `Menjalankan perbaikan runtime untuk ${componentName}...`
+        : `Running runtime repair for ${componentName}...`;
+      setManageFeedback(msg);
+      pushRuntimeLog('INFO', msg);
+      return;
+    }
+    const msg = isId
+      ? `Pengunduhan & perbaikan ${componentName} membutuhkan APK Android 10+ arm64-v8a dengan SHA-256 valid.`
+      : `Downloading & repairing ${componentName} requires the Android 10+ arm64-v8a APK with valid SHA-256.`;
+    setManageFeedback(msg);
+    pushRuntimeLog('WARN', msg);
+  };
+
+  const renderSmartButtonIcon = () => {
+    if (smartAction.state === 'DOWNLOADING') {
+      return <Loader2 className="w-3.5 h-3.5 animate-spin" />;
+    }
+    if (smartAction.state === 'READY_MANAGED') {
+      return <SlidersHorizontal className="w-3.5 h-3.5" />;
+    }
+    if (smartAction.state === 'COMPONENT_ERROR') {
+      return <Wrench className="w-3.5 h-3.5" />;
+    }
+    return <ArrowUpRight className="w-3.5 h-3.5" />;
+  };
+
+  if (manageViewOpen) {
+    return (
+      <RuntimeComponentsManageView
+        isId={isId}
+        components={managedComponents}
+        bridgeAvailable={bridgeAvailable}
+        actionFeedback={manageFeedback}
+        onBack={() => setManageViewOpen(false)}
+        onValidateRuntime={handleValidateAllRuntime}
+        onRepairComponent={handleRepairManagedComponent}
+      />
+    );
+  }
+
   return (
     <div className="space-y-4">
       <SettingsCard
         title={isId ? 'Informasi & Pengelolaan Runtime' : 'Runtime Information & Management'}
         icon={<Box className="w-4 h-4" />}
         action={
-          onOpenInitialSetup ? (
-            <button
-              type="button"
-              onClick={onOpenInitialSetup}
-              className="nexora-accent-btn h-8 px-3 rounded-xl text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-            >
-              {isId ? 'Buka Setup Wizard' : 'Open Setup Wizard'}
-              <ArrowUpRight className="w-3.5 h-3.5" />
-            </button>
-          ) : undefined
+          <button
+            type="button"
+            onClick={handleSmartSetupAction}
+            className={`h-8 px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${smartAction.buttonClass}`}
+            title={smartAction.description}
+          >
+            {renderSmartButtonIcon()}
+            <span>{isId ? smartAction.label : smartAction.labelEn}</span>
+            {smartAction.state === 'DOWNLOADING' && smartAction.progressPercent !== null && (
+              <span className="font-mono text-[10.5px] opacity-90 tabular-nums">
+                {Math.round(smartAction.progressPercent)}%
+              </span>
+            )}
+          </button>
         }
       >
+        {smartAction.state === 'DOWNLOADING' && smartAction.progressPercent !== null && (
+          <div className="mb-3.5 space-y-1">
+            <div className="flex items-center justify-between text-[11px] text-sky-700 dark:text-sky-300">
+              <span className="truncate">{smartAction.description}</span>
+              <span className="font-mono tabular-nums font-semibold shrink-0 ml-2">
+                {Math.round(smartAction.progressPercent)}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-sky-500 rounded-full transition-all duration-300"
+                style={{ width: `${Math.max(4, Math.min(100, smartAction.progressPercent))}%` }}
+              />
+            </div>
+          </div>
+        )}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs mb-3.5">
           <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
             <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Status</div>
@@ -236,21 +411,45 @@ export function RuntimePanel({
           </div>
         )}
 
-        <div className="divide-y divide-slate-200/70 dark:divide-blue-400/15 text-xs">
-          {RUNTIME_BACKENDS.map((b) => (
-            <div key={b.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="font-semibold text-slate-900 dark:text-white">{b.name}</div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  {b.layer} · ABI {b.targetAbi} · {b.licenseRequirement}
+        <div className="divide-y divide-slate-200/70 dark:divide-blue-400/15 text-xs mb-4">
+          {RUNTIME_BACKENDS.map((b) => {
+            const isBox64 = b.id === 'box64-android-validator';
+            const box64Meta = BOX64_STATUS_META[box64Status];
+            return (
+              <div key={b.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-semibold text-slate-900 dark:text-white">{b.name}</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    {b.layer} · ABI {b.targetAbi} · {b.licenseRequirement}
+                    {isBox64 && box64Version ? ` · v${box64Version}` : ''}
+                  </div>
                 </div>
+                {isBox64 ? (
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border font-mono text-[10.5px] font-semibold shrink-0 ${box64Meta.bgClass} ${box64Meta.borderClass} ${box64Meta.textClass}`}
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${box64Meta.dotClass}`} />
+                    {box64Meta.shortLabel}
+                  </span>
+                ) : (
+                  <span className="font-mono text-[11px] text-sky-600 dark:text-sky-300 shrink-0">
+                    {verifiedIds.length > 0 && b.id === 'wine-android-contract' ? 'INSTALLED' : b.statusLabel}
+                  </span>
+                )}
               </div>
-              <span className="font-mono text-[11px] text-sky-600 dark:text-sky-300 shrink-0">
-                {verifiedIds.length > 0 && b.id === 'wine-android-contract' ? 'INSTALLED' : b.statusLabel}
-              </span>
-            </div>
-          ))}
+            );
+          })}
         </div>
+
+        <Box64SmartValidatorCard
+          settings={settings}
+          nativeSnapshot={nativeSnapshot}
+          graphicsPreference={gfxPref}
+          onUpdateSettings={onUpdateSettings}
+          onUpdateGraphicsPreference={handlePrefChange}
+          onLog={pushRuntimeLog}
+          onStatusChange={handleBox64StatusChange}
+        />
       </SettingsCard>
 
       <SettingsCard

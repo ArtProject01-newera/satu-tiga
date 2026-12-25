@@ -14,6 +14,10 @@ import {
 } from 'lucide-react';
 import { RUNTIME_BACKENDS } from '../../../data/desktopApps';
 import {
+  BOX64_STATUS_META,
+  loadPersistedBox64Validation,
+} from '../../../utils/box64SmartValidator';
+import {
   compareSha256,
   computeSha256Hex,
   formatBytes,
@@ -137,26 +141,42 @@ export function ComponentsAndGraphicsTab({ gpu }: { gpu: GpuProbeResult }) {
         </div>
 
         <div className="divide-y divide-slate-200 dark:divide-blue-400/15">
-          {RUNTIME_BACKENDS.map((backend) => (
-            <div key={backend.id} className="py-3.5 space-y-1.5">
-              <div className="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1">
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-900 dark:text-white">
-                    {backend.name}
+          {RUNTIME_BACKENDS.map((backend) => {
+            const isBox64 = backend.id === 'box64-android-validator';
+            const savedBox64 = isBox64 ? loadPersistedBox64Validation() : null;
+            const box64Status = savedBox64?.result.status ?? 'NEEDS_VALIDATION';
+            const box64Meta = BOX64_STATUS_META[box64Status];
+            return (
+              <div key={backend.id} className="py-3.5 space-y-1.5">
+                <div className="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                      {backend.name}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {backend.layer} · {backend.targetAbi} · {backend.licenseRequirement}
+                      {isBox64 && savedBox64?.result.box64Version ? ` · v${savedBox64.result.box64Version}` : ''}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {backend.layer} · {backend.targetAbi} · {backend.licenseRequirement}
-                  </div>
+                  {isBox64 ? (
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[10.5px] font-mono font-semibold whitespace-nowrap ${box64Meta.bgClass} ${box64Meta.borderClass} ${box64Meta.textClass}`}
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-full ${box64Meta.dotClass}`} />
+                      {box64Meta.shortLabel}
+                    </span>
+                  ) : (
+                    <span className="text-[11px] font-mono text-amber-700 dark:text-amber-300 whitespace-nowrap">
+                      {backend.statusLabel}
+                    </span>
+                  )}
                 </div>
-                <span className="text-[11px] font-mono text-amber-700 dark:text-amber-300 whitespace-nowrap">
-                  {backend.statusLabel}
-                </span>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {backend.summary}
+                </p>
               </div>
-              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                {backend.summary}
-              </p>
-            </div>
-          ))}
+            );
+          })}
           <div className="py-3.5 space-y-1.5">
             <div className="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1">
               <div className="min-w-0">
