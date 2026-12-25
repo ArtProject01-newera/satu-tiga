@@ -1031,12 +1031,26 @@ test('runtime:builtin uses real org.json in JVM unit tests and writes marker bef
   const builtinGradle = findSourceFileByPath('runtime/builtin/build.gradle.kts')!;
   assert.ok(builtinGradle.content.includes('testImplementation(libs.org.json)'));
   assert.ok(!builtinGradle.content.includes('implementation(libs.org.json)'), 'Must not duplicate org.json in Android runtime APK classpath');
+  assert.ok(catalog.content.includes('apache-commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commonsCompress" }'));
+  assert.ok(catalog.content.includes('tukaani-xz = { group = "org.tukaani", name = "xz", version.ref = "tukaaniXz" }'));
+  assert.ok(builtinGradle.content.includes('implementation(libs.apache.commons.compress)'));
+  assert.ok(builtinGradle.content.includes('implementation(libs.tukaani.xz)'));
+
+  const integrityMgr = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeIntegrityManager.kt')!;
+  assert.ok(integrityMgr.content.includes('XZCompressorInputStream'));
+  assert.ok(integrityMgr.content.includes('TarArchiveInputStream'));
+  assert.ok(integrityMgr.content.includes('fun extractTarXzSafely('));
+  assert.ok(integrityMgr.content.includes('fun isXzArchive('));
 
   const pm = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimePackageManager.kt')!;
   assert.ok(pm.content.includes('if (spec.androidAbi != "arm64-v8a")'), 'RuntimePackageManager must reject non-arm64-v8a ABI metadata before staging');
+  assert.ok(pm.content.includes('integrityManager.extractTarXzSafely('), 'RuntimePackageManager must extract .tar.xz archives natively');
   const markerIdx = pm.content.search(/repository\.writeInstalledMarkerToDir\(\s+stagingExtractDir,/);
   const swapIdx = pm.content.indexOf('commitAtomically(stagingExtractDir, targetDir, backupDir)');
   assert.ok(markerIdx !== -1 && swapIdx !== -1 && markerIdx < swapIdx, 'Integrity marker must be written to stagingExtractDir BEFORE commitAtomically');
+
+  const bootstrapperFile = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeBootstrapper.kt')!;
+  assert.ok(bootstrapperFile.content.includes('isExtractionFailure -> BuiltInEngineState.INSTALLATION_FAILED'));
 
   const repo = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/BuiltInRuntimeRepository.kt')!;
   assert.ok(repo.content.includes('fun writeInstalledMarkerToDir(targetDir: File, marker: InstalledComponentMarker)'));

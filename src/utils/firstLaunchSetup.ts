@@ -344,11 +344,29 @@ export function shouldShowFirstLaunchSetup(
 
 export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
   const lower = rawMessage.toLowerCase();
+  const isExtractionFailure =
+    lower.includes('ekstrak') ||
+    lower.includes('extract') ||
+    lower.includes('.tar.xz') ||
+    lower.includes('dekompresi') ||
+    lower.includes('decompress') ||
+    lower.includes('tar-slip') ||
+    lower.includes('zip slip');
+  if (isExtractionFailure) {
+    return {
+      code: 'INSTALLATION_FAILED',
+      title: 'Ekstraksi arsip runtime gagal',
+      message: rawMessage,
+      solution: 'Arsip telah melewati verifikasi integritas namun gagal diekstrak. Pastikan dependensi Apache Commons Compress + Tukaani XZ aktif dan ruang penyimpanan mencukupi, lalu jalankan Repair.',
+    };
+  }
+  const passedSha256 = lower.includes('lolos sha-256') || lower.includes('passed sha-256');
   if (
-    lower.includes('sha-256') ||
-    lower.includes('checksum') ||
-    lower.includes('checksum_failed') ||
-    lower.includes('hash')
+    !passedSha256 &&
+    (lower.includes('sha-256') ||
+      lower.includes('checksum') ||
+      lower.includes('checksum_failed') ||
+      lower.includes('hash'))
   ) {
     return {
       code: 'SHA256_MISMATCH',

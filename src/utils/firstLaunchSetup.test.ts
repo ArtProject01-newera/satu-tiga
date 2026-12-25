@@ -101,6 +101,19 @@ test('missing ARM64 runtime artifacts never misclassify as UNSUPPORTED_ARCHITECT
   assert.equal(categorizeSetupError('Perangkat hanya 32-bit armeabi-v7a').code, 'UNSUPPORTED_ARCHITECTURE');
 });
 
+test('extraction failures after passing SHA-256 never misclassify as SHA256_MISMATCH or RUNTIME_MISSING', () => {
+  const err = categorizeSetupError(
+    'Arsip .tar.xz (box64-dynarec) lolos SHA-256, namun ekstraksi XZ native gagal.'
+  );
+  assert.equal(err.code, 'INSTALLATION_FAILED');
+  assert.notEqual(err.code, 'SHA256_MISMATCH');
+  assert.notEqual(err.code, 'RUNTIME_MISSING');
+  assert.equal(
+    categorizeSetupError('Gagal mengekstrak arsip .tar.xz (wine-arm64) setelah verifikasi checksum: EOF').code,
+    'INSTALLATION_FAILED'
+  );
+});
+
 test('mapNativeStateToFirstLaunchStatus handles all explicit V6 statuses', () => {
   assert.equal(mapNativeStateToFirstLaunchStatus('DEVICE_SUPPORTED', 0), 'DEVICE_SUPPORTED');
   assert.equal(mapNativeStateToFirstLaunchStatus('DEVICE_UNSUPPORTED', 0), 'DEVICE_UNSUPPORTED');

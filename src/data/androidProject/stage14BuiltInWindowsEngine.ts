@@ -34,6 +34,8 @@ dependencies {
     implementation(project(":core:native"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.apache.commons.compress)
+    implementation(libs.tukaani.xz)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
@@ -758,8 +760,12 @@ class RuntimeCompatibilityManager {
       'Gate integritas kriptografi SHA-256, ukuran file, inspeksi header ELF64 EM_AARCH64 (menolak x86/x86_64/ARM32), dan ekstraktor ZIP anti Zip-Slip & zip bomb.',
     content: `package com.nexora.runtime.builtin
 
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.File
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.Paths
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
@@ -1070,6 +1076,125 @@ class RuntimeIntegrityManager {
         extractedFiles
     }
 
+    fun isXzArchive(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() < XZ_MAGIC.size) return false
+        return runCatching {
+            val header = ByteArray(XZ_MAGIC.size)
+            val read = file.inputStream().use { it.read(header) }
+            read == XZ_MAGIC.size && header.contentEquals(XZ_MAGIC)
+        }.getOrDefault(false)
+    }
+
+    fun extractTarXzSafely(tarXzFile: File, targetDir: File): Result<Int> = runCatching {
+        targetDir.mkdirs()
+        val canonicalRoot = targetDir.canonicalPath
+        val canonicalTarget = canonicalRoot + File.separator
+        var extractedFiles = 0
+        var totalBytes = 0L
+        var entryCount = 0
+        val buffer = ByteArray(64 * 1024)
+
+        tarXzFile.inputStream().buffered().use { raw ->
+            XZCompressorInputStream(raw).use { xz ->
+                TarArchiveInputStream(xz).use { tis ->
+                    while (true) {
+                        val entry = tis.nextEntry ?: break
+                        entryCount++
+                        if (entryCount > MAX_ZIP_ENTRIES) {
+                            throw SecurityException("Arsip .tar.xz melebihi batas maksimum $MAX_ZIP_ENTRIES entri.")
+                        }
+
+                        var name = entry.name.replace('\\\\', '/')
+                        while (name.startsWith("./")) {
+                            name = name.removePrefix("./")
+                        }
+                        if (name.isEmpty() || name == ".") {
+                            continue
+                        }
+                        if (
+                            name.contains('\\u0000') ||
+                            name.startsWith("/") ||
+                            WINDOWS_DRIVE_PREFIX.containsMatchIn(name)
+                        ) {
+                            throw SecurityException("Nama entri arsip .tar.xz tidak aman: $name")
+                        }
+
+                        val destFile = File(targetDir, name)
+                        val canonicalDest = destFile.canonicalPath
+                        if (!canonicalDest.startsWith(canonicalTarget) && canonicalDest != canonicalRoot) {
+                            throw SecurityException("Tar-Slip path traversal terdeteksi: $name")
+                        }
+
+                        when {
+                            entry.isDirectory -> {
+                                destFile.mkdirs()
+                            }
+                            entry.isSymbolicLink -> {
+                                val linkTargetRaw = entry.linkName
+                                if (
+                                    linkTargetRaw.isNullOrEmpty() ||
+                                    linkTargetRaw.contains('\\u0000') ||
+                                    linkTargetRaw.startsWith("/") ||
+                                    WINDOWS_DRIVE_PREFIX.containsMatchIn(linkTargetRaw)
+                                ) {
+                                    throw SecurityException("Symlink .tar.xz tidak aman: $name -> $linkTargetRaw")
+                                }
+                                val parentDir = destFile.parentFile ?: targetDir
+                                parentDir.mkdirs()
+                                val resolvedLink = File(parentDir, linkTargetRaw).canonicalPath
+                                if (!resolvedLink.startsWith(canonicalTarget) && resolvedLink != canonicalRoot) {
+                                    throw SecurityException("Symlink Tar-Slip terdeteksi: $name -> $linkTargetRaw")
+                                }
+                                val destPath = destFile.toPath()
+                                if (Files.exists(destPath) || Files.isSymbolicLink(destPath)) {
+                                    Files.delete(destPath)
+                                }
+                                Files.createSymbolicLink(destPath, Paths.get(linkTargetRaw))
+                                extractedFiles++
+                            }
+                            entry.isLink -> {
+                                val hardTargetRaw = entry.linkName.orEmpty().replace('\\\\', '/').removePrefix("./")
+                                if (
+                                    hardTargetRaw.isEmpty() ||
+                                    hardTargetRaw.contains('\\u0000') ||
+                                    hardTargetRaw.startsWith("/") ||
+                                    WINDOWS_DRIVE_PREFIX.containsMatchIn(hardTargetRaw)
+                                ) {
+                                    throw SecurityException("Hardlink .tar.xz tidak aman: $name -> $hardTargetRaw")
+                                }
+                                val hardSource = File(targetDir, hardTargetRaw)
+                                val canonicalSource = hardSource.canonicalPath
+                                if (!canonicalSource.startsWith(canonicalTarget) || !hardSource.exists()) {
+                                    throw SecurityException("Hardlink Tar-Slip atau target tidak ditemukan: $name -> $hardTargetRaw")
+                                }
+                                destFile.parentFile?.mkdirs()
+                                hardSource.copyTo(destFile, overwrite = true)
+                                extractedFiles++
+                            }
+                            entry.isFile -> {
+                                destFile.parentFile?.mkdirs()
+                                destFile.outputStream().buffered().use { out ->
+                                    while (true) {
+                                        val read = tis.read(buffer)
+                                        if (read <= 0) break
+                                        totalBytes += read
+                                        if (totalBytes > MAX_EXTRACTED_BYTES) {
+                                            throw SecurityException("Ukuran ekstraksi .tar.xz melebihi batas aman 8 GiB.")
+                                        }
+                                        out.write(buffer, 0, read)
+                                    }
+                                }
+                                // Execute permission is granted ONLY after ELF64 EM_AARCH64 verification succeeds in RuntimePackageManager.
+                                extractedFiles++
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        extractedFiles
+    }
+
     companion object {
         const val ELFCLASS64 = 2
         const val ELFDATA2LSB = 1
@@ -1084,6 +1209,14 @@ class RuntimeIntegrityManager {
         const val DT_SONAME = 14L
         const val MAX_ZIP_ENTRIES = 20_000
         const val MAX_EXTRACTED_BYTES = 8L * 1024L * 1024L * 1024L
+        private val XZ_MAGIC = byteArrayOf(
+            0xFD.toByte(),
+            0x37.toByte(),
+            0x7A.toByte(),
+            0x58.toByte(),
+            0x5A.toByte(),
+            0x00.toByte(),
+        )
         private val WINDOWS_DRIVE_PREFIX = Regex("^[A-Za-z]:")
     }
 }
@@ -1264,14 +1397,23 @@ class RuntimePackageManager(
                     }
 
                     onProgress?.invoke(stagingArchive.length(), expectedTotal.coerceAtLeast(stagingArchive.length()), "Mengekstrak & memeriksa ELF64 ARM64")
-                    val archiveUrlOrName = (spec.releaseArtifactUrl ?: spec.bundledAssetPath ?: "").lowercase()
-                    if (archiveUrlOrName.endsWith(".tar.xz")) {
-                        // Honest guard: standard JDK ZipInputStream cannot decompress .tar.xz without an XZ codec library (e.g. org.tukaani:xz + commons-compress).
-                        throw IllegalStateException(
-                            "Arsip .tar.xz (\${spec.id}) lolos SHA-256, namun ekstraksi XZ native membutuhkan dependensi Apache Commons Compress + Tukaani XZ di build.gradle.kts."
-                        )
+                    val archiveUrlOrName = (spec.releaseArtifactUrl ?: spec.bundledAssetPath ?: "").substringBefore('?').lowercase()
+                    val isTarXz = archiveUrlOrName.endsWith(".tar.xz") || integrityManager.isXzArchive(stagingArchive)
+                    val extractedFiles = if (isTarXz) {
+                        integrityManager.extractTarXzSafely(stagingArchive, stagingExtractDir).getOrElse { err ->
+                            throw IllegalStateException(
+                                "Gagal mengekstrak arsip .tar.xz (\${spec.id}) setelah verifikasi checksum: \${err.message ?: err.javaClass.simpleName}",
+                                err,
+                            )
+                        }
+                    } else {
+                        integrityManager.extractZipSafely(stagingArchive, stagingExtractDir).getOrElse { err ->
+                            throw IllegalStateException(
+                                "Gagal mengekstrak arsip (\${spec.id}): \${err.message ?: err.javaClass.simpleName}",
+                                err,
+                            )
+                        }
                     }
-                    val extractedFiles = integrityManager.extractZipSafely(stagingArchive, stagingExtractDir).getOrThrow()
                     if (extractedFiles <= 0) {
                         stagingArchive.delete()
                         throw IllegalStateException("Arsip komponen \${spec.id} tidak mengandung file apa pun.")
@@ -2106,8 +2248,17 @@ class RuntimeBootstrapper(
                 }
                 is PackageAcquireResult.Failed -> {
                     val lowerReason = res.reason.lowercase()
+                    val passedSha256 = lowerReason.contains("lolos sha-256") || lowerReason.contains("passed sha-256")
+                    val isExtractionFailure =
+                        lowerReason.contains("ekstrak") ||
+                            lowerReason.contains("extract") ||
+                            lowerReason.contains(".tar.xz") ||
+                            lowerReason.contains("dekompresi") ||
+                            lowerReason.contains("tar-slip") ||
+                            lowerReason.contains("zip slip")
                     val mappedFailure = when {
-                        lowerReason.contains("sha-256") || lowerReason.contains("checksum") || lowerReason.contains("ukuran file") -> BuiltInEngineState.CHECKSUM_FAILED
+                        isExtractionFailure -> BuiltInEngineState.INSTALLATION_FAILED
+                        !passedSha256 && (lowerReason.contains("sha-256") || lowerReason.contains("checksum") || lowerReason.contains("ukuran file")) -> BuiltInEngineState.CHECKSUM_FAILED
                         lowerReason.contains("http") || lowerReason.contains("mengunduh") || lowerReason.contains("jaringan") -> BuiltInEngineState.DOWNLOAD_FAILED
                         else -> BuiltInEngineState.INSTALLATION_FAILED
                     }
