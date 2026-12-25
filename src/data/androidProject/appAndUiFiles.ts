@@ -695,6 +695,7 @@ class MainActivity : ComponentActivity() {
 
         setContentView(root)
         clearCacheOnAppUpdate(desktopWebView)
+        scheduleRuntimeOperation("restore")
         loadDesktopUi()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -759,6 +760,7 @@ class MainActivity : ComponentActivity() {
             val androidAppLauncher = AndroidAppLauncher(this@MainActivity)
             val windowCompat = AndroidWindowCompatibility(this@MainActivity)
             val appContainer = (application as? NexoraApplication)?.container
+            appContainer?.runtimeBootstrapper?.primeFromPersistedMetadata()
             appContainer?.runtimeBootstrapper?.setSnapshotListener { snap ->
                 dispatchRuntimeSnapshot(snap.toJsonString())
             }
@@ -782,6 +784,7 @@ class MainActivity : ComponentActivity() {
                     onUpdateBuiltInRuntime = { scheduleRuntimeOperation("update") },
                     onUninstallBuiltInRuntime = { scheduleRuntimeOperation("uninstall") },
                     onValidateBuiltInRuntime = { scheduleRuntimeOperation("validate") },
+                    onDownloadComponentRuntime = { componentId -> scheduleRuntimeComponentRepair(componentId) },
                     onLaunchWindowsExe = { path -> executeWindowsExe(path) },
                 ),
                 "NexoraAndroidBridge"
@@ -872,6 +875,15 @@ class MainActivity : ComponentActivity() {
                     super.onPageFinished(view, url)
                     errorOverlay?.visibility = View.GONE
                     injectSafeAreaInsets()
+                    val latestSnap = (application as? NexoraApplication)
+                        ?.container
+                        ?.runtimeBootstrapper
+                        ?.snapshot
+                        ?.value
+                        ?.toJsonString()
+                    if (!latestSnap.isNullOrBlank()) {
+                        dispatchRuntimeSnapshot(latestSnap)
+                    }
                     if (!hasReportedFirstFrame) {
                         hasReportedFirstFrame = true
                         val coldMs = NexoraStartupTracker.markFirstFrame(SystemClock.elapsedRealtime())
@@ -943,7 +955,10 @@ class MainActivity : ComponentActivity() {
         if (lastVersion != BuildConfig.VERSION_CODE) {
             target.clearCache(true)
             prefs.edit().putInt(KEY_LAST_VERSION_CODE, BuildConfig.VERSION_CODE).apply()
-            NexoraLogger.info("WebView", "Cache WebView dibersihkan untuk versionCode=\${BuildConfig.VERSION_CODE}")
+            NexoraLogger.info(
+                "WebView",
+                "Cache WebView dibersihkan untuk versionCode=\${BuildConfig.VERSION_CODE}; data runtime permanen di filesDir/nexora-runtime-engine tetap dipertahankan."
+            )
         }
     }
 
@@ -979,6 +994,15 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         webView?.onResume()
         notifyWindowStateChanged()
+        val latestSnap = (application as? NexoraApplication)
+            ?.container
+            ?.runtimeBootstrapper
+            ?.snapshot
+            ?.value
+            ?.toJsonString()
+        if (!latestSnap.isNullOrBlank()) {
+            dispatchRuntimeSnapshot(latestSnap)
+        }
     }
 
     override fun onPause() {
@@ -1130,6 +1154,7 @@ class MainActivity : ComponentActivity() {
             runCatching {
                 val bootstrapper = appContainer.runtimeBootstrapper
                 val snap = when (op) {
+                    "restore" -> bootstrapper.restoreOnStartup(buildDeviceRuntimeProfile())
                     "install" -> bootstrapper.installOrRepairWithProfile(buildDeviceRuntimeProfile(), BootstrapOperationMode.INSTALL)
                     "repair" -> bootstrapper.installOrRepairWithProfile(buildDeviceRuntimeProfile(), BootstrapOperationMode.REPAIR)
                     "update" -> bootstrapper.installOrRepairWithProfile(buildDeviceRuntimeProfile(), BootstrapOperationMode.UPDATE)
@@ -1140,6 +1165,27 @@ class MainActivity : ComponentActivity() {
                 dispatchRuntimeSnapshot(snap.toJsonString())
             }.onFailure { err ->
                 NexoraLogger.error("Runtime", "Operasi runtime '$op' gagal", err)
+            }
+        }
+        return true
+    }
+
+    private fun scheduleRuntimeComponentRepair(rawComponentId: String): Boolean {
+        val componentId = rawComponentId.trim()
+        if (componentId.isEmpty() || componentId.contains('\\u0000') || componentId.contains('/') || componentId.contains("..")) {
+            return false
+        }
+        val appContainer = (application as? NexoraApplication)?.container ?: return false
+        if (runtimeExecutor.isShutdown) return false
+        runtimeExecutor.execute {
+            runCatching {
+                val snap = appContainer.runtimeBootstrapper.repairSingleComponent(
+                    buildDeviceRuntimeProfile(),
+                    componentId
+                )
+                dispatchRuntimeSnapshot(snap.toJsonString())
+            }.onFailure { err ->
+                NexoraLogger.error("Runtime", "Perbaikan komponen tunggal '$componentId' gagal", err)
             }
         }
         return true

@@ -72,6 +72,22 @@ export interface NativeRuntimeSnapshot {
   exeLauncherEnabled: boolean;
   activeComponentId?: string;
   activePhase?: string;
+  installedVersion?: string | null;
+  installerVersion?: string;
+  componentStates?: Record<
+    string,
+    {
+      id: string;
+      version?: string | null;
+      status: string;
+      validationStatus: string;
+      installPath?: string;
+      sha256?: string | null;
+      installedFileCount?: number;
+      archiveSizeBytes?: number;
+      verifiedAtEpochMs?: number;
+    }
+  >;
   logs?: NativeRuntimeLogEntry[];
 }
 

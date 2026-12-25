@@ -259,6 +259,7 @@ class NexoraWebViewBridge(
     private val onUpdateBuiltInRuntime: () -> Boolean = { false },
     private val onUninstallBuiltInRuntime: () -> Boolean = { false },
     private val onValidateBuiltInRuntime: () -> Boolean = { false },
+    private val onDownloadComponentRuntime: (String) -> Boolean = { false },
     private val onLaunchWindowsExe: (String) -> String = {
         """{"status":"blocked","reasons":["Native EXE launcher belum terhubung."],"alternatives":["Jalankan pada APK Android 10+ arm64-v8a."]}"""
     },
@@ -341,6 +342,10 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun validateBuiltInRuntime(): Boolean =
         onValidateBuiltInRuntime()
+
+    @JavascriptInterface
+    fun downloadComponentRuntime(componentId: String): Boolean =
+        onDownloadComponentRuntime(componentId)
 
     @JavascriptInterface
     fun launchWindowsExe(exePath: String): String =

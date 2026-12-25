@@ -1197,3 +1197,29 @@ test('Real runtime component verification enforces ELF dynamic checks, manifest 
   assert.ok(wf.includes('sha256sum -c'));
 });
 
+test('Persistent installation restoration uses atomic writes, SharedPreferences backup, cached manifest, and single-component repair', () => {
+  const repo = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/BuiltInRuntimeRepository.kt')!;
+  assert.ok(repo.content.includes('private fun writeTextAtomically('), 'BuiltInRuntimeRepository must write state atomically');
+  assert.ok(repo.content.includes('fun loadBestCatalog('), 'BuiltInRuntimeRepository must prefer cached verified manifest');
+  assert.ok(repo.content.includes('nexora_runtime_installation'), 'BuiltInRuntimeRepository must mirror state to SharedPreferences');
+  assert.ok(repo.content.includes('fun loadPersistedInstallationState('), 'BuiltInRuntimeRepository must parse full persisted installation state');
+
+  const bootstrapper = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeBootstrapper.kt')!;
+  assert.ok(bootstrapper.content.includes('fun primeFromPersistedMetadata('), 'RuntimeBootstrapper must hydrate synchronously from verified persisted files');
+  assert.ok(bootstrapper.content.includes('fun restoreOnStartup('), 'RuntimeBootstrapper must restore offline on cold start');
+  assert.ok(bootstrapper.content.includes('fun repairSingleComponent('), 'RuntimeBootstrapper must support single-component repair');
+  assert.ok(bootstrapper.content.includes('repository.loadBestCatalog()'), 'RuntimeBootstrapper must read cached verified manifest');
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  assert.ok(bridge.content.includes('fun downloadComponentRuntime('), 'NexoraWebViewBridge must expose downloadComponentRuntime');
+
+  const mainActivity = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  assert.ok(mainActivity.content.includes('primeFromPersistedMetadata()'), 'MainActivity must hydrate snapshot before WebView loads');
+  assert.ok(mainActivity.content.includes('scheduleRuntimeOperation("restore")'), 'MainActivity must trigger restoreOnStartup in onCreate');
+  assert.ok(mainActivity.content.includes('scheduleRuntimeComponentRepair('), 'MainActivity must wire single-component repair');
+
+  const unitTest = findSourceFileByPath('runtime/builtin/src/test/java/com/nexora/runtime/builtin/BuiltInRuntimeEngineTest.kt')!;
+  assert.ok(unitTest.content.includes('import org.junit.Assert.assertNotNull'), 'BuiltInRuntimeEngineTest must import assertNotNull');
+  assert.ok(unitTest.content.includes('fun restoreOnStartupRestoresReadyStateFromPersistedFilesWithoutNetwork('));
+  assert.ok(unitTest.content.includes('fun restoreOnStartupDetectsSingleMissingComponentAndRepairsWithoutWipingHealthyOnes('));
+});

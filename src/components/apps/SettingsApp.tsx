@@ -1,16 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Bluetooth,
   Box,
-  Gauge,
-  Grid,
-  Info,
+  Clock,
   LayoutGrid,
-  LayoutPanelTop,
-  Palette,
+  Monitor,
+  Paintbrush,
+  RefreshCw,
   Search,
-  Settings,
   Shield,
+  User,
   X,
 } from 'lucide-react';
 import type {
@@ -23,18 +23,24 @@ import type {
   WallpaperId,
 } from '../../data/types';
 import {
-  AboutPanel,
-  PerformancePanel,
-  RuntimePanel,
-  SecurityPanel,
-} from './settings/AdvancedPanels';
+  loadSettingsProfile,
+  saveSettingsProfile,
+  type SettingsUserProfile,
+} from '../../utils/settingsProfile';
+import { RuntimePanel, SecurityPanel } from './settings/AdvancedPanels';
+import {
+  AccountPanel,
+  DevicesPanel,
+  OsUpdatesPanel,
+  TimeLanguagePanel,
+} from './settings/DevicesAndAccountPanels';
 import {
   AppsPanel,
-  DesktopPanel,
   PersonalizationPanel,
-  TaskbarPanel,
+  type PersonalizationTab,
 } from './settings/SecondaryPanels';
-import { SystemSettingsPanel } from './settings/SystemSettingsPanel';
+import { FluentIconBox } from './settings/SettingsPrimitives';
+import { SystemSettingsPanel, type SystemSubView } from './settings/SystemSettingsPanel';
 
 interface SettingsAppProps {
   settings: DesktopSettings;
@@ -54,97 +60,61 @@ interface SettingsAppProps {
   onOpenInitialSetup?: () => void;
 }
 
+type IconTone = 'sky' | 'blue' | 'indigo' | 'teal' | 'cyan' | 'emerald' | 'amber' | 'violet' | 'slate';
+
 interface NavItem {
   id: SettingsSectionId;
-  title: string;
-  subId: string;
-  subEn: string;
-  descId: string;
-  descEn: string;
-  icon: typeof Settings;
+  titleId: string;
+  titleEn: string;
+  icon: typeof Monitor;
+  tone: IconTone;
 }
 
 const NAV_ITEMS: NavItem[] = [
+  { id: 'system', titleId: 'Sistem', titleEn: 'System', icon: Monitor, tone: 'sky' },
   {
-    id: 'system',
-    title: 'System Settings',
-    subId: 'Pengaturan utama sistem',
-    subEn: 'Core system settings',
-    descId: 'Kelola pengaturan sistem NEXORA dengan mudah',
-    descEn: 'Manage NEXORA core system preferences',
-    icon: Settings,
+    id: 'devices',
+    titleId: 'Bluetooth & Perangkat',
+    titleEn: 'Bluetooth & Devices',
+    icon: Bluetooth,
+    tone: 'blue',
   },
   {
     id: 'personalization',
-    title: 'Personalization',
-    subId: 'Tampilan & tema',
-    subEn: 'Appearance & theme',
-    descId: 'Atur wallpaper HD, tema, aksen warna, dan efek kaca',
-    descEn: 'Customize HD wallpaper, theme, accent color, and blur',
-    icon: Palette,
+    titleId: 'Personalisasi',
+    titleEn: 'Personalization',
+    icon: Paintbrush,
+    tone: 'amber',
+  },
+  { id: 'apps', titleId: 'Aplikasi', titleEn: 'Apps', icon: LayoutGrid, tone: 'indigo' },
+  { id: 'account', titleId: 'Akun', titleEn: 'Accounts', icon: User, tone: 'teal' },
+  {
+    id: 'time',
+    titleId: 'Waktu & Bahasa',
+    titleEn: 'Time & Language',
+    icon: Clock,
+    tone: 'cyan',
   },
   {
-    id: 'desktop',
-    title: 'Desktop',
-    subId: 'Wallpaper & desktop',
-    subEn: 'Icons, grid & widgets',
-    descId: 'Atur ikon desktop, grid, widget, shortcut, dan skala layar',
-    descEn: 'Configure desktop icons, grid, widgets, shortcuts, and scale',
-    icon: Grid,
+    id: 'privacy',
+    titleId: 'Privasi & Keamanan',
+    titleEn: 'Privacy & Security',
+    icon: Shield,
+    tone: 'slate',
   },
   {
-    id: 'taskbar',
-    title: 'Taskbar',
-    subId: 'Taskbar & panel',
-    subEn: 'Taskbar & panel',
-    descId: 'Atur posisi dock, auto-hide, transparansi, ukuran ikon, dan jam',
-    descEn: 'Configure alignment, auto-hide, opacity, icon size, and clock',
-    icon: LayoutPanelTop,
-  },
-  {
-    id: 'apps',
-    title: 'Apps',
-    subId: 'Aplikasi & fitur',
-    subEn: 'Apps & permissions',
-    descId: 'Kelola aplikasi terpasang, default apps, APK, dan izin host',
-    descEn: 'Manage installed apps, defaults, APK flow, and permissions',
-    icon: LayoutGrid,
+    id: 'updates',
+    titleId: 'Pembaruan OS',
+    titleEn: 'OS Updates',
+    icon: RefreshCw,
+    tone: 'blue',
   },
   {
     id: 'runtime',
-    title: 'Runtime & Components',
-    subId: 'Wine, Box64, update & log',
-    subEn: 'Wine, Box64, updates & logs',
-    descId: 'Kelola instalasi runtime, komponen, penyimpanan, dan log',
-    descEn: 'Manage runtime installation, components, storage, and logs',
+    titleId: 'Runtime & Components',
+    titleEn: 'Runtime & Components',
     icon: Box,
-  },
-  {
-    id: 'performance',
-    title: 'Performance',
-    subId: 'Performa & optimasi',
-    subEn: 'Performance & tuning',
-    descId: 'Profil daya, kualitas animasi RAM 3 GB, memori, dan baterai',
-    descEn: 'Power profiles, 3 GB RAM animations, memory, and battery tuning',
-    icon: Gauge,
-  },
-  {
-    id: 'security',
-    title: 'Security',
-    subId: 'Keamanan & privasi',
-    subEn: 'Security & privacy',
-    descId: 'Isolasi runtime non-root, akses SAF, dan konfirmasi instalasi',
-    descEn: 'Non-root isolation, SAF-only file access, and install consent',
-    icon: Shield,
-  },
-  {
-    id: 'about',
-    title: 'About',
-    subId: 'Informasi aplikasi',
-    subEn: 'Application info',
-    descId: 'Versi NEXORA, statistik build, lisensi open-source, dan pembaruan',
-    descEn: 'NEXORA version, build stats, open-source licenses, and updates',
-    icon: Info,
+    tone: 'violet',
   },
 ];
 
@@ -152,48 +122,49 @@ interface SearchEntry {
   section: SettingsSectionId;
   label: string;
   keywords: string;
+  systemSubView?: SystemSubView;
+  personalizationTab?: PersonalizationTab;
 }
 
 const SEARCH_INDEX: SearchEntry[] = [
-  { section: 'system', label: 'Informasi Perangkat / Device Info', keywords: 'device ram cpu arm64 storage android 10 api 29' },
-  { section: 'system', label: 'Bahasa & Wilayah / Language & Region', keywords: 'language bahasa indonesia english locale region' },
-  { section: 'system', label: 'Tanggal & Waktu / Date & Time', keywords: 'date time clock tanggal waktu jam 24h' },
-  { section: 'system', label: 'Mode Gelap / Dark Mode', keywords: 'dark light theme mode gelap terang' },
-  { section: 'system', label: 'Suara Sistem / System Sounds', keywords: 'sound volume audio suara sistem' },
-  { section: 'personalization', label: 'Wallpaper Manager', keywords: 'wallpaper alpine dusk daylight background' },
-  { section: 'personalization', label: 'Warna Aksen / Accent Color', keywords: 'accent color warna aksen blue violet cyan emerald' },
-  { section: 'personalization', label: 'Efek Transparansi / Transparency Blur', keywords: 'blur glassmorphism transparency kaca transparansi' },
-  { section: 'personalization', label: 'Animasi & Parallax', keywords: 'animation motion parallax transisi' },
-  { section: 'personalization', label: 'Bentuk Ikon / Icon Style', keywords: 'icon shape squircle rounded minimal' },
-  { section: 'desktop', label: 'Tampilkan Ikon Desktop', keywords: 'desktop icons show hide label' },
-  { section: 'desktop', label: 'Urutkan & Reset Grid Desktop', keywords: 'grid sort reset arrange rapikan' },
-  { section: 'desktop', label: 'Widget & Dynamic Island', keywords: 'widget clock dynamic island status' },
-  { section: 'desktop', label: 'Skala Tampilan / Display Scale (50%–125%, default 75%)', keywords: 'scale zoom dpi scaling 50 60 70 75 80 90 100 110 125 landscape' },
-  { section: 'desktop', label: 'Manajemen Shortcut Desktop', keywords: 'shortcut pin hide show desktop apps' },
-  { section: 'taskbar', label: 'Posisi & Perataan Taskbar', keywords: 'taskbar align center left tengah kiri' },
-  { section: 'taskbar', label: 'Auto-Hide Taskbar', keywords: 'auto hide autohide dock' },
-  { section: 'taskbar', label: 'Transparansi & Ukuran Ikon Taskbar', keywords: 'taskbar opacity size transparency ikon' },
-  { section: 'taskbar', label: 'Jam, Detik & Indikator Aplikasi', keywords: 'clock seconds date running indicator' },
-  { section: 'apps', label: 'Aplikasi Terpasang / Installed Apps', keywords: 'apps installed launch pin' },
+  { section: 'system', systemSubView: 'device', label: 'Informasi Perangkat / Device Info', keywords: 'device ram cpu arm64 storage android 10 api 29' },
+  { section: 'system', systemSubView: 'performance', label: 'Performa & Profil Daya', keywords: 'performance power saver balanced high hemat seimbang ram 3gb memory heap' },
+  { section: 'system', systemSubView: 'storage', label: 'Penyimpanan / Storage', keywords: 'storage penyimpanan kuota filesdir saf ruang berkas' },
+  { section: 'system', systemSubView: 'multitasking', label: 'Multitugas & Skala Tampilan (50%–125%)', keywords: 'multitasking multitugas scale zoom dpi scaling 75 landscape floating' },
+  { section: 'system', label: 'Informasi Versi NEXORA', keywords: 'version versi nexora build' },
+  { section: 'devices', label: 'Bluetooth & Adapter Nirkabel', keywords: 'bluetooth pairing adapter wireless' },
+  { section: 'devices', label: 'Wi-Fi, Data Seluler & Mode Pesawat', keywords: 'wifi mobile data airplane mode jaringan' },
+  { section: 'devices', label: 'Kecerahan, Volume & Jangan Ganggu', keywords: 'brightness volume sound audio dnd kecerahan suara' },
+  { section: 'devices', label: 'Koneksi Perangkat & Layar', keywords: 'connected display dpr saf external storage' },
+  { section: 'personalization', personalizationTab: 'appearance', label: 'Wallpaper HD', keywords: 'wallpaper alpine dusk daylight background' },
+  { section: 'personalization', personalizationTab: 'appearance', label: 'Tema & Mode Gelap / Terang', keywords: 'theme dark light tema gelap terang' },
+  { section: 'personalization', personalizationTab: 'appearance', label: 'Warna Aksen / Accent Color', keywords: 'accent color warna aksen blue violet cyan emerald' },
+  { section: 'personalization', personalizationTab: 'appearance', label: 'Efek Transparansi, Animasi & Parallax', keywords: 'blur glassmorphism transparency animation parallax' },
+  { section: 'personalization', personalizationTab: 'desktop', label: 'Desktop, Ikon, Grid & Shortcut', keywords: 'desktop icon grid sort reset widget shortcut dynamic island' },
+  { section: 'personalization', personalizationTab: 'taskbar', label: 'Taskbar, Posisi, Auto-Hide & Transparansi', keywords: 'taskbar align center left auto hide opacity size' },
+  { section: 'personalization', personalizationTab: 'lockstart', label: 'Lockscreen & Tampilan Start Menu', keywords: 'lockscreen start menu preview dynamic island pin' },
+  { section: 'apps', label: 'Daftar Aplikasi Terpasang', keywords: 'apps installed list pin launch' },
   { section: 'apps', label: 'Aplikasi Default', keywords: 'default browser file manager' },
   { section: 'apps', label: 'APK Manager & PackageInstaller', keywords: 'apk install package installer arm64' },
-  { section: 'apps', label: 'Izin Aplikasi / App Permissions', keywords: 'permissions izin camera mic notification clipboard' },
-  { section: 'apps', label: 'Floating Windows & Izin Overlay (SYSTEM_ALERT_WINDOW)', keywords: 'floating window overlay system_alert_window multi-window freeform miui hyperos' },
-  { section: 'runtime', label: 'Status Wine Android', keywords: 'wine exe windows runtime compatibility' },
-  { section: 'runtime', label: 'Box64 Translation Validator', keywords: 'box64 x86 x64 translation arm64' },
-  { section: 'runtime', label: 'Backend Grafis (Vulkan / OpenGL ES)', keywords: 'vulkan opengl gles gpu backend' },
-  { section: 'runtime', label: 'Diagnostik Runtime & SHA-256', keywords: 'diagnostics json sha256 prefix' },
-  { section: 'performance', label: 'Mode Performa / Performance Profile', keywords: 'performance power saver balanced high hemat seimbang' },
-  { section: 'performance', label: 'Kualitas Animasi (RAM 3 GB)', keywords: 'animation quality low ram 3gb' },
-  { section: 'performance', label: 'Pemantauan Memori & Optimasi', keywords: 'memory ram heap optimizer clean bersihkan' },
-  { section: 'performance', label: 'Mode Sadar Baterai / Battery-Aware', keywords: 'battery saver charging baterai' },
-  { section: 'security', label: 'Isolasi Runtime (Non-Root)', keywords: 'security isolation sandbox non-root' },
-  { section: 'security', label: 'Akses File SAF Saja', keywords: 'saf storage access framework permissions' },
-  { section: 'security', label: 'Konfirmasi Instalasi APK Wajib', keywords: 'consent install apk packageinstaller' },
-  { section: 'security', label: 'Diagnostik Keamanan & Lockscreen', keywords: 'https crypto sha256 lockscreen pin biometric' },
-  { section: 'about', label: 'Versi & Informasi Build NEXORA', keywords: 'about version build kotlin compose room datastore' },
-  { section: 'about', label: 'Lisensi Open-Source', keywords: 'license mit lgpl apache open source' },
-  { section: 'about', label: 'Cek Pembaruan / Check Updates', keywords: 'update ota check pembaruan' },
+  { section: 'apps', label: 'Floating Windows & Izin Overlay (SYSTEM_ALERT_WINDOW)', keywords: 'floating window overlay system_alert_window freeform miui hyperos' },
+  { section: 'account', label: 'Profil Pengguna / User Profile', keywords: 'account user profile nama avatar' },
+  { section: 'account', label: 'Ganti Nama Perangkat / Rename Device', keywords: 'rename device name ganti nama perangkat' },
+  { section: 'account', label: 'Informasi Akun & Ekspor ZIP', keywords: 'local account sandbox backup export zip' },
+  { section: 'time', label: 'Jam & Tanggal Real-Time', keywords: 'clock date time jam tanggal zona waktu timezone' },
+  { section: 'time', label: 'Format 24 Jam & Detik Taskbar', keywords: '24 hour format seconds taskbar clock' },
+  { section: 'time', label: 'Bahasa Antarmuka / Language & Region', keywords: 'language bahasa indonesia english locale region' },
+  { section: 'privacy', label: 'Isolasi Runtime (Non-Root)', keywords: 'privacy security isolation sandbox non-root' },
+  { section: 'privacy', label: 'Akses File SAF Saja', keywords: 'saf storage access framework permissions izin' },
+  { section: 'privacy', label: 'Konfirmasi Instalasi APK Wajib', keywords: 'consent install apk packageinstaller' },
+  { section: 'privacy', label: 'Diagnostik Keamanan & Lockscreen', keywords: 'https crypto sha256 lockscreen pin' },
+  { section: 'updates', label: 'Periksa Pembaruan OS', keywords: 'update ota check pembaruan' },
+  { section: 'updates', label: 'Riwayat Pembaruan / Update History', keywords: 'history changelog release notes riwayat' },
+  { section: 'updates', label: 'Versi Sistem & Lisensi Open-Source', keywords: 'version build kotlin compose license mit lgpl apache' },
+  { section: 'runtime', label: 'Wine Android Backend', keywords: 'wine exe windows runtime compatibility' },
+  { section: 'runtime', label: 'Box64 Translation Adapter & Smart Validator', keywords: 'box64 x86 x64 translation arm64 validation validasi' },
+  { section: 'runtime', label: 'DXVK & Mesa Turnip Driver', keywords: 'dxvk mesa turnip vulkan opengl gles gpu driver' },
+  { section: 'runtime', label: 'CPU Translation Interface', keywords: 'cpu translation adapter interface api' },
+  { section: 'runtime', label: 'Setup Wizard, Repair & Reinstall Components', keywords: 'wizard repair reinstall update log sha256 tar.xz' },
 ];
 
 export function SettingsApp({
@@ -214,15 +185,19 @@ export function SettingsApp({
   onOpenInitialSetup,
 }: SettingsAppProps) {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('system');
+  const [requestedSystemSubView, setRequestedSystemSubView] = useState<SystemSubView | undefined>();
+  const [requestedPersonalizationTab, setRequestedPersonalizationTab] = useState<
+    PersonalizationTab | undefined
+  >();
   const [query, setQuery] = useState('');
   const [optimizeFeedback, setOptimizeFeedback] = useState<string | null>(null);
+  const [profile, setProfile] = useState<SettingsUserProfile>(() => loadSettingsProfile());
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const isId = settings.language === 'id';
   const activeNav = NAV_ITEMS.find((item) => item.id === activeSection) ?? NAV_ITEMS[0];
-  const ActiveIcon = activeNav.icon;
+  const userInitial = (profile.userName || 'U').trim().charAt(0).toUpperCase();
 
-  // Ctrl+F focuses Settings search input
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
@@ -232,6 +207,11 @@ export function SettingsApp({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleUpdateProfile = useCallback((patch: Partial<SettingsUserProfile>) => {
+    const next = saveSettingsProfile(patch);
+    setProfile(next);
   }, []);
 
   const searchResults = useMemo(() => {
@@ -249,6 +229,17 @@ export function SettingsApp({
     const msg = onOptimizeMemory();
     setOptimizeFeedback(msg);
     setTimeout(() => setOptimizeFeedback(null), 4000);
+  };
+
+  const navigateToSearchHit = (hit: SearchEntry) => {
+    setActiveSection(hit.section);
+    if (hit.section === 'system' && hit.systemSubView) {
+      setRequestedSystemSubView(hit.systemSubView);
+    }
+    if (hit.section === 'personalization' && hit.personalizationTab) {
+      setRequestedPersonalizationTab(hit.personalizationTab);
+    }
+    setQuery('');
   };
 
   const commonProps = {
@@ -275,142 +266,202 @@ export function SettingsApp({
         return (
           <SystemSettingsPanel
             settings={settings}
+            profile={profile}
+            batteryPercent={batteryPercent}
+            batteryCharging={batteryCharging}
+            requestedSubView={requestedSystemSubView}
+            onSubViewConsumed={() => setRequestedSystemSubView(undefined)}
+            onUpdateProfile={handleUpdateProfile}
             onUpdateSettings={onUpdateSettings}
             onUpdateTheme={onUpdateTheme}
             onApplyPerformanceProfile={onApplyPerformanceProfile}
             onOptimizeMemory={handleOptimize}
             onNavigate={setActiveSection}
-            onOpenSystemInfo={() => onLaunchApp('sysinfo')}
+            onLaunchApp={onLaunchApp}
             optimizeFeedback={optimizeFeedback}
           />
         );
+      case 'devices':
+        return (
+          <DevicesPanel
+            settings={settings}
+            onUpdateSettings={onUpdateSettings}
+            onLaunchApp={onLaunchApp}
+          />
+        );
       case 'personalization':
-        return <PersonalizationPanel {...commonProps} />;
-      case 'desktop':
-        return <DesktopPanel {...commonProps} />;
-      case 'taskbar':
-        return <TaskbarPanel {...commonProps} />;
+        return (
+          <PersonalizationPanel
+            {...commonProps}
+            requestedTab={requestedPersonalizationTab}
+            onTabConsumed={() => setRequestedPersonalizationTab(undefined)}
+          />
+        );
       case 'apps':
         return <AppsPanel {...commonProps} />;
+      case 'account':
+        return (
+          <AccountPanel
+            settings={settings}
+            profile={profile}
+            onUpdateProfile={handleUpdateProfile}
+            onOpenLockscreen={onOpenLockscreen}
+            onExportZip={onExportZip}
+          />
+        );
+      case 'time':
+        return (
+          <TimeLanguagePanel
+            settings={settings}
+            onUpdateSettings={onUpdateSettings}
+          />
+        );
+      case 'privacy':
+        return <SecurityPanel {...commonProps} />;
+      case 'updates':
+        return (
+          <OsUpdatesPanel
+            settings={settings}
+            onLaunchApp={onLaunchApp}
+            onExportZip={onExportZip}
+          />
+        );
       case 'runtime':
         return <RuntimePanel {...commonProps} onOpenInitialSetup={onOpenInitialSetup} />;
-      case 'performance':
-        return <PerformancePanel {...commonProps} />;
-      case 'security':
-        return <SecurityPanel {...commonProps} />;
-      case 'about':
-        return <AboutPanel {...commonProps} />;
     }
   };
 
   return (
-    <div className="nexora-settings-shell h-full w-full flex flex-col md:flex-row overflow-hidden text-slate-900 dark:text-slate-100">
-      {/* Permanent Desktop Sidebar (Horizontal scroll rail on compact phones) */}
+    <div className="nexora-settings-shell h-full w-full p-2.5 sm:p-3 flex flex-col md:flex-row gap-2.5 sm:gap-3 overflow-hidden text-slate-900 dark:text-slate-100">
+      {/* Left Windows 11 Glass Sidebar */}
       <aside
-        aria-label="Settings Navigation"
-        className="nexora-settings-sidebar shrink-0 md:w-[238px] border-b md:border-b-0 md:border-r p-2.5 md:p-3 flex md:flex-col gap-1.5 overflow-x-auto md:overflow-y-auto nexora-scrollbar"
+        aria-label={isId ? 'Navigasi Pengaturan' : 'Settings Navigation'}
+        className="nexora-settings-sidebar shrink-0 md:w-[244px] rounded-2xl p-2.5 sm:p-3 flex flex-col gap-2.5 md:min-h-0"
       >
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const active = item.id === activeSection && !query.trim();
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                setActiveSection(item.id);
-                setQuery('');
-              }}
-              className={`shrink-0 md:w-full px-3 py-2 md:py-2.5 rounded-2xl flex items-center gap-3 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                active
-                  ? 'nexora-settings-active-nav text-white'
-                  : 'text-slate-700 dark:text-slate-200 hover:bg-blue-500/10 dark:hover:bg-blue-400/10 border border-transparent'
-              }`}
-            >
-              <span
-                className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
-                  active ? 'bg-white/20 text-white' : 'text-blue-600 dark:text-sky-200/85'
-                }`}
-              >
-                <Icon className="w-4 h-4" />
-              </span>
-              <div className="min-w-0">
-                <div className="text-xs sm:text-[13px] font-semibold leading-tight whitespace-nowrap truncate">
-                  {item.title}
-                </div>
-                <div
-                  className={`hidden md:block text-[10.5px] leading-tight truncate mt-0.5 ${
-                    active ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
-                  }`}
-                >
-                  {isId ? item.subId : item.subEn}
-                </div>
-              </div>
-            </button>
-          );
-        })}
-      </aside>
-
-      {/* Main Content Area */}
-      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-        {/* Section Header + Search Bar */}
-        <header className="shrink-0 px-4 sm:px-6 pt-4 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <span className="w-9 h-9 rounded-xl bg-blue-500/15 dark:bg-blue-400/15 border border-blue-400/30 flex items-center justify-center text-blue-600 dark:text-sky-300 shrink-0">
-              <ActiveIcon className="w-5 h-5" />
-            </span>
-            <div className="min-w-0">
-              <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white leading-tight truncate">
-                {query.trim()
-                  ? isId
-                    ? 'Hasil Pencarian'
-                    : 'Search Results'
-                  : activeNav.title}
-              </h1>
-              <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-300/80 truncate">
-                {query.trim()
-                  ? `${searchResults.length} ${isId ? 'pengaturan ditemukan' : 'matching settings'}`
-                  : isId
-                    ? activeNav.descId
-                    : activeNav.descEn}
-              </p>
+        {/* User Profile Header */}
+        <button
+          type="button"
+          onClick={() => {
+            setActiveSection('account');
+            setQuery('');
+          }}
+          className="hidden md:flex items-center gap-3 px-2 py-1.5 rounded-xl hover:bg-white/45 dark:hover:bg-white/10 transition-colors text-left cursor-pointer"
+        >
+          <span className="w-9 h-9 rounded-full bg-gradient-to-br from-sky-500 to-indigo-600 text-white text-sm font-bold flex items-center justify-center shrink-0 border border-white/75 shadow-sm">
+            {userInitial}
+          </span>
+          <div className="min-w-0">
+            <div className="text-[13px] font-bold text-slate-900 dark:text-white leading-tight truncate">
+              {profile.userName}
+            </div>
+            <div className="text-[10.5px] text-slate-600 dark:text-slate-300/85 truncate">
+              {profile.deviceName}
             </div>
           </div>
+        </button>
 
-          <div className="relative w-full sm:w-[270px] shrink-0">
-            <Search className="w-4 h-4 text-slate-400 dark:text-slate-300/80 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+        {/* Compact Sidebar Search (desktop) */}
+        <div className="hidden md:block relative">
+          <Search className="w-3.5 h-3.5 text-slate-500 dark:text-slate-300 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={isId ? 'Cari setelan...' : 'Find a setting...'}
+            aria-label={isId ? 'Cari setelan di sidebar' : 'Find a setting'}
+            className="nexora-settings-search w-full h-8.5 pl-8.5 pr-7 rounded-xl text-xs text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+          />
+          {query && (
+            <button
+              type="button"
+              aria-label="Clear search"
+              onClick={() => setQuery('')}
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* 9 Category Navigation Buttons */}
+        <nav className="flex md:flex-col gap-1.5 overflow-x-auto md:overflow-y-auto nexora-scrollbar pb-0.5 md:pb-0 md:flex-1 md:min-h-0">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = item.id === activeSection && !query.trim();
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveSection(item.id);
+                  setQuery('');
+                }}
+                className={`shrink-0 md:w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                  active
+                    ? 'nexora-settings-active-nav text-slate-950 dark:text-white'
+                    : 'nexora-settings-nav-item text-slate-800 dark:text-slate-100'
+                }`}
+              >
+                <FluentIconBox tone={item.tone} size="sm">
+                  <Icon className="w-3.5 h-3.5" />
+                </FluentIconBox>
+                <span className="text-xs font-semibold leading-tight whitespace-nowrap truncate">
+                  {isId ? item.titleId : item.titleEn}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
+      </aside>
+
+      {/* Right Windows 11 Translucent Glass Content Pane */}
+      <div className="nexora-settings-pane flex-1 min-w-0 min-h-0 rounded-2xl flex flex-col overflow-hidden">
+        {/* Top Search Bar + Section Header */}
+        <header className="shrink-0 px-4 sm:px-6 pt-4 pb-3 space-y-3">
+          <div className="relative max-w-[540px]">
+            <Search className="w-4 h-4 text-slate-500 dark:text-slate-300 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               ref={searchInputRef}
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={isId ? 'Cari pengaturan...' : 'Search settings...'}
+              placeholder={isId ? 'Cari pengaturan' : 'Search settings'}
               aria-label={isId ? 'Cari pengaturan' : 'Search settings'}
-              className="w-full h-9 pl-9 pr-16 rounded-full text-xs bg-white/85 dark:bg-[#0b1844]/85 border border-slate-300 dark:border-blue-400/35 text-slate-900 dark:text-white placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 transition-colors"
+              className="nexora-settings-search w-full h-9.5 pl-10 pr-16 rounded-xl text-xs text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
             />
             {query ? (
               <button
                 type="button"
                 aria-label="Clear search"
                 onClick={() => setQuery('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-full text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-full text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             ) : (
-              <span className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-mono text-slate-500 dark:text-slate-300/75 bg-slate-200/70 dark:bg-white/10 border border-slate-300/60 dark:border-white/10 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none">
+              <span className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-mono text-slate-500 dark:text-slate-300 bg-white/60 dark:bg-white/10 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
                 Ctrl + F
               </span>
             )}
           </div>
+
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white leading-tight truncate">
+            {query.trim()
+              ? isId
+                ? `Hasil Pencarian (${searchResults.length})`
+                : `Search Results (${searchResults.length})`
+              : isId
+                ? activeNav.titleId
+                : activeNav.titleEn}
+          </h1>
         </header>
 
-        {/* Scrollable Panel Content */}
+        {/* Scrollable Content Area */}
         <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 pb-5 nexora-scrollbar">
           {query.trim() ? (
             <div className="space-y-2">
               {searchResults.length === 0 ? (
-                <div className="nexora-settings-card rounded-2xl p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                <div className="nexora-settings-card rounded-2xl p-8 text-center text-xs text-slate-600 dark:text-slate-300">
                   {isId
                     ? `Tidak ada pengaturan yang cocok dengan "${query}".`
                     : `No settings match "${query}".`}
@@ -418,31 +469,28 @@ export function SettingsApp({
               ) : (
                 searchResults.map((hit) => {
                   const sec = NAV_ITEMS.find((n) => n.id === hit.section);
-                  const SecIcon = sec?.icon ?? Settings;
+                  const SecIcon = sec?.icon ?? Monitor;
                   return (
                     <button
                       key={`${hit.section}-${hit.label}`}
                       type="button"
-                      onClick={() => {
-                        setActiveSection(hit.section);
-                        setQuery('');
-                      }}
-                      className="nexora-settings-card w-full rounded-2xl px-4 py-3 flex items-center justify-between gap-3 text-left hover:border-sky-400/60 transition-colors"
+                      onClick={() => navigateToSearchHit(hit)}
+                      className="nexora-settings-row-card w-full rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-left cursor-pointer"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <span className="w-8 h-8 rounded-xl bg-blue-500/15 text-blue-600 dark:text-sky-300 flex items-center justify-center shrink-0">
-                          <SecIcon className="w-4 h-4" />
-                        </span>
+                        <FluentIconBox tone={sec?.tone ?? 'blue'} size="sm">
+                          <SecIcon className="w-3.5 h-3.5" />
+                        </FluentIconBox>
                         <div className="min-w-0">
                           <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                             {hit.label}
                           </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            {sec?.title}
+                          <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                            {isId ? sec?.titleId : sec?.titleEn}
                           </div>
                         </div>
                       </div>
-                      <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
+                      <ArrowRight className="w-4 h-4 text-slate-500 dark:text-slate-300 shrink-0" />
                     </button>
                   );
                 })

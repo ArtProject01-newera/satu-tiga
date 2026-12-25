@@ -59,17 +59,180 @@ interface CommonProps {
   onOpenLockscreen: () => void;
 }
 
+export type PersonalizationTab = 'appearance' | 'desktop' | 'taskbar' | 'lockstart';
+
 export function PersonalizationPanel({
   settings,
   onUpdateSettings,
   onUpdateTheme,
   onUpdateWallpaper,
+  onUpdateTaskbarAlignment,
+  onResetIcons,
+  onSortIconsByName,
+  onLaunchApp,
   onOpenLockscreen,
-}: CommonProps) {
+  requestedTab,
+  onTabConsumed,
+}: CommonProps & {
+  requestedTab?: PersonalizationTab;
+  onTabConsumed?: () => void;
+}) {
   const isId = settings.language === 'id';
+  const [tab, setTab] = useState<PersonalizationTab>('appearance');
+
+  useEffect(() => {
+    if (requestedTab) {
+      setTab(requestedTab);
+      onTabConsumed?.();
+    }
+  }, [requestedTab, onTabConsumed]);
+
+  const commonProps: CommonProps = {
+    settings,
+    onUpdateSettings,
+    onUpdateTheme,
+    onUpdateWallpaper,
+    onUpdateTaskbarAlignment,
+    onResetIcons,
+    onSortIconsByName,
+    onLaunchApp,
+    onOpenLockscreen,
+  };
+
+  const tabs: Array<{ id: PersonalizationTab; label: string }> = [
+    { id: 'appearance', label: isId ? 'Tema & Wallpaper' : 'Theme & Wallpaper' },
+    { id: 'desktop', label: 'Desktop' },
+    { id: 'taskbar', label: 'Taskbar' },
+    { id: 'lockstart', label: isId ? 'Lockscreen & Start Menu' : 'Lockscreen & Start Menu' },
+  ];
 
   return (
     <div className="space-y-4">
+      <div
+        role="tablist"
+        aria-label={isId ? 'Bagian Personalisasi' : 'Personalization sections'}
+        className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl nexora-settings-search"
+      >
+        {tabs.map((item) => {
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setTab(item.id)}
+              className={`h-8 px-3 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-all ${
+                active
+                  ? 'nexora-accent-btn text-white'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-white/60 dark:hover:bg-white/10'
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {tab === 'desktop' && <DesktopPanel {...commonProps} />}
+      {tab === 'taskbar' && <TaskbarPanel {...commonProps} />}
+      {tab === 'lockstart' && (
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          <SettingsCard
+            title="Lockscreen"
+            icon={<Lock className="w-4 h-4" />}
+            action={
+              <button
+                type="button"
+                onClick={onOpenLockscreen}
+                className="nexora-accent-btn h-8 px-3 rounded-xl text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                {isId ? 'Pratinjau Lockscreen' : 'Preview Lockscreen'}
+              </button>
+            }
+          >
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-3">
+              {isId
+                ? 'Lockscreen NEXORA menggunakan wallpaper aktif Anda dengan jam minimalis dan tidak pernah menyimpan PIN pengguna.'
+                : 'NEXORA Lockscreen uses your active wallpaper with a minimalist clock and never stores user PINs.'}
+            </p>
+            <SettingsRow
+              title="Dynamic Island"
+              description={
+                isId
+                  ? 'Tampilkan kapsul status di tengah atas layar.'
+                  : 'Show status capsule at top center.'
+              }
+              right={
+                <SettingsToggle
+                  checked={settings.showDynamicIsland}
+                  onChange={() =>
+                    onUpdateSettings({ showDynamicIsland: !settings.showDynamicIsland })
+                  }
+                  label="Dynamic Island"
+                />
+              }
+            />
+          </SettingsCard>
+
+          <SettingsCard
+            title={isId ? 'Tampilan Start Menu' : 'Start Menu Appearance'}
+            icon={<Sparkles className="w-4 h-4" />}
+          >
+            <div className="divide-y divide-slate-200/70 dark:divide-blue-400/15">
+              <SettingsRow
+                title={isId ? 'Efek Kaca & Blur Start Menu' : 'Start Menu Glass Blur'}
+                description={
+                  isId
+                    ? 'Ikuti pengaturan transparansi kaca sistem.'
+                    : 'Follows global glass transparency setting.'
+                }
+                right={
+                  <SettingsToggle
+                    checked={settings.transparencyEffects}
+                    onChange={() =>
+                      onUpdateSettings({
+                        transparencyEffects: !settings.transparencyEffects,
+                      })
+                    }
+                    label="Start Menu Glass Blur"
+                  />
+                }
+              />
+              <SettingsRow
+                title={isId ? 'Perataan Dock & Start' : 'Dock & Start Alignment'}
+                right={
+                  <SettingsSegmented<TaskbarAlignment>
+                    options={[
+                      { id: 'center', label: isId ? 'Tengah' : 'Center' },
+                      { id: 'left', label: isId ? 'Kiri' : 'Left' },
+                    ]}
+                    value={settings.taskbarAlignment}
+                    onChange={onUpdateTaskbarAlignment}
+                  />
+                }
+              />
+              <SettingsRow
+                title={isId ? 'Aplikasi Tersemat' : 'Pinned Apps'}
+                description={`${settings.pinnedTaskbarAppIds.length} ${isId ? 'aplikasi disematkan di taskbar & akses cepat' : 'apps pinned on taskbar & quick access'}`}
+                right={
+                  <button
+                    type="button"
+                    onClick={() => onLaunchApp('themes')}
+                    className="h-8 px-3 rounded-xl border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/10 text-xs font-medium whitespace-nowrap cursor-pointer"
+                  >
+                    {isId ? 'Buka Tema' : 'Open Themes'}
+                  </button>
+                }
+              />
+            </div>
+          </SettingsCard>
+        </div>
+      )}
+
+      {tab === 'appearance' && (
+        <>
       <SettingsCard
         title={isId ? 'Wallpaper Manager' : 'Wallpaper Manager'}
         icon={<Monitor className="w-4 h-4" />}
@@ -251,6 +414,8 @@ export function PersonalizationPanel({
           </div>
         </SettingsCard>
       </div>
+        </>
+      )}
     </div>
   );
 }

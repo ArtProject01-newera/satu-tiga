@@ -211,11 +211,15 @@ export function DesktopWindow({
         zIndex: win.zIndex,
       }}
       onPointerDown={() => onFocus(win.id)}
-      className={`fixed flex flex-col overflow-hidden nexora-glass text-slate-900 dark:text-slate-100 ${
+      className={`fixed flex flex-col overflow-hidden text-slate-900 dark:text-slate-100 ${
+        win.appId === 'settings' ? 'nexora-settings-window' : 'nexora-glass'
+      } ${
         isMaximized ? 'rounded-none border-x-0 border-t-0' : 'rounded-2xl'
       } ${
         isActive && lifecycleState === 'resumed'
-          ? 'nexora-neon-focus'
+          ? win.appId === 'settings'
+            ? 'shadow-[0_24px_60px_rgba(15,23,42,0.22)] ring-1 ring-white/60 dark:ring-sky-300/35'
+            : 'nexora-neon-focus'
           : 'opacity-95 shadow-xl shadow-black/30'
       } ${animationsEnabled ? 'animate-nexora-window transition-shadow duration-150' : ''}`}
     >
@@ -228,12 +232,14 @@ export function DesktopWindow({
         onDoubleClick={() => {
           onToggleMaximize(win.id);
         }}
-        className={`h-10 shrink-0 flex items-center justify-between pl-3 pr-1.5 border-b border-blue-400/20 select-none touch-none ${
+        className={`h-10 shrink-0 flex items-center justify-between pl-3 pr-1.5 border-b select-none touch-none ${
           isMaximized ? 'rounded-t-none' : 'rounded-t-2xl'
         } ${
-          isActive
-            ? 'bg-slate-100/80 dark:bg-[#091230]/88'
-            : 'bg-slate-200/65 dark:bg-[#060b20]/82 text-slate-600 dark:text-slate-400'
+          win.appId === 'settings'
+            ? 'border-white/40 dark:border-blue-300/15 bg-white/25 dark:bg-[#091532]/38'
+            : isActive
+              ? 'border-blue-400/20 bg-slate-100/80 dark:bg-[#091230]/88'
+              : 'border-blue-400/20 bg-slate-200/65 dark:bg-[#060b20]/82 text-slate-600 dark:text-slate-400'
         } ${isMaximized ? 'cursor-default' : 'cursor-move'}`}
       >
         <div className="flex items-center gap-2 min-w-0">

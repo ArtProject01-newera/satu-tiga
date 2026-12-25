@@ -204,3 +204,50 @@ test('evaluateArchitectureBreakdown distinguishes Android 10 ARM64, 32-bit-only,
   assert.equal(mixed32Process.appProcessIs64Bit, false);
   assert.ok(mixed32Process.warnings.some((w) => w.includes('Process.is64Bit()')));
 });
+
+test('isRuntimeSnapshotReady and getRepairableMissingIds handle restart restore and single-component failure honestly', async () => {
+  const { isRuntimeSnapshotReady, getRepairableMissingIds, loadFirstLaunchMemory, saveFirstLaunchMemory } = await import(
+    './firstLaunchSetup.ts'
+  );
+
+  const readySnap = {
+    state: 'READY',
+    stepIndex: 13,
+    progressPercent: 100,
+    message: 'Restored',
+    selectedGraphics: 'VULKAN_TURNIP',
+    missingRequired: [],
+    verifiedComponentIds: ['wine-arm64', 'box64-dynarec'],
+    failedComponentIds: [],
+    totalRequired: 2,
+    storageUsedBytes: 2048,
+    canOpenRuntime: true,
+    downloadedBytes: 2048,
+    totalBytes: 2048,
+    lowMemoryMode: false,
+    detectedAbis: ['arm64-v8a'],
+    alternatives: [],
+    exeLauncherEnabled: true,
+    installedVersion: '9.22',
+    installerVersion: '1.0.0',
+  };
+  assert.equal(isRuntimeSnapshotReady(readySnap), true);
+  assert.deepEqual(getRepairableMissingIds(readySnap), []);
+
+  const degradedSnap = {
+    ...readySnap,
+    state: 'RUNTIME_MISSING',
+    canOpenRuntime: false,
+    verifiedComponentIds: ['wine-arm64'],
+    missingRequired: ['box64-dynarec'],
+    failedComponentIds: ['box64-dynarec'],
+  };
+  assert.equal(isRuntimeSnapshotReady(degradedSnap), false);
+  assert.deepEqual(getRepairableMissingIds(degradedSnap), ['box64-dynarec']);
+  assert.equal(shouldShowFirstLaunchSetup(DEFAULT_FIRST_LAUNCH_MEMORY, true, degradedSnap), true);
+
+  // Verify loadFirstLaunchMemory returns clean defaults in environments without localStorage
+  saveFirstLaunchMemory(DEFAULT_FIRST_LAUNCH_MEMORY);
+  assert.equal(loadFirstLaunchMemory().status, 'NOT_INSTALLED');
+});
+

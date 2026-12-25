@@ -93,14 +93,14 @@ export type DesktopIconShape = 'squircle' | 'rounded' | 'minimal';
 export type AppLanguage = 'id' | 'en';
 export type SettingsSectionId =
   | 'system'
+  | 'devices'
   | 'personalization'
-  | 'desktop'
-  | 'taskbar'
   | 'apps'
-  | 'runtime'
-  | 'performance'
-  | 'security'
-  | 'about';
+  | 'account'
+  | 'time'
+  | 'privacy'
+  | 'updates'
+  | 'runtime';
 
 export interface DesktopSettings {
   theme: ThemeMode;

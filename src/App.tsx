@@ -16,11 +16,13 @@ import { DynamicIsland } from './components/DynamicIsland';
 import { LockscreenOverlay } from './components/LockscreenOverlay';
 import { InitialSetupScreen } from './components/InitialSetupScreen';
 import {
+  isRuntimeSnapshotReady,
   loadFirstLaunchMemory,
   saveFirstLaunchMemory,
   shouldShowFirstLaunchSetup,
   type FirstLaunchMemory,
 } from './utils/firstLaunchSetup';
+import type { NativeRuntimeSnapshot } from './utils/applicationLaunchManager';
 import type { DesktopNotification } from './components/NotificationCenter';
 import { StartMenu } from './components/StartMenu';
 import { Taskbar } from './components/Taskbar';
@@ -373,6 +375,68 @@ export default function App() {
     loadFirstLaunchMemory()
   );
   const [forceShowInitialSetup, setForceShowInitialSetup] = useState(false);
+  const [nativeRuntimeSnapshot, setNativeRuntimeSnapshot] = useState<NativeRuntimeSnapshot | null>(
+    () => {
+      if (typeof window === 'undefined' || !window.NexoraAndroidBridge?.getRuntimeSnapshotJson) {
+        return null;
+      }
+      try {
+        const parsed = JSON.parse(window.NexoraAndroidBridge.getRuntimeSnapshotJson()) as NativeRuntimeSnapshot;
+        return parsed && typeof parsed.state === 'string' ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncFromSnapshot = (snap: NativeRuntimeSnapshot) => {
+      setNativeRuntimeSnapshot(snap);
+      if (isRuntimeSnapshotReady(snap)) {
+        setFirstLaunchMemory((prev) => {
+          const next: FirstLaunchMemory = {
+            ...prev,
+            status: 'INSTALLED',
+            setupCompleted: true,
+            installedVersion: snap.installedVersion ?? prev.installedVersion,
+            installerVersion: snap.installerVersion ?? prev.installerVersion,
+            verifiedComponentIds: snap.verifiedComponentIds,
+            runtimeConfig: {
+              graphicsBackend: snap.selectedGraphics,
+              lowMemoryMode: snap.lowMemoryMode,
+            },
+            componentStates: snap.componentStates ?? prev.componentStates,
+            activeStageIndex: 8,
+            lastCheckedIso: new Date().toISOString(),
+            lastError: null,
+          };
+          saveFirstLaunchMemory(next);
+          return next;
+        });
+      }
+    };
+    const handleRuntimeState = (event: Event) => {
+      const detail = (event as CustomEvent<NativeRuntimeSnapshot>).detail;
+      if (detail && typeof detail.state === 'string') {
+        syncFromSnapshot(detail);
+      }
+    };
+    window.addEventListener('nexora:runtime-state', handleRuntimeState);
+    if (window.NexoraAndroidBridge?.getRuntimeSnapshotJson) {
+      try {
+        const parsed = JSON.parse(window.NexoraAndroidBridge.getRuntimeSnapshotJson()) as NativeRuntimeSnapshot;
+        if (parsed && typeof parsed.state === 'string') {
+          syncFromSnapshot(parsed);
+        }
+      } catch {
+        // ignore malformed JSON
+      }
+    }
+    return () => {
+      window.removeEventListener('nexora:runtime-state', handleRuntimeState);
+    };
+  }, []);
 
   const [startMenuOpen, setStartMenuOpen] = useState(false);
   const [calendarOpen, setCalendarOpen] = useState(false);
@@ -1750,22 +1814,9 @@ export default function App() {
         const isNativeAndroid =
           typeof window !== 'undefined' &&
           typeof window.NexoraAndroidBridge?.installBuiltInRuntime === 'function';
-        let liveSnapshot: { state: string; canOpenRuntime: boolean; verifiedComponentIds: string[] } | null = null;
-        if (isNativeAndroid && window.NexoraAndroidBridge?.getRuntimeSnapshotJson) {
-          try {
-            const parsed = JSON.parse(window.NexoraAndroidBridge.getRuntimeSnapshotJson());
-            if (parsed && typeof parsed.state === 'string') liveSnapshot = parsed;
-          } catch {
-            liveSnapshot = null;
-          }
-        }
         const shouldGate =
           forceShowInitialSetup ||
-          shouldShowFirstLaunchSetup(
-            firstLaunchMemory,
-            isNativeAndroid,
-            liveSnapshot as Parameters<typeof shouldShowFirstLaunchSetup>[2]
-          );
+          shouldShowFirstLaunchSetup(firstLaunchMemory, isNativeAndroid, nativeRuntimeSnapshot);
         if (!shouldGate) return null;
         return (
           <InitialSetupScreen

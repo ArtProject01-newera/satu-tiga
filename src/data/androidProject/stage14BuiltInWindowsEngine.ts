@@ -294,8 +294,11 @@ object RuntimeCatalog {
     content: `package com.nexora.runtime.builtin
 
 import android.content.Context
+import android.content.SharedPreferences
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 
 data class InstalledComponentMarker(
@@ -305,6 +308,64 @@ data class InstalledComponentMarker(
     val installedFileCount: Int,
     val installedAtEpochMs: Long,
     val version: String? = null,
+)
+
+data class PersistedComponentRecord(
+    val id: String,
+    val version: String? = null,
+    val status: String = "NOT_INSTALLED",
+    val validationStatus: String = "NEEDS_VALIDATION",
+    val installPath: String = "",
+    val sha256: String? = null,
+    val installedFileCount: Int = 0,
+    val archiveSizeBytes: Long = 0L,
+    val verifiedAtEpochMs: Long = 0L,
+) {
+    fun toJsonObject(): JSONObject = JSONObject().apply {
+        put("id", id)
+        if (!version.isNullOrBlank()) put("version", version)
+        put("status", status)
+        put("validationStatus", validationStatus)
+        put("installPath", installPath)
+        if (!sha256.isNullOrBlank()) put("sha256", sha256)
+        put("installedFileCount", installedFileCount)
+        put("archiveSizeBytes", archiveSizeBytes)
+        put("verifiedAtEpochMs", verifiedAtEpochMs)
+    }
+
+    companion object {
+        fun fromJsonObject(obj: JSONObject, fallbackId: String = ""): PersistedComponentRecord =
+            PersistedComponentRecord(
+                id = obj.optString("id").ifBlank { fallbackId },
+                version = obj.optString("version").takeIf { !obj.isNull("version") && it.isNotBlank() },
+                status = obj.optString("status").ifBlank { "NOT_INSTALLED" },
+                validationStatus = obj.optString("validationStatus").ifBlank { "NEEDS_VALIDATION" },
+                installPath = obj.optString("installPath"),
+                sha256 = obj.optString("sha256").takeIf { !obj.isNull("sha256") && it.isNotBlank() },
+                installedFileCount = obj.optInt("installedFileCount", 0),
+                archiveSizeBytes = obj.optLong("archiveSizeBytes", 0L),
+                verifiedAtEpochMs = obj.optLong("verifiedAtEpochMs", 0L),
+            )
+    }
+}
+
+data class PersistedInstallationState(
+    val status: String,
+    val stageIndex: Int,
+    val updatedAtEpochMs: Long,
+    val version: String? = null,
+    val installerVersion: String = BuiltInRuntimeRepository.DEFAULT_INSTALLER_VERSION,
+    val lastError: String? = null,
+    val canOpenRuntime: Boolean = false,
+    val selectedGraphics: String = "OPENGLES_FALLBACK",
+    val totalRequired: Int = 0,
+    val storageUsedBytes: Long = 0L,
+    val lowMemoryMode: Boolean = false,
+    val verifiedComponentIds: List<String> = emptyList(),
+    val missingComponentIds: List<String> = emptyList(),
+    val failedComponentIds: List<String> = emptyList(),
+    val runtimeConfig: Map<String, String> = emptyMap(),
+    val componentRecords: Map<String, PersistedComponentRecord> = emptyMap(),
 )
 
 private const val DEFAULT_RUNTIME_DIR_NAME = "nexora-runtime-engine"
@@ -325,18 +386,41 @@ private fun createBuiltInAssetOpener(context: Context): (String) -> InputStream?
     }
 }
 
+private fun resolveInstallPreferences(context: Context): SharedPreferences =
+    (context.applicationContext ?: context)
+        .getSharedPreferences(BuiltInRuntimeRepository.INSTALL_PREFS_NAME, Context.MODE_PRIVATE)
+
 /**
  * Zero-configuration internal repository supplying the NEXORA Windows Engine catalog.
- * Uses Android's built-in org.json parser and app-private filesDir storage.
+ * Uses Android's built-in org.json parser, atomic writes in app-private filesDir storage
+ * (never cacheDir), and a SharedPreferences summary mirror for durable restart restoration.
  */
 class BuiltInRuntimeRepository(
     private val rootDir: File,
     private val assetOpener: ((String) -> InputStream?)? = null,
+    private val backupPrefs: SharedPreferences? = null,
 ) {
     constructor(context: Context) : this(
         rootDir = resolveBuiltInRuntimeRootDir(context),
         assetOpener = createBuiltInAssetOpener(context),
+        backupPrefs = resolveInstallPreferences(context),
     )
+
+    private fun writeTextAtomically(target: File, content: String) {
+        val parent = target.parentFile ?: runtimeRootDir()
+        if (!parent.exists()) parent.mkdirs()
+        val tmp = File(parent, "\${target.name}.tmp")
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        FileOutputStream(tmp).use { out ->
+            out.write(bytes)
+            out.flush()
+            runCatching { out.fd.sync() }
+        }
+        if (!tmp.renameTo(target)) {
+            target.writeBytes(bytes)
+            tmp.delete()
+        }
+    }
 
     fun loadBuiltInCatalog(): BuiltInRuntimeCatalogDocument {
         val raw = runCatching {
@@ -345,6 +429,18 @@ class BuiltInRuntimeRepository(
 
         return runCatching { RuntimeCatalog.parseJson(raw) }
             .getOrElse { BuiltInRuntimeCatalogDocument(components = RuntimeCatalog.defaultComponents) }
+    }
+
+    /**
+     * Prefers the locally cached verified release manifest (persisted across restarts) so
+     * startup restoration matches downloaded versions/checksums without needing network access.
+     */
+    fun loadBestCatalog(): BuiltInRuntimeCatalogDocument {
+        val cached = loadCachedManifest()
+        if (cached != null && cached.components.isNotEmpty()) {
+            return cached
+        }
+        return loadBuiltInCatalog()
     }
 
     fun openBundledAsset(spec: RuntimeComponentSpec): InputStream? {
@@ -372,8 +468,7 @@ class BuiltInRuntimeRepository(
 
     fun saveVerifiedManifest(rawJson: String) {
         val target = File(runtimeRootDir(), CACHED_MANIFEST_NAME)
-        target.parentFile?.mkdirs()
-        target.writeText(rawJson)
+        runCatching { writeTextAtomically(target, rawJson) }
     }
 
     fun loadCachedManifest(): BuiltInRuntimeCatalogDocument? {
@@ -386,7 +481,6 @@ class BuiltInRuntimeRepository(
 
     fun writeInstalledMarkerToDir(targetDir: File, marker: InstalledComponentMarker) {
         val target = File(targetDir, INSTALLED_MARKER_NAME)
-        target.parentFile?.mkdirs()
         val json = JSONObject().apply {
             put("componentId", marker.componentId)
             put("sha256", marker.sha256.lowercase())
@@ -397,7 +491,7 @@ class BuiltInRuntimeRepository(
                 put("version", marker.version)
             }
         }
-        target.writeText(json.toString())
+        writeTextAtomically(target, json.toString())
     }
 
     fun writeInstalledMarker(marker: InstalledComponentMarker) {
@@ -430,7 +524,7 @@ class BuiltInRuntimeRepository(
             file.parentFile?.mkdirs()
             if (file.exists() && file.length() > MAX_ERROR_LOG_BYTES) {
                 val tail = file.readLines().takeLast(120)
-                file.writeText(tail.joinToString("\\n") + "\\n")
+                writeTextAtomically(file, tail.joinToString("\\n") + "\\n")
             }
             file.appendText("\${System.currentTimeMillis()}|$level|$step|\${message.replace('\\n', ' ')}\\n")
         }
@@ -449,25 +543,144 @@ class BuiltInRuntimeRepository(
         stageIndex: Int,
         version: String? = null,
         lastError: String? = null,
+        installerVersion: String = DEFAULT_INSTALLER_VERSION,
+        canOpenRuntime: Boolean = false,
+        selectedGraphics: String = "OPENGLES_FALLBACK",
+        totalRequired: Int = 0,
+        storageUsedBytes: Long = 0L,
+        lowMemoryMode: Boolean = false,
+        verifiedComponentIds: List<String> = emptyList(),
+        missingComponentIds: List<String> = emptyList(),
+        failedComponentIds: List<String> = emptyList(),
+        runtimeConfig: Map<String, String> = emptyMap(),
+        componentRecords: Map<String, PersistedComponentRecord> = emptyMap(),
     ) {
         runCatching {
-            val file = installationStateFile()
-            file.parentFile?.mkdirs()
             val json = JSONObject().apply {
                 put("status", status)
                 put("stageIndex", stageIndex)
                 put("updatedAtEpochMs", System.currentTimeMillis())
+                put("installerVersion", installerVersion)
+                put("canOpenRuntime", canOpenRuntime)
+                put("selectedGraphics", selectedGraphics)
+                put("totalRequired", totalRequired)
+                put("storageUsedBytes", storageUsedBytes)
+                put("lowMemoryMode", lowMemoryMode)
+                put("verifiedComponentIds", JSONArray(verifiedComponentIds))
+                put("missingComponentIds", JSONArray(missingComponentIds))
+                put("failedComponentIds", JSONArray(failedComponentIds))
                 if (!version.isNullOrBlank()) put("version", version)
                 if (!lastError.isNullOrBlank()) put("lastError", lastError)
+                if (runtimeConfig.isNotEmpty()) {
+                    val cfgObj = JSONObject()
+                    for ((k, v) in runtimeConfig) cfgObj.put(k, v)
+                    put("runtimeConfig", cfgObj)
+                }
+                if (componentRecords.isNotEmpty()) {
+                    val compObj = JSONObject()
+                    for ((id, rec) in componentRecords) compObj.put(id, rec.toJsonObject())
+                    put("components", compObj)
+                }
             }
-            file.writeText(json.toString())
+            val serialized = json.toString()
+            writeTextAtomically(installationStateFile(), serialized)
+            backupPrefs?.let { prefs ->
+                val editor = prefs.edit()
+                    .putString(PREF_KEY_STATE_JSON, serialized)
+                    .putString(PREF_KEY_STATUS, status)
+                    .putString(PREF_KEY_INSTALLER_VERSION, installerVersion)
+                    .putBoolean(PREF_KEY_CAN_OPEN, canOpenRuntime)
+                    .putLong(PREF_KEY_UPDATED_AT, System.currentTimeMillis())
+                if (!version.isNullOrBlank()) {
+                    editor.putString(PREF_KEY_RUNTIME_VERSION, version)
+                }
+                if (status == "INSTALLED" && canOpenRuntime) {
+                    editor.commit()
+                } else {
+                    editor.apply()
+                }
+            }
         }
     }
 
     fun loadInstallationState(): JSONObject? {
         val file = installationStateFile()
-        if (!file.exists() || !file.isFile) return null
-        return runCatching { JSONObject(file.readText()) }.getOrNull()
+        if (file.exists() && file.isFile) {
+            val fromFile = runCatching { JSONObject(file.readText()) }.getOrNull()
+            if (fromFile != null) return fromFile
+        }
+        val fromPrefs = runCatching { backupPrefs?.getString(PREF_KEY_STATE_JSON, null) }.getOrNull()
+        if (!fromPrefs.isNullOrBlank()) {
+            return runCatching { JSONObject(fromPrefs) }.getOrNull()
+        }
+        return null
+    }
+
+    fun loadPersistedInstallationState(): PersistedInstallationState? {
+        val obj = loadInstallationState() ?: return null
+        return runCatching {
+            val verifiedArr = obj.optJSONArray("verifiedComponentIds")
+            val verified = mutableListOf<String>()
+            if (verifiedArr != null) {
+                for (i in 0 until verifiedArr.length()) {
+                    val v = verifiedArr.optString(i)
+                    if (v.isNotBlank()) verified.add(v)
+                }
+            }
+            val missingArr = obj.optJSONArray("missingComponentIds")
+            val missing = mutableListOf<String>()
+            if (missingArr != null) {
+                for (i in 0 until missingArr.length()) {
+                    val v = missingArr.optString(i)
+                    if (v.isNotBlank()) missing.add(v)
+                }
+            }
+            val failedArr = obj.optJSONArray("failedComponentIds")
+            val failed = mutableListOf<String>()
+            if (failedArr != null) {
+                for (i in 0 until failedArr.length()) {
+                    val v = failedArr.optString(i)
+                    if (v.isNotBlank()) failed.add(v)
+                }
+            }
+            val cfgMap = mutableMapOf<String, String>()
+            val cfgObj = obj.optJSONObject("runtimeConfig")
+            if (cfgObj != null) {
+                val keys = cfgObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    cfgMap[k] = cfgObj.optString(k)
+                }
+            }
+            val compMap = mutableMapOf<String, PersistedComponentRecord>()
+            val compObj = obj.optJSONObject("components")
+            if (compObj != null) {
+                val keys = compObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val recObj = compObj.optJSONObject(k) ?: continue
+                    compMap[k] = PersistedComponentRecord.fromJsonObject(recObj, k)
+                }
+            }
+            PersistedInstallationState(
+                status = obj.optString("status").ifBlank { "NOT_INSTALLED" },
+                stageIndex = obj.optInt("stageIndex", 0),
+                updatedAtEpochMs = obj.optLong("updatedAtEpochMs", 0L),
+                version = obj.optString("version").takeIf { !obj.isNull("version") && it.isNotBlank() },
+                installerVersion = obj.optString("installerVersion").ifBlank { DEFAULT_INSTALLER_VERSION },
+                lastError = obj.optString("lastError").takeIf { !obj.isNull("lastError") && it.isNotBlank() },
+                canOpenRuntime = obj.optBoolean("canOpenRuntime", false),
+                selectedGraphics = obj.optString("selectedGraphics").ifBlank { "OPENGLES_FALLBACK" },
+                totalRequired = obj.optInt("totalRequired", 0),
+                storageUsedBytes = obj.optLong("storageUsedBytes", 0L),
+                lowMemoryMode = obj.optBoolean("lowMemoryMode", false),
+                verifiedComponentIds = verified,
+                missingComponentIds = missing,
+                failedComponentIds = failed,
+                runtimeConfig = cfgMap,
+                componentRecords = compMap,
+            )
+        }.getOrNull()
     }
 
     fun storageUsedBytes(): Long {
@@ -483,6 +696,14 @@ class BuiltInRuntimeRepository(
         const val CACHED_MANIFEST_NAME = "cached-verified-manifest.json"
         const val ERROR_LOG_FILE_NAME = "runtime-error.log"
         const val INSTALL_STATE_FILE_NAME = "installation-state.json"
+        const val INSTALL_PREFS_NAME = "nexora_runtime_installation"
+        const val PREF_KEY_STATE_JSON = "state_json"
+        const val PREF_KEY_STATUS = "status"
+        const val PREF_KEY_RUNTIME_VERSION = "runtime_version"
+        const val PREF_KEY_INSTALLER_VERSION = "installer_version"
+        const val PREF_KEY_CAN_OPEN = "can_open_runtime"
+        const val PREF_KEY_UPDATED_AT = "updated_at_epoch_ms"
+        const val DEFAULT_INSTALLER_VERSION = "1.0.0"
         const val MAX_ERROR_LOG_BYTES = 256L * 1024L
     }
 }
@@ -1998,6 +2219,9 @@ data class BootstrapSnapshot(
     val activeComponentId: String = "",
     val activePhase: String = "",
     val deviceStatus: DeviceCompatibilityStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+    val installedVersion: String? = null,
+    val installerVersion: String = BuiltInRuntimeRepository.DEFAULT_INSTALLER_VERSION,
+    val componentStates: Map<String, PersistedComponentRecord> = emptyMap(),
     val logs: List<RuntimeLogEntry> = emptyList(),
 ) {
     fun toJsonString(): String {
@@ -2022,6 +2246,17 @@ data class BootstrapSnapshot(
         obj.put("exeLauncherEnabled", exeLauncherEnabled)
         obj.put("activeComponentId", activeComponentId)
         obj.put("activePhase", activePhase)
+        if (!installedVersion.isNullOrBlank()) {
+            obj.put("installedVersion", installedVersion)
+        }
+        obj.put("installerVersion", installerVersion)
+        if (componentStates.isNotEmpty()) {
+            val compObj = org.json.JSONObject()
+            for ((id, rec) in componentStates) {
+                compObj.put(id, rec.toJsonObject())
+            }
+            obj.put("componentStates", compObj)
+        }
         val logArr = org.json.JSONArray()
         for (entry in logs) {
             logArr.put(
@@ -2090,8 +2325,110 @@ class RuntimeBootstrapper(
         return installOrRepairWithProfile(profile, mode)
     }
 
-    fun validateInstalled(profile: DeviceRuntimeProfile): BootstrapSnapshot {
-        val catalog = repository.loadBuiltInCatalog()
+    private fun buildComponentRecords(
+        components: List<RuntimeComponentSpec>,
+        verifiedIds: List<String>,
+        failedIds: List<String>,
+        missingIds: List<String>,
+    ): Map<String, PersistedComponentRecord> {
+        val verifiedSet = verifiedIds.toSet()
+        val failedSet = failedIds.toSet()
+        val missingSet = missingIds.toSet()
+        val records = linkedMapOf<String, PersistedComponentRecord>()
+        for (comp in components) {
+            val dir = repository.componentDir(comp.id)
+            val marker = repository.readInstalledMarker(comp.id)
+            val exists = dir.exists() && dir.isDirectory
+            val isVerified = verifiedSet.contains(comp.id)
+            val isFailed = failedSet.contains(comp.id)
+            val isMissing = missingSet.contains(comp.id)
+            val status = when {
+                isVerified -> "INSTALLED"
+                isFailed -> "ERROR"
+                isMissing -> "NOT_INSTALLED"
+                exists && marker != null -> "INSTALLED"
+                else -> "NOT_INSTALLED"
+            }
+            val validationStatus = when {
+                isVerified -> "VALIDATED"
+                isFailed -> "INVALID"
+                isMissing -> "INVALID"
+                exists && marker != null -> "NEEDS_VALIDATION"
+                else -> "NEEDS_VALIDATION"
+            }
+            records[comp.id] = PersistedComponentRecord(
+                id = comp.id,
+                version = marker?.version ?: comp.version,
+                status = status,
+                validationStatus = validationStatus,
+                installPath = dir.absolutePath,
+                sha256 = marker?.sha256 ?: comp.verifiedSha256,
+                installedFileCount = marker?.installedFileCount ?: 0,
+                archiveSizeBytes = marker?.archiveSizeBytes ?: 0L,
+                verifiedAtEpochMs = marker?.installedAtEpochMs ?: 0L,
+            )
+        }
+        return records
+    }
+
+    private fun resolveInstalledRuntimeVersion(components: List<RuntimeComponentSpec>): String? {
+        val wineMarker = repository.readInstalledMarker("wine-arm64")
+        if (!wineMarker?.version.isNullOrBlank()) return wineMarker?.version
+        val wineSpec = components.firstOrNull { it.id == "wine-arm64" }
+        if (!wineSpec?.version.isNullOrBlank()) return wineSpec?.version
+        return components.firstOrNull { it.required && !it.version.isNullOrBlank() }?.version
+    }
+
+    /**
+     * Synchronously hydrates the in-memory snapshot from durable installation-state.json /
+     * SharedPreferences before WebView renders its first frame. Never fakes READY unless
+     * every verified component directory and SHA-256 marker physically exists on disk.
+     */
+    fun primeFromPersistedMetadata(): BootstrapSnapshot {
+        val persisted = repository.loadPersistedInstallationState() ?: return _snapshot.value
+        if (persisted.status != "INSTALLED" || !persisted.canOpenRuntime || persisted.verifiedComponentIds.isEmpty()) {
+            return _snapshot.value
+        }
+        val allPresent = persisted.verifiedComponentIds.all { id ->
+            val dir = repository.componentDir(id)
+            dir.exists() && dir.isDirectory && repository.readInstalledMarker(id) != null
+        }
+        if (!allPresent || !repository.prefixDir().exists()) {
+            return _snapshot.value
+        }
+        val gfx = runCatching { GraphicsBackendChoice.valueOf(persisted.selectedGraphics) }
+            .getOrDefault(GraphicsBackendChoice.OPENGLES_FALLBACK)
+        val hydrated = BootstrapSnapshot(
+            state = BuiltInEngineState.READY,
+            stepIndex = 13,
+            progressPercent = 100,
+            message = "Instalasi runtime dipulihkan dari penyimpanan lokal. Memverifikasi ulang integritas...",
+            selectedGraphics = gfx,
+            verifiedComponentIds = persisted.verifiedComponentIds,
+            totalRequired = persisted.totalRequired.coerceAtLeast(persisted.verifiedComponentIds.size),
+            storageUsedBytes = persisted.storageUsedBytes,
+            canOpenRuntime = true,
+            lowMemoryMode = persisted.lowMemoryMode,
+            exeLauncherEnabled = true,
+            deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+            installedVersion = persisted.version,
+            installerVersion = persisted.installerVersion,
+            componentStates = persisted.componentRecords,
+            logs = operationLogs.toList(),
+        )
+        _snapshot.value = hydrated
+        snapshotListener?.invoke(hydrated)
+        return hydrated
+    }
+
+    /**
+     * Offline cold-start restoration invoked on every APK launch, process recreation, or reboot.
+     * Checks persisted metadata, cached verified manifest, real directories, markers, versions,
+     * ELF64 headers, and Wine prefix without touching the network or deleting healthy files.
+     */
+    fun restoreOnStartup(profile: DeviceRuntimeProfile): BootstrapSnapshot {
+        val persisted = repository.loadPersistedInstallationState()
+        val catalog = repository.loadBestCatalog()
         val required = catalog.components.filter { it.required }
         val decision = compatibilityManager.evaluateDevice(profile)
         val usedBytes = packageManager.installedStorageBytes()
@@ -2108,10 +2445,111 @@ class RuntimeBootstrapper(
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
                 deviceStatus = DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
+                catalogComponents = catalog.components,
             )
         }
         val health = healthChecker.runChecks(required)
         val realPct = if (required.isEmpty()) 0 else (health.verifiedComponents.size * 100) / required.size
+        val versionLabel = resolveInstalledRuntimeVersion(catalog.components) ?: persisted?.version
+        return if (health.healthy) {
+            val restoredGfx = persisted?.selectedGraphics?.let { raw ->
+                runCatching { GraphicsBackendChoice.valueOf(raw) }.getOrNull()
+            }?.takeIf { choice ->
+                choice == GraphicsBackendChoice.OPENGLES_FALLBACK || decision.selectedGraphics != GraphicsBackendChoice.OPENGLES_FALLBACK
+            } ?: decision.selectedGraphics
+            emit(
+                state = BuiltInEngineState.READY,
+                step = 13,
+                progressPercent = 100,
+                msg = "Instalasi sebelumnya dipulihkan dan terverifikasi. Siap membuka NEXORA Desktop.",
+                gfx = restoredGfx,
+                verifiedIds = health.verifiedComponents,
+                totalRequired = required.size,
+                storageUsedBytes = usedBytes,
+                canOpenRuntime = true,
+                lowMemoryMode = decision.lowMemoryMode,
+                detectedAbis = decision.detectedAbis,
+                alternatives = decision.alternatives,
+                exeLauncherEnabled = true,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                installedVersion = versionLabel,
+                catalogComponents = catalog.components,
+            )
+        } else if (health.verifiedComponents.isEmpty() && persisted?.status != "INSTALLED") {
+            val missingIds = required.map { it.id }
+            emit(
+                state = BuiltInEngineState.NOT_INSTALLED,
+                step = 0,
+                progressPercent = 0,
+                msg = "Runtime belum terpasang. Jalankan Setup Awal untuk mengunduh dan memasang komponen inti.",
+                gfx = decision.selectedGraphics,
+                missing = missingIds,
+                verifiedIds = emptyList(),
+                totalRequired = required.size,
+                storageUsedBytes = usedBytes,
+                lowMemoryMode = decision.lowMemoryMode,
+                detectedAbis = decision.detectedAbis,
+                alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                catalogComponents = catalog.components,
+            )
+        } else {
+            val missingIds = required.map { it.id }.filterNot { health.verifiedComponents.contains(it) }
+            val corruptIds = missingIds.filter { id ->
+                val dir = repository.componentDir(id)
+                dir.exists() && dir.isDirectory
+            }
+            val missingOnlyIds = missingIds.filterNot { corruptIds.contains(it) }
+            emit(
+                state = BuiltInEngineState.RUNTIME_MISSING,
+                step = 6,
+                progressPercent = realPct,
+                msg = if (health.verifiedComponents.isNotEmpty()) {
+                    "Beberapa komponen sehat dipertahankan (\${health.verifiedComponents.joinToString(", ")}). Perbaiki komponen bermasalah: \${missingIds.joinToString(", ")}. " +
+                        health.failures.joinToString(" ")
+                } else {
+                    health.failures.joinToString(" ")
+                },
+                gfx = decision.selectedGraphics,
+                missing = missingOnlyIds.ifEmpty { missingIds },
+                verifiedIds = health.verifiedComponents,
+                failedIds = corruptIds,
+                totalRequired = required.size,
+                storageUsedBytes = usedBytes,
+                lowMemoryMode = decision.lowMemoryMode,
+                detectedAbis = decision.detectedAbis,
+                alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                installedVersion = versionLabel,
+                catalogComponents = catalog.components,
+            )
+        }
+    }
+
+    fun validateInstalled(profile: DeviceRuntimeProfile): BootstrapSnapshot {
+        val catalog = repository.loadBestCatalog()
+        val required = catalog.components.filter { it.required }
+        val decision = compatibilityManager.evaluateDevice(profile)
+        val usedBytes = packageManager.installedStorageBytes()
+        if (!decision.supported) {
+            return emit(
+                state = BuiltInEngineState.DEVICE_UNSUPPORTED,
+                step = 4,
+                progressPercent = 0,
+                msg = decision.reasons.joinToString(" "),
+                gfx = decision.selectedGraphics,
+                totalRequired = required.size,
+                storageUsedBytes = usedBytes,
+                lowMemoryMode = decision.lowMemoryMode,
+                detectedAbis = decision.detectedAbis,
+                alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
+                catalogComponents = catalog.components,
+            )
+        }
+        val health = healthChecker.runChecks(required)
+        val realPct = if (required.isEmpty()) 0 else (health.verifiedComponents.size * 100) / required.size
+        val versionLabel = resolveInstalledRuntimeVersion(catalog.components)
         return if (health.healthy) {
             emit(
                 state = BuiltInEngineState.READY,
@@ -2128,6 +2566,8 @@ class RuntimeBootstrapper(
                 alternatives = decision.alternatives,
                 exeLauncherEnabled = true,
                 deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                installedVersion = versionLabel,
+                catalogComponents = catalog.components,
             )
         } else {
             val missingIds = required.map { it.id }.filterNot { health.verifiedComponents.contains(it) }
@@ -2145,8 +2585,126 @@ class RuntimeBootstrapper(
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
                 deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                installedVersion = versionLabel,
+                catalogComponents = catalog.components,
             )
         }
+    }
+
+    /**
+     * Repairs ONLY a single broken or missing component without deleting or re-downloading
+     * other healthy components.
+     */
+    fun repairSingleComponent(
+        profile: DeviceRuntimeProfile,
+        componentId: String,
+    ): BootstrapSnapshot {
+        val decision = compatibilityManager.evaluateDevice(profile)
+        val localCatalog = repository.loadBestCatalog()
+        val requiredLocal = localCatalog.components.filter { it.required }
+        if (!decision.supported) {
+            return emit(
+                state = BuiltInEngineState.DEVICE_UNSUPPORTED,
+                step = 4,
+                progressPercent = 0,
+                msg = decision.reasons.joinToString(" "),
+                gfx = decision.selectedGraphics,
+                totalRequired = requiredLocal.size,
+                storageUsedBytes = packageManager.installedStorageBytes(),
+                lowMemoryMode = decision.lowMemoryMode,
+                detectedAbis = decision.detectedAbis,
+                alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
+                catalogComponents = localCatalog.components,
+            )
+        }
+        val targetSpec = localCatalog.components.firstOrNull { it.id == componentId }
+            ?: return emit(
+                state = BuiltInEngineState.RUNTIME_MISSING,
+                step = 6,
+                progressPercent = 0,
+                msg = "Komponen '\$componentId' tidak ditemukan dalam katalog runtime.",
+                gfx = decision.selectedGraphics,
+                missing = listOf(componentId),
+                failedIds = listOf(componentId),
+                totalRequired = requiredLocal.size,
+                storageUsedBytes = packageManager.installedStorageBytes(),
+                lowMemoryMode = decision.lowMemoryMode,
+                detectedAbis = decision.detectedAbis,
+                alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                catalogComponents = localCatalog.components,
+            )
+        val preHealth = healthChecker.runChecks(requiredLocal)
+        val result = packageManager.repairComponent(targetSpec) { dl, total, phase ->
+            val pct = if (total > 0L) ((dl * 85L) / total).toInt().coerceIn(0, 85) else 25
+            emit(
+                state = if (phase.startsWith("Mengunduh", ignoreCase = true)) {
+                    BuiltInEngineState.DOWNLOADING
+                } else {
+                    BuiltInEngineState.VERIFYING
+                },
+                step = 7,
+                progressPercent = pct,
+                msg = "\$phase (\${targetSpec.name})...",
+                gfx = decision.selectedGraphics,
+                verifiedIds = preHealth.verifiedComponents.filterNot { it == componentId },
+                totalRequired = requiredLocal.size,
+                storageUsedBytes = packageManager.installedStorageBytes(),
+                downloadedBytes = dl,
+                totalBytes = total,
+                lowMemoryMode = decision.lowMemoryMode,
+                detectedAbis = decision.detectedAbis,
+                alternatives = decision.alternatives,
+                activeComponentId = targetSpec.id,
+                activePhase = phase,
+                catalogComponents = localCatalog.components,
+            )
+        }
+        when (result) {
+            is PackageAcquireResult.Failed -> {
+                val healthyOthers = preHealth.verifiedComponents.filterNot { it == componentId }
+                return emit(
+                    state = BuiltInEngineState.INSTALLATION_FAILED,
+                    step = 8,
+                    progressPercent = if (requiredLocal.isNotEmpty()) (healthyOthers.size * 100) / requiredLocal.size else 0,
+                    msg = result.reason,
+                    gfx = decision.selectedGraphics,
+                    verifiedIds = healthyOthers,
+                    failedIds = listOf(componentId),
+                    totalRequired = requiredLocal.size,
+                    storageUsedBytes = packageManager.installedStorageBytes(),
+                    lowMemoryMode = decision.lowMemoryMode,
+                    detectedAbis = decision.detectedAbis,
+                    alternatives = decision.alternatives,
+                    deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                    catalogComponents = localCatalog.components,
+                )
+            }
+            is PackageAcquireResult.Unavailable -> {
+                val healthyOthers = preHealth.verifiedComponents.filterNot { it == componentId }
+                return emit(
+                    state = BuiltInEngineState.RUNTIME_MISSING,
+                    step = 6,
+                    progressPercent = if (requiredLocal.isNotEmpty()) (healthyOthers.size * 100) / requiredLocal.size else 0,
+                    msg = result.reason,
+                    gfx = decision.selectedGraphics,
+                    missing = listOf(componentId),
+                    verifiedIds = healthyOthers,
+                    totalRequired = requiredLocal.size,
+                    storageUsedBytes = packageManager.installedStorageBytes(),
+                    lowMemoryMode = decision.lowMemoryMode,
+                    detectedAbis = decision.detectedAbis,
+                    alternatives = decision.alternatives,
+                    deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                    catalogComponents = localCatalog.components,
+                )
+            }
+            is PackageAcquireResult.Ready -> {
+                recordLog("INFO", 8, "Perbaikan komponen tunggal selesai: \${targetSpec.id} (\${result.extractedFiles} file)")
+            }
+        }
+        return restoreOnStartup(profile)
     }
 
     fun installOrRepairWithProfile(
@@ -2471,6 +3029,8 @@ class RuntimeBootstrapper(
         activeComponentId: String = "",
         activePhase: String = "",
         deviceStatus: DeviceCompatibilityStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+        installedVersion: String? = null,
+        catalogComponents: List<RuntimeComponentSpec>? = null,
     ): BootstrapSnapshot {
         val level = when (state) {
             BuiltInEngineState.ERROR,
@@ -2506,11 +3066,39 @@ class RuntimeBootstrapper(
             BuiltInEngineState.NOT_INSTALLED,
             BuiltInEngineState.DEVICE_SUPPORTED -> "NOT_INSTALLED"
         }
-        repository.saveInstallationState(
-            status = persistedStatus,
-            stageIndex = step.coerceIn(0, 8),
-            lastError = if (persistedStatus == "FAILED") msg else null,
+        val resolvedComponents = catalogComponents ?: repository.loadBestCatalog().components
+        val resolvedVersion = installedVersion ?: resolveInstalledRuntimeVersion(resolvedComponents)
+        val componentRecords = buildComponentRecords(
+            components = resolvedComponents,
+            verifiedIds = verifiedIds,
+            failedIds = failedIds,
+            missingIds = missing,
         )
+        val runtimeConfig = mapOf(
+            "prefixDir" to repository.prefixDir().absolutePath,
+            "graphicsBackend" to gfx.name,
+            "lowMemoryMode" to lowMemoryMode.toString(),
+        )
+        // Avoid overwriting a previously durable INSTALLED record during transient mid-operation steps.
+        if (persistedStatus == "INSTALLED" || persistedStatus == "FAILED" || state == BuiltInEngineState.NOT_INSTALLED) {
+            repository.saveInstallationState(
+                status = persistedStatus,
+                stageIndex = step.coerceIn(0, 13),
+                version = resolvedVersion,
+                lastError = if (persistedStatus == "FAILED") msg else null,
+                installerVersion = BuiltInRuntimeRepository.DEFAULT_INSTALLER_VERSION,
+                canOpenRuntime = canOpenRuntime && persistedStatus == "INSTALLED",
+                selectedGraphics = gfx.name,
+                totalRequired = totalRequired,
+                storageUsedBytes = storageUsedBytes,
+                lowMemoryMode = lowMemoryMode,
+                verifiedComponentIds = verifiedIds,
+                missingComponentIds = missing,
+                failedComponentIds = failedIds,
+                runtimeConfig = runtimeConfig,
+                componentRecords = componentRecords,
+            )
+        }
         val snap = BootstrapSnapshot(
             state = state,
             stepIndex = step,
@@ -2532,6 +3120,9 @@ class RuntimeBootstrapper(
             activeComponentId = activeComponentId,
             activePhase = activePhase,
             deviceStatus = deviceStatus,
+            installedVersion = resolvedVersion,
+            installerVersion = BuiltInRuntimeRepository.DEFAULT_INSTALLER_VERSION,
+            componentStates = componentRecords,
             logs = operationLogs.toList(),
         )
         _snapshot.value = snap
@@ -2970,6 +3561,7 @@ class WindowsExeLauncher(
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -3678,6 +4270,226 @@ class BuiltInRuntimeEngineTest {
             repo.appendLogLine("ERROR", 8, "Simulated transient checksum error")
             assertTrue(logFile.exists())
             assertTrue(repo.readRecentLogs().any { it.contains("Simulated transient checksum error") })
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restoreOnStartupRestoresReadyStateFromPersistedFilesWithoutNetwork() {
+        val tempRoot = Files.createTempDirectory("nexora-restore-ready-test").toFile()
+        try {
+            val integrity = RuntimeIntegrityManager()
+            val wineZip = buildZipBytes(mapOf("bin/wine" to syntheticElfHeader(2, 1, 183)))
+            val boxZip = buildZipBytes(mapOf("bin/box64" to syntheticElfHeader(2, 1, 183)))
+            val wineSha = integrity.computeSha256(ByteArrayInputStream(wineZip))
+            val boxSha = integrity.computeSha256(ByteArrayInputStream(boxZip))
+            val manifestJson = """
+                {
+                  "components": [
+                    {
+                      "id": "wine-arm64",
+                      "name": "Wine ARM64",
+                      "role": "WINE_LAYER",
+                      "upstreamProject": "WineHQ",
+                      "upstreamRepoUrl": "https://gitlab.winehq.org/wine/wine",
+                      "license": "LGPL-2.1",
+                      "androidAbi": "arm64-v8a",
+                      "windowsTargetArch": "x86_64",
+                      "required": true,
+                      "version": "9.22",
+                      "bundledAssetPath": "wine.zip",
+                      "verifiedSha256": "$wineSha",
+                      "fileSizeBytes": \${wineZip.size}
+                    },
+                    {
+                      "id": "box64-dynarec",
+                      "name": "Box64 ARM64",
+                      "role": "CPU_TRANSLATION",
+                      "upstreamProject": "Box64",
+                      "upstreamRepoUrl": "https://github.com/ptitSeb/box64",
+                      "license": "MIT",
+                      "androidAbi": "arm64-v8a",
+                      "windowsTargetArch": "x86_64",
+                      "required": true,
+                      "version": "0.3.2",
+                      "bundledAssetPath": "box64.zip",
+                      "verifiedSha256": "$boxSha",
+                      "fileSizeBytes": \${boxZip.size}
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val assetOpener: (String) -> java.io.InputStream? = { path ->
+                when (path) {
+                    "wine.zip" -> ByteArrayInputStream(wineZip)
+                    "box64.zip" -> ByteArrayInputStream(boxZip)
+                    else -> null
+                }
+            }
+
+            val profile = DeviceRuntimeProfile(
+                sdkInt = 34,
+                primaryAbi = "arm64-v8a",
+                isArm64OnlyHost = true,
+                gpuVendor = "Qualcomm",
+                gpuRenderer = "Adreno 740",
+                vulkanVersion = RuntimeCompatibilityManager.VULKAN_1_3,
+                availableStorageBytes = 8L * 1024L * 1024L * 1024L,
+                supportedAbis = listOf("arm64-v8a"),
+                totalRamBytes = 8L * 1024L * 1024L * 1024L,
+                cpuCores = 8,
+            )
+
+            // Session 1: install and persist complete state + cached verified manifest
+            val repo1 = BuiltInRuntimeRepository(tempRoot, assetOpener)
+            repo1.saveVerifiedManifest(manifestJson)
+            val parsedManifest = RuntimeCatalog.parseJson(manifestJson)
+            val bs1 = RuntimeBootstrapper(
+                repository = repo1,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo1, integrity),
+                healthChecker = RuntimeHealthChecker(repo1, integrity),
+                manifestFetcher = { Result.success(parsedManifest) },
+            )
+            val installedSnap = bs1.installOrRepairWithProfile(profile, BootstrapOperationMode.INSTALL)
+            assertEquals(BuiltInEngineState.READY, installedSnap.state)
+            assertTrue(installedSnap.canOpenRuntime)
+            assertTrue(repo1.installationStateFile().exists())
+
+            val persisted = repo1.loadPersistedInstallationState()
+            assertNotNull(persisted)
+            assertEquals("INSTALLED", persisted?.status)
+            assertEquals("9.22", persisted?.version)
+            assertTrue(persisted?.verifiedComponentIds?.containsAll(listOf("wine-arm64", "box64-dynarec")) == true)
+
+            // Session 2: simulate cold restart / reboot with a brand-new RuntimeBootstrapper instance & failing network
+            val repo2 = BuiltInRuntimeRepository(tempRoot, assetOpener)
+            val bs2 = RuntimeBootstrapper(
+                repository = repo2,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo2, integrity),
+                healthChecker = RuntimeHealthChecker(repo2, integrity),
+                manifestFetcher = { error("Network must not be called during restoreOnStartup") },
+            )
+            bs2.primeFromPersistedMetadata()
+            assertEquals(BuiltInEngineState.READY, bs2.snapshot.value.state)
+            assertTrue(bs2.snapshot.value.canOpenRuntime)
+
+            val restoredSnap = bs2.restoreOnStartup(profile)
+            assertEquals(BuiltInEngineState.READY, restoredSnap.state)
+            assertTrue(restoredSnap.canOpenRuntime)
+            assertEquals("9.22", restoredSnap.installedVersion)
+            assertEquals(2, restoredSnap.verifiedComponentIds.size)
+            assertTrue(restoredSnap.componentStates.containsKey("wine-arm64"))
+            assertTrue(restoredSnap.componentStates.containsKey("box64-dynarec"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restoreOnStartupDetectsSingleMissingComponentAndRepairsWithoutWipingHealthyOnes() {
+        val tempRoot = Files.createTempDirectory("nexora-single-repair-test").toFile()
+        try {
+            val integrity = RuntimeIntegrityManager()
+            val wineZip = buildZipBytes(mapOf("bin/wine" to syntheticElfHeader(2, 1, 183)))
+            val boxZip = buildZipBytes(mapOf("bin/box64" to syntheticElfHeader(2, 1, 183)))
+            val wineSha = integrity.computeSha256(ByteArrayInputStream(wineZip))
+            val boxSha = integrity.computeSha256(ByteArrayInputStream(boxZip))
+            val manifestJson = """
+                {
+                  "components": [
+                    {
+                      "id": "wine-arm64",
+                      "name": "Wine ARM64",
+                      "role": "WINE_LAYER",
+                      "upstreamProject": "WineHQ",
+                      "upstreamRepoUrl": "https://gitlab.winehq.org/wine/wine",
+                      "license": "LGPL-2.1",
+                      "androidAbi": "arm64-v8a",
+                      "windowsTargetArch": "x86_64",
+                      "required": true,
+                      "version": "9.22",
+                      "bundledAssetPath": "wine.zip",
+                      "verifiedSha256": "$wineSha",
+                      "fileSizeBytes": \${wineZip.size}
+                    },
+                    {
+                      "id": "box64-dynarec",
+                      "name": "Box64 ARM64",
+                      "role": "CPU_TRANSLATION",
+                      "upstreamProject": "Box64",
+                      "upstreamRepoUrl": "https://github.com/ptitSeb/box64",
+                      "license": "MIT",
+                      "androidAbi": "arm64-v8a",
+                      "windowsTargetArch": "x86_64",
+                      "required": true,
+                      "version": "0.3.2",
+                      "bundledAssetPath": "box64.zip",
+                      "verifiedSha256": "$boxSha",
+                      "fileSizeBytes": \${boxZip.size}
+                    }
+                  ]
+                }
+            """.trimIndent()
+            val assetOpener: (String) -> java.io.InputStream? = { path ->
+                when (path) {
+                    "wine.zip" -> ByteArrayInputStream(wineZip)
+                    "box64.zip" -> ByteArrayInputStream(boxZip)
+                    else -> null
+                }
+            }
+            val profile = DeviceRuntimeProfile(
+                sdkInt = 34,
+                primaryAbi = "arm64-v8a",
+                isArm64OnlyHost = true,
+                gpuVendor = "Qualcomm",
+                gpuRenderer = "Adreno 740",
+                vulkanVersion = RuntimeCompatibilityManager.VULKAN_1_3,
+                availableStorageBytes = 8L * 1024L * 1024L * 1024L,
+                supportedAbis = listOf("arm64-v8a"),
+                totalRamBytes = 8L * 1024L * 1024L * 1024L,
+                cpuCores = 8,
+            )
+
+            val repo = BuiltInRuntimeRepository(tempRoot, assetOpener)
+            repo.saveVerifiedManifest(manifestJson)
+            val parsedManifest = RuntimeCatalog.parseJson(manifestJson)
+            val bs = RuntimeBootstrapper(
+                repository = repo,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo, integrity),
+                healthChecker = RuntimeHealthChecker(repo, integrity),
+                manifestFetcher = { Result.success(parsedManifest) },
+            )
+            assertEquals(BuiltInEngineState.READY, bs.installOrRepairWithProfile(profile, BootstrapOperationMode.INSTALL).state)
+
+            val wineBin = File(repo.componentDir("wine-arm64"), "bin/wine")
+            val wineModifiedBefore = wineBin.lastModified()
+
+            // Remove ONLY box64-dynarec
+            repo.componentDir("box64-dynarec").deleteRecursively()
+
+            val bsAfterRestart = RuntimeBootstrapper(
+                repository = BuiltInRuntimeRepository(tempRoot, assetOpener),
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo, integrity),
+                healthChecker = RuntimeHealthChecker(repo, integrity),
+            )
+            val degraded = bsAfterRestart.restoreOnStartup(profile)
+            assertEquals(BuiltInEngineState.RUNTIME_MISSING, degraded.state)
+            assertFalse(degraded.canOpenRuntime)
+            assertTrue(degraded.verifiedComponentIds.contains("wine-arm64"))
+            assertFalse(degraded.verifiedComponentIds.contains("box64-dynarec"))
+            assertTrue(degraded.missingRequired.contains("box64-dynarec"))
+
+            // Repair ONLY box64-dynarec; healthy wine-arm64 must remain untouched
+            val repaired = bsAfterRestart.repairSingleComponent(profile, "box64-dynarec")
+            assertEquals(BuiltInEngineState.READY, repaired.state)
+            assertTrue(repaired.canOpenRuntime)
+            assertEquals(wineModifiedBefore, wineBin.lastModified())
         } finally {
             tempRoot.deleteRecursively()
         }

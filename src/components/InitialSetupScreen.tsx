@@ -304,13 +304,21 @@ export function InitialSetupScreen({
 
       if (mapped === 'INSTALLED' && snap.canOpenRuntime) {
         setErrorInfo(null);
+        setFailedIds([]);
         setStages(
           INITIAL_SETUP_STAGES.map((s) => ({ ...s, status: 'completed', detail: 'Terverifikasi' }))
         );
         commitMemory({
           status: 'INSTALLED',
           setupCompleted: true,
+          installedVersion: snap.installedVersion ?? memoryRef.current.installedVersion,
+          installerVersion: snap.installerVersion ?? memoryRef.current.installerVersion,
           verifiedComponentIds: snap.verifiedComponentIds,
+          runtimeConfig: {
+            graphicsBackend: snap.selectedGraphics,
+            lowMemoryMode: snap.lowMemoryMode,
+          },
+          componentStates: snap.componentStates ?? memoryRef.current.componentStates,
           activeStageIndex: 8,
           lastError: null,
         });
@@ -323,19 +331,38 @@ export function InitialSetupScreen({
         mapped === 'CHECKSUM_FAILED' ||
         mapped === 'INSTALLATION_FAILED'
       ) {
+        const verifiedSet = new Set(snap.verifiedComponentIds ?? []);
+        const brokenIds = Array.from(
+          new Set(
+            [...(snap.failedComponentIds ?? []), ...(snap.missingRequired ?? [])].filter(
+              (id) => id && !verifiedSet.has(id)
+            )
+          )
+        );
+        setFailedIds(brokenIds);
         const categorized = categorizeSetupError(snap.message || 'Komponen runtime belum lengkap.');
         setErrorInfo(categorized);
         commitMemory({
           status: mapped,
           setupCompleted: false,
+          installedVersion: snap.installedVersion ?? memoryRef.current.installedVersion,
+          installerVersion: snap.installerVersion ?? memoryRef.current.installerVersion,
           verifiedComponentIds: snap.verifiedComponentIds ?? [],
+          runtimeConfig: {
+            graphicsBackend: snap.selectedGraphics,
+            lowMemoryMode: snap.lowMemoryMode,
+          },
+          componentStates: snap.componentStates ?? memoryRef.current.componentStates,
           lastError: categorized,
         });
       } else {
         commitMemory({
           status: mapped,
           setupCompleted: false,
+          installedVersion: snap.installedVersion ?? memoryRef.current.installedVersion,
+          installerVersion: snap.installerVersion ?? memoryRef.current.installerVersion,
           verifiedComponentIds: snap.verifiedComponentIds ?? [],
+          componentStates: snap.componentStates ?? memoryRef.current.componentStates,
         });
       }
     };
@@ -1330,21 +1357,48 @@ export function InitialSetupScreen({
                                   · {comp.sizeBytes ? formatBytes(comp.sizeBytes) : 'Ukuran belum dirilis'}
                                 </span>
                               </div>
-                              <span
-                                className={`px-2.5 py-0.5 rounded-lg border font-mono text-[10.5px] font-semibold whitespace-nowrap ${
-                                  comp.installStatus === 'Terpasang'
-                                    ? 'bg-emerald-500/20 text-emerald-100 border-emerald-400/35'
-                                    : comp.installStatus === 'Gagal'
-                                      ? 'bg-rose-500/20 text-rose-100 border-rose-400/35'
-                                      : comp.downloadStatus === 'Siap Unduh'
-                                        ? 'bg-sky-500/22 text-sky-100 border-sky-300/40'
-                                        : 'bg-white/10 text-slate-200 border-white/15'
-                                }`}
-                              >
-                                {comp.downloadStatus === 'Siap Unduh' && comp.installStatus === 'Belum Terpasang'
-                                  ? 'Siap Unduh'
-                                  : comp.installStatus}
-                              </span>
+                              <div className="flex items-center gap-2 shrink-0">
+                                {comp.id !== 'graphics-backend' &&
+                                  (comp.installStatus === 'Gagal' ||
+                                    failedIds.includes(comp.id) ||
+                                    snapshot?.missingRequired?.includes(comp.id)) &&
+                                  !snapshot?.verifiedComponentIds?.includes(comp.id) &&
+                                  typeof window !== 'undefined' &&
+                                  typeof window.NexoraAndroidBridge?.downloadComponentRuntime === 'function' && (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => {
+                                        setErrorInfo(null);
+                                        setBusy(true);
+                                        appendLog('INFO', `Memperbaiki hanya komponen '${comp.id}' (komponen sehat dipertahankan)...`);
+                                        const ok = window.NexoraAndroidBridge?.downloadComponentRuntime?.(comp.id);
+                                        if (!ok) {
+                                          setBusy(false);
+                                          appendLog('ERROR', `Gagal menjadwalkan perbaikan komponen '${comp.id}'.`);
+                                        }
+                                      }}
+                                      className="px-2.5 py-0.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-300/40 text-amber-100 text-[10.5px] font-semibold cursor-pointer disabled:opacity-50"
+                                    >
+                                      Repair
+                                    </button>
+                                  )}
+                                <span
+                                  className={`px-2.5 py-0.5 rounded-lg border font-mono text-[10.5px] font-semibold whitespace-nowrap ${
+                                    comp.installStatus === 'Terpasang'
+                                      ? 'bg-emerald-500/20 text-emerald-100 border-emerald-400/35'
+                                      : comp.installStatus === 'Gagal'
+                                        ? 'bg-rose-500/20 text-rose-100 border-rose-400/35'
+                                        : comp.downloadStatus === 'Siap Unduh'
+                                          ? 'bg-sky-500/22 text-sky-100 border-sky-300/40'
+                                          : 'bg-white/10 text-slate-200 border-white/15'
+                                  }`}
+                                >
+                                  {comp.downloadStatus === 'Siap Unduh' && comp.installStatus === 'Belum Terpasang'
+                                    ? 'Siap Unduh'
+                                    : comp.installStatus}
+                                </span>
+                              </div>
                             </div>
                             <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px] text-sky-100/75 font-mono">
                               <span>Download: {comp.downloadStatus}</span>

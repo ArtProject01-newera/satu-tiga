@@ -80,11 +80,29 @@ export interface SetupComponentRow {
   note: string;
 }
 
+export interface PersistedComponentSummary {
+  id: string;
+  version?: string | null;
+  status: string;
+  validationStatus: string;
+  installPath?: string;
+  sha256?: string | null;
+  installedFileCount?: number;
+  archiveSizeBytes?: number;
+  verifiedAtEpochMs?: number;
+}
+
 export interface FirstLaunchMemory {
   status: FirstLaunchStatus;
   setupCompleted: boolean;
   installedVersion: string | null;
+  installerVersion?: string | null;
   verifiedComponentIds: string[];
+  runtimeConfig?: {
+    graphicsBackend?: string;
+    lowMemoryMode?: boolean;
+  };
+  componentStates?: Record<string, PersistedComponentSummary>;
   activeStageIndex: number;
   lastCheckedIso: string | null;
   lastError: SetupErrorInfo | null;
@@ -151,7 +169,25 @@ export function loadFirstLaunchMemory(): FirstLaunchMemory {
       status: safeStatus,
       setupCompleted: Boolean(parsed.setupCompleted) && safeStatus === 'INSTALLED',
       installedVersion: typeof parsed.installedVersion === 'string' ? parsed.installedVersion : null,
+      installerVersion: typeof parsed.installerVersion === 'string' ? parsed.installerVersion : null,
       verifiedComponentIds: verifiedIds,
+      runtimeConfig:
+        parsed.runtimeConfig && typeof parsed.runtimeConfig === 'object'
+          ? {
+              graphicsBackend:
+                typeof parsed.runtimeConfig.graphicsBackend === 'string'
+                  ? parsed.runtimeConfig.graphicsBackend
+                  : undefined,
+              lowMemoryMode:
+                typeof parsed.runtimeConfig.lowMemoryMode === 'boolean'
+                  ? parsed.runtimeConfig.lowMemoryMode
+                  : undefined,
+            }
+          : undefined,
+      componentStates:
+        parsed.componentStates && typeof parsed.componentStates === 'object'
+          ? parsed.componentStates
+          : undefined,
       activeStageIndex:
         typeof parsed.activeStageIndex === 'number' && parsed.activeStageIndex >= 0
           ? Math.min(8, Math.floor(parsed.activeStageIndex))
@@ -324,17 +360,31 @@ export function mapNativeStateToFirstLaunchStatus(
   }
 }
 
+export function isRuntimeSnapshotReady(snapshot?: NativeRuntimeSnapshot | null): boolean {
+  return (
+    (snapshot?.state === 'READY' || snapshot?.state === 'INSTALLED') &&
+    Boolean(snapshot?.canOpenRuntime) &&
+    (snapshot?.verifiedComponentIds?.length ?? 0) > 0
+  );
+}
+
+export function getRepairableMissingIds(snapshot?: NativeRuntimeSnapshot | null): string[] {
+  if (!snapshot) return [];
+  const verified = new Set(snapshot.verifiedComponentIds ?? []);
+  const candidates = [
+    ...(snapshot.failedComponentIds ?? []),
+    ...(snapshot.missingRequired ?? []),
+  ];
+  return Array.from(new Set(candidates.filter((id) => id && !verified.has(id))));
+}
+
 export function shouldShowFirstLaunchSetup(
   memory: FirstLaunchMemory,
   isNativeAndroid: boolean,
   nativeSnapshot?: NativeRuntimeSnapshot | null
 ): boolean {
   if (isNativeAndroid) {
-    const isTrulyReady =
-      (nativeSnapshot?.state === 'READY' || nativeSnapshot?.state === 'INSTALLED') &&
-      Boolean(nativeSnapshot?.canOpenRuntime) &&
-      (nativeSnapshot?.verifiedComponentIds?.length ?? 0) > 0;
-    return !isTrulyReady;
+    return !isRuntimeSnapshotReady(nativeSnapshot);
   }
   if (memory.status === 'INSTALLED' && memory.setupCompleted && memory.verifiedComponentIds.length > 0) {
     return false;

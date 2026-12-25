@@ -290,3 +290,101 @@ export function DevicePhoneArt() {
     </div>
   );
 }
+
+export function FluentIconBox({
+  children,
+  tone = 'blue',
+  size = 'md',
+}: {
+  children: ReactNode;
+  tone?: 'sky' | 'blue' | 'indigo' | 'teal' | 'cyan' | 'emerald' | 'amber' | 'violet' | 'slate';
+  size?: 'sm' | 'md' | 'lg';
+}) {
+  const toneClass: Record<string, string> = {
+    sky: 'from-sky-400 to-blue-500 text-white shadow-sky-500/25',
+    blue: 'from-blue-500 to-indigo-500 text-white shadow-blue-500/25',
+    indigo: 'from-indigo-400 to-violet-500 text-white shadow-indigo-500/25',
+    teal: 'from-teal-400 to-cyan-600 text-white shadow-teal-500/25',
+    cyan: 'from-cyan-400 to-sky-600 text-white shadow-cyan-500/25',
+    emerald: 'from-emerald-400 to-teal-600 text-white shadow-emerald-500/25',
+    amber: 'from-amber-400 to-orange-500 text-white shadow-amber-500/25',
+    violet: 'from-violet-400 to-purple-600 text-white shadow-violet-500/25',
+    slate: 'from-slate-500 to-slate-700 text-white shadow-slate-500/25',
+  };
+  const sizeClass =
+    size === 'sm' ? 'w-7 h-7 rounded-lg' : size === 'lg' ? 'w-10 h-10 rounded-xl' : 'w-9 h-9 rounded-xl';
+  return (
+    <span
+      className={`${sizeClass} bg-gradient-to-br ${toneClass[tone]} shadow-sm flex items-center justify-center shrink-0`}
+    >
+      {children}
+    </span>
+  );
+}
+
+export function Win11SettingRowCard({
+  icon,
+  tone = 'blue',
+  title,
+  description,
+  right,
+  onClick,
+}: {
+  icon: ReactNode;
+  tone?: 'sky' | 'blue' | 'indigo' | 'teal' | 'cyan' | 'emerald' | 'amber' | 'violet' | 'slate';
+  title: string;
+  description: string;
+  right?: ReactNode;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="nexora-settings-row-card w-full rounded-xl px-4 py-3 flex items-center justify-between gap-3 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+    >
+      <div className="flex items-center gap-3.5 min-w-0 flex-1">
+        <FluentIconBox tone={tone}>{icon}</FluentIconBox>
+        <div className="min-w-0">
+          <div className="text-[13px] font-semibold text-slate-900 dark:text-white leading-tight truncate">
+            {title}
+          </div>
+          <div className="text-[11.5px] text-slate-600 dark:text-slate-300/85 leading-snug truncate mt-0.5">
+            {description}
+          </div>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 shrink-0">
+        {right}
+        <ChevronRight className="w-4 h-4 text-slate-500 dark:text-slate-300" />
+      </div>
+    </button>
+  );
+}
+
+export function DeviceMonitorArt({
+  wallpaperSrc,
+  wallpaperAlt,
+}: {
+  wallpaperSrc: string;
+  wallpaperAlt: string;
+}) {
+  return (
+    <div aria-hidden="true" className="flex flex-col items-center shrink-0 select-none">
+      <div className="w-[108px] h-[68px] sm:w-[126px] sm:h-[78px] rounded-lg p-[3px] bg-gradient-to-b from-slate-700 to-slate-900 shadow-lg shadow-slate-900/25 border border-white/40 dark:border-blue-300/25">
+        <div className="w-full h-full rounded-[5px] overflow-hidden relative bg-gradient-to-br from-sky-400 via-blue-600 to-indigo-700">
+          <img
+            src={wallpaperSrc}
+            alt={wallpaperAlt}
+            referrerPolicy="no-referrer"
+            className="w-full h-full object-cover"
+          />
+          <div className="absolute bottom-1 left-1/2 -translate-x-1/2 h-1 w-8 rounded-full bg-white/75" />
+        </div>
+      </div>
+      <div className="w-4 h-2.5 bg-gradient-to-b from-slate-400 to-slate-300 dark:from-slate-500 dark:to-slate-600" />
+      <div className="w-12 h-1.5 rounded-full bg-gradient-to-r from-slate-300 via-slate-200 to-slate-300 dark:from-slate-600 dark:via-slate-500 dark:to-slate-600 shadow-sm" />
+    </div>
+  );
+}
+
