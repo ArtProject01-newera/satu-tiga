@@ -158,3 +158,90 @@ test('getAndroidWindowCapabilities stays honest in web preview and parses native
   }
 });
 
+test('default desktop apps contain exactly the 10 PC experience apps in order with no duplicates', async () => {
+  const { DEFAULT_DESKTOP_APP_IDS, DEFAULT_DESKTOP_APPS } = await import('../data/desktopApps');
+  const expected: AppId[] = [
+    'thispc',
+    'files',
+    'settings',
+    'controlpanel',
+    'recycle',
+    'taskmanager',
+    'terminal',
+    'appstore',
+    'browser',
+    'uninstaller',
+  ];
+  assert.deepEqual(DEFAULT_DESKTOP_APP_IDS, expected);
+  assert.equal(DEFAULT_DESKTOP_APPS.length, 10);
+  const uniqueIds = new Set(DEFAULT_DESKTOP_APPS.map((a) => a.id));
+  assert.equal(uniqueIds.size, 10);
+  for (const app of DEFAULT_DESKTOP_APPS) {
+    assert.equal(app.sourceType, 'internal', `${app.id} must be internal`);
+    assert.equal(isExternalAndroidApp(app.id), false, `${app.id} must never be external`);
+  }
+});
+
+test('REGRESSION: Settings, Control Panel, This PC, File Explorer, and Browser NEVER open Chrome even with native Android bridge present', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    let externalLaunched = false;
+    (globalThis as unknown as { window: Record<string, unknown> }).window = {
+      NexoraAndroidBridge: {
+        isAppInstalled: () => true,
+        isAppDisabled: () => false,
+        launchAndroidApp: () => {
+          externalLaunched = true;
+          return true;
+        },
+        launchAndroidAppMode: () => {
+          externalLaunched = true;
+          return 'fullscreen';
+        },
+      },
+    };
+
+    const guardedIds: AppId[] = [
+      'thispc',
+      'files',
+      'settings',
+      'controlpanel',
+      'recycle',
+      'taskmanager',
+      'terminal',
+      'appstore',
+      'browser',
+      'uninstaller',
+    ];
+
+    for (const id of guardedIds) {
+      let openedId: AppId | null = null;
+      let openedSection: string | undefined;
+      const res = executeApplicationLaunch(
+        id,
+        {
+          onOpenInternalWindow: (meta, _path, _folder, extra) => {
+            openedId = meta.id;
+            openedSection = extra?.settingsSection;
+          },
+          onDirectExternalLaunch: () => assert.fail(`${id} must never launch external Android app/Chrome`),
+        },
+        id === 'settings' ? { settingsSection: 'runtime' } : undefined
+      );
+      assert.equal(res.kind, 'launched_internal_floating', `${id} must stay internal`);
+      assert.equal(openedId, id);
+      if (id === 'settings') {
+        assert.equal(openedSection, 'runtime');
+      }
+    }
+
+    assert.equal(externalLaunched, false, 'Native bridge must never be invoked for internal PC apps');
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useVisibilityClock } from '../../../utils/useVisibilityClock';
 import {
   ArrowUpRight,
   Bluetooth,
@@ -497,12 +498,7 @@ export function TimeLanguagePanel({
   onUpdateSettings: (patch: Partial<DesktopSettings>) => void;
 }) {
   const isId = settings.language === 'id';
-  const [now, setNow] = useState(() => new Date());
-
-  useEffect(() => {
-    const id = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(id);
-  }, []);
+  const now = useVisibilityClock({ tickSeconds: true });
 
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
   const liveTime = now.toLocaleTimeString(isId ? 'id-ID' : 'en-US', {

@@ -58,6 +58,8 @@ interface SettingsAppProps {
   onExportZip: () => void;
   onOpenLockscreen: () => void;
   onOpenInitialSetup?: () => void;
+  requestedSection?: SettingsSectionId;
+  onSectionConsumed?: () => void;
 }
 
 type IconTone = 'sky' | 'blue' | 'indigo' | 'teal' | 'cyan' | 'emerald' | 'amber' | 'violet' | 'slate';
@@ -183,8 +185,10 @@ export function SettingsApp({
   onExportZip,
   onOpenLockscreen,
   onOpenInitialSetup,
+  requestedSection,
+  onSectionConsumed,
 }: SettingsAppProps) {
-  const [activeSection, setActiveSection] = useState<SettingsSectionId>('system');
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>(requestedSection ?? 'system');
   const [requestedSystemSubView, setRequestedSystemSubView] = useState<SystemSubView | undefined>();
   const [requestedPersonalizationTab, setRequestedPersonalizationTab] = useState<
     PersonalizationTab | undefined
@@ -197,6 +201,14 @@ export function SettingsApp({
   const isId = settings.language === 'id';
   const activeNav = NAV_ITEMS.find((item) => item.id === activeSection) ?? NAV_ITEMS[0];
   const userInitial = (profile.userName || 'U').trim().charAt(0).toUpperCase();
+
+  useEffect(() => {
+    if (requestedSection) {
+      setActiveSection(requestedSection);
+      setQuery('');
+      onSectionConsumed?.();
+    }
+  }, [requestedSection, onSectionConsumed]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

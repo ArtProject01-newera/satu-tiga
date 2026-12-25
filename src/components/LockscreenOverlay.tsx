@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { ChevronUp, Fingerprint, Lock } from 'lucide-react';
 import { formatIndonesianFullDate } from '../utils/calendar';
+import { useVisibilityClock } from '../utils/useVisibilityClock';
 
 interface LockscreenOverlayProps {
   isLocked: boolean;
@@ -15,16 +16,10 @@ export function LockscreenOverlay({
   wallpaperName,
   onUnlock,
 }: LockscreenOverlayProps) {
-  const [now, setNow] = useState(() => new Date());
+  const now = useVisibilityClock({ enabled: isLocked, tickSeconds: false });
   const [dragY, setDragY] = useState(0);
   const [bioNotice, setBioNotice] = useState<string | null>(null);
   const pointerStartY = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (!isLocked) return;
-    const id = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(id);
-  }, [isLocked]);
 
   if (!isLocked) return null;
 

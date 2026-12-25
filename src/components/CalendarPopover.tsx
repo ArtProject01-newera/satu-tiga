@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
+import { useVisibilityClock } from '../utils/useVisibilityClock';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import {
   buildMonthGrid,
@@ -14,24 +15,19 @@ interface CalendarPopoverProps {
 }
 
 export function CalendarPopover({ isOpen }: CalendarPopoverProps) {
-  const [now, setNow] = useState(() => new Date());
+  const now = useVisibilityClock({ enabled: isOpen, tickSeconds: true });
   const [view, setView] = useState(() => ({
-    year: new Date().getFullYear(),
-    monthIndex: new Date().getMonth(),
+    year: now.getFullYear(),
+    monthIndex: now.getMonth(),
   }));
   const [selectedDate, setSelectedDate] = useState<Date>(() => new Date());
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const tick = () => setNow(new Date());
-    tick();
-    const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
-  }, [isOpen]);
-
+  const todayYear = now.getFullYear();
+  const todayMonth = now.getMonth();
+  const todayDate = now.getDate();
   const cells = useMemo(
-    () => buildMonthGrid(view.year, view.monthIndex, now),
-    [view.year, view.monthIndex, now]
+    () => buildMonthGrid(view.year, view.monthIndex, new Date(todayYear, todayMonth, todayDate)),
+    [view.year, view.monthIndex, todayYear, todayMonth, todayDate]
   );
 
   if (!isOpen) return null;

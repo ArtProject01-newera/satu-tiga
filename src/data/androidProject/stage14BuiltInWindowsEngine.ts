@@ -59,10 +59,12 @@ dependencies {
  * Never throws UnsatisfiedLinkError during JVM unit tests or unsupported hosts.
  */
 object NativeEngineProbe {
-    val isLibraryLoaded: Boolean = runCatching {
-        System.loadLibrary("nexora_native")
-        true
-    }.getOrDefault(false)
+    val isLibraryLoaded: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        runCatching {
+            System.loadLibrary("nexora_native")
+            true
+        }.getOrDefault(false)
+    }
 
     private external fun isArm64Abi(): Boolean
     private external fun hasVulkanLoader(): Boolean
@@ -823,6 +825,8 @@ class RuntimeCompatibilityManager {
                     "BOX64_DYNAREC_BIGBLOCK" to "0",
                     "DXVK_STATE_CACHE" to "0",
                     "DXVK_NUM_COMPILER_THREADS" to "1",
+                    "MESA_SHADER_CACHE_DISABLE" to "0",
+                    "MESA_SHADER_CACHE_MAX_SIZE" to "64M",
                 ),
                 note = "Mode RAM rendah aktif (<= 4 GB): cache shader & thread DXVK/Box64 dibatasi untuk mencegah crash OOM.",
             )
@@ -832,6 +836,8 @@ class RuntimeCompatibilityManager {
                 envOverrides = mapOf(
                     "WINEDEBUG" to "-all",
                     "DXVK_NUM_COMPILER_THREADS" to "2",
+                    "MESA_SHADER_CACHE_DISABLE" to "0",
+                    "MESA_SHADER_CACHE_MAX_SIZE" to "256M",
                 ),
                 note = "Mode standar aktif.",
             )

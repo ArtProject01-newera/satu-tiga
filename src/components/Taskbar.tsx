@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useVisibilityClock } from '../utils/useVisibilityClock';
 import {
   Battery,
   BatteryCharging,
@@ -94,13 +95,8 @@ export function Taskbar({
   onLockScreen,
   onShowDesktop,
 }: TaskbarProps) {
-  const [now, setNow] = useState(() => new Date());
+  const now = useVisibilityClock({ tickSeconds: showClockSeconds });
   const [hovered, setHovered] = useState(false);
-
-  useEffect(() => {
-    const id = setInterval(() => setNow(new Date()), showClockSeconds ? 1000 : 15000);
-    return () => clearInterval(id);
-  }, [showClockSeconds]);
 
   const pinnedIds = pinnedAppIds;
   const runningUnpinned = windows

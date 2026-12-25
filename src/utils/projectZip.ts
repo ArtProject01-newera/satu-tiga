@@ -1,17 +1,19 @@
-import JSZip from 'jszip';
-import { ALL_ANDROID_SOURCE_FILES } from '../data/androidProject';
 import type { SourceFileEntry } from '../data/types';
 
 export async function downloadAndroidProjectZip(
-  files: SourceFileEntry[] = ALL_ANDROID_SOURCE_FILES
+  files?: SourceFileEntry[]
 ): Promise<{ fileCount: number; sizeBytes: number }> {
+  const [{ default: JSZip }, sourceFiles] = await Promise.all([
+    import('jszip'),
+    files ? Promise.resolve(files) : import('../data/androidProject').then((m) => m.ALL_ANDROID_SOURCE_FILES),
+  ]);
   const zip = new JSZip();
   const root = zip.folder('NEXORA-Android-ARM64');
   if (!root) {
     throw new Error('Gagal membuat folder arsip ZIP.');
   }
 
-  for (const file of files) {
+  for (const file of sourceFiles) {
     root.file(file.path, file.content);
   }
 
@@ -30,7 +32,7 @@ export async function downloadAndroidProjectZip(
   document.body.removeChild(link);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 
-  return { fileCount: files.length, sizeBytes: blob.size };
+  return { fileCount: sourceFiles.length, sizeBytes: blob.size };
 }
 
 export function downloadSingleSourceFile(file: SourceFileEntry): void {

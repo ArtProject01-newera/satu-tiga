@@ -69,7 +69,7 @@ export function ContextMenu({
         className={itemClass}
       >
         <FolderGit2 className="w-3.5 h-3.5 text-amber-400" />
-        Buka File Manager
+        Buka File Explorer
       </button>
       <button
         type="button"
@@ -119,6 +119,18 @@ export function ContextMenu({
       >
         <ImageIcon className="w-3.5 h-3.5 text-indigo-400" />
         Themes &amp; Wallpaper
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          onLaunchApp('controlpanel');
+          onClose();
+        }}
+        className={itemClass}
+      >
+        <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
+        Control Panel
       </button>
       <button
         type="button"

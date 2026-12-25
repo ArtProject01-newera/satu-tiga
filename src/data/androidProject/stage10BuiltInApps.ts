@@ -55,13 +55,19 @@ object BuiltInAppRegistry {
         BuiltInAppDescriptor("scanner", "Scanner", "Utilities", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = false),
     )
 
-    const val DESKTOP_SHORTCUTS_VERSION: Int = 2
+    const val DESKTOP_SHORTCUTS_VERSION: Int = 3
 
     val desktopShortcuts: List<BuiltInAppDescriptor> = listOf(
-        BuiltInAppDescriptor("thispc", "This PC", "System", AppSourceType.INTERNAL, showInStartMenu = false, showOnDesktop = true),
-        BuiltInAppDescriptor("uninstaller", "Uninstaller", "System", AppSourceType.INTERNAL, showInStartMenu = false, showOnDesktop = true),
-        startMenuApps.first { it.id == "chrome" },
-        BuiltInAppDescriptor("recycle", "Recycle Bin", "System", AppSourceType.INTERNAL, showInStartMenu = false, showOnDesktop = true),
+        BuiltInAppDescriptor("thispc", "This PC", "System", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = true),
+        BuiltInAppDescriptor("files", "File Explorer", "System", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = true, pinnedOnTaskbar = true),
+        BuiltInAppDescriptor("settings", "Settings", "System", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = true, pinnedOnTaskbar = true),
+        BuiltInAppDescriptor("controlpanel", "Control Panel", "System", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = true),
+        BuiltInAppDescriptor("recycle", "Recycle Bin", "System", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = true),
+        BuiltInAppDescriptor("taskmanager", "Task Manager", "System", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = true),
+        BuiltInAppDescriptor("terminal", "Terminal", "System", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = true),
+        BuiltInAppDescriptor("appstore", "App Store", "System", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = true),
+        BuiltInAppDescriptor("browser", "Browser", "Internet", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = true, pinnedOnTaskbar = true),
+        BuiltInAppDescriptor("uninstaller", "Uninstaller", "System", AppSourceType.INTERNAL, showInStartMenu = true, showOnDesktop = true),
     )
 
     val desktopIconIds: Set<String> = desktopShortcuts.map { it.id }.toSet()
@@ -76,7 +82,7 @@ object BuiltInAppRegistry {
         "roadmap",
     )
 
-    val defaultTaskbarIds: List<String> = listOf("files", "chrome", "settings")
+    val defaultTaskbarIds: List<String> = listOf("files", "browser", "settings")
 
     val hiddenDeveloperIds: Set<String> = setOf(
         "runtime",
@@ -135,8 +141,15 @@ class AndroidAppLauncher(private val context: Context) {
     fun launchOrFallback(
         packageName: String,
         webFallbackUrl: String? = null,
+        allowWebFallback: Boolean = false,
     ): LaunchOutcome {
         val pm = context.packageManager
+        if (!packageName.contains('.')) {
+            return LaunchOutcome.Unavailable(
+                packageName,
+                "ID internal NEXORA tidak boleh diarahkan ke Intent eksternal atau Chrome."
+            )
+        }
         val launchIntent = pm.getLaunchIntentForPackage(packageName)
         if (launchIntent != null) {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -155,7 +168,7 @@ class AndroidAppLauncher(private val context: Context) {
         ).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        if (marketIntent.resolveActivity(pm) != null) {
+        if (allowWebFallback && marketIntent.resolveActivity(pm) != null) {
             return runCatching {
                 context.startActivity(marketIntent)
                 LaunchOutcome.OpenedPlayStoreFallback(packageName)
@@ -164,7 +177,7 @@ class AndroidAppLauncher(private val context: Context) {
             }
         }
 
-        if (!webFallbackUrl.isNullOrBlank() && webFallbackUrl.startsWith("https://")) {
+        if (allowWebFallback && !webFallbackUrl.isNullOrBlank() && webFallbackUrl.startsWith("https://")) {
             val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse(webFallbackUrl)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }

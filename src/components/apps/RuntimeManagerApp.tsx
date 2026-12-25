@@ -15,6 +15,7 @@ import {
   Play,
   RefreshCw,
   Scale,
+  Settings,
   Shield,
   ShieldCheck,
   Smartphone,
@@ -23,6 +24,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
+import type { SettingsSectionId } from '../../data/types';
 import { formatBytes } from '../../utils/cryptoAndApk';
 import { probeBrowserGpu } from '../../utils/gpuProbe';
 import {
@@ -63,6 +65,7 @@ type RuntimeCenterTab = 'center' | 'components' | 'exe' | 'licenses';
 
 interface RuntimeManagerAppProps {
   onOpenSourceFile?: (path: string) => void;
+  onOpenSettings?: (section?: SettingsSectionId) => void;
 }
 
 const RUNTIME_SOURCE_SHORTCUTS = [
@@ -161,7 +164,7 @@ function mapNativeState(raw: string): RuntimeInstallState {
   }
 }
 
-export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) {
+export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeManagerAppProps) {
   const gpu = useMemo(() => probeBrowserGpu(), []);
   const autoGpu = useMemo(() => selectAutoGraphicsBackend(gpu), [gpu]);
   const readiness = useMemo(() => evaluateBuiltInCatalogReadiness(), []);
@@ -1053,6 +1056,16 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
                 {showTechnicalDetails ? 'Sembunyikan Detail Teknis & Log' : 'Detail Teknis & Log'}
               </button>
               <div className="flex items-center gap-3">
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSettings('runtime')}
+                    className="inline-flex items-center gap-1 hover:text-white cursor-pointer"
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                    Settings
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void runBootstrap('validate')}

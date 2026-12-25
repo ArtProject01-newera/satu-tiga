@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useVisibilityClock } from '../utils/useVisibilityClock';
 import {
   Battery,
   BatteryCharging,
@@ -42,12 +42,7 @@ export function DesktopWidgets({
   onOpenControlCenter,
   onLockScreen,
 }: DesktopWidgetsProps) {
-  const [now, setNow] = useState(() => new Date());
-
-  useEffect(() => {
-    const id = setInterval(() => setNow(new Date()), 10000);
-    return () => clearInterval(id);
-  }, []);
+  const now = useVisibilityClock({ enabled: showClockWidget, tickSeconds: false });
 
   if (!showClockWidget && !showStatusWidget) return null;
 

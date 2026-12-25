@@ -12,8 +12,8 @@ import {
   Sun,
   User,
 } from 'lucide-react';
-import { APP_MAP, BUILT_IN_START_APPS } from '../data/desktopApps';
-import type { AppId, ThemeMode } from '../data/types';
+import { ANDROID_INTENT_APPS, APP_MAP, BUILT_IN_START_APPS } from '../data/desktopApps';
+import type { AppId, SettingsSectionId, ThemeMode } from '../data/types';
 import { AppIcon } from './AppIcon';
 
 interface StartMenuProps {
@@ -21,6 +21,7 @@ interface StartMenuProps {
   theme: ThemeMode;
   recentAppIds: string[];
   onLaunchApp: (appId: AppId, initialPath?: string) => void;
+  onOpenSettings?: (section?: SettingsSectionId) => void;
   onAppContextMenu?: (appId: AppId, x: number, y: number) => void;
   onToggleTheme: () => void;
   onLockScreen: () => void;
@@ -33,6 +34,7 @@ export function StartMenu({
   theme,
   recentAppIds,
   onLaunchApp,
+  onOpenSettings,
   onAppContextMenu,
   onToggleTheme,
   onLockScreen,
@@ -240,6 +242,65 @@ export function StartMenu({
                 </button>
               ))}
             </div>
+          </section>
+        )}
+
+        {/* Separated Installed Android Apps section */}
+        {!query.trim() && !allAppsMode && (
+          <section className="pt-3 border-t border-blue-400/15 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-800 dark:text-blue-100">
+                Installed Android Apps
+              </h3>
+              <button
+                type="button"
+                onClick={() => openApp('appstore')}
+                className="text-[10.5px] text-sky-600 dark:text-sky-300 hover:underline"
+              >
+                App Library
+              </button>
+            </div>
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+              {ANDROID_INTENT_APPS.map((app) => (
+                <button
+                  key={app.id}
+                  type="button"
+                  onClick={() => openApp(app.id)}
+                  className="flex flex-col items-center gap-1.5 py-2.5 px-2 rounded-2xl hover:bg-blue-500/15 border border-transparent hover:border-blue-400/25 transition-all"
+                >
+                  <AppIcon appId={app.id} size="md" />
+                  <span className="text-[10.5px] font-medium text-center leading-tight line-clamp-1">
+                    {app.shortName}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Separated Windows Environment Status */}
+        {!query.trim() && !allAppsMode && (
+          <section className="pt-3 border-t border-blue-400/15 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="text-slate-600 dark:text-slate-300">
+              <span className="font-semibold text-slate-800 dark:text-blue-100">Windows Environment:</span>{' '}
+              Wine / Box64 / DXVK / Mesa Turnip (buka Runtime Manager untuk cek kesiapan).
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setQuery('');
+                setPowerOpen(false);
+                onClose();
+                if (onOpenSettings) {
+                  onOpenSettings('runtime');
+                } else {
+                  onLaunchApp('runtime');
+                }
+              }}
+              className="px-2.5 py-1 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/30 text-violet-700 dark:text-violet-200 font-medium whitespace-nowrap"
+            >
+              Runtime &amp; Components
+            </button>
           </section>
         )}
       </div>

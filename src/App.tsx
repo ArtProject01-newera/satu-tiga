@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { AppContextMenu } from './components/AppContextMenu';
 import { AppIcon } from './components/AppIcon';
@@ -13,8 +13,6 @@ import { ControlCenter } from './components/ControlCenter';
 import { DesktopWidgets } from './components/DesktopWidgets';
 import { DesktopWindow } from './components/DesktopWindow';
 import { DynamicIsland } from './components/DynamicIsland';
-import { LockscreenOverlay } from './components/LockscreenOverlay';
-import { InitialSetupScreen } from './components/InitialSetupScreen';
 import {
   isRuntimeSnapshotReady,
   loadFirstLaunchMemory,
@@ -27,37 +25,94 @@ import type { DesktopNotification } from './components/NotificationCenter';
 import { StartMenu } from './components/StartMenu';
 import { Taskbar } from './components/Taskbar';
 import { WindowSwitcherOverlay } from './components/WindowSwitcherOverlay';
-import { ApkManagerApp } from './components/apps/ApkManagerApp';
-import { ArchitectureApp } from './components/apps/ArchitectureApp';
-import { BrowserApp } from './components/apps/BrowserApp';
-import { GpuInspectorApp } from './components/apps/GpuInspectorApp';
-import {
-  AndroidIntentLauncherApp,
-  FeedbackApp,
-  ThemesApp,
-  WeatherApp,
-} from './components/apps/InfoAndIntentApps';
-import {
-  CameraApp,
-  GalleryApp,
-  RecorderApp,
-  ScannerApp,
-} from './components/apps/MediaAndScanApps';
-import {
-  CalculatorApp,
-  CalendarApp,
-  ClockApp,
-  NotesApp,
-} from './components/apps/ProductivityApps';
-import { RuntimeManagerApp } from './components/apps/RuntimeManagerApp';
-import { SettingsApp } from './components/apps/SettingsApp';
-import { SystemInfoApp } from './components/apps/SystemInfoApp';
-import {
-  RecycleBinApp,
-  ThisPcApp,
-  UninstallerApp,
-  WorkspaceFileManagerApp,
-} from './components/apps/SystemUtilitiesApps';
+
+const LockscreenOverlay = lazy(() =>
+  import('./components/LockscreenOverlay').then((m) => ({ default: m.LockscreenOverlay }))
+);
+const InitialSetupScreen = lazy(() =>
+  import('./components/InitialSetupScreen').then((m) => ({ default: m.InitialSetupScreen }))
+);
+const ApkManagerApp = lazy(() =>
+  import('./components/apps/ApkManagerApp').then((m) => ({ default: m.ApkManagerApp }))
+);
+const ArchitectureApp = lazy(() =>
+  import('./components/apps/ArchitectureApp').then((m) => ({ default: m.ArchitectureApp }))
+);
+const BrowserApp = lazy(() =>
+  import('./components/apps/BrowserApp').then((m) => ({ default: m.BrowserApp }))
+);
+const GpuInspectorApp = lazy(() =>
+  import('./components/apps/GpuInspectorApp').then((m) => ({ default: m.GpuInspectorApp }))
+);
+const AndroidIntentLauncherApp = lazy(() =>
+  import('./components/apps/InfoAndIntentApps').then((m) => ({ default: m.AndroidIntentLauncherApp }))
+);
+const FeedbackApp = lazy(() =>
+  import('./components/apps/InfoAndIntentApps').then((m) => ({ default: m.FeedbackApp }))
+);
+const ThemesApp = lazy(() =>
+  import('./components/apps/InfoAndIntentApps').then((m) => ({ default: m.ThemesApp }))
+);
+const WeatherApp = lazy(() =>
+  import('./components/apps/InfoAndIntentApps').then((m) => ({ default: m.WeatherApp }))
+);
+const CameraApp = lazy(() =>
+  import('./components/apps/MediaAndScanApps').then((m) => ({ default: m.CameraApp }))
+);
+const GalleryApp = lazy(() =>
+  import('./components/apps/MediaAndScanApps').then((m) => ({ default: m.GalleryApp }))
+);
+const RecorderApp = lazy(() =>
+  import('./components/apps/MediaAndScanApps').then((m) => ({ default: m.RecorderApp }))
+);
+const ScannerApp = lazy(() =>
+  import('./components/apps/MediaAndScanApps').then((m) => ({ default: m.ScannerApp }))
+);
+const CalculatorApp = lazy(() =>
+  import('./components/apps/ProductivityApps').then((m) => ({ default: m.CalculatorApp }))
+);
+const CalendarApp = lazy(() =>
+  import('./components/apps/ProductivityApps').then((m) => ({ default: m.CalendarApp }))
+);
+const ClockApp = lazy(() =>
+  import('./components/apps/ProductivityApps').then((m) => ({ default: m.ClockApp }))
+);
+const NotesApp = lazy(() =>
+  import('./components/apps/ProductivityApps').then((m) => ({ default: m.NotesApp }))
+);
+const AppStoreApp = lazy(() =>
+  import('./components/apps/PcExperienceApps').then((m) => ({ default: m.AppStoreApp }))
+);
+const ControlPanelApp = lazy(() =>
+  import('./components/apps/PcExperienceApps').then((m) => ({ default: m.ControlPanelApp }))
+);
+const TaskManagerApp = lazy(() =>
+  import('./components/apps/PcExperienceApps').then((m) => ({ default: m.TaskManagerApp }))
+);
+const TerminalApp = lazy(() =>
+  import('./components/apps/PcExperienceApps').then((m) => ({ default: m.TerminalApp }))
+);
+const RuntimeManagerApp = lazy(() =>
+  import('./components/apps/RuntimeManagerApp').then((m) => ({ default: m.RuntimeManagerApp }))
+);
+const SettingsApp = lazy(() =>
+  import('./components/apps/SettingsApp').then((m) => ({ default: m.SettingsApp }))
+);
+const SystemInfoApp = lazy(() =>
+  import('./components/apps/SystemInfoApp').then((m) => ({ default: m.SystemInfoApp }))
+);
+const RecycleBinApp = lazy(() =>
+  import('./components/apps/SystemUtilitiesApps').then((m) => ({ default: m.RecycleBinApp }))
+);
+const ThisPcApp = lazy(() =>
+  import('./components/apps/SystemUtilitiesApps').then((m) => ({ default: m.ThisPcApp }))
+);
+const UninstallerApp = lazy(() =>
+  import('./components/apps/SystemUtilitiesApps').then((m) => ({ default: m.UninstallerApp }))
+);
+const WorkspaceFileManagerApp = lazy(() =>
+  import('./components/apps/SystemUtilitiesApps').then((m) => ({ default: m.WorkspaceFileManagerApp }))
+);
 import {
   ACCENT_PRESETS,
   APP_MAP,
@@ -71,6 +126,7 @@ import type {
   AppId,
   DesktopSettings,
   PerformanceProfile,
+  SettingsSectionId,
   SnapZone,
   TaskbarAlignment,
   ThemeMode,
@@ -135,6 +191,8 @@ import {
 } from './utils/windowManager';
 
 const SETTINGS_STORAGE_KEY = 'nexora.desktop.settings.v2';
+const DESKTOP_LAYOUT_VERSION_KEY = 'nexora.desktop.layoutVersion.v1';
+const CURRENT_DESKTOP_LAYOUT_VERSION = 'pc-10-v1';
 const DISPLAY_SCALE_STORAGE_KEY = 'nexora.desktop.displayScale.v1';
 const WINDOWS_STORAGE_KEY = 'nexora.desktop.windows.v2';
 const VALID_APP_IDS = new Set<string>(DESKTOP_APPS.map((a) => a.id));
@@ -142,7 +200,7 @@ const INTERNAL_WINDOW_APP_IDS = new Set<string>(
   DESKTOP_APPS.filter((a) => !isExternalAndroidApp(a.id)).map((a) => a.id)
 );
 const BUILT_IN_START_IDS = new Set<string>(BUILT_IN_START_APPS.map((a) => a.id));
-const DEFAULT_PINNED_TASKBAR_IDS: AppId[] = ['files', 'chrome', 'settings'];
+const DEFAULT_PINNED_TASKBAR_IDS: AppId[] = ['files', 'browser', 'settings'];
 
 const DEFAULT_SETTINGS: DesktopSettings = {
   theme: 'dark',
@@ -183,7 +241,7 @@ const DEFAULT_SETTINGS: DesktopSettings = {
   mobileDataEnabled: true,
   airplaneMode: false,
   defaultFileManager: 'files',
-  defaultBrowser: 'chrome',
+  defaultBrowser: 'browser',
   runtimeIsolationEnabled: true,
   safOnlyPolicy: true,
   requireInstallConsent: true,
@@ -194,11 +252,21 @@ const DEFAULT_SETTINGS: DesktopSettings = {
 function loadInitialSettings(): DesktopSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
+    if (!raw) {
+      localStorage.setItem(DESKTOP_LAYOUT_VERSION_KEY, CURRENT_DESKTOP_LAYOUT_VERSION);
+      return DEFAULT_SETTINGS;
+    }
     const parsed = JSON.parse(raw) as Partial<DesktopSettings>;
-    const rawPositions = Array.isArray(parsed.iconPositions)
-      ? parsed.iconPositions.filter((p) => VALID_APP_IDS.has(p.appId))
-      : [];
+    const layoutVersion = localStorage.getItem(DESKTOP_LAYOUT_VERSION_KEY);
+    const shouldMigrateLayout = layoutVersion !== CURRENT_DESKTOP_LAYOUT_VERSION;
+    if (shouldMigrateLayout) {
+      localStorage.setItem(DESKTOP_LAYOUT_VERSION_KEY, CURRENT_DESKTOP_LAYOUT_VERSION);
+    }
+
+    const rawPositions =
+      !shouldMigrateLayout && Array.isArray(parsed.iconPositions)
+        ? parsed.iconPositions.filter((p) => VALID_APP_IDS.has(p.appId))
+        : [];
     const mergedPositions =
       rawPositions.length > 0
         ? [
@@ -209,12 +277,16 @@ function loadInitialSettings(): DesktopSettings {
           ]
         : DEFAULT_ICON_POSITIONS;
 
-    const validHidden = Array.isArray(parsed.hiddenDesktopAppIds)
-      ? parsed.hiddenDesktopAppIds.filter((id): id is AppId => VALID_APP_IDS.has(id))
-      : [];
-    const validPinned = Array.isArray(parsed.pinnedTaskbarAppIds)
+    const validHidden =
+      !shouldMigrateLayout && Array.isArray(parsed.hiddenDesktopAppIds)
+        ? parsed.hiddenDesktopAppIds.filter((id): id is AppId => VALID_APP_IDS.has(id))
+        : [];
+    const validPinnedRaw = Array.isArray(parsed.pinnedTaskbarAppIds)
       ? parsed.pinnedTaskbarAppIds.filter((id): id is AppId => VALID_APP_IDS.has(id))
       : DEFAULT_PINNED_TASKBAR_IDS;
+    const validPinned = shouldMigrateLayout
+      ? validPinnedRaw.map((id) => (id === 'chrome' ? 'browser' : id))
+      : validPinnedRaw;
 
     return {
       ...DEFAULT_SETTINGS,
@@ -312,9 +384,9 @@ function loadInitialSettings(): DesktopSettings {
           ? parsed.defaultFileManager
           : 'files',
       defaultBrowser:
-        parsed.defaultBrowser && VALID_APP_IDS.has(parsed.defaultBrowser)
+        !shouldMigrateLayout && parsed.defaultBrowser && VALID_APP_IDS.has(parsed.defaultBrowser)
           ? parsed.defaultBrowser
-          : 'chrome',
+          : 'browser',
       runtimeIsolationEnabled: parsed.runtimeIsolationEnabled !== false,
       safOnlyPolicy: parsed.safOnlyPolicy !== false,
       requireInstallConsent: parsed.requireInstallConsent !== false,
@@ -463,7 +535,17 @@ export default function App() {
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [screenRecordNotice, setScreenRecordNotice] = useState<string | null>(null);
   const [wallpaperFailed, setWallpaperFailed] = useState(false);
-  const [parallax, setParallax] = useState({ x: 0, y: 0 });
+  const wallpaperImgRef = useRef<HTMLImageElement | null>(null);
+  const parallaxRafRef = useRef<number | null>(null);
+  const resetParallax = useCallback(() => {
+    if (parallaxRafRef.current !== null) {
+      cancelAnimationFrame(parallaxRafRef.current);
+      parallaxRafRef.current = null;
+    }
+    if (wallpaperImgRef.current) {
+      wallpaperImgRef.current.style.transform = '';
+    }
+  }, []);
   const [battery, setBattery] = useState<{ percent: number | null; charging: boolean }>({
     percent: null,
     charging: false,
@@ -485,7 +567,7 @@ export default function App() {
       id: 'builtin-apps',
       title: 'NEXORA Desktop Siap',
       message:
-        '18 aplikasi bawaan aktif di Start Menu dan 4 shortcut utama (This PC, Uninstaller, Chrome, Recycle Bin) tampil di desktop.',
+        '10 aplikasi PC bawaan aktif di desktop (This PC, File Explorer, Settings, Control Panel, Recycle Bin, Task Manager, Terminal, App Store, Browser, Uninstaller).',
       timestamp: 'Sesi ini',
       read: false,
     },
@@ -771,21 +853,36 @@ export default function App() {
     launchToastTimerRef.current = setTimeout(() => setLaunchToast(null), 3200);
   }, []);
 
+  const [pendingSettingsSection, setPendingSettingsSection] = useState<SettingsSectionId | undefined>();
+
   const launchApp = useCallback(
-    (appId: AppId, initialPath?: string, initialFolder?: string) => {
+    (
+      appId: AppId,
+      initialPath?: string,
+      initialFolder?: string,
+      settingsSection?: SettingsSectionId,
+      initialUrl?: string
+    ) => {
       closeAllPopovers();
       if (BUILT_IN_START_IDS.has(appId)) {
         setRecentAppIds((prev) => [appId, ...prev.filter((id) => id !== appId)].slice(0, 6));
       }
+      if (appId === 'settings' && settingsSection) {
+        setPendingSettingsSection(settingsSection);
+      }
       executeApplicationLaunch(
         appId,
         {
-          onOpenInternalWindow: (meta, pathArg, folderArg) => {
+          onOpenInternalWindow: (meta, pathArg, folderArg, extra) => {
+            const sectionArg = extra?.settingsSection;
+            const urlArg = extra?.initialUrl;
             const payload =
-              pathArg || folderArg
+              pathArg || folderArg || sectionArg || urlArg
                 ? {
                     ...(pathArg ? { initialPath: pathArg } : {}),
                     ...(folderArg ? { initialFolder: folderArg } : {}),
+                    ...(sectionArg ? { settingsSection: sectionArg } : {}),
+                    ...(urlArg ? { initialUrl: urlArg } : {}),
                   }
                 : undefined;
             setWindows((prev) =>
@@ -812,10 +909,17 @@ export default function App() {
             pushNotification('Gagal Membuka Aplikasi', result.message);
           },
         },
-        { initialPath, initialFolder }
+        { initialPath, initialFolder, settingsSection, initialUrl }
       );
     },
     [viewport, closeAllPopovers, showLaunchToast, pushNotification]
+  );
+
+  const openSettings = useCallback(
+    (section?: SettingsSectionId) => {
+      launchApp('settings', undefined, undefined, section ?? 'system');
+    },
+    [launchApp]
   );
 
   const handleTogglePinTaskbar = useCallback(
@@ -848,9 +952,9 @@ export default function App() {
   const handleRefreshDesktop = useCallback(() => {
     setSelectedIconId(null);
     setWallpaperFailed(false);
-    setParallax({ x: 0, y: 0 });
+    resetParallax();
     pushNotification('Desktop Disegarkan', 'Layout, widget, dan layer Glassmorphism diperbarui.');
-  }, [pushNotification]);
+  }, [pushNotification, resetParallax]);
 
   const handleTriggerScreenRecord = useCallback(() => {
     const supported =
@@ -899,7 +1003,15 @@ export default function App() {
     }
     const nx = (e.clientX / Math.max(1, physicalViewport.width) - 0.5) * -14;
     const ny = (e.clientY / Math.max(1, physicalViewport.height) - 0.5) * -10;
-    setParallax({ x: nx, y: ny });
+    if (parallaxRafRef.current !== null) {
+      cancelAnimationFrame(parallaxRafRef.current);
+    }
+    parallaxRafRef.current = requestAnimationFrame(() => {
+      parallaxRafRef.current = null;
+      if (wallpaperImgRef.current) {
+        wallpaperImgRef.current.style.transform = `scale(1.04) translate3d(${nx.toFixed(2)}px, ${ny.toFixed(2)}px, 0)`;
+      }
+    });
   };
 
   const handleDesktopContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1048,7 +1160,7 @@ export default function App() {
     setGalleryPhotos([]);
     setRecycleItems([]);
     setFeedbackItems([]);
-    setRecentAppIds(['files', 'notes', 'chrome', 'weather']);
+    setRecentAppIds(['files', 'notes', 'browser', 'weather']);
     pushNotification('Data Lokal Direset', 'Semua file, catatan, foto, dan cache lokal dikembalikan awal.');
     return 'Data lokal aplikasi bawaan berhasil direset.';
   }, [pushNotification]);
@@ -1097,13 +1209,64 @@ export default function App() {
           />
         );
       case 'thispc':
-        return <ThisPcApp onLaunchApp={launchApp} />;
+        return (
+          <ThisPcApp
+            files={workspaceFiles}
+            onLaunchApp={launchApp}
+            onInspectApkFile={(file) => {
+              setPendingApkFile(file);
+              launchApp('apk');
+            }}
+          />
+        );
+      case 'controlpanel':
+        return (
+          <ControlPanelApp
+            onLaunchApp={launchApp}
+            onOpenSettings={openSettings}
+          />
+        );
+      case 'taskmanager':
+        return (
+          <TaskManagerApp
+            windows={windows}
+            activeWindowId={activeWindowId}
+            nativeRuntimeSnapshot={nativeRuntimeSnapshot}
+            onFocusWindow={(id) => setWindows((prev) => focusWindow(prev, id))}
+            onMinimizeWindow={(id) => setWindows((prev) => minimizeWindow(prev, id))}
+            onCloseWindow={(id) => setWindows((prev) => closeWindow(prev, id))}
+            onOpenSettings={openSettings}
+            onLaunchApp={launchApp}
+          />
+        );
+      case 'terminal':
+        return (
+          <TerminalApp
+            files={workspaceFiles}
+            windows={windows}
+            onLaunchApp={launchApp}
+            onOpenSettings={openSettings}
+            onAddFile={(file) => setWorkspaceFiles((prev) => [file, ...prev])}
+            onDeleteFile={handleDeleteFileToRecycle}
+          />
+        );
+      case 'appstore':
+        return (
+          <AppStoreApp
+            settings={settings}
+            nativeRuntimeSnapshot={nativeRuntimeSnapshot}
+            onUpdateSettings={updateSettings}
+            onLaunchApp={launchApp}
+            onOpenSettings={openSettings}
+          />
+        );
       case 'uninstaller':
         return (
           <UninstallerApp
             settings={settings}
             onUpdateSettings={updateSettings}
             onClearAppData={handleClearLocalAppData}
+            onLaunchApp={launchApp}
           />
         );
       case 'recycle':
@@ -1185,9 +1348,32 @@ export default function App() {
         // they launch directly via ApplicationLaunchManager.
         return null;
       case 'browser':
-        return <BrowserApp onOpenSourceFile={handleOpenSourceFile} />;
+        return (
+          <BrowserApp
+            onOpenSourceFile={handleOpenSourceFile}
+            initialUrl={win.payload?.initialUrl}
+            isActive={activeWindowId === win.id && !win.isMinimized}
+            isObscured={
+              startMenuOpen ||
+              controlCenterOpen ||
+              calendarOpen ||
+              switcherOpen ||
+              isLocked ||
+              Boolean(contextMenu) ||
+              Boolean(appContextMenu) ||
+              Boolean(infoModalAppId) ||
+              forceShowInitialSetup
+            }
+            displayScale={displayScale}
+          />
+        );
       case 'runtime':
-        return <RuntimeManagerApp onOpenSourceFile={handleOpenSourceFile} />;
+        return (
+          <RuntimeManagerApp
+            onOpenSourceFile={handleOpenSourceFile}
+            onOpenSettings={openSettings}
+          />
+        );
       case 'apk':
         return (
           <ApkManagerApp
@@ -1252,7 +1438,7 @@ export default function App() {
             }}
             onOptimizeMemory={() => {
               setNotifications((prev) => prev.filter((item) => !item.read));
-              setParallax({ x: 0, y: 0 });
+              resetParallax();
               const msg =
                 settings.language === 'id'
                   ? 'Cache UI & notifikasi terbaca dibersihkan.'
@@ -1286,6 +1472,8 @@ export default function App() {
             onExportZip={handleExportZip}
             onOpenLockscreen={() => setIsLocked(true)}
             onOpenInitialSetup={() => setForceShowInitialSetup(true)}
+            requestedSection={pendingSettingsSection ?? win.payload?.settingsSection}
+            onSectionConsumed={() => setPendingSettingsSection(undefined)}
           />
         );
     }
@@ -1305,17 +1493,13 @@ export default function App() {
       {/* HD Wallpaper Layer with Subtle Parallax */}
       {!wallpaperFailed ? (
         <img
+          ref={wallpaperImgRef}
           src={currentWallpaper.src}
           alt={`NEXORA wallpaper ${currentWallpaper.name}`}
           decoding="async"
+          fetchPriority="high"
           referrerPolicy="no-referrer"
           onError={() => setWallpaperFailed(true)}
-          style={{
-            transform:
-              settings.parallaxEnabled && !settings.powerSaverUi && settings.animationsEnabled
-                ? `scale(1.04) translate(${parallax.x}px, ${parallax.y}px)`
-                : undefined,
-          }}
           className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none transition-transform duration-300 ease-out"
         />
       ) : (
@@ -1364,7 +1548,7 @@ export default function App() {
             setControlCenterOpen(true);
           }}
           onLockScreen={() => setIsLocked(true)}
-          onOpenRuntime={() => launchApp('settings')}
+          onOpenSettings={() => openSettings('system')}
         />
       )}
 
@@ -1562,7 +1746,15 @@ export default function App() {
               )
             }
           >
-            {renderAppContent(win)}
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center p-6 text-xs text-slate-400">
+                  Memuat {meta.name}...
+                </div>
+              }
+            >
+              {renderAppContent(win)}
+            </Suspense>
           </DesktopWindow>
         );
       })}
@@ -1588,6 +1780,7 @@ export default function App() {
         theme={settings.theme}
         recentAppIds={recentAppIds}
         onLaunchApp={launchApp}
+        onOpenSettings={openSettings}
         onAppContextMenu={(appId, x, y) => {
           setContextMenu(null);
           setAppContextMenu({ appId, x: x / displayScale, y: y / displayScale });
@@ -1615,7 +1808,7 @@ export default function App() {
           setNotifications((prev) => prev.filter((item) => item.id !== id))
         }
         onClearNotifications={() => setNotifications([])}
-        onOpenSettings={() => launchApp('settings')}
+        onOpenSettings={() => openSettings('system')}
         onClose={() => setControlCenterOpen(false)}
       />
 
@@ -1683,7 +1876,13 @@ export default function App() {
             >
               <X className="w-4 h-4" />
             </button>
-            <AndroidIntentLauncherApp appId={infoModalAppId} />
+            <Suspense
+              fallback={
+                <div className="p-6 text-center text-xs text-slate-400">Memuat info aplikasi...</div>
+              }
+            >
+              <AndroidIntentLauncherApp appId={infoModalAppId} />
+            </Suspense>
           </div>
         </div>
       )}
@@ -1802,12 +2001,16 @@ export default function App() {
       )}
 
       {/* Minimalist Lockscreen Overlay */}
-      <LockscreenOverlay
-        isLocked={isLocked}
-        wallpaperSrc={currentWallpaper.src}
-        wallpaperName={currentWallpaper.name}
-        onUnlock={() => setIsLocked(false)}
-      />
+      {isLocked && (
+        <Suspense fallback={null}>
+          <LockscreenOverlay
+            isLocked={isLocked}
+            wallpaperSrc={currentWallpaper.src}
+            wallpaperName={currentWallpaper.name}
+            onUnlock={() => setIsLocked(false)}
+          />
+        </Suspense>
+      )}
 
       {/* First Launch Setup Gate (Direct Desktop once installed & verified) */}
       {(() => {
@@ -1819,22 +2022,24 @@ export default function App() {
           shouldShowFirstLaunchSetup(firstLaunchMemory, isNativeAndroid, nativeRuntimeSnapshot);
         if (!shouldGate) return null;
         return (
-          <InitialSetupScreen
-            wallpaperSrc={currentWallpaper.src}
-            memory={firstLaunchMemory}
-            onUpdateMemory={(next) => setFirstLaunchMemory(next)}
-            onEnterDesktopVerified={() => setForceShowInitialSetup(false)}
-            onPreviewDesktopWithoutEngine={() => {
-              const next: FirstLaunchMemory = {
-                ...firstLaunchMemory,
-                previewBypassed: true,
-                lastCheckedIso: new Date().toISOString(),
-              };
-              saveFirstLaunchMemory(next);
-              setFirstLaunchMemory(next);
-              setForceShowInitialSetup(false);
-            }}
-          />
+          <Suspense fallback={null}>
+            <InitialSetupScreen
+              wallpaperSrc={currentWallpaper.src}
+              memory={firstLaunchMemory}
+              onUpdateMemory={(next) => setFirstLaunchMemory(next)}
+              onEnterDesktopVerified={() => setForceShowInitialSetup(false)}
+              onPreviewDesktopWithoutEngine={() => {
+                const next: FirstLaunchMemory = {
+                  ...firstLaunchMemory,
+                  previewBypassed: true,
+                  lastCheckedIso: new Date().toISOString(),
+                };
+                saveFirstLaunchMemory(next);
+                setFirstLaunchMemory(next);
+                setForceShowInitialSetup(false);
+              }}
+            />
+          </Suspense>
         );
       })()}
     </main>

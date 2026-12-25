@@ -69,7 +69,20 @@ android {
             ndk {
                 abiFilters.clear()
                 abiFilters += "arm64-v8a"
+                debugSymbolLevel = "SYMBOL_TABLE"
             }
+        }
+    }
+
+    bundle {
+        abi {
+            enableSplit = true
+        }
+        density {
+            enableSplit = true
+        }
+        language {
+            enableSplit = true
         }
     }
 
@@ -93,6 +106,9 @@ android {
             excludes += "/META-INF/DEPENDENCIES"
             excludes += "/META-INF/LICENSE*"
             excludes += "/META-INF/NOTICE*"
+            excludes += "/META-INF/*.version"
+            excludes += "DebugProbesKt.bin"
+            excludes += "**/*.kotlin_builtins"
         }
     }
 
@@ -167,8 +183,11 @@ dependencies {
 -keepclassmembers class com.nexora.desktop.bridge.NexoraWebViewBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
+-keep class com.nexora.desktop.browser.** { *; }
 -keep class com.nexora.desktop.overlay.FloatingDesktopOverlayService { *; }
 -keep class com.nexora.system.apps.AndroidWindowCompatibility { *; }
+-keep class com.nexora.system.apps.UniversalAppCatalog { *; }
+-keep class com.nexora.system.apps.UniversalFloatingWindowEngine { *; }
 -keep class androidx.webkit.** { *; }
 `,
   },
@@ -194,8 +213,12 @@ dependencies {
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
-    <!-- Package visibility Android 11+ (API 30+) agar NexoraWebViewBridge dapat mendeteksi & membuka app eksternal -->
+    <!-- Package visibility Android 11+ (API 30+) resmi untuk mendeteksi semua aplikasi launcher tanpa QUERY_ALL_PACKAGES -->
     <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <package android:name="com.android.chrome" />
         <package android:name="com.google.android.youtube" />
         <package android:name="com.google.android.gm" />
@@ -597,6 +620,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewAssetLoader
 import com.nexora.desktop.bridge.NexoraWebViewBridge
+import com.nexora.desktop.browser.NexoraBrowserEngine
 import com.nexora.desktop.overlay.FloatingDesktopOverlayService
 import com.nexora.runtime.builtin.BootstrapOperationMode
 import com.nexora.runtime.builtin.DeviceRuntimeProfile
@@ -604,6 +628,8 @@ import com.nexora.runtime.builtin.ExeLaunchResult
 import com.nexora.runtime.builtin.NativeEngineProbe
 import com.nexora.system.apps.AndroidAppLauncher
 import com.nexora.system.apps.AndroidWindowCompatibility
+import com.nexora.system.apps.UniversalAppCatalog
+import com.nexora.system.apps.UniversalFloatingWindowEngine
 import com.nexora.system.launcher.ApplicationLaunchManager
 import com.nexora.system.logging.NexoraLogger
 import com.nexora.system.perf.NexoraStartupTracker
@@ -616,6 +642,11 @@ import java.util.concurrent.Executors
 class MainActivity : ComponentActivity() {
 
     private var webView: WebView? = null
+    private var browserContainer: FrameLayout? = null
+    private var fullscreenVideoContainer: FrameLayout? = null
+    private var browserEngine: NexoraBrowserEngine? = null
+    private var appCatalog: UniversalAppCatalog? = null
+    private var floatingWindowEngine: UniversalFloatingWindowEngine? = null
     private var errorOverlay: LinearLayout? = null
     private var errorMessageView: TextView? = null
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -661,10 +692,40 @@ class MainActivity : ComponentActivity() {
             )
         }
 
+        val browserLayer = FrameLayout(this).apply {
+            setBackgroundColor(AndroidColor.parseColor("#0F172A"))
+            visibility = View.GONE
+        }
+        browserContainer = browserLayer
+        val fullscreenLayer = FrameLayout(this).apply {
+            setBackgroundColor(AndroidColor.BLACK)
+            visibility = View.GONE
+        }
+        fullscreenVideoContainer = fullscreenLayer
+
+        browserEngine = NexoraBrowserEngine(
+            activity = this,
+            browserContainer = browserLayer,
+            fullscreenContainer = fullscreenLayer,
+            onEventJson = { eventJson -> dispatchBrowserEvent(eventJson) },
+            onRequestFileChooser = { cb, params -> launchSafFileChooser(cb, params) },
+        )
+
         val desktopWebView = createDesktopWebView()
         webView = desktopWebView
         root.addView(
             desktopWebView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        root.addView(
+            browserLayer,
+            FrameLayout.LayoutParams(0, 0)
+        )
+        root.addView(
+            fullscreenLayer,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -700,6 +761,10 @@ class MainActivity : ComponentActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (browserEngine?.isFullscreenVideoActive() == true) {
+                    browserEngine?.exitFullscreenVideo()
+                    return
+                }
                 val activeWeb = webView
                 if (activeWeb != null) {
                     activeWeb.evaluateJavascript(
@@ -735,7 +800,7 @@ class MainActivity : ComponentActivity() {
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                databaseEnabled = true
+                databaseEnabled = false
                 allowFileAccess = false
                 allowContentAccess = false
                 javaScriptCanOpenWindowsAutomatically = false
@@ -786,6 +851,43 @@ class MainActivity : ComponentActivity() {
                     onValidateBuiltInRuntime = { scheduleRuntimeOperation("validate") },
                     onDownloadComponentRuntime = { componentId -> scheduleRuntimeComponentRepair(componentId) },
                     onLaunchWindowsExe = { path -> executeWindowsExe(path) },
+                    isNativeBrowserAvailable = { browserEngine != null },
+                    onBrowserSyncViewport = { tabId, url, xCss, yCss, wCss, hCss, visible, desktopMode, zoomPct, cookies ->
+                        browserEngine?.syncViewport(tabId, url, xCss, yCss, wCss, hCss, visible, desktopMode, zoomPct, cookies) ?: false
+                    },
+                    onBrowserNavigate = { tabId, url -> browserEngine?.navigate(tabId, url) ?: false },
+                    onBrowserBack = { tabId -> browserEngine?.goBack(tabId) ?: false },
+                    onBrowserForward = { tabId -> browserEngine?.goForward(tabId) ?: false },
+                    onBrowserReload = { tabId -> browserEngine?.reload(tabId) ?: false },
+                    onBrowserStop = { tabId -> browserEngine?.stop(tabId) ?: false },
+                    onBrowserCloseTab = { tabId -> browserEngine?.closeTab(tabId) ?: false },
+                    onBrowserHideAll = { browserEngine?.hideAll() ?: false },
+                    onBrowserSetZoom = { tabId, zoomPct -> browserEngine?.setZoom(tabId, zoomPct) ?: false },
+                    onBrowserSetDesktopMode = { tabId, mode -> browserEngine?.setDesktopMode(tabId, mode) ?: false },
+                    onBrowserSetCookiesEnabled = { enabled -> browserEngine?.setCookiesEnabled(enabled) ?: false },
+                    onBrowserClearData = { cache, cookies, history -> browserEngine?.clearBrowsingData(cache, cookies, history) ?: false },
+                    onBrowserGetDownloadsJson = { browserEngine?.getDownloadsJson() ?: "[]" },
+                    onBrowserStartDownload = { url, fileName, mime -> browserEngine?.startDownload(url, fileName, mime) ?: false },
+                    onBrowserOpenDownload = { id -> browserEngine?.openDownload(id) ?: false },
+                    onBrowserCancelDownload = { id -> browserEngine?.cancelDownload(id) ?: false },
+                    onGetInstalledAndroidAppsJson = {
+                        val catalog = appCatalog ?: UniversalAppCatalog(this@MainActivity).also { appCatalog = it }
+                        catalog.toJsonString()
+                    },
+                    onLaunchAndroidAppWithOptions = { pkg, mode, x, y, w, h ->
+                        val engine = floatingWindowEngine ?: UniversalFloatingWindowEngine(this@MainActivity).also { floatingWindowEngine = it }
+                        engine.launchWithOptions(pkg, mode, x, y, w, h)
+                    },
+                    onGetAndroidFloatingSessionsJson = {
+                        floatingWindowEngine?.getSessionsJson() ?: "[]"
+                    },
+                    onUpdateAndroidFloatingSession = { pkg, action, x, y, w, h ->
+                        floatingWindowEngine?.updateSession(pkg, action, x, y, w, h) ?: false
+                    },
+                    onOpenAndroidAppSettings = { pkg ->
+                        val engine = floatingWindowEngine ?: UniversalFloatingWindowEngine(this@MainActivity).also { floatingWindowEngine = it }
+                        engine.openAppInfoSettings(pkg)
+                    },
                 ),
                 "NexoraAndroidBridge"
             )
@@ -805,25 +907,7 @@ class MainActivity : ComponentActivity() {
                     view: WebView?,
                     filePathCallback: ValueCallback<Array<Uri>>?,
                     fileChooserParams: FileChooserParams?
-                ): Boolean {
-                    fileChooserCallback?.onReceiveValue(null)
-                    fileChooserCallback = filePathCallback
-                    val intent = runCatching { fileChooserParams?.createIntent() }.getOrNull()
-                    if (intent == null) {
-                        fileChooserCallback?.onReceiveValue(null)
-                        fileChooserCallback = null
-                        return false
-                    }
-                    return runCatching {
-                        fileChooserLauncher.launch(intent)
-                        true
-                    }.getOrElse { err ->
-                        NexoraLogger.error("WebView", "Gagal membuka file chooser", err)
-                        fileChooserCallback?.onReceiveValue(null)
-                        fileChooserCallback = null
-                        false
-                    }
-                }
+                ): Boolean = launchSafFileChooser(filePathCallback, fileChooserParams)
 
                 override fun onPermissionRequest(request: PermissionRequest) {
                     request.deny()
@@ -853,10 +937,16 @@ class MainActivity : ComponentActivity() {
                     request: WebResourceRequest
                 ): Boolean {
                     val uri = request.url
-                    if (uri.host == ASSET_HOST) {
+                    val scheme = uri.scheme?.lowercase().orEmpty()
+                    if (uri.host == ASSET_HOST || scheme == "nexora" || scheme == "about") {
                         return false
                     }
-                    if (uri.scheme.equals("https", ignoreCase = true)) {
+                    // Never hijack internal settings/controlpanel/thispc routes into Chrome
+                    val path = uri.path?.lowercase().orEmpty()
+                    if (path.contains("/settings") || path.contains("/controlpanel") || path.contains("/thispc")) {
+                        return true
+                    }
+                    if (scheme == "https") {
                         runCatching {
                             val extIntent = Intent(Intent.ACTION_VIEW, uri).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -992,7 +1082,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        webView?.onResume()
+        webView?.apply {
+            onResume()
+            resumeTimers()
+        }
+        browserEngine?.resumeAll()
         notifyWindowStateChanged()
         val latestSnap = (application as? NexoraApplication)
             ?.container
@@ -1006,8 +1100,24 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        webView?.onPause()
+        browserEngine?.pauseAll()
+        webView?.apply {
+            onPause()
+            pauseTimers()
+        }
         super.onPause()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
+            webView?.clearCache(false)
+            browserEngine?.trimMemory()
+            appCatalog?.clearIconCache()
+            NexoraLogger.warn("Memory", "MainActivity onTrimMemory(level=$level): cache RAM WebView dibersihkan (runtime permanen filesDir aman).")
+        }
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
@@ -1050,7 +1160,7 @@ class MainActivity : ComponentActivity() {
         val savedScale = loadSavedDisplayScale()
         val script = "(function(){window.dispatchEvent(new CustomEvent('nexora:android-window-state',{detail:{" +
             "multiWindow:$multiWindow,canDrawOverlays:$canOverlay,overlayRunning:$overlayActive,orientation:'landscape',displayScale:$savedScale" +
-            "}}));})();"
+            "}}));window.dispatchEvent(new CustomEvent('nexora:android-sessions'));})();"
         view.evaluateJavascript(script, null)
     }
 
@@ -1144,6 +1254,38 @@ class MainActivity : ComponentActivity() {
             val quoted = JSONObject.quote(snapshotJson)
             val script = "(function(){try{window.dispatchEvent(new CustomEvent('nexora:runtime-state',{detail:JSON.parse($quoted)}));}catch(e){}})();"
             view.evaluateJavascript(script, null)
+        }
+    }
+
+    private fun dispatchBrowserEvent(eventJson: String) {
+        runOnUiThread {
+            val view = webView ?: return@runOnUiThread
+            val quoted = JSONObject.quote(eventJson)
+            val script = "(function(){try{window.dispatchEvent(new CustomEvent('nexora:browser-event',{detail:JSON.parse($quoted)}));}catch(e){}})();"
+            view.evaluateJavascript(script, null)
+        }
+    }
+
+    private fun launchSafFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        fileChooserParams: WebChromeClient.FileChooserParams?
+    ): Boolean {
+        fileChooserCallback?.onReceiveValue(null)
+        fileChooserCallback = filePathCallback
+        val intent = runCatching { fileChooserParams?.createIntent() }.getOrNull()
+        if (intent == null) {
+            fileChooserCallback?.onReceiveValue(null)
+            fileChooserCallback = null
+            return false
+        }
+        return runCatching {
+            fileChooserLauncher.launch(intent)
+            true
+        }.getOrElse { err ->
+            NexoraLogger.error("WebView", "Gagal membuka file chooser", err)
+            fileChooserCallback?.onReceiveValue(null)
+            fileChooserCallback = null
+            false
         }
     }
 
@@ -1247,6 +1389,10 @@ class MainActivity : ComponentActivity() {
         runtimeExecutor.shutdownNow()
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
+        browserEngine?.destroyAll()
+        browserEngine = null
+        browserContainer = null
+        fullscreenVideoContainer = null
         webView?.apply {
             stopLoading()
             removeJavascriptInterface("NexoraAndroidBridge")

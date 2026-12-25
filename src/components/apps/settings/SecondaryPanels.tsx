@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   ACCENT_PRESETS,
+  ANDROID_INTENT_APPS,
   BUILT_IN_START_APPS,
   DEFAULT_DESKTOP_APPS,
   WALLPAPERS,
@@ -889,15 +890,18 @@ export function AppsPanel({ settings, onUpdateSettings, onLaunchApp }: CommonPro
     void checkPerms();
   }, []);
 
-  const installedApps = [
-    ...BUILT_IN_START_APPS,
-    ...DEFAULT_DESKTOP_APPS.filter((a) => !a.showInStartMenu),
-  ];
-
-  const filteredApps = installedApps.filter(
+  const q = filter.trim().toLowerCase();
+  const filteredBuiltIn = BUILT_IN_START_APPS.filter(
     (app) =>
-      app.name.toLowerCase().includes(filter.toLowerCase()) ||
-      app.category.toLowerCase().includes(filter.toLowerCase())
+      !q ||
+      app.name.toLowerCase().includes(q) ||
+      app.category.toLowerCase().includes(q)
+  );
+  const filteredAndroid = ANDROID_INTENT_APPS.filter(
+    (app) =>
+      !q ||
+      app.name.toLowerCase().includes(q) ||
+      (app.androidPackage ?? '').toLowerCase().includes(q)
   );
 
   const togglePinTaskbar = (appId: AppId) => {
@@ -943,8 +947,8 @@ export function AppsPanel({ settings, onUpdateSettings, onLaunchApp }: CommonPro
                   }
                   className="h-8 px-2.5 rounded-lg text-xs bg-white dark:bg-[#0c1a47] border border-slate-300 dark:border-blue-400/35 text-slate-900 dark:text-white"
                 >
-                  <option value="chrome">Chrome</option>
-                  <option value="browser">NEXORA Docs Browser</option>
+                  <option value="browser">Browser (Internal NEXORA)</option>
+                  <option value="chrome">Chrome (Android Intent)</option>
                 </select>
               }
             />
@@ -1120,7 +1124,7 @@ export function AppsPanel({ settings, onUpdateSettings, onLaunchApp }: CommonPro
       </SettingsCard>
 
       <SettingsCard
-        title={isId ? `Aplikasi Terpasang (${filteredApps.length})` : `Installed Applications (${filteredApps.length})`}
+        title={isId ? `NEXORA Built-in Apps (${filteredBuiltIn.length})` : `NEXORA Built-in Apps (${filteredBuiltIn.length})`}
         icon={<AppWindow className="w-4 h-4" />}
         action={
           <input
@@ -1133,7 +1137,7 @@ export function AppsPanel({ settings, onUpdateSettings, onLaunchApp }: CommonPro
         }
       >
         <div className="divide-y divide-slate-200/70 dark:divide-blue-400/15">
-          {filteredApps.map((app) => {
+          {filteredBuiltIn.map((app) => {
             const pinned = settings.pinnedTaskbarAppIds.includes(app.id);
             return (
               <div key={app.id} className="py-2.5 flex items-center justify-between gap-3">
@@ -1144,7 +1148,7 @@ export function AppsPanel({ settings, onUpdateSettings, onLaunchApp }: CommonPro
                       {app.name}
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                      {app.category} · {app.description}
+                      {app.category} · Internal
                     </div>
                   </div>
                 </div>
@@ -1172,6 +1176,56 @@ export function AppsPanel({ settings, onUpdateSettings, onLaunchApp }: CommonPro
               </div>
             );
           })}
+        </div>
+      </SettingsCard>
+
+      <SettingsCard
+        title={isId ? `Installed Android Apps (${filteredAndroid.length} Intent)` : `Installed Android Apps (${filteredAndroid.length} Intents)`}
+        icon={<Package className="w-4 h-4" />}
+      >
+        <div className="divide-y divide-slate-200/70 dark:divide-blue-400/15">
+          {filteredAndroid.map((app) => (
+            <div key={app.id} className="py-2.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <AppIcon appId={app.id} size="md" />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                    {app.name}
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                    {app.androidPackage}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onLaunchApp(app.id)}
+                className="h-8 px-3 rounded-xl bg-slate-200/80 dark:bg-white/10 hover:bg-blue-500/20 text-xs font-medium text-slate-900 dark:text-white whitespace-nowrap"
+              >
+                {isId ? 'Luncurkan' : 'Launch'}
+              </button>
+            </div>
+          ))}
+        </div>
+      </SettingsCard>
+
+      <SettingsCard
+        title="Windows Environment Apps"
+        icon={<Monitor className="w-4 h-4" />}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+          <p className="text-slate-600 dark:text-slate-300 max-w-xl">
+            {isId
+              ? 'Tidak ada aplikasi Windows (.exe) palsu yang ditampilkan. Daftar aplikasi Windows tersedia setelah Wine, Box64, DXVK, dan Mesa Turnip lolos verifikasi di Runtime Manager.'
+              : 'No fake Windows (.exe) apps are shown. Windows apps appear only after Wine, Box64, DXVK, and Mesa Turnip pass verification in Runtime Manager.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => onLaunchApp('runtime')}
+            className="nexora-accent-btn h-8 px-3 rounded-xl text-white text-xs font-medium whitespace-nowrap"
+          >
+            {isId ? 'Buka Runtime Manager' : 'Open Runtime Manager'}
+          </button>
         </div>
       </SettingsCard>
     </div>

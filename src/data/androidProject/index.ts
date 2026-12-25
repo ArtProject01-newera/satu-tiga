@@ -18,6 +18,8 @@ import { stage12IconSystemEngineFiles } from './stage12IconSystemEngine';
 import { stage13GlobalAppLauncherFiles } from './stage13GlobalAppLauncher';
 import { stage14BuiltInWindowsEngineFiles } from './stage14BuiltInWindowsEngine';
 import { stage15FloatingWindowSystemFiles } from './stage15FloatingWindowSystem';
+import { stage16RealBrowserFiles } from './stage16RealBrowser';
+import { stage17UniversalFloatingWindowsFiles } from './stage17UniversalFloatingWindows';
 
 export const ALL_ANDROID_SOURCE_FILES: SourceFileEntry[] = Array.from(
   [
@@ -40,6 +42,8 @@ export const ALL_ANDROID_SOURCE_FILES: SourceFileEntry[] = Array.from(
     ...stage13GlobalAppLauncherFiles,
     ...stage14BuiltInWindowsEngineFiles,
     ...stage15FloatingWindowSystemFiles,
+    ...stage16RealBrowserFiles,
+    ...stage17UniversalFloatingWindowsFiles,
   ]
     .reduce((map, entry) => map.set(entry.path, entry), new Map<string, SourceFileEntry>())
     .values()

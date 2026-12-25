@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useVisibilityClock } from '../utils/useVisibilityClock';
 import {
   BatteryCharging,
   BellOff,
@@ -21,7 +22,7 @@ interface DynamicIslandProps {
   powerSaverUi: boolean;
   onOpenControlCenter: () => void;
   onLockScreen: () => void;
-  onOpenRuntime: () => void;
+  onOpenSettings: () => void;
 }
 
 export function DynamicIsland({
@@ -34,15 +35,10 @@ export function DynamicIsland({
   powerSaverUi,
   onOpenControlCenter,
   onLockScreen,
-  onOpenRuntime,
+  onOpenSettings,
 }: DynamicIslandProps) {
   const [expanded, setExpanded] = useState(false);
-  const [now, setNow] = useState(() => new Date());
-
-  useEffect(() => {
-    const id = setInterval(() => setNow(new Date()), 15000);
-    return () => clearInterval(id);
-  }, []);
+  const now = useVisibilityClock({ tickSeconds: false });
 
   const timeStr = now.toLocaleTimeString('id-ID', {
     hour: '2-digit',
@@ -114,7 +110,7 @@ export function DynamicIsland({
                 type="button"
                 onClick={() => {
                   setExpanded(false);
-                  onOpenRuntime();
+                  onOpenSettings();
                 }}
                 className="h-7 px-2.5 rounded-lg bg-violet-500/20 hover:bg-violet-500/35 border border-violet-400/30 text-[10px] font-medium text-violet-700 dark:text-violet-200 transition-colors whitespace-nowrap"
               >

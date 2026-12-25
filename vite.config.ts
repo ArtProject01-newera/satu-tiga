@@ -9,25 +9,63 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      // Copies only unbundled src/assets files into dist/ so we avoid duplicating
+      // images already emitted with content hashes in dist/assets/.
+      // Also strips unreferenced public/assets/aistudio/* screenshots from dist/
+      // to keep the Android APK WebView assets lean.
       {
-        name: 'copy-unbundled-src-assets',
+        name: 'optimize-dist-assets',
         apply: 'build',
         closeBundle(error?: Error): void {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
-          const distAssets = path.resolve(distDir, 'src/assets');
+          const rootDir = import.meta.dirname;
+          const distDir = path.resolve(rootDir, 'dist');
+          const distAssetsDir = path.resolve(distDir, 'assets');
+          const bundledNames = new Set<string>();
+          if (fs.existsSync(distAssetsDir)) {
+            for (const fileName of fs.readdirSync(distAssetsDir)) {
+              // Match "<stem>-<hash>.<ext>" emitted by Vite
+              const match = /^(.+)-[A-Za-z0-9_-]{6,}(\.[^.]+)$/.exec(fileName);
+              if (match) {
+                bundledNames.add(`${match[1]}${match[2]}`);
+              }
+            }
+          }
+
+          const srcAssets = path.resolve(rootDir, 'src/assets');
+          const distSrcAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+            const copyUnbundled = (fromDir: string, toDir: string) => {
+              for (const entry of fs.readdirSync(fromDir, {withFileTypes: true})) {
+                const srcPath = path.join(fromDir, entry.name);
+                const dstPath = path.join(toDir, entry.name);
+                if (entry.isDirectory()) {
+                  copyUnbundled(srcPath, dstPath);
+                } else if (!bundledNames.has(entry.name)) {
+                  fs.mkdirSync(toDir, {recursive: true});
+                  fs.copyFileSync(srcPath, dstPath);
+                }
+              }
+            };
+            copyUnbundled(srcAssets, distSrcAssets);
+          }
+
+          // Remove unreferenced reference-screenshot attachments from build output only
+          // (never modifies source files in public/assets/aistudio/).
+          const unusedAttachments = path.resolve(distDir, 'assets/aistudio');
+          if (fs.existsSync(unusedAttachments)) {
+            fs.rmSync(unusedAttachments, {recursive: true, force: true});
           }
         },
       },
     ],
+    build: {
+      target: 'es2022',
+      cssMinify: true,
+      chunkSizeWarningLimit: 700,
+    },
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
@@ -36,7 +74,7 @@ export default defineConfig(() => {
     resolve: {
       dedupe: ['react', 'react-dom'],
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

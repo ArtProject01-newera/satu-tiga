@@ -59,11 +59,15 @@ class ApplicationLaunchManager(
      * Unified click dispatcher used by every launcher surface.
      */
     fun launch(appId: String, explicitPackageName: String? = null): AppLaunchResult {
-        val packageName = explicitPackageName ?: EXTERNAL_PACKAGES[appId.lowercase()]
+        val normalized = appId.lowercase()
+        if (INTERNAL_ONLY_IDS.contains(normalized)) {
+            return launchInternalApp(normalized)
+        }
+        val packageName = explicitPackageName ?: EXTERNAL_PACKAGES[normalized]
         return if (packageName != null) {
             launchAndroidApp(packageName)
         } else {
-            launchInternalApp(appId)
+            launchInternalApp(normalized)
         }
     }
 
@@ -211,6 +215,35 @@ class ApplicationLaunchManager(
     }
 
     companion object {
+        val INTERNAL_ONLY_IDS: Set<String> = setOf(
+            "thispc",
+            "files",
+            "settings",
+            "controlpanel",
+            "recycle",
+            "taskmanager",
+            "terminal",
+            "appstore",
+            "browser",
+            "uninstaller",
+            "camera",
+            "clock",
+            "themes",
+            "gallery",
+            "feedback",
+            "calendar",
+            "recorder",
+            "calculator",
+            "notes",
+            "weather",
+            "scanner",
+            "runtime",
+            "apk",
+            "gpu",
+            "architecture",
+            "sysinfo",
+        )
+
         val EXTERNAL_PACKAGES: Map<String, String> = mapOf(
             "chrome" to "com.android.chrome",
             "youtube" to "com.google.android.youtube",
@@ -263,6 +296,30 @@ class NexoraWebViewBridge(
     private val onLaunchWindowsExe: (String) -> String = {
         """{"status":"blocked","reasons":["Native EXE launcher belum terhubung."],"alternatives":["Jalankan pada APK Android 10+ arm64-v8a."]}"""
     },
+    private val isNativeBrowserAvailable: () -> Boolean = { false },
+    private val onBrowserSyncViewport: (String, String, Float, Float, Float, Float, Boolean, Boolean, Int, Boolean) -> Boolean = { _, _, _, _, _, _, _, _, _, _ -> false },
+    private val onBrowserNavigate: (String, String) -> Boolean = { _, _ -> false },
+    private val onBrowserBack: (String) -> Boolean = { false },
+    private val onBrowserForward: (String) -> Boolean = { false },
+    private val onBrowserReload: (String) -> Boolean = { false },
+    private val onBrowserStop: (String) -> Boolean = { false },
+    private val onBrowserCloseTab: (String) -> Boolean = { false },
+    private val onBrowserHideAll: () -> Boolean = { false },
+    private val onBrowserSetZoom: (String, Int) -> Boolean = { _, _ -> false },
+    private val onBrowserSetDesktopMode: (String, Boolean) -> Boolean = { _, _ -> false },
+    private val onBrowserSetCookiesEnabled: (Boolean) -> Boolean = { false },
+    private val onBrowserClearData: (Boolean, Boolean, Boolean) -> Boolean = { _, _, _ -> false },
+    private val onBrowserGetDownloadsJson: () -> String = { "[]" },
+    private val onBrowserStartDownload: (String, String, String) -> Boolean = { _, _, _ -> false },
+    private val onBrowserOpenDownload: (Long) -> Boolean = { false },
+    private val onBrowserCancelDownload: (Long) -> Boolean = { false },
+    private val onGetInstalledAndroidAppsJson: () -> String = { "[]" },
+    private val onLaunchAndroidAppWithOptions: (String, String, Int, Int, Int, Int) -> String = { _, _, _, _, _, _ ->
+        """{"status":"failed","message":"Universal Android launcher belum terhubung."}"""
+    },
+    private val onGetAndroidFloatingSessionsJson: () -> String = { "[]" },
+    private val onUpdateAndroidFloatingSession: (String, String, Int, Int, Int, Int) -> Boolean = { _, _, _, _, _, _ -> false },
+    private val onOpenAndroidAppSettings: (String) -> Boolean = { false },
 ) {
     @JavascriptInterface
     fun isAppInstalled(packageName: String): Boolean =
@@ -367,6 +424,130 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun launchAndroidApp(packageName: String): Boolean =
         launchAndroidAppMode(packageName).let { it == "freeform" || it == "fullscreen" }
+
+    // --- Isolated Chromium-based Android System WebView Browser Engine ---
+
+    @JavascriptInterface
+    fun isNativeBrowserSupported(): Boolean = isNativeBrowserAvailable()
+
+    @JavascriptInterface
+    fun browserSyncViewport(
+        tabId: String,
+        url: String,
+        xCss: Float,
+        yCss: Float,
+        widthCss: Float,
+        heightCss: Float,
+        visible: Boolean,
+        desktopMode: Boolean,
+        zoomPercent: Int,
+        cookiesEnabled: Boolean,
+    ): Boolean = onBrowserSyncViewport(
+        tabId,
+        url,
+        xCss,
+        yCss,
+        widthCss,
+        heightCss,
+        visible,
+        desktopMode,
+        zoomPercent,
+        cookiesEnabled,
+    )
+
+    @JavascriptInterface
+    fun browserNavigate(tabId: String, url: String): Boolean =
+        onBrowserNavigate(tabId, url)
+
+    @JavascriptInterface
+    fun browserBack(tabId: String): Boolean =
+        onBrowserBack(tabId)
+
+    @JavascriptInterface
+    fun browserForward(tabId: String): Boolean =
+        onBrowserForward(tabId)
+
+    @JavascriptInterface
+    fun browserReload(tabId: String): Boolean =
+        onBrowserReload(tabId)
+
+    @JavascriptInterface
+    fun browserStop(tabId: String): Boolean =
+        onBrowserStop(tabId)
+
+    @JavascriptInterface
+    fun browserCloseTab(tabId: String): Boolean =
+        onBrowserCloseTab(tabId)
+
+    @JavascriptInterface
+    fun browserHideAll(): Boolean =
+        onBrowserHideAll()
+
+    @JavascriptInterface
+    fun browserSetZoom(tabId: String, zoomPercent: Int): Boolean =
+        onBrowserSetZoom(tabId, zoomPercent)
+
+    @JavascriptInterface
+    fun browserSetDesktopMode(tabId: String, desktopMode: Boolean): Boolean =
+        onBrowserSetDesktopMode(tabId, desktopMode)
+
+    @JavascriptInterface
+    fun browserSetCookiesEnabled(enabled: Boolean): Boolean =
+        onBrowserSetCookiesEnabled(enabled)
+
+    @JavascriptInterface
+    fun browserClearData(clearCache: Boolean, clearCookies: Boolean, clearHistory: Boolean): Boolean =
+        onBrowserClearData(clearCache, clearCookies, clearHistory)
+
+    @JavascriptInterface
+    fun browserGetDownloadsJson(): String =
+        onBrowserGetDownloadsJson()
+
+    @JavascriptInterface
+    fun browserStartDownload(url: String, fileName: String, mimeType: String): Boolean =
+        onBrowserStartDownload(url, fileName, mimeType)
+
+    @JavascriptInterface
+    fun browserOpenDownload(downloadId: Long): Boolean =
+        onBrowserOpenDownload(downloadId)
+
+    @JavascriptInterface
+    fun browserCancelDownload(downloadId: Long): Boolean =
+        onBrowserCancelDownload(downloadId)
+
+    // --- Universal Android App Library & Floating Windows Engine ---
+
+    @JavascriptInterface
+    fun getInstalledAndroidAppsJson(): String =
+        onGetInstalledAndroidAppsJson()
+
+    @JavascriptInterface
+    fun launchAndroidAppWithOptions(
+        packageName: String,
+        mode: String,
+        xPx: Int,
+        yPx: Int,
+        widthPx: Int,
+        heightPx: Int,
+    ): String = onLaunchAndroidAppWithOptions(packageName, mode, xPx, yPx, widthPx, heightPx)
+
+    @JavascriptInterface
+    fun getAndroidFloatingSessionsJson(): String =
+        onGetAndroidFloatingSessionsJson()
+
+    @JavascriptInterface
+    fun updateAndroidFloatingSession(
+        packageName: String,
+        action: String,
+        xPx: Int,
+        yPx: Int,
+        widthPx: Int,
+        heightPx: Int,
+    ): Boolean = onUpdateAndroidFloatingSession(packageName, action, xPx, yPx, widthPx, heightPx)
+
+    @JavascriptInterface
+    fun openAndroidAppSettings(packageName: String): Boolean =
+        onOpenAndroidAppSettings(packageName)
 }
 `,
   },

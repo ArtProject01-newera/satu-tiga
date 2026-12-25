@@ -1,28 +1,34 @@
 export type AppId =
-  // 18 Built-In Start Menu apps + 3 Desktop-only system utilities
-  | 'camera'
-  | 'chrome'
-  | 'clock'
-  | 'settings'
-  | 'themes'
-  | 'playstore'
-  | 'gmail'
-  | 'youtube'
+  // 10 Default Windows 11 PC Desktop Applications (all internal)
+  | 'thispc'
   | 'files'
+  | 'settings'
+  | 'controlpanel'
+  | 'recycle'
+  | 'taskmanager'
+  | 'terminal'
+  | 'appstore'
+  | 'browser'
+  | 'uninstaller'
+  // Additional Built-In NEXORA Applications
+  | 'camera'
+  | 'clock'
+  | 'themes'
   | 'gallery'
   | 'feedback'
   | 'calendar'
   | 'recorder'
-  | 'outlook'
   | 'calculator'
   | 'notes'
   | 'weather'
   | 'scanner'
-  | 'thispc'
-  | 'uninstaller'
-  | 'recycle'
-  // Preserved internal technical modules (hidden from Desktop & Start Menu)
-  | 'browser'
+  // Installed Android Apps (External Intent via PackageManager — never on desktop by default)
+  | 'chrome'
+  | 'playstore'
+  | 'gmail'
+  | 'youtube'
+  | 'outlook'
+  // Preserved internal technical modules (accessible via Settings / Control Panel / This PC / App Store)
   | 'runtime'
   | 'apk'
   | 'gpu'
@@ -50,6 +56,8 @@ export interface WindowInstance {
   payload?: {
     initialPath?: string;
     initialFolder?: string;
+    settingsSection?: SettingsSectionId;
+    initialUrl?: string;
   };
 }
 

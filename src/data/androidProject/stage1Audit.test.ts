@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { ALL_ANDROID_SOURCE_FILES, findSourceFileByPath } from './index';
 
 test('no Android source file is empty or duplicate', () => {
@@ -689,10 +691,12 @@ test('Android APK & Web Preview enforce full-screen edge-to-edge display without
 test('Android Desktop shortcuts use BuiltInAppRegistry as single source of truth with non-destructive Room migration', () => {
   // BUG 2: BuiltInAppRegistry defines canonical 4 desktop shortcuts and versioned migration metadata
   const registry = findSourceFileByPath('app/src/main/java/com/nexora/desktop/apps/BuiltInAppRegistry.kt')!;
-  assert.ok(registry.content.includes('const val DESKTOP_SHORTCUTS_VERSION: Int = 2'));
+  assert.ok(registry.content.includes('const val DESKTOP_SHORTCUTS_VERSION: Int = 3'));
   assert.ok(registry.content.includes('BuiltInAppDescriptor("thispc", "This PC"'));
   assert.ok(registry.content.includes('BuiltInAppDescriptor("uninstaller", "Uninstaller"'));
-  assert.ok(registry.content.includes('startMenuApps.first { it.id == "chrome" }'));
+  assert.ok(registry.content.includes('BuiltInAppDescriptor("settings", "Settings"'));
+  assert.ok(registry.content.includes('BuiltInAppDescriptor("controlpanel", "Control Panel"'));
+  assert.ok(registry.content.includes('BuiltInAppDescriptor("browser", "Browser"'));
   assert.ok(registry.content.includes('BuiltInAppDescriptor("recycle", "Recycle Bin"'));
   assert.ok(registry.content.includes('val legacyDeveloperDesktopIds: Set<String>'));
   for (const devId of ['"runtime"', '"apk"', '"gpu"', '"sysinfo"', '"roadmap"']) {
@@ -1223,3 +1227,107 @@ test('Persistent installation restoration uses atomic writes, SharedPreferences 
   assert.ok(unitTest.content.includes('fun restoreOnStartupRestoresReadyStateFromPersistedFilesWithoutNetwork('));
   assert.ok(unitTest.content.includes('fun restoreOnStartupDetectsSingleMissingComponentAndRepairsWithoutWipingHealthyOnes('));
 });
+
+test('real browser engine isolates untrusted web content, enforces strict SSL, and replaces portal homepage', () => {
+  const engine = findSourceFileByPath('app/src/main/java/com/nexora/desktop/browser/NexoraBrowserEngine.kt');
+  assert.ok(engine, 'NexoraBrowserEngine.kt must exist in Android project sources');
+  assert.ok(
+    !engine.content.includes('addJavascriptInterface('),
+    'External guest WebViews MUST NOT expose addJavascriptInterface'
+  );
+  const engineCodeOnly = engine.content
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '');
+  assert.ok(
+    engineCodeOnly.includes('handler.cancel()') && !engineCodeOnly.includes('handler.proceed('),
+    'SSL errors must strictly cancel and never proceed'
+  );
+  assert.ok(engine.content.includes('DownloadManager'), 'Downloads must use Android DownloadManager');
+  assert.ok(engine.content.includes('onShowCustomView'), 'Fullscreen video must be supported');
+  assert.ok(engine.content.includes('onShowFileChooser'), 'SAF file upload must be supported');
+  assert.ok(engine.content.includes('allowFileAccess = false'), 'Local file access must be disabled');
+  assert.ok(engine.content.includes('setAcceptThirdPartyCookies(webView, false)'), 'Third-party cookies must be blocked');
+  assert.ok(engine.content.includes('MIXED_CONTENT_NEVER_ALLOW'), 'Mixed HTTP/HTTPS content must be blocked');
+
+  const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
+  assert.ok(
+    !manifest.content.includes('WRITE_EXTERNAL_STORAGE'),
+    'Android 10+ DownloadManager must not request WRITE_EXTERNAL_STORAGE'
+  );
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const fn of [
+    'isNativeBrowserSupported',
+    'browserSyncViewport',
+    'browserNavigate',
+    'browserBack',
+    'browserForward',
+    'browserReload',
+    'browserStop',
+    'browserCloseTab',
+    'browserHideAll',
+    'browserSetZoom',
+    'browserSetDesktopMode',
+    'browserSetCookiesEnabled',
+    'browserClearData',
+    'browserGetDownloadsJson',
+    'browserStartDownload',
+    'browserOpenDownload',
+    'browserCancelDownload',
+  ]) {
+    assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge must expose ${fn}`);
+  }
+
+  const mainActivity = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  assert.ok(mainActivity.content.includes('NexoraBrowserEngine'));
+  assert.ok(mainActivity.content.includes('dispatchBrowserEvent'));
+  assert.ok(mainActivity.content.includes('isFullscreenVideoActive()'));
+
+  const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
+  assert.ok(proguard.content.includes('com.nexora.desktop.browser.**'));
+
+  const browserAppSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/apps/BrowserApp.tsx'), 'utf8');
+  assert.ok(
+    !browserAppSrc.includes('nexora://portal/home'),
+    'BrowserApp.tsx must no longer reference the old nexora://portal/home homepage'
+  );
+  assert.ok(browserAppSrc.includes('BROWSER_NEWTAB_URL'));
+  assert.ok(browserAppSrc.includes('BROWSER_DOCS_URL'));
+});
+
+test('universal Android floating windows engine uses official PackageManager visibility without QUERY_ALL_PACKAGES or hardcoded games', () => {
+  const catalog = findSourceFileByPath('core/system/src/main/java/com/nexora/system/apps/UniversalAppCatalog.kt');
+  const engine = findSourceFileByPath('core/system/src/main/java/com/nexora/system/apps/UniversalFloatingWindowEngine.kt');
+  assert.ok(catalog, 'UniversalAppCatalog.kt must exist');
+  assert.ok(engine, 'UniversalFloatingWindowEngine.kt must exist');
+
+  assert.ok(catalog.content.includes('Intent.ACTION_MAIN'));
+  assert.ok(catalog.content.includes('Intent.CATEGORY_LAUNCHER'));
+  assert.ok(!/free\s*fire/i.test(catalog.content), 'UniversalAppCatalog must not hardcode Free Fire');
+  assert.ok(!engine.content.includes('FLAG_ACTIVITY_LAUNCH_ADJACENT'));
+  assert.ok(!engine.content.includes('AccessibilityService'));
+
+  const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
+  const manifestCodeOnly = manifest.content.replace(/<!--[\s\S]*?-->/g, '');
+  assert.ok(!manifestCodeOnly.includes('QUERY_ALL_PACKAGES'), 'Must use <queries><intent> instead of QUERY_ALL_PACKAGES');
+  assert.ok(manifestCodeOnly.includes('android.intent.action.MAIN'));
+  assert.ok(manifestCodeOnly.includes('android.intent.category.LAUNCHER'));
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const fn of [
+    'getInstalledAndroidAppsJson',
+    'launchAndroidAppWithOptions',
+    'getAndroidFloatingSessionsJson',
+    'updateAndroidFloatingSession',
+    'openAndroidAppSettings',
+  ]) {
+    assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge must expose ${fn}`);
+  }
+
+  const desktopAppsSrc = fs.readFileSync(path.join(process.cwd(), 'src/data/desktopApps.ts'), 'utf8');
+  const startMenuSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/StartMenu.tsx'), 'utf8');
+  assert.ok(!/free\s*fire|com\.dts\.freefireth/i.test(desktopAppsSrc), 'Desktop apps must not add Free Fire');
+  assert.ok(!/free\s*fire|com\.dts\.freefireth/i.test(startMenuSrc), 'Start Menu must not add Free Fire');
+});
+
+

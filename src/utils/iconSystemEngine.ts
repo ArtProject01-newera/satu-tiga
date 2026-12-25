@@ -121,6 +121,46 @@ export const ICON_REGISTRY: Record<AppId, IconDescriptor> = {
     supportsAdaptiveIcon: false,
     resolutionPx: 192,
   },
+  controlpanel: {
+    appId: 'controlpanel',
+    sourceKind: 'windows_fluent',
+    label: 'Control Panel',
+    cacheKey: 'win:control_panel',
+    supportsAdaptiveIcon: false,
+    resolutionPx: 192,
+  },
+  taskmanager: {
+    appId: 'taskmanager',
+    sourceKind: 'windows_fluent',
+    label: 'Task Manager',
+    cacheKey: 'win:task_manager',
+    supportsAdaptiveIcon: false,
+    resolutionPx: 192,
+  },
+  terminal: {
+    appId: 'terminal',
+    sourceKind: 'windows_fluent',
+    label: 'Terminal',
+    cacheKey: 'win:terminal',
+    supportsAdaptiveIcon: false,
+    resolutionPx: 192,
+  },
+  appstore: {
+    appId: 'appstore',
+    sourceKind: 'windows_fluent',
+    label: 'App Store',
+    cacheKey: 'win:app_store',
+    supportsAdaptiveIcon: false,
+    resolutionPx: 192,
+  },
+  browser: {
+    appId: 'browser',
+    sourceKind: 'windows_fluent',
+    label: 'Browser',
+    cacheKey: 'win:browser',
+    supportsAdaptiveIcon: false,
+    resolutionPx: 192,
+  },
 
   // === NEXORA Internal Built-In Applications ===
   camera: {
@@ -212,15 +252,7 @@ export const ICON_REGISTRY: Record<AppId, IconDescriptor> = {
     resolutionPx: 192,
   },
 
-  // === Preserved Technical Modules (hidden from Desktop & Start Menu) ===
-  browser: {
-    appId: 'browser',
-    sourceKind: 'nexora_internal_module',
-    label: 'NEXORA Docs Browser',
-    cacheKey: 'mod:browser',
-    supportsAdaptiveIcon: false,
-    resolutionPx: 192,
-  },
+  // === Preserved Technical Modules ===
   runtime: {
     appId: 'runtime',
     sourceKind: 'nexora_internal_module',

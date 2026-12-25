@@ -423,6 +423,7 @@ import android.os.StatFs
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
@@ -469,7 +470,11 @@ class RuntimeDownloadManager(private val context: Context) {
             .addTag("nexora-runtime-dl-\${spec.componentId}")
             .build()
 
-        WorkManager.getInstance(context).enqueue(request)
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "nexora-runtime-dl-\${spec.componentId}",
+            ExistingWorkPolicy.KEEP,
+            request
+        )
         return request.id
     }
 
@@ -937,10 +942,12 @@ Java_com_nexora_runtime_wine_NativeRuntimeProbe_isArm64Compiled(
  * Safe Kotlin JNI wrapper matching core/native/src/main/cpp/runtime_installer_jni.cpp.
  */
 object NativeRuntimeProbe {
-    val isLibraryLoaded: Boolean = runCatching {
-        System.loadLibrary("nexora_native")
-        true
-    }.getOrDefault(false)
+    val isLibraryLoaded: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        runCatching {
+            System.loadLibrary("nexora_native")
+            true
+        }.getOrDefault(false)
+    }
 
     @JvmStatic
     external fun getPageSizeBytes(): Long

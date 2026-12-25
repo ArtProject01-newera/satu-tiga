@@ -72,8 +72,20 @@ add_library(nexora_native SHARED
     runtime_engine_probe_jni.cpp
 )
 
-# Android 15+ 16KB page size compatibility for arm64-v8a native libraries
-target_link_options(nexora_native PRIVATE "-Wl,-z,max-page-size=16384")
+# Release-safe size and symbol visibility optimizations without altering floating-point math
+target_compile_options(nexora_native PRIVATE
+    -fvisibility=hidden
+    -ffunction-sections
+    -fdata-sections
+    -O2
+)
+
+# Android 15+ 16KB page size compatibility + dead section stripping for arm64-v8a native libraries
+target_link_options(nexora_native PRIVATE
+    "-Wl,-z,max-page-size=16384"
+    "-Wl,--gc-sections"
+    "-Wl,-O1"
+)
 
 find_library(log-lib log)
 find_library(dl-lib dl)
@@ -662,10 +674,12 @@ Java_com_nexora_nativecore_NexoraNativeBridge_probeCpuDetailsJson(
     content: `package com.nexora.nativecore
 
 object NexoraNativeBridge {
-    private val loaded: Boolean = runCatching {
-        System.loadLibrary("nexora_native")
-        true
-    }.getOrDefault(false)
+    private val loaded: Boolean by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        runCatching {
+            System.loadLibrary("nexora_native")
+            true
+        }.getOrDefault(false)
+    }
 
     fun isLibraryLoaded(): Boolean = loaded
 

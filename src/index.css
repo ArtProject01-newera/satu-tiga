@@ -55,44 +55,46 @@
 
 /* NEXORA Glassmorphism 2.0 Design Tokens */
 .nexora-glass {
-  background: rgba(255, 255, 255, 0.84);
-  backdrop-filter: blur(22px) saturate(145%);
-  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
   border: 1px solid rgba(59, 130, 246, 0.22);
   box-shadow:
-    0 20px 50px rgba(15, 23, 42, 0.22),
+    0 16px 40px rgba(15, 23, 42, 0.2),
     inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  contain: layout style;
 }
 
 .dark .nexora-glass {
   background: linear-gradient(
     145deg,
-    rgba(12, 23, 56, 0.78),
-    rgba(7, 13, 35, 0.84)
+    rgba(12, 23, 56, 0.82),
+    rgba(7, 13, 35, 0.88)
   );
-  backdrop-filter: blur(26px) saturate(160%);
-  -webkit-backdrop-filter: blur(26px) saturate(160%);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
   border: 1px solid rgba(96, 165, 250, 0.26);
   box-shadow:
-    0 24px 64px rgba(2, 6, 23, 0.65),
-    0 0 28px rgba(59, 130, 246, 0.14),
+    0 18px 48px rgba(2, 6, 23, 0.58),
+    0 0 22px rgba(59, 130, 246, 0.12),
     inset 0 1px 0 rgba(165, 180, 252, 0.2);
+  contain: layout style;
 }
 
 .nexora-glass-soft {
-  background: rgba(255, 255, 255, 0.68);
-  backdrop-filter: blur(18px) saturate(135%);
-  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(12px) saturate(125%);
+  -webkit-backdrop-filter: blur(12px) saturate(125%);
   border: 1px solid rgba(148, 163, 184, 0.35);
 }
 
 .dark .nexora-glass-soft {
-  background: rgba(11, 21, 52, 0.62);
-  backdrop-filter: blur(20px) saturate(145%);
-  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  background: rgba(11, 21, 52, 0.68);
+  backdrop-filter: blur(12px) saturate(135%);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
   border: 1px solid rgba(129, 140, 248, 0.24);
   box-shadow:
-    0 12px 32px rgba(2, 6, 23, 0.45),
+    0 10px 24px rgba(2, 6, 23, 0.4),
     inset 0 1px 0 rgba(255, 255, 255, 0.1);
 }
 
@@ -221,30 +223,32 @@
 .nexora-settings-window {
   background: linear-gradient(
     145deg,
-    rgba(222, 238, 255, 0.56) 0%,
-    rgba(238, 246, 255, 0.48) 55%,
-    rgba(210, 230, 252, 0.58) 100%
+    rgba(222, 238, 255, 0.66) 0%,
+    rgba(238, 246, 255, 0.58) 55%,
+    rgba(210, 230, 252, 0.68) 100%
   );
-  backdrop-filter: blur(28px) saturate(160%);
-  -webkit-backdrop-filter: blur(28px) saturate(160%);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
   border: 1px solid rgba(255, 255, 255, 0.72);
   box-shadow:
-    0 24px 60px rgba(15, 23, 42, 0.2),
+    0 20px 48px rgba(15, 23, 42, 0.18),
     inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  contain: layout style;
 }
 
 .dark .nexora-settings-window {
   background: linear-gradient(
     145deg,
-    rgba(11, 22, 52, 0.68) 0%,
-    rgba(8, 16, 40, 0.74) 100%
+    rgba(11, 22, 52, 0.78) 0%,
+    rgba(8, 16, 40, 0.84) 100%
   );
-  backdrop-filter: blur(28px) saturate(160%);
-  -webkit-backdrop-filter: blur(28px) saturate(160%);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
   border: 1px solid rgba(125, 211, 252, 0.28);
   box-shadow:
-    0 24px 64px rgba(2, 6, 23, 0.55),
+    0 20px 52px rgba(2, 6, 23, 0.52),
     inset 0 1px 0 rgba(224, 242, 254, 0.2);
+  contain: layout style;
 }
 
 .nexora-settings-shell {
@@ -352,12 +356,10 @@
 }
 
 .dark .nexora-settings-card {
-  background: linear-gradient(155deg, rgba(16, 30, 72, 0.52), rgba(10, 20, 50, 0.64));
+  background: linear-gradient(155deg, rgba(16, 30, 72, 0.72), rgba(10, 20, 50, 0.82));
   border: 1px solid rgba(125, 211, 252, 0.22);
-  backdrop-filter: blur(18px) saturate(145%);
-  -webkit-backdrop-filter: blur(18px) saturate(145%);
   box-shadow:
-    0 12px 30px rgba(2, 6, 23, 0.34),
+    0 10px 24px rgba(2, 6, 23, 0.3),
     inset 0 1px 0 rgba(191, 219, 254, 0.14);
 }
 
@@ -489,12 +491,10 @@
 }
 
 .dark .artdesk-card {
-  background: linear-gradient(155deg, rgba(16, 27, 68, 0.62), rgba(10, 17, 46, 0.76));
+  background: linear-gradient(155deg, rgba(16, 27, 68, 0.76), rgba(10, 17, 46, 0.86));
   border: 1px solid rgba(129, 140, 248, 0.24);
-  backdrop-filter: blur(18px) saturate(145%);
-  -webkit-backdrop-filter: blur(18px) saturate(145%);
   box-shadow:
-    0 12px 30px rgba(2, 6, 23, 0.34),
+    0 10px 24px rgba(2, 6, 23, 0.3),
     inset 0 1px 0 rgba(191, 219, 254, 0.12);
 }
 
@@ -523,10 +523,8 @@
   background:
     radial-gradient(90% 42% at 50% 0%, rgba(139, 92, 246, 0.22), transparent 65%),
     radial-gradient(85% 36% at 50% 100%, rgba(56, 189, 248, 0.12), transparent 70%),
-    linear-gradient(180deg, rgba(16, 22, 62, 0.88), rgba(10, 15, 42, 0.94));
+    linear-gradient(180deg, rgba(16, 22, 62, 0.92), rgba(10, 15, 42, 0.96));
   border-left: 1px solid rgba(129, 140, 248, 0.28);
-  backdrop-filter: blur(22px) saturate(150%);
-  -webkit-backdrop-filter: blur(22px) saturate(150%);
 }
 
 .artdesk-btn-primary {
@@ -617,8 +615,8 @@
     radial-gradient(54% 38% at 92% 4%, rgba(139, 92, 246, 0.18), transparent 60%),
     radial-gradient(48% 36% at 50% 100%, rgba(37, 99, 235, 0.1), transparent 68%),
     linear-gradient(155deg, rgba(6, 11, 32, 0.94) 0%, rgba(9, 15, 42, 0.96) 55%, rgba(10, 13, 38, 0.97) 100%);
-  backdrop-filter: blur(26px) saturate(150%);
-  -webkit-backdrop-filter: blur(26px) saturate(150%);
+  backdrop-filter: blur(16px) saturate(135%);
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
 }
 
 .nexora-setup-sidebar {

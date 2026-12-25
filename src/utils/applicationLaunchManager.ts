@@ -43,6 +43,75 @@ export interface NexoraAndroidBridge {
   checkRuntimeUpdates?: () => boolean;
   runComponentTestsJson?: () => string;
   launchWindowsExe?: (exePath: string) => string;
+  getInstalledAndroidAppsJson?: () => string;
+  getAndroidStorageSummaryJson?: () => string;
+  openAndroidAppSettings?: (packageName: string) => boolean;
+  launchAndroidAppWithOptions?: (
+    packageName: string,
+    mode: string,
+    xPx: number,
+    yPx: number,
+    widthPx: number,
+    heightPx: number
+  ) => string;
+  getAndroidFloatingSessionsJson?: () => string;
+  updateAndroidFloatingSession?: (
+    packageName: string,
+    action: string,
+    xPx: number,
+    yPx: number,
+    widthPx: number,
+    heightPx: number
+  ) => boolean;
+  // Isolated Chromium-based Android WebView browser engine (zero JS bridge exposed to guest pages)
+  isNativeBrowserSupported?: () => boolean;
+  browserSyncViewport?: (
+    tabId: string,
+    url: string,
+    xCss: number,
+    yCss: number,
+    widthCss: number,
+    heightCss: number,
+    visible: boolean,
+    desktopMode: boolean,
+    zoomPercent: number,
+    cookiesEnabled: boolean
+  ) => boolean;
+  browserNavigate?: (tabId: string, url: string) => boolean;
+  browserBack?: (tabId: string) => boolean;
+  browserForward?: (tabId: string) => boolean;
+  browserReload?: (tabId: string) => boolean;
+  browserStop?: (tabId: string) => boolean;
+  browserCloseTab?: (tabId: string) => boolean;
+  browserHideAll?: () => boolean;
+  browserSetZoom?: (tabId: string, zoomPercent: number) => boolean;
+  browserSetDesktopMode?: (tabId: string, desktopMode: boolean) => boolean;
+  browserSetCookiesEnabled?: (enabled: boolean) => boolean;
+  browserClearData?: (clearCache: boolean, clearCookies: boolean, clearHistory: boolean) => boolean;
+  browserGetDownloadsJson?: () => string;
+  browserStartDownload?: (url: string, fileName: string, mimeType: string) => boolean;
+  browserOpenDownload?: (downloadId: number) => boolean;
+  browserCancelDownload?: (downloadId: number) => boolean;
+}
+
+export interface NativeInstalledAndroidApp {
+  packageName: string;
+  label: string;
+  isSystem?: boolean;
+  isEnabled?: boolean;
+  versionName?: string | null;
+  category?: string;
+  supportsMultiWindow?: boolean;
+  supportsPip?: boolean;
+  iconDataUrl?: string | null;
+}
+
+export interface NativeAndroidStorageSummary {
+  totalBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  accessibleFolders?: string[];
+  safGrantedUris?: string[];
 }
 
 export interface NativeRuntimeLogEntry {
@@ -209,6 +278,35 @@ declare global {
   }
 }
 
+export const INTERNAL_ONLY_APP_IDS: ReadonlySet<AppId> = new Set<AppId>([
+  'thispc',
+  'files',
+  'settings',
+  'controlpanel',
+  'recycle',
+  'taskmanager',
+  'terminal',
+  'appstore',
+  'browser',
+  'uninstaller',
+  'camera',
+  'clock',
+  'themes',
+  'gallery',
+  'feedback',
+  'calendar',
+  'recorder',
+  'calculator',
+  'notes',
+  'weather',
+  'scanner',
+  'runtime',
+  'apk',
+  'gpu',
+  'sysinfo',
+  'architecture',
+]);
+
 export const EXTERNAL_ANDROID_APP_IDS: ReadonlySet<AppId> = new Set<AppId>([
   'chrome',
   'playstore',
@@ -218,8 +316,64 @@ export const EXTERNAL_ANDROID_APP_IDS: ReadonlySet<AppId> = new Set<AppId>([
 ]);
 
 export function isExternalAndroidApp(appId: AppId): boolean {
+  // Hard routing guard: internal NEXORA apps (especially Settings, Control Panel, This PC, Browser)
+  // MUST NEVER resolve as external Android intents or redirect to Chrome.
+  if (INTERNAL_ONLY_APP_IDS.has(appId)) {
+    return false;
+  }
   const meta = APP_MAP[appId];
   return meta?.sourceType === 'android_intent' || EXTERNAL_ANDROID_APP_IDS.has(appId);
+}
+
+/**
+ * Safely reads live installed Android packages from native PackageManager bridge when hosted in APK.
+ * Returns null in web browser preview (never fabricates fake installed Android packages).
+ */
+export function getNativeInstalledAndroidApps(): NativeInstalledAndroidApp[] | null {
+  if (typeof window === 'undefined' || typeof window.NexoraAndroidBridge?.getInstalledAndroidAppsJson !== 'function') {
+    return null;
+  }
+  try {
+    const raw = window.NexoraAndroidBridge.getInstalledAndroidAppsJson();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    return parsed
+      .filter((item): item is NativeInstalledAndroidApp => Boolean(item && typeof item.packageName === 'string' && typeof item.label === 'string'))
+      .map((item) => ({
+        packageName: item.packageName,
+        label: item.label,
+        isSystem: Boolean(item.isSystem),
+        isEnabled: item.isEnabled !== false,
+        versionName: typeof item.versionName === 'string' ? item.versionName : null,
+      }));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safely reads real StatFs Android storage metrics from native bridge when hosted in APK.
+ * Returns null in web browser preview.
+ */
+export function getNativeAndroidStorageSummary(): NativeAndroidStorageSummary | null {
+  if (typeof window === 'undefined' || typeof window.NexoraAndroidBridge?.getAndroidStorageSummaryJson !== 'function') {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(window.NexoraAndroidBridge.getAndroidStorageSummaryJson()) as Partial<NativeAndroidStorageSummary>;
+    if (typeof parsed.totalBytes !== 'number' || typeof parsed.availableBytes !== 'number') {
+      return null;
+    }
+    return {
+      totalBytes: parsed.totalBytes,
+      availableBytes: parsed.availableBytes,
+      usedBytes: typeof parsed.usedBytes === 'number' ? parsed.usedBytes : Math.max(0, parsed.totalBytes - parsed.availableBytes),
+      accessibleFolders: Array.isArray(parsed.accessibleFolders) ? parsed.accessibleFolders : undefined,
+      safGrantedUris: Array.isArray(parsed.safGrantedUris) ? parsed.safGrantedUris : undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -251,21 +405,30 @@ export function detectNativeAndroidApp(packageName: string): {
   };
 }
 
+export interface LaunchOptions {
+  initialPath?: string;
+  initialFolder?: string;
+  settingsSection?: import('../data/types').SettingsSectionId;
+  initialUrl?: string;
+}
+
 export interface LaunchHandlers {
   onOpenInternalWindow: (
     meta: DesktopAppMeta,
     initialPath?: string,
-    initialFolder?: string
+    initialFolder?: string,
+    extra?: Pick<LaunchOptions, 'settingsSection' | 'initialUrl'>
   ) => void;
   onDirectExternalLaunch?: (result: AppLaunchResult) => void;
   onLaunchFailure?: (result: AppLaunchResult) => void;
 }
 
 /**
- * Global NEXORA ApplicationLaunchManager — ZERO automatic website or Play Store redirects.
+ * Global NEXORA ApplicationLaunchManager — ZERO automatic website or Chrome redirects.
  *
- * - Internal NEXORA apps (File Manager, Settings, Gallery, Calculator, Notes, Runtime, etc.)
- *   always open directly inside their real Floating Window.
+ * - Internal NEXORA apps (This PC, File Explorer, Settings, Control Panel, Recycle Bin,
+ *   Task Manager, Terminal, App Store, Browser, Uninstaller, Runtime, etc.)
+ *   ALWAYS open directly inside their real internal Floating Window.
  * - External Android apps (Chrome, YouTube, Gmail, Play Store, Outlook):
  *   1) On native Android APK: invokes PackageManager via NexoraAndroidBridge.
  *      Uses public freeform launch options ONLY if the device declares FEATURE_FREEFORM_WINDOW_MANAGEMENT;
@@ -277,7 +440,7 @@ export interface LaunchHandlers {
 export function executeApplicationLaunch(
   appId: AppId,
   handlers: LaunchHandlers,
-  options?: { initialPath?: string; initialFolder?: string }
+  options?: LaunchOptions
 ): AppLaunchResult {
   const meta = APP_MAP[appId];
   if (!meta) {
@@ -291,7 +454,21 @@ export function executeApplicationLaunch(
     return failed;
   }
 
-  // 1. External Android application — ZERO web redirect, ZERO fake window
+  // 1. Explicit hard guard: internal-only apps ALWAYS open internally
+  if (INTERNAL_ONLY_APP_IDS.has(appId)) {
+    handlers.onOpenInternalWindow(meta, options?.initialPath, options?.initialFolder, {
+      settingsSection: options?.settingsSection,
+      initialUrl: options?.initialUrl,
+    });
+    return {
+      appId,
+      kind: 'launched_internal_floating',
+      windowMode: 'floating_internal',
+      message: `Membuka ${meta.name}…`,
+    };
+  }
+
+  // 2. External Android application — ZERO web redirect, ZERO fake window
   if (isExternalAndroidApp(appId)) {
     const packageName = meta.androidPackage;
     const status = packageName ? detectNativeAndroidApp(packageName) : null;

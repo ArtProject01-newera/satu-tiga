@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   Code2,
   Cpu,
@@ -7,17 +7,20 @@ import {
   FileText,
   Film,
   Folder,
+  FolderOpen,
   HardDrive,
   Image as ImageIcon,
   Monitor,
   Music,
   RotateCcw,
   Search,
+  ShieldAlert,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { BUILT_IN_START_APPS, DEFAULT_DESKTOP_APPS } from '../../data/desktopApps';
+import { ANDROID_INTENT_APPS, BUILT_IN_START_APPS } from '../../data/desktopApps';
 import type { AppId, DesktopSettings } from '../../data/types';
+import { getNativeAndroidStorageSummary } from '../../utils/applicationLaunchManager';
 import {
   formatShortDate,
   formatSize,
@@ -32,7 +35,11 @@ import {
   type BrowserStorageEstimate,
 } from '../../utils/gpuManager';
 import { AppIcon } from '../AppIcon';
-import { FileManagerApp } from './FileManagerApp';
+import { SafExplorerTab } from './SafExplorerTab';
+
+const FileManagerApp = lazy(() =>
+  import('./FileManagerApp').then((m) => ({ default: m.FileManagerApp }))
+);
 
 const FOLDERS: Array<{ id: VirtualFolder; icon: typeof Folder }> = [
   { id: 'Documents', icon: FileText },
@@ -68,8 +75,8 @@ export function WorkspaceFileManagerApp({
     initialFolder === 'Videos'
       ? initialFolder
       : 'Documents';
-  const [folder, setFolder] = useState<VirtualFolder | 'Source'>(
-    initialSourcePath ? 'Source' : validInit
+  const [folder, setFolder] = useState<VirtualFolder | 'Source' | 'SAF'>(
+    initialSourcePath ? 'Source' : initialFolder === 'SAF' ? 'SAF' : validInit
   );
   const [search, setSearch] = useState('');
   const [previewFile, setPreviewFile] = useState<WorkspaceFile | null>(null);
@@ -83,7 +90,7 @@ export function WorkspaceFileManagerApp({
   }, [files, folder, search]);
 
   const handleNewTextFile = () => {
-    if (folder === 'Source') return;
+    if (folder === 'Source' || folder === 'SAF') return;
     const item: WorkspaceFile = {
       id: `file-${Date.now()}`,
       name: `Dokumen ${new Date().toLocaleTimeString('id-ID', { hour12: false }).replaceAll(':', '')}.txt`,
@@ -99,7 +106,7 @@ export function WorkspaceFileManagerApp({
 
   const handleUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = e.target.files?.[0];
-    if (!picked || folder === 'Source') return;
+    if (!picked || folder === 'Source' || folder === 'SAF') return;
     const reader = new FileReader();
     reader.onload = () => {
       const isImg = picked.type.startsWith('image/');
@@ -155,6 +162,21 @@ export function WorkspaceFileManagerApp({
         <button
           type="button"
           onClick={() => {
+            setFolder('SAF');
+            setPreviewFile(null);
+          }}
+          className={`px-3 py-2 rounded-xl flex items-center gap-2 text-xs font-medium whitespace-nowrap transition-colors ${
+            folder === 'SAF'
+              ? 'nexora-accent-btn text-white'
+              : 'text-slate-700 dark:text-slate-300 hover:bg-blue-500/12'
+          }`}
+        >
+          <FolderOpen className="w-4 h-4 shrink-0" />
+          Android SAF
+        </button>
+        <button
+          type="button"
+          onClick={() => {
             setFolder('Source');
             setPreviewFile(null);
           }}
@@ -171,12 +193,22 @@ export function WorkspaceFileManagerApp({
 
       <div className="flex-1 min-w-0 min-h-0 flex flex-col">
         {folder === 'Source' ? (
-          <FileManagerApp
-            initialPath={initialSourcePath}
-            onExportZip={onExportZip}
-            exportStatus={exportStatus}
-            onInspectApkFile={onInspectApkFile}
-          />
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
+                Memuat penjelajah kode Android...
+              </div>
+            }
+          >
+            <FileManagerApp
+              initialPath={initialSourcePath}
+              onExportZip={onExportZip}
+              exportStatus={exportStatus}
+              onInspectApkFile={onInspectApkFile}
+            />
+          </Suspense>
+        ) : folder === 'SAF' ? (
+          <SafExplorerTab onInspectApkFile={onInspectApkFile} />
         ) : (
           <>
             <div className="p-3 border-b border-slate-200 dark:border-blue-400/20 flex flex-wrap items-center justify-between gap-2 bg-white/60 dark:bg-[#091230]">
@@ -293,120 +325,254 @@ export function WorkspaceFileManagerApp({
 }
 
 export function ThisPcApp({
+  files,
   onLaunchApp,
+  onInspectApkFile,
 }: {
+  files?: WorkspaceFile[];
   onLaunchApp: (appId: AppId, initialPath?: string, initialFolder?: string) => void;
+  onInspectApkFile?: (file: File) => void;
 }) {
   const [storage, setStorage] = useState<BrowserStorageEstimate>({
     supported: false,
     usageBytes: 0,
     quotaBytes: 0,
   });
+  const [nativeStorage, setNativeStorage] = useState<ReturnType<typeof getNativeAndroidStorageSummary>>(() =>
+    getNativeAndroidStorageSummary()
+  );
+  const [showSafBrowser, setShowSafBrowser] = useState(false);
   const memGb = probeBrowserMemoryGb();
   const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 0 : 0;
 
   useEffect(() => {
     void probeBrowserStorage().then(setStorage);
+    setNativeStorage(getNativeAndroidStorageSummary());
   }, []);
 
-  const pct =
-    storage.supported && storage.quotaBytes > 0
-      ? Math.min(100, (storage.usageBytes / storage.quotaBytes) * 100)
-      : 0;
+  const totalBytes = nativeStorage?.totalBytes ?? (storage.supported ? storage.quotaBytes : 0);
+  const freeBytes =
+    nativeStorage?.availableBytes ??
+    (storage.supported ? Math.max(0, storage.quotaBytes - storage.usageBytes) : 0);
+  const usedBytes =
+    nativeStorage?.usedBytes ??
+    (storage.supported ? storage.usageBytes : 0);
+  const hasRealCapacity = totalBytes > 0;
+  const pct = hasRealCapacity ? Math.min(100, (usedBytes / totalBytes) * 100) : 0;
+
+  const folderCounts = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const f of files ?? []) {
+      map[f.folder] = (map[f.folder] ?? 0) + 1;
+    }
+    return map;
+  }, [files]);
+
+  const androidFolders: Array<{
+    id: string;
+    label: string;
+    subtitle: string;
+    icon: typeof Folder;
+    targetFolder?: VirtualFolder;
+    useSaf?: boolean;
+  }> = [
+    { id: 'Downloads', label: 'Download', subtitle: 'Folder unduhan & APK', icon: Download, targetFolder: 'Downloads' },
+    { id: 'Documents', label: 'Documents', subtitle: 'Dokumen & berkas kerja', icon: FileText, targetFolder: 'Documents' },
+    { id: 'Pictures', label: 'Pictures', subtitle: 'Foto & tangkapan layar', icon: ImageIcon, targetFolder: 'Pictures' },
+    { id: 'Music', label: 'Music', subtitle: 'Audio & musik lokal', icon: Music, targetFolder: 'Music' },
+    { id: 'Videos', label: 'Movies', subtitle: 'Video & rekaman layar', icon: Film, targetFolder: 'Videos' },
+    { id: 'DCIM', label: 'DCIM / Media', subtitle: 'Akses lewat SAF Picker', icon: FolderOpen, useSaf: true },
+  ];
 
   return (
-    <div className="h-full overflow-y-auto p-5 space-y-5 bg-slate-50 dark:bg-[#081029] text-slate-900 dark:text-slate-100 nexora-scrollbar">
-      <div className="flex items-center gap-3">
-        <span className="w-11 h-11 rounded-2xl nexora-accent-btn text-white flex items-center justify-center">
-          <Monitor className="w-5 h-5" />
-        </span>
-        <div>
-          <h2 className="text-base font-bold">This PC</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Folder cepat, penyimpanan host browser, dan spesifikasi target Android 10+ ARM64.
-          </p>
+    <div className="nexora-settings-shell h-full flex flex-col text-slate-900 dark:text-slate-100 overflow-hidden">
+      {/* Explorer Toolbar */}
+      <header className="shrink-0 px-4 py-3 border-b border-slate-200/70 dark:border-blue-400/20 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="w-9 h-9 rounded-xl nexora-accent-btn text-white flex items-center justify-center shrink-0">
+            <Monitor className="w-5 h-5" />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-sm font-bold leading-tight truncate">
+              {showSafBrowser ? 'This PC › Storage Access Framework (SAF)' : 'This PC'}
+            </h2>
+            <p className="text-[11px] text-slate-600 dark:text-slate-300/85 truncate">
+              Pengelola penyimpanan Android bergaya Windows 11 · Scoped Storage &amp; SAF.
+            </p>
+          </div>
         </div>
-      </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowSafBrowser((v) => !v)}
+            className="nexora-accent-btn h-8 px-3 rounded-xl text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            {showSafBrowser ? 'Kembali ke This PC' : 'Buka Folder SAF'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onLaunchApp('files')}
+            className="h-8 px-3 rounded-xl border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/10 text-xs font-medium whitespace-nowrap cursor-pointer"
+          >
+            File Explorer
+          </button>
+        </div>
+      </header>
 
-      <section className="space-y-2.5">
-        <h3 className="text-xs font-semibold text-slate-600 dark:text-sky-200">Folders</h3>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-          {FOLDERS.map(({ id, icon: Icon }) => (
+      {showSafBrowser ? (
+        <SafExplorerTab onInspectApkFile={onInspectApkFile ?? (() => onLaunchApp('apk'))} />
+      ) : (
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-5 nexora-scrollbar">
+          {/* Devices and drives (Internal Storage) */}
+          <section className="space-y-2.5">
+            <h3 className="text-xs font-semibold text-slate-600 dark:text-sky-200">
+              Devices &amp; Drives
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="nexora-settings-card rounded-2xl p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <HardDrive className="w-6 h-6 text-sky-500 shrink-0" />
+                    <div>
+                      <div className="text-xs font-bold">Internal Storage (Android)</div>
+                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                        {nativeStorage ? 'StatFs / MediaStore API' : 'Browser Storage Quota (Preview)'}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-mono tabular-nums text-sky-600 dark:text-sky-300">
+                    {hasRealCapacity ? `${Math.round(pct)}%` : 'N/A'}
+                  </span>
+                </div>
+                <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${pct > 88 ? 'bg-rose-500' : 'nexora-accent-btn'}`}
+                    style={{ width: `${Math.max(hasRealCapacity ? 3 : 0, pct)}%` }}
+                  />
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-[10.5px] font-mono tabular-nums pt-0.5">
+                  <div>
+                    <span className="text-slate-500 block">Terpakai</span>
+                    <span className="font-semibold">{hasRealCapacity ? formatBytesHuman(usedBytes) : '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Kosong</span>
+                    <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                      {hasRealCapacity ? formatBytesHuman(freeBytes) : '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Kapasitas</span>
+                    <span className="font-semibold">{hasRealCapacity ? formatBytesHuman(totalBytes) : '—'}</span>
+                  </div>
+                </div>
+                {!hasRealCapacity && (
+                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                    Kuota penyimpanan tidak diekspos konteks browser ini. Pada APK Android 10+, kapasitas nyata dibaca via <span className="font-mono">StatFs</span>.
+                  </p>
+                )}
+              </div>
+
+              <div className="nexora-settings-card rounded-2xl p-4 space-y-2 text-xs">
+                <div className="flex items-center gap-2.5">
+                  <Cpu className="w-5 h-5 text-violet-400" />
+                  <div className="font-bold">System Summary</div>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Platform Dasar</span>
+                  <span className="font-mono">Android 10+ (API 29)</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Arsitektur ABI</span>
+                  <span className="font-mono">arm64-v8a</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">CPU Threads</span>
+                  <span className="font-mono tabular-nums">{cores || 'N/A'}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Host RAM</span>
+                  <span className="font-mono tabular-nums">
+                    {memGb ? `~${memGb.toFixed(1)} GB` : 'Host-managed'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Folders (Download, Documents, Pictures, Music, Movies, DCIM/Media) */}
+          <section className="space-y-2.5">
+            <h3 className="text-xs font-semibold text-slate-600 dark:text-sky-200">
+              Folders &amp; Android Media
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {androidFolders.map(({ id, label, subtitle, icon: Icon, targetFolder, useSaf }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    if (useSaf) {
+                      setShowSafBrowser(true);
+                    } else if (targetFolder) {
+                      onLaunchApp('files', undefined, targetFolder);
+                    }
+                  }}
+                  className="nexora-settings-row-card p-3.5 rounded-xl flex items-center justify-between gap-2.5 text-left transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Icon className="w-5 h-5 text-sky-500 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">{label}</div>
+                      <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate">
+                        {subtitle}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                    {useSaf ? 'SAF' : `${folderCounts[targetFolder ?? ''] ?? 0} item`}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {/* Scoped Storage / SAF Honesty Banner */}
+          <div className="rounded-2xl border border-amber-400/35 bg-amber-500/10 p-3.5 flex items-start gap-3 text-xs">
+            <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <div className="space-y-1 text-slate-700 dark:text-amber-100/90 leading-relaxed">
+              <div className="font-semibold">Kebijakan Android Scoped Storage (Non-Root)</div>
+              <p className="text-[11px]">
+                NEXORA tidak mengasumsikan akses bebas ke <span className="font-mono">Android/data</span> atau direktori privat aplikasi lain. Gunakan tombol <strong>Buka Folder SAF</strong> untuk memberikan izin baca resmi pada folder perangkat pilihan Anda.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2 pt-1 border-t border-slate-200/70 dark:border-blue-400/20">
             <button
-              key={id}
               type="button"
-              onClick={() => onLaunchApp('files', undefined, id)}
-              className="p-3.5 rounded-xl bg-white dark:bg-[#0d1840] border border-slate-200 dark:border-blue-400/25 hover:border-sky-400/60 flex items-center gap-2.5 text-left transition-colors"
+              onClick={() => onLaunchApp('settings')}
+              className="nexora-accent-btn h-8 px-3 rounded-xl text-white text-xs font-medium cursor-pointer"
             >
-              <Icon className="w-5 h-5 text-sky-500 shrink-0" />
-              <span className="text-xs font-medium truncate">{id}</span>
+              Buka Settings
             </button>
-          ))}
-        </div>
-      </section>
-
-      <section className="space-y-2.5">
-        <h3 className="text-xs font-semibold text-slate-600 dark:text-sky-200">
-          Devices &amp; Storage
-        </h3>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <div className="p-4 rounded-xl bg-white dark:bg-[#0d1840] border border-slate-200 dark:border-blue-400/25 space-y-2">
-            <div className="flex items-center gap-2.5">
-              <HardDrive className="w-5 h-5 text-blue-500" />
-              <div className="text-xs font-semibold">Internal Workspace Storage</div>
-            </div>
-            <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-              <div
-                className="h-full nexora-accent-btn rounded-full"
-                style={{ width: `${Math.max(storage.supported ? 4 : 0, pct)}%` }}
-              />
-            </div>
-            <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {storage.supported
-                ? `${formatBytesHuman(storage.usageBytes)} dipakai dari ${formatBytesHuman(storage.quotaBytes)}`
-                : 'Kuota penyimpanan browser tidak diekspos pada konteks ini.'}
-            </div>
-          </div>
-
-          <div className="p-4 rounded-xl bg-white dark:bg-[#0d1840] border border-slate-200 dark:border-blue-400/25 space-y-2 text-xs">
-            <div className="flex items-center gap-2.5">
-              <Cpu className="w-5 h-5 text-violet-400" />
-              <div className="font-semibold">System Summary</div>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-500">CPU Threads</span>
-              <span className="font-mono tabular-nums">{cores || 'N/A'}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-500">Host RAM</span>
-              <span className="font-mono tabular-nums">
-                {memGb ? `~${memGb.toFixed(1)} GB` : 'Tidak diekspos'}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-500">Android Target</span>
-              <span className="font-mono">API 29+ · arm64-v8a</span>
-            </div>
+            <button
+              type="button"
+              onClick={() => onLaunchApp('controlpanel')}
+              className="h-8 px-3 rounded-xl border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/10 text-xs font-medium cursor-pointer"
+            >
+              Control Panel
+            </button>
+            <button
+              type="button"
+              onClick={() => onLaunchApp('files', 'README.md')}
+              className="h-8 px-3 rounded-xl border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/10 text-xs font-medium cursor-pointer"
+            >
+              Lihat Android Source
+            </button>
           </div>
         </div>
-      </section>
-
-      <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-200 dark:border-blue-400/20">
-        <button
-          type="button"
-          onClick={() => onLaunchApp('settings')}
-          className="nexora-accent-btn h-8 px-3 rounded-xl text-white text-xs font-medium"
-        >
-          Buka Settings
-        </button>
-        <button
-          type="button"
-          onClick={() => onLaunchApp('files', 'README.md')}
-          className="h-8 px-3 rounded-xl border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/10 text-xs font-medium"
-        >
-          Lihat Android Source
-        </button>
-      </div>
+      )}
     </div>
   );
 }
@@ -415,13 +581,16 @@ export function UninstallerApp({
   settings,
   onUpdateSettings,
   onClearAppData,
+  onLaunchApp,
 }: {
   settings: DesktopSettings;
   onUpdateSettings: (patch: Partial<DesktopSettings>) => void;
   onClearAppData: () => string;
+  onLaunchApp?: (appId: AppId) => void;
 }) {
   const [notice, setNotice] = useState<string | null>(null);
-  const managedApps = [...BUILT_IN_START_APPS, ...DEFAULT_DESKTOP_APPS.filter((a) => !a.showInStartMenu)];
+  const builtInApps = BUILT_IN_START_APPS;
+  const androidApps = ANDROID_INTENT_APPS;
 
   const toggleDesktopIcon = (appId: AppId) => {
     const hidden = settings.hiddenDesktopAppIds.includes(appId);
@@ -433,12 +602,12 @@ export function UninstallerApp({
   };
 
   return (
-    <div className="h-full overflow-y-auto p-5 space-y-4 bg-slate-50 dark:bg-[#081029] text-slate-900 dark:text-slate-100 nexora-scrollbar">
+    <div className="nexora-settings-shell h-full overflow-y-auto p-5 space-y-5 text-slate-900 dark:text-slate-100 nexora-scrollbar">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-base font-bold">Uninstaller &amp; App Manager</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Atur visibilitas shortcut desktop atau bersihkan cache lokal. Di Android asli, uninstall paket menggunakan Intent resmi sistem OS.
+          <p className="text-xs text-slate-600 dark:text-slate-300/85 mt-0.5">
+            Atur shortcut desktop bawaan atau bersihkan data lokal. Untuk aplikasi Android asli, uninstall dilakukan lewat Intent resmi sistem (<span className="font-mono">ACTION_DELETE</span> / App Info).
           </p>
         </div>
         <button
@@ -447,7 +616,7 @@ export function UninstallerApp({
             const msg = onClearAppData();
             setNotice(msg);
           }}
-          className="h-8 px-3 rounded-xl border border-rose-400/40 text-rose-600 dark:text-rose-300 hover:bg-rose-500/15 text-xs font-medium whitespace-nowrap"
+          className="h-8 px-3 rounded-xl border border-rose-400/40 text-rose-600 dark:text-rose-300 hover:bg-rose-500/15 text-xs font-medium whitespace-nowrap cursor-pointer"
         >
           Reset Data Lokal
         </button>
@@ -457,36 +626,97 @@ export function UninstallerApp({
         <p className="text-xs text-emerald-600 dark:text-emerald-400">{notice}</p>
       )}
 
-      <div className="divide-y divide-slate-200 dark:divide-blue-400/15 rounded-2xl border border-slate-200 dark:border-blue-400/20 bg-white dark:bg-[#0c163a]">
-        {managedApps.map((app) => {
-          const isDesktopDefault = app.showOnDesktop;
-          const hidden = settings.hiddenDesktopAppIds.includes(app.id);
-          return (
+      {/* Section 1: NEXORA Built-in Apps */}
+      <section className="space-y-2">
+        <h3 className="text-xs font-semibold text-slate-600 dark:text-sky-200">
+          NEXORA Built-in Apps ({builtInApps.length})
+        </h3>
+        <div className="nexora-settings-card divide-y divide-slate-200/70 dark:divide-blue-400/15 rounded-2xl">
+          {builtInApps.map((app) => {
+            const isDesktopDefault = app.showOnDesktop;
+            const hidden = settings.hiddenDesktopAppIds.includes(app.id);
+            return (
+              <div key={app.id} className="px-4 py-3 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <AppIcon appId={app.id} size="md" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold truncate">{app.name}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {app.category} · Aplikasi internal NEXORA
+                    </div>
+                  </div>
+                </div>
+                {isDesktopDefault && (
+                  <button
+                    type="button"
+                    onClick={() => toggleDesktopIcon(app.id)}
+                    className="h-8 px-3 rounded-lg border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/15 text-[11px] font-medium whitespace-nowrap cursor-pointer"
+                  >
+                    {hidden ? 'Tampilkan di Desktop' : 'Sembunyikan dari Desktop'}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Section 2: Installed Android Apps */}
+      <section className="space-y-2">
+        <h3 className="text-xs font-semibold text-slate-600 dark:text-sky-200">
+          Installed Android Apps (PackageManager / Intent)
+        </h3>
+        <div className="nexora-settings-card divide-y divide-slate-200/70 dark:divide-blue-400/15 rounded-2xl">
+          {androidApps.map((app) => (
             <div key={app.id} className="px-4 py-3 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 <AppIcon appId={app.id} size="md" />
                 <div className="min-w-0">
                   <div className="text-xs font-semibold truncate">{app.name}</div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                    {app.sourceType === 'android_intent'
-                      ? `Android Intent · ${app.androidPackage}`
-                      : 'Aplikasi internal NEXORA'}
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                    {app.androidPackage}
                   </div>
                 </div>
               </div>
-              {isDesktopDefault && (
-                <button
-                  type="button"
-                  onClick={() => toggleDesktopIcon(app.id)}
-                  className="h-8 px-3 rounded-lg border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/15 text-[11px] font-medium whitespace-nowrap"
-                >
-                  {hidden ? 'Tampilkan di Desktop' : 'Hapus dari Desktop'}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+                  if (app.androidPackage && bridge?.openAndroidAppSettings?.(app.androidPackage)) {
+                    setNotice(`Membuka App Info Android untuk ${app.name}.`);
+                  } else {
+                    setNotice(`Uninstall ${app.name} hanya dapat dilakukan di APK Android asli melalui Pengaturan Aplikasi sistem.`);
+                  }
+                }}
+                className="h-8 px-3 rounded-lg border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/15 text-[11px] font-medium whitespace-nowrap cursor-pointer"
+              >
+                App Info Android
+              </button>
             </div>
-          );
-        })}
-      </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Section 3: Windows Environment Apps */}
+      <section className="space-y-2">
+        <h3 className="text-xs font-semibold text-slate-600 dark:text-sky-200">
+          Windows Environment Apps
+        </h3>
+        <div className="nexora-settings-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <p className="text-slate-600 dark:text-slate-300 max-w-xl">
+            Belum ada aplikasi Windows (.exe) terpasang. Manajemen runtime Wine, Box64, DXVK, dan Mesa Turnip berada di Runtime Manager.
+          </p>
+          {onLaunchApp && (
+            <button
+              type="button"
+              onClick={() => onLaunchApp('runtime')}
+              className="nexora-accent-btn h-8 px-3 rounded-xl text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+            >
+              Buka Runtime Manager
+            </button>
+          )}
+        </div>
+      </section>
     </div>
   );
 }

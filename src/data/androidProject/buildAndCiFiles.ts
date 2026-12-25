@@ -110,8 +110,10 @@ tasks.register("verifyNoEmptySourceFiles") {
     content: `org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
 org.gradle.parallel=true
 org.gradle.caching=true
+org.gradle.vfs.watch=true
 android.useAndroidX=true
 android.nonTransitiveRClass=true
+android.enableR8.fullMode=true
 kotlin.code.style=official
 `,
   },

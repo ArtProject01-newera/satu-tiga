@@ -348,13 +348,113 @@ export function BrandAndSystemIconSvg({
         </svg>
       );
 
-    // === Hidden preserved technical modules ===
+    // === Control Panel (Windows 11 Fluent sliders + blue system pane) ===
+    case 'controlpanel':
+      return (
+        <svg viewBox="0 0 48 48" className={className} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+          <defs>
+            <linearGradient id="cp-bg" x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#60A5FA" />
+              <stop offset="0.55" stopColor="#2563EB" />
+              <stop offset="1" stopColor="#1E3A8A" />
+            </linearGradient>
+          </defs>
+          <rect x="5" y="7" width="38" height="34" rx="7" fill="url(#cp-bg)" />
+          <rect x="8.5" y="10.5" width="31" height="27" rx="4.5" fill="#0F172A" fillOpacity="0.22" />
+          <path d="M13 18h22M13 24h22M13 30h22" stroke="#DBEAFE" strokeWidth="2.8" strokeLinecap="round" opacity="0.8" />
+          <circle cx="29" cy="18" r="3.6" fill="#FFFFFF" />
+          <circle cx="19" cy="24" r="3.6" fill="#38BDF8" stroke="#FFFFFF" strokeWidth="1.6" />
+          <circle cx="31" cy="30" r="3.6" fill="#FFFFFF" />
+        </svg>
+      );
+
+    // === Task Manager (Windows 11 Fluent dark monitor + pulse waveform) ===
+    case 'taskmanager':
+      return (
+        <svg viewBox="0 0 48 48" className={className} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+          <defs>
+            <linearGradient id="tm-scr" x1="6" y1="8" x2="42" y2="38" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#1E293B" />
+              <stop offset="1" stopColor="#0B1120" />
+            </linearGradient>
+            <linearGradient id="tm-line" x1="8" y1="24" x2="40" y2="24" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#38BDF8" />
+              <stop offset="0.55" stopColor="#22D3EE" />
+              <stop offset="1" stopColor="#34D399" />
+            </linearGradient>
+          </defs>
+          <rect x="5" y="8" width="38" height="32" rx="6" fill="url(#tm-scr)" stroke="#38BDF8" strokeWidth="1.5" strokeOpacity="0.55" />
+          <path d="M9 17h30M9 24h30M9 31h30" stroke="#334155" strokeWidth="0.9" opacity="0.7" />
+          <path d="M18 11v26M26 11v26M34 11v26" stroke="#334155" strokeWidth="0.9" opacity="0.7" />
+          <path d="M9 28h6l3-9 4.5 14 3.5-8 3 3h10" fill="none" stroke="url(#tm-line)" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
+          <rect x="10" y="12" width="12" height="3" rx="1.5" fill="#64748B" />
+          <circle cx="36" cy="13.5" r="2" fill="#34D399" />
+        </svg>
+      );
+
+    // === Terminal (Windows 11 Fluent graphite console + cyan prompt) ===
+    case 'terminal':
+      return (
+        <svg viewBox="0 0 48 48" className={className} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+          <defs>
+            <linearGradient id="tr-top" x1="5" y1="8" x2="43" y2="17" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#475569" />
+              <stop offset="1" stopColor="#334155" />
+            </linearGradient>
+            <linearGradient id="tr-body" x1="5" y1="15" x2="43" y2="40" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#1E293B" />
+              <stop offset="1" stopColor="#090D16" />
+            </linearGradient>
+          </defs>
+          <rect x="5" y="8" width="38" height="32" rx="6" fill="url(#tr-body)" />
+          <path d="M5 14a6 6 0 0 1 6-6h26a6 6 0 0 1 6 6v3H5v-3Z" fill="url(#tr-top)" />
+          <rect x="9" y="11" width="10" height="3.2" rx="1.5" fill="#E2E8F0" opacity="0.8" />
+          <circle cx="35.5" cy="12.6" r="1.4" fill="#94A3B8" />
+          <circle cx="39" cy="12.6" r="1.4" fill="#38BDF8" />
+          <path d="M12.5 23l7 5-7 5" fill="none" stroke="#38BDF8" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M23.5 33h11.5" stroke="#E2E8F0" strokeWidth="3" strokeLinecap="round" />
+        </svg>
+      );
+
+    // === App Store (Windows 11 Fluent shopping bag with four-pane emblem) ===
+    case 'appstore':
+      return (
+        <svg viewBox="0 0 48 48" className={className} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+          <defs>
+            <linearGradient id="as-bag" x1="7" y1="14" x2="41" y2="42" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#F8FAFC" />
+              <stop offset="1" stopColor="#CBD5E1" />
+            </linearGradient>
+          </defs>
+          <path d="M17 15v-2.5a7 7 0 0 1 14 0V15" fill="none" stroke="#2563EB" strokeWidth="3.2" strokeLinecap="round" />
+          <rect x="7" y="14" width="34" height="28" rx="6" fill="url(#as-bag)" />
+          <path d="M7 20a6 6 0 0 1 6-6h22a6 6 0 0 1 6 6v1H7v-1Z" fill="#2563EB" opacity="0.14" />
+          <rect x="17" y="23" width="6.2" height="6.2" rx="1.2" fill="#F43F5E" />
+          <rect x="24.8" y="23" width="6.2" height="6.2" rx="1.2" fill="#22C55E" />
+          <rect x="17" y="30.8" width="6.2" height="6.2" rx="1.2" fill="#3B82F6" />
+          <rect x="24.8" y="30.8" width="6.2" height="6.2" rx="1.2" fill="#F59E0B" />
+        </svg>
+      );
+
+    // === Internal Browser (Windows 11 Fluent ocean-wave globe, distinct from Chrome) ===
     case 'browser':
       return (
         <svg viewBox="0 0 48 48" className={className} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
-          <circle cx="24" cy="24" r="19" fill="#0284C7" />
-          <ellipse cx="24" cy="24" rx="8.5" ry="18.5" fill="none" stroke="#BAE6FD" strokeWidth="2.4" />
-          <path d="M6 19h36M6 29h36" stroke="#BAE6FD" strokeWidth="2.2" />
+          <defs>
+            <linearGradient id="br-base" x1="6" y1="6" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#38BDF8" />
+              <stop offset="0.55" stopColor="#0284C7" />
+              <stop offset="1" stopColor="#1D4ED8" />
+            </linearGradient>
+            <linearGradient id="br-wave" x1="12" y1="8" x2="42" y2="30" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#5EEAD4" />
+              <stop offset="1" stopColor="#38BDF8" />
+            </linearGradient>
+          </defs>
+          <circle cx="24" cy="24" r="19" fill="url(#br-base)" />
+          <path d="M8.5 28.5c2 9 11 14.5 20.2 13 9-1.5 14.8-9.5 14.2-17.8-.4-6.2-5-11.2-11.2-11.2-5.5 0-9.6 3.5-9.6 8.3 0 3.7 2.5 6.4 6 6.4 2.4 0 4.4-1.2 5.2-3.2-1.8 4.4-6.4 7.3-11.6 7-7.4-.4-12.5-6.2-13-13.2-.2 3.4-.3 7.2 0 10.7Z" fill="url(#br-wave)" opacity="0.92" />
+          <circle cx="24" cy="24" r="7.5" fill="#0C4A6E" fillOpacity="0.65" />
+          <circle cx="24" cy="24" r="5" fill="#E0F2FE" fillOpacity="0.9" />
         </svg>
       );
     case 'runtime':

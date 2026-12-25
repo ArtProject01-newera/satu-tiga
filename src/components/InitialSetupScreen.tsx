@@ -27,7 +27,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import duskRibbonBackdrop from '../assets/images/nexora_wallpaper_dusk_1798134628179.jpg';
+const duskRibbonBackdrop = '/src/assets/images/nexora_wallpaper_dusk_1798134628179.jpg';
 import { NexoraLogo } from './NexoraLogo';
 import type {
   NativeRuntimeDeviceReport,
