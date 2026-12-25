@@ -1,0 +1,32 @@
+appId: com.nexora.launcher
+productName: NEXORA
+copyright: Copyright © 2026 NEXORA / ArtProject01-newera
+directories:
+  output: ../release-windows
+  buildResources: build
+files:
+  - main.cjs
+  - preload.cjs
+  - app/**/*
+  - package.json
+asar: true
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: NEXORA-${version}-${arch}.${ext}
+  publisherName: NEXORA
+nsis:
+  artifactName: NEXORA-Setup-${version}-${arch}.${ext}
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: NEXORA
+portable:
+  artifactName: NEXORA-Portable-${version}-${arch}.${ext}

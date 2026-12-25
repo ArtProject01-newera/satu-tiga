@@ -1,6 +1,8 @@
-import { ArrowUpRight, CheckCircle2, Download } from 'lucide-react';
+import { useState } from 'react';
+import { ArrowUpRight, CheckCircle2, Download, Package } from 'lucide-react';
 import { getSourceProjectStats } from '../../data/androidProject';
 import { BUILD_PHASES } from '../../data/desktopApps';
+import { ExportLauncherPanel } from './ExportLauncherPanel';
 
 interface ArchitectureAppProps {
   onOpenSourceFile: (path: string) => void;
@@ -260,30 +262,45 @@ export function ArchitectureApp({
   onExportZip,
 }: ArchitectureAppProps) {
   const stats = getSourceProjectStats();
+  const [showExportPanel, setShowExportPanel] = useState(false);
 
   return (
     <div className="h-full overflow-y-auto p-5 space-y-5 bg-white dark:bg-slate-950 nexora-scrollbar">
       <div className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Tahapan Implementasi NEXORA (ARM64-v8a Only)
+            Tahapan Implementasi NEXORA (ARM64-v8a &amp; Windows x64)
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 max-w-2xl">
-            Setiap tahap dipisahkan dalam modul Gradle Kotlin DSL yang dapat di-build melalui GitHub
-            Actions (<span className="font-mono">assembleDebug</span> &amp;{' '}
-            <span className="font-mono">assembleRelease</span>). Build Android NDK/Gradle dijalankan
-            di CI Ubuntu atau Android Studio lokal Anda.
+            Build Android APK dijalankan via GitHub Actions (<span className="font-mono">ubuntu-latest</span>) dan Windows EXE via Electron Builder (<span className="font-mono">windows-latest</span>).
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onExportZip}
-          className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          Unduh Repo (.zip)
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowExportPanel((v) => !v)}
+            aria-pressed={showExportPanel}
+            className="h-8 px-3 rounded-lg border border-blue-400/40 bg-blue-600/10 hover:bg-blue-600/20 text-blue-700 dark:text-blue-300 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <Package className="w-3.5 h-3.5" />
+            Export APK / EXE
+          </button>
+          <button
+            type="button"
+            onClick={onExportZip}
+            className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Unduh Repo (.zip)
+          </button>
+        </div>
       </div>
+
+      {showExportPanel && (
+        <div className="rounded-xl border border-blue-400/30 overflow-hidden">
+          <ExportLauncherPanel />
+        </div>
+      )}
 
       {/* Stage 1 Foundation Summary */}
       <section className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/50 space-y-3">

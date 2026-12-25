@@ -12,6 +12,7 @@ import {
   Image as ImageIcon,
   Monitor,
   Music,
+  Package,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -34,11 +35,15 @@ import {
   probeBrowserStorage,
   type BrowserStorageEstimate,
 } from '../../utils/gpuManager';
+import { triggerSafeBlobDownload } from '../../utils/launcherExport';
 import { AppIcon } from '../AppIcon';
 import { SafExplorerTab } from './SafExplorerTab';
 
 const FileManagerApp = lazy(() =>
   import('./FileManagerApp').then((m) => ({ default: m.FileManagerApp }))
+);
+const ExportLauncherPanel = lazy(() =>
+  import('./ExportLauncherPanel').then((m) => ({ default: m.ExportLauncherPanel }))
 );
 
 const FOLDERS: Array<{ id: VirtualFolder; icon: typeof Folder }> = [
@@ -75,14 +80,20 @@ export function WorkspaceFileManagerApp({
     initialFolder === 'Videos'
       ? initialFolder
       : 'Documents';
-  const [folder, setFolder] = useState<VirtualFolder | 'Source' | 'SAF'>(
-    initialSourcePath ? 'Source' : initialFolder === 'SAF' ? 'SAF' : validInit
+  const [folder, setFolder] = useState<VirtualFolder | 'Source' | 'SAF' | 'Export'>(
+    initialSourcePath
+      ? 'Source'
+      : initialFolder === 'SAF'
+        ? 'SAF'
+        : initialFolder === 'Export'
+          ? 'Export'
+          : validInit
   );
   const [search, setSearch] = useState('');
   const [previewFile, setPreviewFile] = useState<WorkspaceFile | null>(null);
 
   const visibleFiles = useMemo(() => {
-    if (folder === 'Source') return [];
+    if (folder === 'Source' || folder === 'Export') return [];
     const q = search.trim().toLowerCase();
     return files.filter(
       (f) => f.folder === folder && (!q || f.name.toLowerCase().includes(q))
@@ -90,7 +101,7 @@ export function WorkspaceFileManagerApp({
   }, [files, folder, search]);
 
   const handleNewTextFile = () => {
-    if (folder === 'Source' || folder === 'SAF') return;
+    if (folder === 'Source' || folder === 'SAF' || folder === 'Export') return;
     const item: WorkspaceFile = {
       id: `file-${Date.now()}`,
       name: `Dokumen ${new Date().toLocaleTimeString('id-ID', { hour12: false }).replaceAll(':', '')}.txt`,
@@ -106,7 +117,7 @@ export function WorkspaceFileManagerApp({
 
   const handleUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = e.target.files?.[0];
-    if (!picked || folder === 'Source' || folder === 'SAF') return;
+    if (!picked || folder === 'Source' || folder === 'SAF' || folder === 'Export') return;
     const reader = new FileReader();
     reader.onload = () => {
       const isImg = picked.type.startsWith('image/');
@@ -126,15 +137,19 @@ export function WorkspaceFileManagerApp({
   };
 
   const handleDownload = (f: WorkspaceFile) => {
-    const a = document.createElement('a');
     if (f.dataUrl) {
+      const a = document.createElement('a');
       a.href = f.dataUrl;
-    } else {
-      const blob = new Blob([f.content ?? ''], { type: 'text/plain;charset=utf-8' });
-      a.href = URL.createObjectURL(blob);
+      a.download = f.name;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return;
     }
-    a.download = f.name;
-    a.click();
+    const blob = new Blob([f.content ?? ''], { type: 'text/plain;charset=utf-8' });
+    triggerSafeBlobDownload(blob, f.name);
   };
 
   return (
@@ -189,6 +204,21 @@ export function WorkspaceFileManagerApp({
           <Code2 className="w-4 h-4 shrink-0" />
           Android Source
         </button>
+        <button
+          type="button"
+          onClick={() => {
+            setFolder('Export');
+            setPreviewFile(null);
+          }}
+          className={`px-3 py-2 rounded-xl flex items-center gap-2 text-xs font-medium whitespace-nowrap transition-colors ${
+            folder === 'Export'
+              ? 'nexora-accent-btn text-white'
+              : 'text-slate-700 dark:text-slate-300 hover:bg-blue-500/12'
+          }`}
+        >
+          <Package className="w-4 h-4 shrink-0" />
+          Export APK / EXE
+        </button>
       </aside>
 
       <div className="flex-1 min-w-0 min-h-0 flex flex-col">
@@ -205,14 +235,25 @@ export function WorkspaceFileManagerApp({
               onExportZip={onExportZip}
               exportStatus={exportStatus}
               onInspectApkFile={onInspectApkFile}
+              onOpenExportCenter={() => setFolder('Export')}
             />
+          </Suspense>
+        ) : folder === 'Export' ? (
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
+                Memuat panel export APK / EXE...
+              </div>
+            }
+          >
+            <ExportLauncherPanel onRecordDownload={onAddFile} />
           </Suspense>
         ) : folder === 'SAF' ? (
           <SafExplorerTab onInspectApkFile={onInspectApkFile} />
         ) : (
           <>
             <div className="p-3 border-b border-slate-200 dark:border-blue-400/20 flex flex-wrap items-center justify-between gap-2 bg-white/60 dark:bg-[#091230]">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <button
                   type="button"
                   onClick={handleNewTextFile}
@@ -226,6 +267,16 @@ export function WorkspaceFileManagerApp({
                   Unggah
                   <input type="file" onChange={handleUpload} className="hidden" />
                 </label>
+                {folder === 'Downloads' && (
+                  <button
+                    type="button"
+                    onClick={() => setFolder('Export')}
+                    className="h-8 px-3 rounded-lg border border-blue-400/40 bg-blue-600/10 hover:bg-blue-600/20 text-blue-700 dark:text-blue-300 text-xs font-medium inline-flex items-center gap-1.5"
+                  >
+                    <Package className="w-3.5 h-3.5" />
+                    Export APK / EXE
+                  </button>
+                )}
               </div>
               <div className="relative w-full sm:w-56">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />

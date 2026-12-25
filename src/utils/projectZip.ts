@@ -1,4 +1,5 @@
 import type { SourceFileEntry } from '../data/types';
+import { triggerSafeBlobDownload } from './launcherExport';
 
 export async function downloadAndroidProjectZip(
   files?: SourceFileEntry[]
@@ -23,27 +24,16 @@ export async function downloadAndroidProjectZip(
     compressionOptions: { level: 6 },
   });
 
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = 'NEXORA-Android-ARM64.zip';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const download = triggerSafeBlobDownload(blob, 'NEXORA-Android-ARM64.zip');
+  if (!download.ok) {
+    throw new Error(download.error ?? 'Gagal mengunduh arsip ZIP.');
+  }
 
-  return { fileCount: sourceFiles.length, sizeBytes: blob.size };
+  return { fileCount: sourceFiles.length, sizeBytes: download.sizeBytes };
 }
 
 export function downloadSingleSourceFile(file: SourceFileEntry): void {
   const fileName = file.path.split('/').pop() ?? 'source.txt';
   const blob = new Blob([file.content], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = fileName;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  triggerSafeBlobDownload(blob, fileName);
 }

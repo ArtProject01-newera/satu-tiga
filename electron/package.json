@@ -1,0 +1,17 @@
+{
+  "name": "nexora-launcher-windows",
+  "private": true,
+  "version": "0.1.0",
+  "description": "NEXORA Desktop Launcher packaged for Windows x64 via Electron and Electron Builder.",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win --x64",
+    "build:win:nsis": "electron-builder --win nsis --x64",
+    "build:win:portable": "electron-builder --win portable --x64"
+  },
+  "devDependencies": {
+    "electron": "35.1.5",
+    "electron-builder": "26.0.12"
+  }
+}

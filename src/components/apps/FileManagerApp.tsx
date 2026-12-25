@@ -8,6 +8,7 @@ import {
   FileCode2,
   Folder,
   FolderOpen,
+  Package,
   Search,
 } from 'lucide-react';
 import {
@@ -25,6 +26,7 @@ interface FileManagerAppProps {
   onExportZip: () => void;
   exportStatus?: string | null;
   onInspectApkFile?: (file: File) => void;
+  onOpenExportCenter?: () => void;
 }
 
 export function FileManagerApp({
@@ -32,6 +34,7 @@ export function FileManagerApp({
   onExportZip,
   exportStatus,
   onInspectApkFile,
+  onOpenExportCenter,
 }: FileManagerAppProps) {
   const [activeTab, setActiveTab] = useState<'source' | 'saf'>('source');
   const [selectedPath, setSelectedPath] = useState<string>(
@@ -202,14 +205,26 @@ export function FileManagerApp({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={onExportZip}
-          className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-        >
-          <Download className="w-3.5 h-3.5" />
-          {exportStatus ?? 'Download Project (.zip)'}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onOpenExportCenter && (
+            <button
+              type="button"
+              onClick={onOpenExportCenter}
+              className="h-8 px-3 rounded-lg border border-blue-400/40 bg-blue-600/10 hover:bg-blue-600/20 text-blue-700 dark:text-blue-300 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            >
+              <Package className="w-3.5 h-3.5" />
+              Export APK / EXE
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onExportZip}
+            className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {exportStatus ?? 'Download Project (.zip)'}
+          </button>
+        </div>
       </div>
 
       {/* Main Content */}

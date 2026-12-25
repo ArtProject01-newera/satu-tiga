@@ -1,0 +1,213 @@
+name: NEXORA Export Builds (APK & EXE)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Format export yang akan dibangun (all, apk, exe)"
+        required: true
+        type: choice
+        options:
+          - all
+          - apk
+          - exe
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexora-export-builds-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-apk:
+    name: Build Android APK (arm64-v8a)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'apk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Prepare Android export directories
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/export-artifacts/android/reports"
+          mkdir -p "$GITHUB_WORKSPACE/export-artifacts/android/apks"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Materialize Android project & build web assets
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "settings.gradle.kts" ] && [ -f "app/build.gradle.kts" ]; then
+            PROJECT_DIR="$PWD"
+            LAYOUT="standalone-android"
+          elif [ -f "src/data/androidProject/index.ts" ]; then
+            PROJECT_DIR="$RUNNER_TEMP/nexora-android"
+            LAYOUT="hybrid-web-source"
+            npm ci
+            rm -rf "$PROJECT_DIR"
+            mkdir -p "$PROJECT_DIR"
+            OUT_DIR="$PROJECT_DIR" npx tsx -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              import { ALL_ANDROID_SOURCE_FILES } from "./src/data/androidProject/index.ts";
+              const root = process.env.OUT_DIR!;
+              for (const file of ALL_ANDROID_SOURCE_FILES) {
+                const target = path.join(root, file.path);
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, file.content, "utf8");
+              }
+            '
+            rm -rf dist
+            npm run build
+            test -f dist/index.html
+            rm -rf "$PROJECT_DIR/app/src/main/assets"
+            mkdir -p "$PROJECT_DIR/app/src/main/assets"
+            cp -R dist/. "$PROJECT_DIR/app/src/main/assets/"
+          else
+            echo "ERROR: Neither settings.gradle.kts nor src/data/androidProject/index.ts found."
+            exit 1
+          fi
+          if [ -f "$PROJECT_DIR/scripts/verify_apk_arm64.sh" ]; then
+            chmod +x "$PROJECT_DIR/scripts/verify_apk_arm64.sh"
+          fi
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "layout=$LAYOUT" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK, NDK r27c, and CMake 3.22.1
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.10.2"
+          cache-disabled: false
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          workflow-job-context: "nexora-export-android"
+
+      - name: Build Debug APK (arm64-v8a)
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          GRADLE_CMD="gradle"
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          fi
+          $GRADLE_CMD verifyArm64OnlyPolicy verifyNoEmptySourceFiles :app:assembleDebug --stacktrace
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$DEBUG_APK"
+          cp "$DEBUG_APK" "$GITHUB_WORKSPACE/export-artifacts/android/apks/NEXORA-debug.apk"
+          bash scripts/verify_apk_arm64.sh "$DEBUG_APK" false | tee "$GITHUB_WORKSPACE/export-artifacts/android/reports/abi-debug-report.txt"
+          (cd "$GITHUB_WORKSPACE/export-artifacts/android/apks" && sha256sum *.apk > "$GITHUB_WORKSPACE/export-artifacts/android/reports/SHA256SUMS-android.txt")
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-android-apk
+          path: export-artifacts/android/
+          if-no-files-found: error
+          retention-days: 30
+
+  build-windows-exe:
+    name: Build Windows EXE (Electron Builder x64)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'exe'
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Install web dependencies & build NEXORA bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          test -f dist/index.html
+          rm -rf electron/app
+          mkdir -p electron/app
+          cp -R dist/. electron/app/
+
+      - name: Package Windows EXE with Electron Builder
+        shell: bash
+        working-directory: electron
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          npm run build:win
+
+      - name: Verify valid Windows PE EXE header (MZ) and generate SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "release-windows"
+          $exes = Get-ChildItem -Path $outDir -Filter "*.exe" -File
+          if ($exes.Count -eq 0) {
+            throw "No .exe files generated in $outDir"
+          }
+          $reportLines = @()
+          $sumLines = @()
+          foreach ($exe in $exes) {
+            if ($exe.Length -lt 1024) {
+              throw "EXE file is unexpectedly small/empty: $($exe.Name) ($($exe.Length) bytes)"
+            }
+            $fs = [System.IO.File]::OpenRead($exe.FullName)
+            try {
+              $header = New-Object byte[] 2
+              $null = $fs.Read($header, 0, 2)
+            } finally {
+              $fs.Dispose()
+            }
+            if ($header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
+              throw "Invalid Windows PE MZ header on $($exe.Name)"
+            }
+            $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumLines += "$hash  $($exe.Name)"
+            $reportLines += "$($exe.Name) | $($exe.Length) bytes | PE=MZ valid | sha256=$hash"
+          }
+          $sumLines | Out-File -FilePath (Join-Path $outDir "SHA256SUMS-windows.txt") -Encoding utf8
+          $reportLines | Out-File -FilePath (Join-Path $outDir "windows-exe-report.txt") -Encoding utf8
+          Get-Content (Join-Path $outDir "windows-exe-report.txt")
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-windows-exe
+          path: |
+            release-windows/*.exe
+            release-windows/SHA256SUMS-windows.txt
+            release-windows/windows-exe-report.txt
+          if-no-files-found: error
+          retention-days: 30
