@@ -111,7 +111,8 @@ jobs:
             -DNO_LIB_INSTALL=ON \
             -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/box64-out"
           cmake --build "$RUNNER_TEMP/box64-build" --parallel "$(nproc)"
-          cmake --install "$RUNNER_TEMP/box64-build"
+          mkdir -p "$RUNNER_TEMP/box64-out/bin"
+          cp "$RUNNER_TEMP/box64-build/box64" "$RUNNER_TEMP/box64-out/bin/box64"
 
       # Validasi header ELF64 AArch64 dan dependensi dinamis, lalu kemas menjadi .tar.xz.
       - name: Verify ELF64 AArch64 & package Box64 (.tar.xz)
@@ -238,7 +239,7 @@ jobs:
             --with-wine-tools="$RUNNER_TEMP/wine-tools" \
             --prefix="$RUNNER_TEMP/wine-out" \
             --enable-win64 \
-            --enable-archs=arm64ec,aarch64 \
+            --enable-archs=aarch64 \
             --without-x \
             --without-wayland \
             --without-pulse \
@@ -462,16 +463,14 @@ jobs:
           meson setup "$RUNNER_TEMP/dxvk-build64" "$RUNNER_TEMP/dxvk-src" \
             --cross-file "$RUNNER_TEMP/dxvk-src/build-win64.txt" \
             --buildtype=release \
-            --prefix="$RUNNER_TEMP/dxvk-inst64" \
-            -Denable_tests=false
+            --prefix="$RUNNER_TEMP/dxvk-inst64"
           ninja -C "$RUNNER_TEMP/dxvk-build64" -j"$(nproc)" install
           find "$RUNNER_TEMP/dxvk-inst64" -type f -name "*.dll" -exec cp {} "$STAGE/x64/" \;
 
           meson setup "$RUNNER_TEMP/dxvk-build32" "$RUNNER_TEMP/dxvk-src" \
             --cross-file "$RUNNER_TEMP/dxvk-src/build-win32.txt" \
             --buildtype=release \
-            --prefix="$RUNNER_TEMP/dxvk-inst32" \
-            -Denable_tests=false
+            --prefix="$RUNNER_TEMP/dxvk-inst32"
           ninja -C "$RUNNER_TEMP/dxvk-build32" -j"$(nproc)" install
           find "$RUNNER_TEMP/dxvk-inst32" -type f -name "*.dll" -exec cp {} "$STAGE/x32/" \;
 
