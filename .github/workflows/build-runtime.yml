@@ -247,7 +247,8 @@ jobs:
             --without-dbus \
             --without-cups \
             --without-sane \
-            --without-gphoto
+            --without-gphoto \
+            --without-freetype
           make -j"$(nproc)"
           make install
 
@@ -451,6 +452,60 @@ jobs:
           set -euo pipefail
           git clone --depth 1 --recursive --branch "$DXVK_REF" https://github.com/doitsujin/dxvk.git "$RUNNER_TEMP/dxvk-src"
           echo "DXVK_REF=$DXVK_REF" >> "$GITHUB_ENV"
+
+      # Patch konflik redefinisi struct D3D9 di d3d9_include.h bila header MinGW-w64 sudah mendefinisikannya.
+      - name: Patch MinGW-w64 d3d9_include.h header conflict
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/dxvk-src/src/d3d9/d3d9_include.h" "/usr/share/mingw-w64/include/d3d9types.h" <<'PY'
+          import pathlib, re, sys
+
+          inc_path = pathlib.Path(sys.argv[1])
+          sys_path = pathlib.Path(sys.argv[2])
+          if not inc_path.exists() or not sys_path.exists():
+              sys.exit(0)
+
+          sys_src = sys_path.read_text(encoding="utf-8", errors="ignore")
+          src = inc_path.read_text(encoding="utf-8")
+
+          def disable_duplicate_typedef(text: str, struct_name: str) -> tuple[str, bool]:
+              m = re.search(rf"typedef\s+struct\s+{re.escape(struct_name)}\s*\{{", text)
+              if not m:
+                  return text, False
+              start = m.start()
+              brace = text.find("{", start)
+              depth = 0
+              i = brace
+              while i < len(text):
+                  if text[i] == "{":
+                      depth += 1
+                  elif text[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          break
+                  i += 1
+              semi = text.find(";", i)
+              if depth != 0 or semi == -1:
+                  return text, False
+              end = semi + 1
+              block = text[start:end]
+              patched = f"#if 0 /* patched: already defined in mingw-w64 d3d9types.h */\n{block}\n#endif"
+              return text[:start] + patched + text[end:], True
+
+          changed = False
+          for name in ("_D3DRESOURCESTATS", "_D3DDEVINFO_RESOURCEMANAGER"):
+              if f"struct {name}" in sys_src:
+                  src, did = disable_duplicate_typedef(src, name)
+                  if did:
+                      print(f"Patched duplicate typedef {name} in {inc_path}")
+                      changed = True
+
+          if changed:
+              inc_path.write_text(src, encoding="utf-8")
+          else:
+              print("No duplicate D3D9 struct patch needed.")
+          PY
 
       # Kompilasi DLL x64 & x32 DXVK lalu kemas ke dalam satu arsip .tar.xz.
       - name: Compile DXVK DLLs & package (.tar.xz)
