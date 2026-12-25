@@ -45,6 +45,9 @@ export interface WindowsRuntimeAvailability {
   environment: 'android_native' | 'web_preview';
   wineReady: boolean;
   box64Ready: boolean;
+  wine32Ready?: boolean;
+  box86Ready?: boolean;
+  hostAbi?: string;
   mesaReady: boolean;
   exeLauncherEnabled: boolean;
   selectedGraphics: string | null;
@@ -267,7 +270,15 @@ export function probeWindowsRuntimeAvailability(): WindowsRuntimeAvailability {
 
   const wineState = componentStates['wine-arm64'];
   const box64State = componentStates['box64-dynarec'];
+  const wine32State = componentStates['wine-arm32'];
+  const box86State = componentStates['box86-dynarec'];
   const mesaState = componentStates['mesa-turnip'];
+  const detectedAbis = Array.isArray(snapshot.detectedAbis) ? snapshot.detectedAbis : [];
+  const hostAbi = detectedAbis.includes('arm64-v8a')
+    ? 'arm64-v8a'
+    : detectedAbis.includes('armeabi-v7a')
+      ? 'armeabi-v7a'
+      : detectedAbis[0] || undefined;
 
   const wineReady =
     verified.has('wine-arm64') ||
@@ -275,20 +286,33 @@ export function probeWindowsRuntimeAvailability(): WindowsRuntimeAvailability {
   const box64Ready =
     verified.has('box64-dynarec') ||
     (box64State?.status === 'INSTALLED' && box64State?.validationStatus === 'VALIDATED');
+  const wine32Ready =
+    verified.has('wine-arm32') ||
+    (wine32State?.status === 'INSTALLED' && wine32State?.validationStatus === 'VALIDATED');
+  const box86Ready =
+    verified.has('box86-dynarec') ||
+    (box86State?.status === 'INSTALLED' && box86State?.validationStatus === 'VALIDATED');
   const mesaReady =
     verified.has('mesa-turnip') ||
+    verified.has('mesa-turnip-adreno') ||
     (mesaState?.status === 'INSTALLED' && mesaState?.validationStatus === 'VALIDATED');
-  const exeLauncherEnabled = Boolean(snapshot.exeLauncherEnabled) && wineReady;
+  const exeLauncherEnabled =
+    Boolean(snapshot.exeLauncherEnabled) && (wineReady || (wine32Ready && box86Ready));
 
   const reasons: string[] = [];
-  if (snapshot.deviceStatus === 'DEVICE_UNSUPPORTED') {
-    reasons.push('Perangkat ini tidak memenuhi syarat host ARM64-v8a untuk Wine/Box64.');
+  if (snapshot.deviceStatus === 'DEVICE_UNSUPPORTED' && !(wine32Ready && box86Ready)) {
+    reasons.push('Perangkat ini belum memiliki runtime ARM64 maupun Box86 + Wine 32-bit ARMv7 yang terverifikasi.');
   }
-  if (!wineReady) {
-    reasons.push('Komponen Wine ARM64 belum terpasang dan tervalidasi.');
-  }
-  if (!box64Ready) {
-    reasons.push('Komponen Box64 Dynarec belum tervalidasi untuk menerjemahkan EXE/MSI x86_64.');
+  if (hostAbi === 'armeabi-v7a') {
+    if (!wine32Ready) reasons.push('Komponen Wine 32-bit (wine-arm32) belum terpasang dan tervalidasi ELF32 EM_ARM.');
+    if (!box86Ready) reasons.push('Komponen Box86 (box86-dynarec) belum terpasang dan tervalidasi ELF32 EM_ARM.');
+  } else {
+    if (!wineReady) {
+      reasons.push('Komponen Wine ARM64 belum terpasang dan tervalidasi.');
+    }
+    if (!box64Ready) {
+      reasons.push('Komponen Box64 Dynarec belum tervalidasi untuk menerjemahkan EXE/MSI x86_64.');
+    }
   }
   if (!mesaReady) {
     reasons.push('Driver grafis Mesa/Vulkan belum tervalidasi.');
@@ -301,6 +325,9 @@ export function probeWindowsRuntimeAvailability(): WindowsRuntimeAvailability {
     environment: 'android_native',
     wineReady,
     box64Ready,
+    wine32Ready,
+    box86Ready,
+    hostAbi,
     mesaReady,
     exeLauncherEnabled,
     selectedGraphics: typeof snapshot.selectedGraphics === 'string' ? snapshot.selectedGraphics : null,
@@ -339,7 +366,10 @@ export function buildOpenWithOptions(
   isInstaller: boolean,
   runtime: WindowsRuntimeAvailability
 ): WindowsOpenWithOption[] {
-  const canExecuteNow = isExecutable && runtime.environment === 'android_native' && runtime.wineReady;
+  const canExecuteNow =
+    isExecutable &&
+    runtime.environment === 'android_native' &&
+    (runtime.wineReady || Boolean(runtime.wine32Ready && runtime.box86Ready));
   return [
     {
       id: isInstaller ? 'wine_install' : 'wine_run',
@@ -505,15 +535,24 @@ export function inspectWindowsPackageBytes(
         : `Aplikasi Windows portable (${pe.architectureLabel}, ${pe.subsystemLabel}) yang dapat dijalankan langsung melalui Wine container tanpa wizard instalasi.`;
 
       if (pe.architecture === 'X86') {
-        isExecutable = false;
-        blockers.push(
-          'EXE x86 (32-bit) membutuhkan WoW64/Box86 yang belum tersedia pada build ARM64-only saat ini.'
-        );
-        alternatives.push('Gunakan versi 64-bit (x86_64) atau Windows ARM64 dari aplikasi ini.');
+        const hasArmv7Box86 = Boolean(runtime.wine32Ready && runtime.box86Ready);
+        if (!hasArmv7Box86) {
+          isExecutable = false;
+          blockers.push(
+            runtime.hostAbi === 'armeabi-v7a'
+              ? 'EXE x86 32-bit terdeteksi, namun runtime Box86 (box86-dynarec) + Wine 32-bit (wine-arm32) belum terpasang/terverifikasi di perangkat ARMv7.'
+              : 'EXE x86 (32-bit) membutuhkan Box86 + Wine 32-bit (ARMv7) atau WoW64 yang belum tersedia/terverifikasi pada build saat ini.'
+          );
+          alternatives.push(
+            runtime.hostAbi === 'armeabi-v7a'
+              ? 'Pasang paket wine-arm32 dan box86-dynarec (ELF32 EM_ARM) terverifikasi melalui Runtime Settings.'
+              : 'Gunakan varian 64-bit (x86_64) / ARM64 dari aplikasi ini, atau perangkat ARMv7 setelah runtime Box86 + Wine 32-bit dirilis.'
+          );
+        }
       } else if (pe.architecture === 'UNKNOWN') {
         isExecutable = false;
         blockers.push(`Arsitektur PE (${pe.machineHex}) belum didukung oleh runtime compatibility layer.`);
-        alternatives.push('Gunakan build x86_64 atau ARM64.');
+        alternatives.push('Gunakan build x86_64, x86 32-bit (ARMv7 Box86), atau ARM64.');
       }
     }
   }
@@ -531,6 +570,18 @@ export function inspectWindowsPackageBytes(
     compatibilityLabel = 'Butuh APK Android + Wine';
     blockers.push(...runtime.reasons);
     alternatives.push('Bangun & instal APK NEXORA ARM64, lalu pasang Wine/Box64 di Runtime Manager.');
+  } else if (architecture === 'X86') {
+    if (!runtime.wine32Ready || !runtime.box86Ready) {
+      compatibilityVerdict = 'NEEDS_RUNTIME';
+      compatibilityLabel = 'Box86 / Wine 32-bit Belum Siap';
+      if (!runtime.wine32Ready) {
+        blockers.push('Binary Wine 32-bit (wine-arm32) belum terpasang dan terverifikasi.');
+      }
+      if (!runtime.box86Ready) {
+        blockers.push('Binary Box86 (box86-dynarec) diperlukan untuk EXE x86 32-bit di ARMv7 namun belum tervalidasi.');
+      }
+      alternatives.push('Buka Settings → Runtime & Components untuk memeriksa status Box86 & Wine 32-bit.');
+    }
   } else {
     const needsBox64 = architecture !== 'ARM64';
     if (!runtime.wineReady || (needsBox64 && !runtime.box64Ready)) {

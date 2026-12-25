@@ -39,7 +39,7 @@ export interface BuiltInEngineComponent {
   upstreamProject: string;
   upstreamRepoUrl: string;
   license: 'LGPL-2.1' | 'MIT' | 'zlib';
-  androidAbi: 'arm64-v8a' | 'none';
+  androidAbi: 'arm64-v8a' | 'armeabi-v7a' | 'none';
   windowsTargetArch: 'x86_64' | 'x86' | 'arm64' | 'all_d3d';
   required: boolean;
   bundledInBuild: boolean;
@@ -233,6 +233,54 @@ export const BUILT_IN_ENGINE_COMPONENTS: BuiltInEngineComponent[] = [
     summary:
       'Digunakan hanya jika perangkat mendukung runtime 32-bit / WoW64. Build Android ARM64-only NEXORA tidak membundel library 32-bit.',
     complianceNote: 'MIT License: disertakan dalam daftar atribusi jika kelak diaktifkan melalui WoW64.',
+  },
+  {
+    id: 'wine-arm32',
+    name: 'Wine 32-bit (Android ARMv7)',
+    category: 'Wine Engine',
+    version: null,
+    role: 'wine_layer',
+    upstreamProject: 'WineHQ',
+    upstreamRepoUrl: 'https://gitlab.winehq.org/wine/wine',
+    license: 'LGPL-2.1',
+    androidAbi: 'armeabi-v7a',
+    windowsTargetArch: 'x86',
+    required: false,
+    bundledInBuild: false,
+    fileSizeBytes: null,
+    bundledAssetPath: null,
+    releaseArtifactUrl: null,
+    verifiedSha256: null,
+    availability: 'validation_required',
+    availabilityLabel: 'ARMv7 (Menunggu Build)',
+    summary:
+      'Target lapisan kompatibilitas Wine 32-bit (i386 PE) khusus host armeabi-v7a (ELF32 EM_ARM=40). Belum dibundel sampai build Android Bionic selesai dan lolos uji perangkat ARMv7.',
+    complianceNote: 'LGPL-2.1: wajib atribusi WineHQ, source code, dan pemberitahuan modifikasi.',
+    upstreamLatestRef: 'Workflow eksperimental: .github/workflows/build-runtime-armv7.yml (wine-9.22, --enable-archs=i386).',
+  },
+  {
+    id: 'box86-dynarec',
+    name: 'Box86 (x86 32-bit → ARMv7)',
+    category: 'CPU Translator',
+    version: null,
+    role: 'cpu_translation_x86',
+    upstreamProject: 'ptitSeb / Box86',
+    upstreamRepoUrl: 'https://github.com/ptitSeb/box86',
+    license: 'MIT',
+    androidAbi: 'armeabi-v7a',
+    windowsTargetArch: 'x86',
+    required: false,
+    bundledInBuild: false,
+    fileSizeBytes: null,
+    bundledAssetPath: null,
+    releaseArtifactUrl: null,
+    verifiedSha256: null,
+    availability: 'validation_required',
+    availabilityLabel: 'ARMv7 (Menunggu Build)',
+    summary:
+      'Translator user-space Linux x86 32-bit ke ARMv7 (ELF32 EM_ARM=40) untuk dipasangkan dengan Wine 32-bit di perangkat armeabi-v7a.',
+    complianceNote: 'MIT License: wajib menyertakan hak cipta & teks izin MIT dari upstream Box86.',
+    upstreamLatestRef: 'Workflow eksperimental: .github/workflows/build-runtime-armv7.yml (v0.3.8 — upstream Linux glibc memerlukan validasi Bionic).',
   },
   {
     id: 'mesa-turnip',

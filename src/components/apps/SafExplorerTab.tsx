@@ -865,11 +865,26 @@ export function SafExplorerTab({
                         <div className="space-y-2 pt-1 border-t border-slate-200 dark:border-slate-800">
                           {winCache[selectedNode.path] && (
                             <div className="text-[11px] space-y-1 text-slate-600 dark:text-slate-300">
-                              <div className="font-semibold text-sky-600 dark:text-sky-400">
-                                {winCache[selectedNode.path].kindLabel}
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-sky-600 dark:text-sky-400">
+                                  {winCache[selectedNode.path].kindLabel}
+                                </span>
+                                {winCache[selectedNode.path].architecture === 'X86' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-mono text-amber-700 dark:text-amber-300">
+                                    x86 32-bit
+                                  </span>
+                                )}
                               </div>
                               <div>
                                 Arsitektur: {winCache[selectedNode.path].architectureLabel}
+                              </div>
+                              <div>
+                                Jalur Runtime:{' '}
+                                {winCache[selectedNode.path].architecture === 'X86'
+                                  ? 'Box86 + Wine 32-bit (ARMv7)'
+                                  : winCache[selectedNode.path].architecture === 'ARM64'
+                                    ? 'Wine ARM64'
+                                    : 'Box64 + Wine 64-bit (ARM64)'}
                               </div>
                               <div>
                                 Status: {winCache[selectedNode.path].compatibilityLabel}
@@ -882,7 +897,7 @@ export function SafExplorerTab({
                             className="w-full h-8 px-3 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
                           >
                             <Box className="w-3.5 h-3.5" />
-                            Install / Run (Wine)
+                            {selectedNode.extension === 'exe' ? 'Jalankan .EXE (Wine)' : 'Install / Run (Wine)'}
                           </button>
                           {onOpenRuntimeManager && (
                             <button

@@ -933,7 +933,7 @@ test('Runtime Manager ARM64 engine wiring, JNI bridges, atomic installer, and CI
 
   const packageManager = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimePackageManager.kt')!;
   assert.ok(packageManager.content.includes('commitAtomically'));
-  assert.ok(packageManager.content.includes('isElfArm64'));
+  assert.ok(packageManager.content.includes('isElfForAbi'));
   assert.ok(packageManager.content.includes('repairComponent'));
   assert.ok(packageManager.content.includes('updateComponent'));
 
@@ -1101,8 +1101,13 @@ test('runtime:builtin uses real org.json in JVM unit tests and writes marker bef
   assert.ok(integrityMgr.content.includes('fun extractTarXzSafely('));
   assert.ok(integrityMgr.content.includes('fun isXzArchive('));
 
+  assert.ok(integrityMgr.content.includes('fun isElfArm64('));
+  assert.ok(integrityMgr.content.includes('fun isElfArm32('));
+  assert.ok(integrityMgr.content.includes('fun isElfForAbi('));
+
   const pm = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimePackageManager.kt')!;
-  assert.ok(pm.content.includes('if (spec.androidAbi != "arm64-v8a")'), 'RuntimePackageManager must reject non-arm64-v8a ABI metadata before staging');
+  assert.ok(pm.content.includes('if (spec.androidAbi !in ALLOWED_COMPONENT_ABIS)'), 'RuntimePackageManager must reject unsupported ABI metadata before staging');
+  assert.ok(pm.content.includes('val ALLOWED_COMPONENT_ABIS = setOf("arm64-v8a", "armeabi-v7a", "x64+x32-pe-dll")'));
   assert.ok(pm.content.includes('integrityManager.extractTarXzSafely('), 'RuntimePackageManager must extract .tar.xz archives natively');
   const markerIdx = pm.content.search(/repository\.writeInstalledMarkerToDir\(\s+stagingExtractDir,/);
   const swapIdx = pm.content.indexOf('commitAtomically(stagingExtractDir, targetDir, backupDir)');

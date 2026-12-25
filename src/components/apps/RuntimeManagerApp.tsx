@@ -907,6 +907,20 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
                     <span className="text-sky-200/65">ABI:</span> {detectedAbisLabel}
                   </span>
                   <span>
+                    <span className="text-sky-200/65">Wine:</span>{' '}
+                    {nativeSnapshot?.componentStates?.['wine-arm64']?.version ||
+                      nativeSnapshot?.componentStates?.['wine-arm32']?.version ||
+                      'belum terpasang'}
+                  </span>
+                  <span>
+                    <span className="text-sky-200/65">Box64/Box86:</span>{' '}
+                    {nativeSnapshot?.componentStates?.['box64-dynarec']?.version
+                      ? `Box64 ${nativeSnapshot.componentStates['box64-dynarec'].version}`
+                      : nativeSnapshot?.componentStates?.['box86-dynarec']?.version
+                        ? `Box86 ${nativeSnapshot.componentStates['box86-dynarec'].version}`
+                        : 'belum terpasang'}
+                  </span>
+                  <span>
                     <span className="text-sky-200/65">GPU:</span> {selectedGraphicsLabel}
                   </span>
                   <span>

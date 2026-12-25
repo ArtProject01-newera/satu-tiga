@@ -194,6 +194,28 @@ object RuntimeCatalog {
             required = false,
         ),
         RuntimeComponentSpec(
+            id = "wine-arm32",
+            name = "Wine 32-bit (Android ARMv7)",
+            role = EngineComponentRole.WINE_LAYER,
+            upstreamProject = "WineHQ",
+            upstreamRepoUrl = "https://gitlab.winehq.org/wine/wine",
+            license = "LGPL-2.1",
+            androidAbi = "armeabi-v7a",
+            windowsTargetArch = "x86",
+            required = false,
+        ),
+        RuntimeComponentSpec(
+            id = "box86-dynarec",
+            name = "Box86 (x86 32-bit to ARMv7)",
+            role = EngineComponentRole.CPU_TRANSLATION_X86,
+            upstreamProject = "ptitSeb / Box86",
+            upstreamRepoUrl = "https://github.com/ptitSeb/box86",
+            license = "MIT",
+            androidAbi = "armeabi-v7a",
+            windowsTargetArch = "x86",
+            required = false,
+        ),
+        RuntimeComponentSpec(
             id = "mesa-turnip",
             name = "Mesa Turnip (Freedreno Vulkan)",
             role = EngineComponentRole.GRAPHICS_TURNIP,
@@ -782,6 +804,7 @@ enum class WindowsGuestArch {
 
 enum class TranslationLayerRequirement {
     BOX64_REQUIRED,
+    BOX86_AND_WINE32_REQUIRED,
     WOW64_OR_BOX86_UNSUPPORTED,
     NATIVE_WINE_ARM64_EC,
 }
@@ -792,6 +815,7 @@ data class ArchitectureSeparationPlan(
     val translationLayer: TranslationLayerRequirement,
     val supportedOnArm64OnlyBuild: Boolean,
     val explanation: String,
+    val supportedOnArmv7: Boolean = false,
 )
 
 enum class DeviceCompatibilityStatus {
@@ -891,7 +915,10 @@ class RuntimeCompatibilityManager {
         }
     }
 
-    fun evaluateDevice(profile: DeviceRuntimeProfile): CompatibilityDecision {
+    fun evaluateDevice(
+        profile: DeviceRuntimeProfile,
+        hasVerifiedArmv7Runtime: Boolean = false,
+    ): CompatibilityDecision {
         val reasons = mutableListOf<String>()
         val warnings = mutableListOf<String>()
         val alternatives = mutableListOf<String>()
@@ -910,8 +937,13 @@ class RuntimeCompatibilityManager {
         val isArm32Only = !hasArm64 && abis.any { it.equals("armeabi-v7a", ignoreCase = true) || it.equals("armeabi", ignoreCase = true) }
         if (!hasArm64) {
             if (isArm32Only) {
-                reasons.add("Perangkat hanya mendukung ABI 32-bit (\${abis.joinToString()}); Wine/Box64 ARM64 tidak dapat berjalan di proses 32-bit.")
-                alternatives.add("Aplikasi NEXORA ARMv7-32bit (desktop shell, Browser, File Explorer, Floating Windows, APK Manager) tetap berjalan native. Untuk runtime Windows/Box64 diperlukan perangkat Android 10+ arm64-v8a.")
+                if (hasVerifiedArmv7Runtime) {
+                    warnings.add("Mode ARMv7 32-bit aktif dengan Box86 + Wine 32-bit terverifikasi (hanya untuk EXE x86 32-bit).")
+                    alternatives.add("EXE x86_64 dan Windows ARM64 tetap membutuhkan perangkat arm64-v8a dengan Box64 + Wine ARM64.")
+                } else {
+                    reasons.add("Perangkat hanya mendukung ABI 32-bit (\${abis.joinToString()}); runtime Box86 + Wine 32-bit ARMv7 (ELF32 EM_ARM) belum terpasang/terverifikasi.")
+                    alternatives.add("Aplikasi NEXORA ARMv7-32bit (desktop shell, Browser, File Explorer, Floating Windows, APK Manager) tetap berjalan native. Pasang paket wine-arm32 + box86-dynarec terverifikasi atau gunakan perangkat Android 10+ arm64-v8a.")
+                }
             } else {
                 reasons.add("Tidak ada ABI arm64-v8a yang terdeteksi pada perangkat (ABI: \${abis.joinToString().ifBlank { "kosong" }}).")
                 alternatives.add("Pasang NEXORA pada perangkat Android 10+ arm64-v8a.")
@@ -981,17 +1013,41 @@ class RuntimeCompatibilityManager {
         hostAbi: String,
         guestArch: WindowsGuestArch,
     ): ArchitectureSeparationPlan {
+        if (hostAbi == "armeabi-v7a") {
+            return when (guestArch) {
+                WindowsGuestArch.X86_32 -> ArchitectureSeparationPlan(
+                    androidHostAbi = "armeabi-v7a",
+                    windowsGuestArch = guestArch,
+                    translationLayer = TranslationLayerRequirement.BOX86_AND_WINE32_REQUIRED,
+                    supportedOnArm64OnlyBuild = false,
+                    explanation = "EXE Windows x86 32-bit pada ARMv7 memerlukan Box86 (box86-dynarec) + Wine 32-bit (wine-arm32) ber-ABI armeabi-v7a (ELF32 EM_ARM=40) yang telah terverifikasi.",
+                    supportedOnArmv7 = true,
+                )
+                WindowsGuestArch.X86_64 -> ArchitectureSeparationPlan(
+                    androidHostAbi = "armeabi-v7a",
+                    windowsGuestArch = guestArch,
+                    translationLayer = TranslationLayerRequirement.BOX64_REQUIRED,
+                    supportedOnArm64OnlyBuild = false,
+                    explanation = "EXE Windows x86_64 (64-bit) tidak dapat dijalankan di host ARMv7 32-bit. Gunakan perangkat arm64-v8a dengan Box64 + Wine ARM64 atau varian aplikasi x86 32-bit.",
+                    supportedOnArmv7 = false,
+                )
+                WindowsGuestArch.ARM64 -> ArchitectureSeparationPlan(
+                    androidHostAbi = "armeabi-v7a",
+                    windowsGuestArch = guestArch,
+                    translationLayer = TranslationLayerRequirement.NATIVE_WINE_ARM64_EC,
+                    supportedOnArm64OnlyBuild = false,
+                    explanation = "EXE Windows ARM64 (64-bit) tidak kompatibel dengan perangkat ARMv7 32-bit.",
+                    supportedOnArmv7 = false,
+                )
+            }
+        }
         if (hostAbi != "arm64-v8a") {
             return ArchitectureSeparationPlan(
                 androidHostAbi = hostAbi,
                 windowsGuestArch = guestArch,
-                translationLayer = if (hostAbi == "armeabi-v7a") {
-                    TranslationLayerRequirement.WOW64_OR_BOX86_UNSUPPORTED
-                } else {
-                    TranslationLayerRequirement.BOX64_REQUIRED
-                },
+                translationLayer = TranslationLayerRequirement.BOX64_REQUIRED,
                 supportedOnArm64OnlyBuild = false,
-                explanation = "Host Android wajib arm64-v8a; ABI '$hostAbi' tidak didukung pada build NEXORA ini.",
+                explanation = "Host Android wajib arm64-v8a atau armeabi-v7a; ABI '$hostAbi' tidak didukung pada build NEXORA ini.",
             )
         }
 
@@ -1128,6 +1184,37 @@ class RuntimeIntegrityManager {
         val dataEncoding = header[5].toInt() and 0xFF // 1 = little-endian
         val machine = (header[18].toInt() and 0xFF) or ((header[19].toInt() and 0xFF) shl 8)
         return elfClass == ELFCLASS64 && dataEncoding == ELFDATA2LSB && machine == EM_AARCH64
+    }
+
+    /**
+     * Checks ELF magic (7F 45 4C 46), ELF32 class (1), little-endian data (1),
+     * and e_machine == EM_ARM (40 / 0x0028). Strictly rejects ELF64/ARM64/x86/x86_64.
+     */
+    fun isElfArm32(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() < 20L) return false
+        val header = ByteArray(20)
+        val bytesRead = file.inputStream().use { it.read(header) }
+        if (bytesRead < 20) return false
+        return isElfArm32Header(header)
+    }
+
+    fun isElfArm32Header(header: ByteArray): Boolean {
+        if (header.size < 20) return false
+        val magicOk = header[0] == 0x7F.toByte() &&
+            header[1] == 'E'.code.toByte() &&
+            header[2] == 'L'.code.toByte() &&
+            header[3] == 'F'.code.toByte()
+        if (!magicOk) return false
+        val elfClass = header[4].toInt() and 0xFF // 1 = ELF32
+        val dataEncoding = header[5].toInt() and 0xFF // 1 = little-endian
+        val machine = (header[18].toInt() and 0xFF) or ((header[19].toInt() and 0xFF) shl 8)
+        return elfClass == ELFCLASS32 && dataEncoding == ELFDATA2LSB && machine == EM_ARM
+    }
+
+    fun isElfForAbi(file: File, abi: String): Boolean = when (abi) {
+        "arm64-v8a" -> isElfArm64(file)
+        "armeabi-v7a" -> isElfArm32(file)
+        else -> false
     }
 
     /**
@@ -1477,8 +1564,10 @@ class RuntimeIntegrityManager {
     }
 
     companion object {
+        const val ELFCLASS32 = 1
         const val ELFCLASS64 = 2
         const val ELFDATA2LSB = 1
+        const val EM_ARM = 40
         const val EM_AARCH64 = 183
         const val PT_LOAD = 1
         const val PT_DYNAMIC = 2
@@ -1556,10 +1645,10 @@ class RuntimePackageManager(
         spec: RuntimeComponentSpec,
         onProgress: ((downloadedBytes: Long, totalBytes: Long, phase: String) -> Unit)? = null,
     ): PackageAcquireResult {
-        if (spec.androidAbi != "arm64-v8a") {
+        if (spec.androidAbi !in ALLOWED_COMPONENT_ABIS) {
             return PackageAcquireResult.Failed(
                 spec.id,
-                "Metadata ABI '\${spec.androidAbi}' tidak didukung; hanya arm64-v8a yang diizinkan.",
+                "Metadata ABI '\${spec.androidAbi}' tidak didukung; hanya arm64-v8a, armeabi-v7a, atau x64+x32-pe-dll yang diizinkan.",
             )
         }
 
@@ -1834,7 +1923,7 @@ class RuntimePackageManager(
                     rel.startsWith("bin/") && !rel.endsWith(".txt") && !rel.endsWith(".md") && !file.canExecute()
                 }
                 .forEach { file ->
-                    if (integrityManager.isElfArm64(file)) {
+                    if (integrityManager.isElfForAbi(file, spec.androidAbi)) {
                         file.setExecutable(true, true)
                     }
                 }
@@ -1991,7 +2080,7 @@ class RuntimePackageManager(
         }
         val invalidComponents = doc.components.filter { comp ->
             comp.required && (
-                comp.androidAbi != "arm64-v8a" ||
+                comp.androidAbi !in ALLOWED_COMPONENT_ABIS ||
                     !integrityManager.isPlausibleSha256(comp.verifiedSha256) ||
                     (comp.fileSizeBytes ?: 0L) <= 0L ||
                     (comp.releaseArtifactUrl.isNullOrBlank() && comp.bundledAssetPath.isNullOrBlank())
@@ -2058,7 +2147,7 @@ class RuntimePackageManager(
     }
 
     private fun verifyNativeBinariesInDir(dir: File, spec: RuntimeComponentSpec) {
-        if (spec.androidAbi != "arm64-v8a") return
+        if (spec.androidAbi != "arm64-v8a" && spec.androidAbi != "armeabi-v7a") return
         val nativeCandidates = dir.walkTopDown()
             .filter { file ->
                 if (!file.isFile) return@filter false
@@ -2068,9 +2157,14 @@ class RuntimePackageManager(
             .toList()
 
         for (bin in nativeCandidates) {
-            if (!integrityManager.isElfArm64(bin)) {
+            if (!integrityManager.isElfForAbi(bin, spec.androidAbi)) {
+                val expected = if (spec.androidAbi == "armeabi-v7a") {
+                    "ELF32 little-endian EM_ARM (40)"
+                } else {
+                    "ELF64 little-endian EM_AARCH64 (183)"
+                }
                 throw SecurityException(
-                    "Binary '\${bin.name}' pada \${spec.id} bukan ELF64 little-endian EM_AARCH64 (183) yang valid."
+                    "Binary '\${bin.name}' pada \${spec.id} bukan \$expected yang valid (cross-ABI ditolak)."
                 )
             }
             val rel = bin.relativeTo(dir).path.replace('\\\\', '/')
@@ -2097,6 +2191,10 @@ class RuntimePackageManager(
             throw IllegalStateException("Gagal memindahkan staging ke direktori runtime aktif (rollback dilakukan).")
         }
         backupDir.deleteRecursively()
+    }
+
+    companion object {
+        val ALLOWED_COMPONENT_ABIS = setOf("arm64-v8a", "armeabi-v7a", "x64+x32-pe-dll")
     }
 }
 `,
@@ -2159,18 +2257,19 @@ class RuntimeHealthChecker(
             }
 
             var componentValid = true
-            if (comp.androidAbi == "arm64-v8a") {
+            if (comp.androidAbi == "arm64-v8a" || comp.androidAbi == "armeabi-v7a") {
                 val nativeBins = files.filter { file ->
                     val rel = file.relativeTo(dir).path.replace('\\\\', '/')
                     rel.endsWith(".so") || (rel.startsWith("bin/") && !rel.endsWith(".txt") && !rel.endsWith(".md"))
                 }
                 if (nativeBins.isEmpty()) {
-                    failures.add("Tidak ditemukan binary native arm64-v8a (.so atau bin/*) di '\${comp.name}'.")
+                    failures.add("Tidak ditemukan binary native \${comp.androidAbi} (.so atau bin/*) di '\${comp.name}'.")
                     componentValid = false
                 } else {
                     for (bin in nativeBins) {
-                        if (bin.length() <= 0L || !integrityManager.isElfArm64(bin)) {
-                            failures.add("Binary '\${bin.name}' pada '\${comp.name}' gagal validasi ELF64 EM_AARCH64.")
+                        if (bin.length() <= 0L || !integrityManager.isElfForAbi(bin, comp.androidAbi)) {
+                            val expectedElf = if (comp.androidAbi == "armeabi-v7a") "ELF32 EM_ARM" else "ELF64 EM_AARCH64"
+                            failures.add("Binary '\${bin.name}' pada '\${comp.name}' gagal validasi \$expectedElf.")
                             componentValid = false
                             break
                         }
@@ -3695,7 +3794,54 @@ class WindowsExeLauncher(
             return ExeLaunchResult.Blocked(
                 guestArch = null,
                 reasons = listOf("File bukan executable Windows PE (MZ/PE) yang valid atau tidak dapat dibaca."),
-                alternatives = listOf("Pilih berkas .EXE Windows x86_64 atau ARM64 yang utuh."),
+                alternatives = listOf("Pilih berkas .EXE Windows x86_64, x86 32-bit (ARMv7), atau ARM64 yang utuh."),
+            )
+        }
+
+        // Jalur terpisah ARMv7 (armeabi-v7a): Box86 + Wine 32-bit (ELF32 EM_ARM=40).
+        // Tidak pernah memuat binary ARM64 (wine-arm64 / box64-dynarec) di perangkat ARMv7.
+        if (profile.primaryAbi == "armeabi-v7a") {
+            val archPlanV7 = compatibilityManager.planArchitecture(profile.primaryAbi, guestArch)
+            if (!archPlanV7.supportedOnArmv7) {
+                return ExeLaunchResult.Blocked(
+                    guestArch = guestArch,
+                    reasons = listOf(archPlanV7.explanation),
+                    alternatives = listOf("Gunakan varian x86 32-bit dari aplikasi Windows tersebut atau jalankan di perangkat arm64-v8a."),
+                )
+            }
+            val wine32Bin = File(repository.componentDir("wine-arm32"), "bin/wine")
+            val box86Bin = File(repository.componentDir("box86-dynarec"), "bin/box86")
+            if (!wine32Bin.exists() || !wine32Bin.canExecute()) {
+                return ExeLaunchResult.Blocked(
+                    guestArch = guestArch,
+                    reasons = listOf("Binary Wine 32-bit (wine-arm32/bin/wine) belum tersedia atau tidak executable pada perangkat ARMv7."),
+                    alternatives = listOf("Pasang paket wine-arm32 (ELF32 EM_ARM) terverifikasi di Runtime Manager."),
+                )
+            }
+            if (!box86Bin.exists() || !box86Bin.canExecute()) {
+                return ExeLaunchResult.Blocked(
+                    guestArch = guestArch,
+                    reasons = listOf("Binary Box86 (box86-dynarec/bin/box86) diperlukan untuk EXE x86 32-bit di ARMv7 namun belum tersedia."),
+                    alternatives = listOf("Pasang paket box86-dynarec (ELF32 EM_ARM) terverifikasi di Runtime Manager."),
+                )
+            }
+            val prefixRootV7 = repository.prefixDir().parentFile ?: repository.runtimeRootDir()
+            val tuningV7 = compatibilityManager.computeLowMemoryTuning(profile.totalRamBytes)
+            val envV7 = linkedMapOf(
+                "WINEPREFIX" to File(prefixRootV7, "prefix-win32").absolutePath,
+                "WINEARCH" to "win32",
+                "BOX86_DYNAREC" to "1",
+                "BOX86_DYNAREC_STRONGMEM" to if (tuningV7.lowMemoryMode) "1" else "0",
+                "NEXORA_RUNTIME_STACK" to "box86-wine32-armv7",
+                "NEXORA_GRAPHICS_BACKEND" to decision.selectedGraphics.name,
+            )
+            envV7.putAll(tuningV7.envOverrides.filterKeys { !it.startsWith("BOX64_") })
+            return ExeLaunchResult.Prepared(
+                guestArch = guestArch,
+                command = listOf(box86Bin.absolutePath, wine32Bin.absolutePath, exeFile.absolutePath),
+                environment = envV7,
+                graphicsBackend = decision.selectedGraphics,
+                lowMemoryMode = tuningV7.lowMemoryMode,
             )
         }
 
@@ -6048,6 +6194,40 @@ Java_com_nexora_runtime_builtin_NativeEngineProbe_hasVulkanLoader(
       "upstreamRepoUrl": "https://github.com/ptitSeb/box86",
       "license": "MIT",
       "androidAbi": "none",
+      "windowsTargetArch": "x86",
+      "required": false,
+      "version": null,
+      "bundledAssetPath": null,
+      "releaseArtifactUrl": null,
+      "verifiedSha256": null,
+      "fileSizeBytes": null,
+      "minAndroidApi": 29
+    },
+    {
+      "id": "wine-arm32",
+      "name": "Wine 32-bit (Android ARMv7)",
+      "role": "WINE_LAYER",
+      "upstreamProject": "WineHQ",
+      "upstreamRepoUrl": "https://gitlab.winehq.org/wine/wine",
+      "license": "LGPL-2.1",
+      "androidAbi": "armeabi-v7a",
+      "windowsTargetArch": "x86",
+      "required": false,
+      "version": null,
+      "bundledAssetPath": null,
+      "releaseArtifactUrl": null,
+      "verifiedSha256": null,
+      "fileSizeBytes": null,
+      "minAndroidApi": 29
+    },
+    {
+      "id": "box86-dynarec",
+      "name": "Box86 (x86 32-bit to ARMv7)",
+      "role": "CPU_TRANSLATION_X86",
+      "upstreamProject": "ptitSeb / Box86",
+      "upstreamRepoUrl": "https://github.com/ptitSeb/box86",
+      "license": "MIT",
+      "androidAbi": "armeabi-v7a",
       "windowsTargetArch": "x86",
       "required": false,
       "version": null,

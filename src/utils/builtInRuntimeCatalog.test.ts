@@ -13,10 +13,14 @@ test('built-in catalog covers Winlator-referenced stack with real licenses and z
   assert.ok(ids.has('wine-arm64'));
   assert.ok(ids.has('box64-dynarec'));
   assert.ok(ids.has('box86-optional'));
+  assert.ok(ids.has('wine-arm32'));
+  assert.ok(ids.has('box86-dynarec'));
   assert.ok(ids.has('mesa-turnip'));
   assert.ok(ids.has('mesa-fallback'));
   assert.ok(ids.has('dxvk-vulkan'));
   assert.ok(ids.has('vkd3d-proton'));
+  assert.equal(BUILT_IN_ENGINE_COMPONENTS.find((c) => c.id === 'wine-arm32')?.androidAbi, 'armeabi-v7a');
+  assert.equal(BUILT_IN_ENGINE_COMPONENTS.find((c) => c.id === 'box86-dynarec')?.androidAbi, 'armeabi-v7a');
 
   for (const c of BUILT_IN_ENGINE_COMPONENTS) {
     assert.ok(c.upstreamRepoUrl.startsWith('https://'));

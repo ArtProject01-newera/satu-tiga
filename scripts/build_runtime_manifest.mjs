@@ -43,6 +43,26 @@ function isElf64Aarch64(buf) {
   return elfClass === 2 && endian === 1 && machine === 183;
 }
 
+function isElf32Arm(buf) {
+  if (buf.length < 20) return false;
+  if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) return false;
+  const elfClass = buf[4];
+  const endian = buf[5];
+  const machine = buf.readUInt16LE(18);
+  return elfClass === 1 && endian === 1 && machine === 40;
+}
+
+function detectAbiForArtifact(fileName, defaultAbi) {
+  const lower = fileName.toLowerCase();
+  if (lower.includes('armeabi-v7a') || lower.includes('armv7') || lower.includes('arm32') || lower.includes('box86') || lower.includes('wine32')) {
+    return 'armeabi-v7a';
+  }
+  if (lower.includes('arm64') || lower.includes('aarch64') || lower.includes('box64')) {
+    return 'arm64-v8a';
+  }
+  return defaultAbi;
+}
+
 function sha256File(filePath) {
   const hash = crypto.createHash('sha256');
   const data = fs.readFileSync(filePath);
@@ -52,13 +72,14 @@ function sha256File(filePath) {
 
 const args = parseArgs(process.argv);
 if (!args.dir || !args.out) {
-  console.error('Usage: node scripts/build_runtime_manifest.mjs --dir <artifact-dir> --out <RuntimeManifest.json> [--base-url https://...]');
+  console.error('Usage: node scripts/build_runtime_manifest.mjs --dir <artifact-dir> --out <RuntimeManifest.json> [--abi arm64-v8a|armeabi-v7a] [--base-url https://...]');
   process.exit(1);
 }
 
+const targetAbi = args.abi === 'armeabi-v7a' ? 'armeabi-v7a' : 'arm64-v8a';
 const baseUrl = validateHttpsBaseUrl(args['base-url']);
 const dir = path.resolve(args.dir);
-const files = fs.readdirSync(dir).filter((f) => f.endsWith('.zip') || f.endsWith('.so'));
+const files = fs.readdirSync(dir).filter((f) => f.endsWith('.zip') || f.endsWith('.tar.xz') || f.endsWith('.so'));
 const components = [];
 
 for (const fileName of files) {
@@ -67,14 +88,21 @@ for (const fileName of files) {
   if (sizeBytes <= 0) {
     throw new Error(`Artifact kosong ditolak: ${fileName}`);
   }
-  if (fileName.endsWith('.so') && !isElf64Aarch64(buf)) {
-    throw new Error(`Artifact .so bukan ELF64 EM_AARCH64: ${fileName}`);
+  const artifactAbi = detectAbiForArtifact(fileName, targetAbi);
+  if (fileName.endsWith('.so')) {
+    if (artifactAbi === 'armeabi-v7a' && !isElf32Arm(buf)) {
+      throw new Error(`Artifact .so ARMv7 bukan ELF32 EM_ARM (40): ${fileName}`);
+    }
+    if (artifactAbi === 'arm64-v8a' && !isElf64Aarch64(buf)) {
+      throw new Error(`Artifact .so ARM64 bukan ELF64 EM_AARCH64 (183): ${fileName}`);
+    }
   }
-  const id = fileName.replace(/\.(zip|so)$/i, '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  const id = fileName.replace(/\.(tar\.xz|zip|so)$/i, '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
   components.push({
     id,
     name: fileName,
-    androidAbi: 'arm64-v8a',
+    androidAbi: artifactAbi,
+    architecture: artifactAbi,
     fileSizeBytes: sizeBytes,
     sha256,
     officialDownloadUrl: baseUrl ? `${baseUrl}/${encodeURIComponent(fileName)}` : null,
@@ -83,13 +111,13 @@ for (const fileName of files) {
 }
 
 const manifest = {
-  schemaVersion: 1,
-  manifestId: `nexora-arm64-${new Date().toISOString().slice(0, 10)}`,
+  schemaVersion: 2,
+  manifestId: `nexora-${targetAbi === 'armeabi-v7a' ? 'armv7' : 'arm64'}-${new Date().toISOString().slice(0, 10)}`,
   publishedAt: new Date().toISOString(),
-  targetAbi: 'arm64-v8a',
+  targetAbi,
   components,
 };
 
 fs.mkdirSync(path.dirname(path.resolve(args.out)), { recursive: true });
 fs.writeFileSync(path.resolve(args.out), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-console.log(`Generated real manifest with ${components.length} verified artifact(s) -> ${args.out}`);
+console.log(`Generated real manifest (${targetAbi}) with ${components.length} verified artifact(s) -> ${args.out}`);

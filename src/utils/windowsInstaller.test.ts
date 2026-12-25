@@ -285,3 +285,40 @@ test('native bridge handles cancelled, failed, and genuinely succeeded installs 
     (globalThis as { localStorage?: unknown }).localStorage = prevStorage;
   }
 });
+
+test('inspectWindowsPackageBytes routes x86 32-bit EXE to Box86 + Wine 32-bit only when ARMv7 runtime is verified', () => {
+  const x86 = buildSyntheticPeBytesForTest(0x014c, 0x010b, 2, false);
+  const armv7Missing: WindowsRuntimeAvailability = {
+    environment: 'android_native',
+    wineReady: false,
+    box64Ready: false,
+    wine32Ready: false,
+    box86Ready: false,
+    hostAbi: 'armeabi-v7a',
+    mesaReady: false,
+    exeLauncherEnabled: false,
+    selectedGraphics: null,
+    lowMemoryMode: true,
+    missingRequired: ['wine-arm32', 'box86-dynarec'],
+    reasons: ['Box86/Wine 32-bit belum terpasang.'],
+  };
+  const blocked = inspectWindowsPackageBytes('App32.exe', x86.length, x86, '/dl/App32.exe', armv7Missing);
+  assert.equal(blocked.compatibilityVerdict, 'UNSUPPORTED');
+  assert.equal(blocked.isExecutable, false);
+  assert.ok(blocked.blockers.some((b) => b.includes('box86-dynarec') || b.includes('wine-arm32')));
+
+  const armv7Ready: WindowsRuntimeAvailability = {
+    ...armv7Missing,
+    wine32Ready: true,
+    box86Ready: true,
+    mesaReady: true,
+    exeLauncherEnabled: true,
+    missingRequired: [],
+    reasons: [],
+  };
+  const ready = inspectWindowsPackageBytes('App32.exe', x86.length, x86, '/dl/App32.exe', armv7Ready);
+  assert.equal(ready.compatibilityVerdict, 'READY');
+  assert.equal(ready.isExecutable, true);
+  assert.deepEqual(ready.commandPreview, ['bin/box86', 'bin/wine', '/dl/App32.exe']);
+  assert.equal(ready.openWithOptions[0]?.enabled, true);
+});
