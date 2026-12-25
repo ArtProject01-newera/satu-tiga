@@ -1039,6 +1039,8 @@ test('runtime:builtin uses real org.json in JVM unit tests and writes marker bef
   const integrityMgr = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeIntegrityManager.kt')!;
   assert.ok(integrityMgr.content.includes('XZCompressorInputStream'));
   assert.ok(integrityMgr.content.includes('TarArchiveInputStream'));
+  assert.ok(integrityMgr.content.includes('TarArchiveEntry'));
+  assert.ok(integrityMgr.content.includes('tis.getNextEntry()'));
   assert.ok(integrityMgr.content.includes('fun extractTarXzSafely('));
   assert.ok(integrityMgr.content.includes('fun isXzArchive('));
 

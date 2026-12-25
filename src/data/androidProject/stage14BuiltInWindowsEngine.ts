@@ -27,6 +27,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    lint {
+        disable += "InvalidPackage"
+    }
 }
 
 dependencies {
@@ -760,6 +763,7 @@ class RuntimeCompatibilityManager {
       'Gate integritas kriptografi SHA-256, ukuran file, inspeksi header ELF64 EM_AARCH64 (menolak x86/x86_64/ARM32), dan ekstraktor ZIP anti Zip-Slip & zip bomb.',
     content: `package com.nexora.runtime.builtin
 
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.File
@@ -1098,13 +1102,13 @@ class RuntimeIntegrityManager {
             XZCompressorInputStream(raw).use { xz ->
                 TarArchiveInputStream(xz).use { tis ->
                     while (true) {
-                        val entry = tis.nextEntry ?: break
+                        val entry: TarArchiveEntry = tis.getNextEntry() ?: break
                         entryCount++
                         if (entryCount > MAX_ZIP_ENTRIES) {
                             throw SecurityException("Arsip .tar.xz melebihi batas maksimum $MAX_ZIP_ENTRIES entri.")
                         }
 
-                        var name = entry.name.replace('\\\\', '/')
+                        var name = entry.name.orEmpty().replace('\\\\', '/')
                         while (name.startsWith("./")) {
                             name = name.removePrefix("./")
                         }
@@ -1130,7 +1134,7 @@ class RuntimeIntegrityManager {
                                 destFile.mkdirs()
                             }
                             entry.isSymbolicLink -> {
-                                val linkTargetRaw = entry.linkName
+                                val linkTargetRaw = entry.getLinkName()
                                 if (
                                     linkTargetRaw.isNullOrEmpty() ||
                                     linkTargetRaw.contains('\\u0000') ||
@@ -1153,7 +1157,10 @@ class RuntimeIntegrityManager {
                                 extractedFiles++
                             }
                             entry.isLink -> {
-                                val hardTargetRaw = entry.linkName.orEmpty().replace('\\\\', '/').removePrefix("./")
+                                var hardTargetRaw = entry.getLinkName().orEmpty().replace('\\\\', '/')
+                                while (hardTargetRaw.startsWith("./")) {
+                                    hardTargetRaw = hardTargetRaw.removePrefix("./")
+                                }
                                 if (
                                     hardTargetRaw.isEmpty() ||
                                     hardTargetRaw.contains('\\u0000') ||
