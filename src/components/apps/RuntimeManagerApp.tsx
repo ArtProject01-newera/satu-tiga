@@ -57,6 +57,7 @@ import type {
   NativeRuntimeDeviceReport,
   NativeRuntimeSnapshot,
 } from '../../utils/applicationLaunchManager';
+import { evaluateArchitectureBreakdown } from '../../utils/firstLaunchSetup';
 
 type RuntimeCenterTab = 'center' | 'components' | 'exe' | 'licenses';
 
@@ -83,12 +84,19 @@ const RUNTIME_SOURCE_SHORTCUTS = [
 
 const STATE_STYLE: Record<RuntimeInstallState, string> = {
   'NOT INSTALLED': 'text-slate-100 bg-white/12 border-white/25',
+  DEVICE_SUPPORTED: 'text-emerald-100 bg-emerald-500/25 border-emerald-300/45',
+  DEVICE_UNSUPPORTED: 'text-rose-100 bg-rose-500/30 border-rose-300/55',
+  RUNTIME_MISSING: 'text-amber-100 bg-amber-500/25 border-amber-300/50',
   DOWNLOADING: 'text-sky-100 bg-sky-500/25 border-sky-300/45',
+  DOWNLOAD_FAILED: 'text-rose-100 bg-rose-500/30 border-rose-300/55',
   VERIFYING: 'text-indigo-100 bg-indigo-500/25 border-indigo-300/45',
+  CHECKSUM_FAILED: 'text-rose-100 bg-rose-500/30 border-rose-300/55',
   INSTALLING: 'text-violet-100 bg-violet-500/25 border-violet-300/45',
+  INSTALLATION_FAILED: 'text-rose-100 bg-rose-500/30 border-rose-300/55',
   CONFIGURING: 'text-cyan-100 bg-cyan-500/25 border-cyan-300/45',
   TESTING: 'text-blue-100 bg-blue-500/25 border-blue-300/45',
   VERIFIED: 'text-teal-100 bg-teal-500/25 border-teal-300/45',
+  INSTALLED: 'text-emerald-100 bg-emerald-500/30 border-emerald-300/50',
   READY: 'text-emerald-100 bg-emerald-500/30 border-emerald-300/50',
   ERROR: 'text-rose-100 bg-rose-500/30 border-rose-300/55',
   FAILED: 'text-rose-100 bg-rose-500/25 border-rose-300/45',
@@ -115,12 +123,26 @@ function mapNativeState(raw: string): RuntimeInstallState {
   switch (raw) {
     case 'READY':
       return 'READY';
+    case 'INSTALLED':
+      return 'INSTALLED';
+    case 'DEVICE_SUPPORTED':
+      return 'DEVICE_SUPPORTED';
+    case 'DEVICE_UNSUPPORTED':
+      return 'DEVICE_UNSUPPORTED';
+    case 'RUNTIME_MISSING':
+      return 'RUNTIME_MISSING';
     case 'DOWNLOADING':
       return 'DOWNLOADING';
+    case 'DOWNLOAD_FAILED':
+      return 'DOWNLOAD_FAILED';
     case 'INSTALLING':
       return 'INSTALLING';
+    case 'INSTALLATION_FAILED':
+      return 'INSTALLATION_FAILED';
     case 'VERIFYING':
       return 'VERIFYING';
+    case 'CHECKSUM_FAILED':
+      return 'CHECKSUM_FAILED';
     case 'CONFIGURING':
       return 'CONFIGURING';
     case 'TESTING':
@@ -177,8 +199,12 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
     typeof window.NexoraAndroidBridge?.installBuiltInRuntime === 'function';
 
   const canOpenRuntime = hasNativeRuntimeBridge
-    ? Boolean(nativeSnapshot?.canOpenRuntime && nativeSnapshot?.exeLauncherEnabled && persisted.state === 'READY')
-    : persisted.state === 'READY' && readiness.canOpenRuntime;
+    ? Boolean(
+        nativeSnapshot?.canOpenRuntime &&
+          nativeSnapshot?.exeLauncherEnabled &&
+          (persisted.state === 'READY' || persisted.state === 'INSTALLED')
+      )
+    : (persisted.state === 'READY' || persisted.state === 'INSTALLED') && readiness.canOpenRuntime;
 
   const persistState = (patch: Partial<PersistedRuntimeStatus>) => {
     setPersisted((prev) => {
@@ -199,7 +225,14 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
       mapped === 'TESTING' ||
       mapped === 'DOWNLOADING';
     setBusy(isBusy);
-    if (mapped === 'ERROR' || mapped === 'FAILED') {
+    if (
+      mapped === 'ERROR' ||
+      mapped === 'FAILED' ||
+      mapped === 'DEVICE_UNSUPPORTED' ||
+      mapped === 'DOWNLOAD_FAILED' ||
+      mapped === 'CHECKSUM_FAILED' ||
+      mapped === 'INSTALLATION_FAILED'
+    ) {
       setShowTechnicalDetails(true);
     }
     setProgressPercent(Math.max(0, Math.min(100, Number(snap.progressPercent) || 0)));
@@ -286,12 +319,18 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
         if (parsed && typeof parsed.state === 'string') {
           applyNativeSnapshot({
             state: parsed.state,
+            deviceStatus:
+              parsed.deviceStatus === 'DEVICE_SUPPORTED' ||
+              parsed.deviceStatus === 'DEVICE_UNSUPPORTED'
+                ? parsed.deviceStatus
+                : undefined,
             stepIndex: Number(parsed.stepIndex) || 0,
             progressPercent: Number(parsed.progressPercent) || 0,
             message: parsed.message || '',
             selectedGraphics: parsed.selectedGraphics || 'OPENGLES_FALLBACK',
             missingRequired: Array.isArray(parsed.missingRequired) ? parsed.missingRequired : [],
             verifiedComponentIds: Array.isArray(parsed.verifiedComponentIds) ? parsed.verifiedComponentIds : [],
+            failedComponentIds: Array.isArray(parsed.failedComponentIds) ? parsed.failedComponentIds : [],
             totalRequired: Number(parsed.totalRequired) || 0,
             storageUsedBytes: Number(parsed.storageUsedBytes) || 0,
             canOpenRuntime: Boolean(parsed.canOpenRuntime),
@@ -373,7 +412,7 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
       setStatusMessage(msg);
       setProgressPercent(0);
       persistState({
-        state: 'UNSUPPORTED',
+        state: 'RUNTIME_MISSING',
         lastError: msg,
         lastCheckedIso: new Date().toISOString(),
       });
@@ -496,11 +535,11 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
         setStepState(10, 'blocked', 'Konfigurasi atomik staging/backup/rollback menunggu binary nyata.');
         setStepState(11, 'blocked', 'Prefix terisolasi diinisialisasi setelah komponen tersedia.');
         setStepState(12, 'blocked', 'Health check ditahan — status READY tidak pernah dipalsukan.');
-        setStepState(13, 'passed', 'Status UNSUPPORTED disimpan secara jujur.');
+        setStepState(13, 'passed', 'Status RUNTIME_MISSING disimpan secara jujur.');
         setProgressPercent(realVerifiedPercent);
 
         persistState({
-          state: 'UNSUPPORTED',
+          state: 'RUNTIME_MISSING',
           installedVersion: null,
           manifestUrl: '',
           storageUsedBytes: catalogReport.verifiedStorageBytes,
@@ -591,11 +630,16 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
       ...(nativeSnapshot?.alternatives ?? []),
       ...(deviceReport?.alternatives ?? []),
     ];
-    if (items.length === 0 && persisted.state === 'UNSUPPORTED') {
+    if (
+      items.length === 0 &&
+      (persisted.state === 'RUNTIME_MISSING' ||
+        persisted.state === 'UNSUPPORTED' ||
+        persisted.state === 'DEVICE_UNSUPPORTED')
+    ) {
       return [
         'Bangun dan rilis paket biner ARM64-v8a resmi (Wine, Box64, Mesa/Vulkan) melalui GitHub Actions CI dengan checksum SHA-256 asli.',
         'Jalankan aplikasi melalui APK Android 10+ (arm64-v8a) — web browser preview tidak mengeksekusi ELF64 native.',
-        'Untuk perangkat armeabi-v7a atau tanpa Vulkan, gunakan perangkat arm64-v8a atau fallback OpenGL ES jika kompatibel.',
+        'Status RUNTIME_MISSING berarti file runtime belum tersedia; DEVICE_UNSUPPORTED hanya dipakai jika perangkat tidak mendukung Android 10+ / arm64-v8a.',
       ];
     }
     return Array.from(new Set(items));
@@ -610,50 +654,105 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
 
   const isLowMemory = Boolean(nativeSnapshot?.lowMemoryMode || deviceReport?.lowMemoryMode);
 
+  const archBreakdown = useMemo(
+    () =>
+      evaluateArchitectureBreakdown({
+        deviceReport,
+        browserHint: preflight
+          ? {
+              isAndroid: preflight.isAndroid,
+              androidVersion: preflight.androidVersion,
+              abiDetected: preflight.abiDetected,
+              isArm64: preflight.isArm64,
+            }
+          : null,
+      }),
+    [deviceReport, preflight]
+  );
+
   const compatibilityItems = [
     {
       label: 'Android Version',
       icon: Smartphone,
       iconTint: 'bg-emerald-500/18 text-emerald-500 dark:text-emerald-300 border-emerald-400/30',
-      value: deviceReport
-        ? `API ${deviceReport.sdkInt}`
-        : preflight?.isAndroid
-          ? `Android ${preflight.androidVersion ?? '?'}`
-          : 'Non-Android',
-      subValue: deviceReport
-        ? deviceReport.sdkInt >= 29
-          ? 'Android 10+ OK'
-          : 'Di bawah API 29'
-        : preflight?.platform ?? 'Memindai...',
-      ok: deviceReport
-        ? deviceReport.sdkInt >= 29
-        : Boolean(preflight?.isAndroid && (preflight.androidVersion ?? 0) >= 10),
+      value:
+        archBreakdown.source === 'android_native_jni'
+          ? `API ${archBreakdown.sdkInt}`
+          : preflight?.isAndroid
+            ? `Android ${preflight.androidVersion ?? '?'}`
+            : 'Non-Android',
+      subValue:
+        archBreakdown.source === 'android_native_jni'
+          ? (archBreakdown.sdkInt ?? 0) >= 29
+            ? 'Android 10+ OK'
+            : 'Di bawah API 29'
+          : preflight?.platform ?? 'Memindai...',
+      ok:
+        archBreakdown.source === 'android_native_jni'
+          ? (archBreakdown.sdkInt ?? 0) >= 29
+          : Boolean(preflight?.isAndroid && (preflight.androidVersion ?? 0) >= 10),
     },
     {
-      label: 'CPU Architecture',
+      label: 'Native ABIs',
       icon: Cpu,
       iconTint: 'bg-sky-500/18 text-sky-600 dark:text-sky-300 border-sky-400/30',
-      value: deviceReport?.supportedAbis?.[0] || preflight?.abiDetected || 'Memindai...',
-      subValue: preflight?.cpuCores ? `${preflight.cpuCores} thread` : 'ABI host',
-      ok: deviceReport
-        ? deviceReport.supportedAbis.includes('arm64-v8a')
-        : Boolean(preflight?.isArm64),
+      value:
+        archBreakdown.supportedAbis.length > 0
+          ? archBreakdown.supportedAbis.join(', ')
+          : archBreakdown.primaryAbi,
+      subValue:
+        archBreakdown.source === 'android_native_jni'
+          ? `CPU_ABI=${archBreakdown.legacyCpuAbi || '-'}${archBreakdown.legacyCpuAbi2 ? ` / ${archBreakdown.legacyCpuAbi2}` : ''}`
+          : 'Hint browser (perlu JNI)',
+      ok: archBreakdown.hasArm64Abi,
     },
     {
-      label: 'ARM64-v8a',
-      icon: Shield,
+      label: 'CPU 64-bit',
+      icon: Cpu,
       iconTint: 'bg-indigo-500/18 text-indigo-600 dark:text-indigo-300 border-indigo-400/30',
-      value: deviceReport
-        ? deviceReport.supportedAbis.includes('arm64-v8a')
-          ? 'Didukung'
-          : 'Tidak didukung'
-        : preflight?.isArm64
-          ? 'Hint ARM64'
-          : 'Tidak terdeteksi',
-      subValue: deviceReport ? 'Konfirmasi JNI' : 'Perlu konfirmasi JNI',
-      ok: deviceReport
-        ? deviceReport.supportedAbis.includes('arm64-v8a')
-        : Boolean(preflight?.isArm64),
+      value:
+        archBreakdown.cpuIs64Bit === null
+          ? 'Perlu JNI'
+          : archBreakdown.cpuIs64Bit
+            ? 'Ya (64-bit)'
+            : 'Tidak (32-bit)',
+      subValue:
+        archBreakdown.supported64BitAbis.length > 0
+          ? archBreakdown.supported64BitAbis.join(', ')
+          : 'Tidak ada ABI 64-bit',
+      ok: Boolean(archBreakdown.cpuIs64Bit),
+    },
+    {
+      label: 'OS 64-bit',
+      icon: Shield,
+      iconTint: 'bg-teal-500/18 text-teal-600 dark:text-teal-300 border-teal-400/30',
+      value:
+        archBreakdown.osIs64Bit === null
+          ? 'Perlu JNI'
+          : archBreakdown.osIs64Bit
+            ? 'Ya (64-bit OS)'
+            : '32-bit OS',
+      subValue:
+        archBreakdown.source === 'android_native_jni'
+          ? 'Build.SUPPORTED_64_BIT_ABIS'
+          : 'Tidak terekspos browser',
+      ok: Boolean(archBreakdown.osIs64Bit),
+    },
+    {
+      label: 'App Process 64-bit',
+      icon: ShieldCheck,
+      iconTint: 'bg-emerald-500/18 text-emerald-600 dark:text-emerald-300 border-emerald-400/30',
+      value:
+        archBreakdown.appProcessIs64Bit === null
+          ? 'Perlu JNI'
+          : archBreakdown.appProcessIs64Bit
+            ? 'Ya (64-bit APK)'
+            : '32-bit APK',
+      subValue:
+        archBreakdown.source === 'android_native_jni'
+          ? 'Process.is64Bit()'
+          : 'Tidak terekspos browser',
+      ok: Boolean(archBreakdown.appProcessIs64Bit),
     },
     {
       label: 'RAM',
@@ -668,39 +767,16 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
       ok: deviceReport ? !deviceReport.lowMemoryMode : preflight?.minRamMet ?? true,
     },
     {
-      label: 'GPU',
+      label: 'GPU / Vulkan',
       icon: Monitor,
       iconTint: 'bg-cyan-500/18 text-cyan-600 dark:text-cyan-300 border-cyan-400/30',
       value: deviceReport?.gpuRenderer || autoGpu.vendorDetected,
-      subValue: gpu.apiDetected,
-      ok: !gpu.isSoftwareRenderer && gpu.apiDetected !== 'Unavailable',
-    },
-    {
-      label: 'Vulkan Support',
-      icon: Layers,
-      iconTint: 'bg-rose-500/18 text-rose-500 dark:text-rose-300 border-rose-400/30',
-      value: deviceReport
-        ? deviceReport.vulkanVersionRaw > 0
-          ? 'Tersedia'
-          : 'Tidak tersedia'
-        : 'Tidak terekspos',
       subValue: deviceReport
         ? deviceReport.vulkanVersionRaw > 0
-          ? `raw=${deviceReport.vulkanVersionRaw}`
-          : 'Driver tidak ada'
-        : 'Web preview',
-      ok: Boolean(deviceReport && deviceReport.vulkanVersionRaw > 0),
-    },
-    {
-      label: 'OpenGL ES',
-      icon: Sparkles,
-      iconTint: 'bg-blue-500/18 text-blue-600 dark:text-blue-300 border-blue-400/30',
-      value: deviceReport?.glesVersion || gpu.apiDetected,
-      subValue: deviceReport?.glesVersion ? 'Driver native' : gpu.version,
-      ok:
-        gpu.apiDetected === 'WebGL2' ||
-        gpu.apiDetected === 'WebGL1' ||
-        Boolean(deviceReport?.glesVersion),
+          ? `Vulkan raw=${deviceReport.vulkanVersionRaw}`
+          : 'Tanpa Vulkan (GLES fallback)'
+        : `${gpu.apiDetected} (hint)`,
+      ok: !gpu.isSoftwareRenderer && gpu.apiDetected !== 'Unavailable',
     },
     {
       label: 'Storage',
@@ -723,18 +799,25 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
     },
   ];
 
-  const hostIsAndroidArm64 = deviceReport
-    ? deviceReport.sdkInt >= 29 && deviceReport.supportedAbis.includes('arm64-v8a')
+  const hostIsAndroidArm64 = archBreakdown.source === 'android_native_jni'
+    ? archBreakdown.deviceStatus === 'DEVICE_SUPPORTED'
     : Boolean(preflight?.isAndroid && (preflight.androidVersion ?? 0) >= 10 && preflight?.isArm64);
 
-  const systemCompatible = compatibilityItems.every((item) => item.ok) && persisted.state === 'READY';
+  const systemCompatible =
+    archBreakdown.deviceStatus === 'DEVICE_SUPPORTED' &&
+    (persisted.state === 'READY' || persisted.state === 'INSTALLED');
 
   const progressBarClass =
-    persisted.state === 'READY'
+    persisted.state === 'READY' || persisted.state === 'INSTALLED'
       ? 'bg-gradient-to-r from-emerald-500 to-emerald-400'
-      : persisted.state === 'ERROR' || persisted.state === 'FAILED'
+      : persisted.state === 'ERROR' ||
+          persisted.state === 'FAILED' ||
+          persisted.state === 'DEVICE_UNSUPPORTED' ||
+          persisted.state === 'DOWNLOAD_FAILED' ||
+          persisted.state === 'CHECKSUM_FAILED' ||
+          persisted.state === 'INSTALLATION_FAILED'
         ? 'bg-gradient-to-r from-rose-500 to-rose-400'
-        : persisted.state === 'UNSUPPORTED'
+        : persisted.state === 'RUNTIME_MISSING' || persisted.state === 'UNSUPPORTED'
           ? 'bg-gradient-to-r from-amber-500 to-amber-400'
           : 'bg-gradient-to-r from-sky-500 via-blue-500 to-violet-500';
 
@@ -785,13 +868,33 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
                       STATE_STYLE[persisted.state]
                     }`}
                   >
-                    {persisted.state === 'READY' && <CheckCircle2 className="w-3 h-3" />}
-                    {persisted.state === 'UNSUPPORTED' && <AlertTriangle className="w-3 h-3" />}
-                    {(persisted.state === 'ERROR' || persisted.state === 'FAILED') && (
+                    {(persisted.state === 'READY' || persisted.state === 'INSTALLED') && (
+                      <CheckCircle2 className="w-3 h-3" />
+                    )}
+                    {(persisted.state === 'RUNTIME_MISSING' || persisted.state === 'UNSUPPORTED') && (
+                      <AlertTriangle className="w-3 h-3" />
+                    )}
+                    {(persisted.state === 'ERROR' ||
+                      persisted.state === 'FAILED' ||
+                      persisted.state === 'DEVICE_UNSUPPORTED' ||
+                      persisted.state === 'DOWNLOAD_FAILED' ||
+                      persisted.state === 'CHECKSUM_FAILED' ||
+                      persisted.state === 'INSTALLATION_FAILED') && (
                       <XCircle className="w-3 h-3" />
                     )}
                     {persisted.state}
                   </span>
+                  {archBreakdown.source === 'android_native_jni' && (
+                    <span
+                      className={`px-2 py-0.5 rounded-md border font-mono text-[10.5px] font-semibold tracking-wide whitespace-nowrap ${
+                        archBreakdown.deviceStatus === 'DEVICE_SUPPORTED'
+                          ? 'text-emerald-100 bg-emerald-500/20 border-emerald-300/40'
+                          : 'text-rose-100 bg-rose-500/25 border-rose-300/45'
+                      }`}
+                    >
+                      {archBreakdown.deviceStatus}
+                    </span>
+                  )}
                 </div>
                 <p className="text-[11.5px] sm:text-xs text-blue-100/85 leading-relaxed max-w-3xl">
                   Tekan <strong>Install</strong> untuk mendeteksi perangkat, mengunduh &amp; memverifikasi komponen yang kompatibel, lalu menyiapkan lingkungan Windows secara otomatis.

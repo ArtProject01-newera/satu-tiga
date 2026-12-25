@@ -228,6 +228,16 @@ object RuntimeCatalog {
                 val obj = componentsArray.optJSONObject(i) ?: continue
                 val id = obj.optString("id").trim()
                 if (id.isEmpty()) continue
+                val abi = obj.optString("androidAbi").ifBlank { obj.optString("architecture", "none") }
+                val artifactUrl = listOf("releaseArtifactUrl", "downloadUrl", "officialDownloadUrl")
+                    .firstNotNullOfOrNull { key ->
+                        if (!obj.isNull(key)) obj.optString(key).trim().takeIf { it.isNotEmpty() } else null
+                    }
+                val sha = listOf("verifiedSha256", "sha256")
+                    .firstNotNullOfOrNull { key ->
+                        if (!obj.isNull(key)) obj.optString(key).trim().takeIf { it.isNotEmpty() } else null
+                    }
+                val defaultRequired = id in setOf("wine-arm64", "box64-dynarec", "mesa-turnip-adreno")
                 add(
                     RuntimeComponentSpec(
                         id = id,
@@ -236,21 +246,17 @@ object RuntimeCatalog {
                         upstreamProject = obj.optString("upstreamProject"),
                         upstreamRepoUrl = obj.optString("upstreamRepoUrl"),
                         license = obj.optString("license"),
-                        androidAbi = obj.optString("androidAbi", "none"),
-                        windowsTargetArch = obj.optString("windowsTargetArch", "unknown"),
-                        required = obj.optBoolean("required", false),
+                        androidAbi = abi,
+                        windowsTargetArch = obj.optString("windowsTargetArch", obj.optString("target", "unknown")),
+                        required = if (obj.has("required")) obj.optBoolean("required", false) else defaultRequired,
                         version = obj.optString("version").takeIf {
                             !obj.isNull("version") && it.isNotBlank()
                         },
                         bundledAssetPath = obj.optString("bundledAssetPath").takeIf {
                             !obj.isNull("bundledAssetPath") && it.isNotBlank()
                         },
-                        releaseArtifactUrl = obj.optString("releaseArtifactUrl").takeIf {
-                            !obj.isNull("releaseArtifactUrl") && it.isNotBlank()
-                        },
-                        verifiedSha256 = obj.optString("verifiedSha256").takeIf {
-                            !obj.isNull("verifiedSha256") && it.isNotBlank()
-                        },
+                        releaseArtifactUrl = artifactUrl,
+                        verifiedSha256 = sha,
                         fileSizeBytes = if (!obj.isNull("fileSizeBytes") && obj.has("fileSizeBytes")) {
                             obj.optLong("fileSizeBytes", -1L).takeIf { it > 0L }
                         } else {
@@ -513,6 +519,11 @@ data class ArchitectureSeparationPlan(
     val explanation: String,
 )
 
+enum class DeviceCompatibilityStatus {
+    DEVICE_SUPPORTED,
+    DEVICE_UNSUPPORTED,
+}
+
 data class DeviceRuntimeProfile(
     val sdkInt: Int,
     val primaryAbi: String,
@@ -524,6 +535,16 @@ data class DeviceRuntimeProfile(
     val supportedAbis: List<String> = listOf(primaryAbi),
     val totalRamBytes: Long = 0L,
     val cpuCores: Int = 0,
+    /** Whether the hardware CPU supports a 64-bit ABI (e.g., Build.SUPPORTED_64_BIT_ABIS not empty). */
+    val cpuIs64Bit: Boolean = primaryAbi == "arm64-v8a" || supportedAbis.any { it == "arm64-v8a" || it == "x86_64" },
+    /** Whether the installed Android OS exposes 64-bit userspace ABIs. */
+    val osIs64Bit: Boolean = cpuIs64Bit,
+    /** Whether this running app process is 64-bit (android.os.Process.is64Bit()). */
+    val appProcessIs64Bit: Boolean = cpuIs64Bit,
+    val supported64BitAbis: List<String> = supportedAbis.filter { it == "arm64-v8a" || it == "x86_64" },
+    val supported32BitAbis: List<String> = supportedAbis.filter { it == "armeabi-v7a" || it == "armeabi" || it == "x86" },
+    val legacyCpuAbi: String = primaryAbi,
+    val legacyCpuAbi2: String = "",
 )
 
 data class LowMemoryTuning(
@@ -548,13 +569,16 @@ data class CompatibilityDecision(
     val lowMemoryMode: Boolean = false,
     /** Normalized Android ABIs reported by Build.SUPPORTED_ABIS. */
     val detectedAbis: List<String> = emptyList(),
+    /** Explicit device compatibility status separated from missing runtime binaries. */
+    val deviceStatus: DeviceCompatibilityStatus = if (supported) DeviceCompatibilityStatus.DEVICE_SUPPORTED else DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
 )
 
 /**
  * Explicitly separates:
  *  1) Android Host ABI (arm64-v8a vs armeabi-v7a vs x86/x86_64, API 29+)
- *  2) Windows Guest EXE architecture (x86_64 / x86 / ARM64)
- *  3) Translation Layer requirement (Box64 / WoW64 / native Wine)
+ *  2) CPU 64-bit vs OS 64-bit vs App Process 64-bit (Process.is64Bit())
+ *  3) Windows Guest EXE architecture (x86_64 / x86 / ARM64)
+ *  4) Translation Layer requirement (Box64 / WoW64 / native Wine)
  * and selects a safe graphics backend without ever forcing Turnip on non-Adreno GPUs.
  */
 class RuntimeCompatibilityManager {
@@ -592,24 +616,36 @@ class RuntimeCompatibilityManager {
         val reasons = mutableListOf<String>()
         val warnings = mutableListOf<String>()
         val alternatives = mutableListOf<String>()
-        val abis = profile.supportedAbis.ifEmpty { listOf(profile.primaryAbi) }
+        val abis = (profile.supportedAbis + listOf(profile.primaryAbi, profile.legacyCpuAbi, profile.legacyCpuAbi2))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+            .distinct()
 
         if (profile.sdkInt < Build.VERSION_CODES.Q) {
             reasons.add("Android 10 (API 29) atau lebih baru diperlukan (terdeteksi API \${profile.sdkInt}).")
             alternatives.add("Perbarui OS ke Android 10+ atau gunakan perangkat Android 10+ 64-bit.")
         }
 
-        val hasArm64 = profile.primaryAbi == "arm64-v8a" || abis.contains("arm64-v8a")
-        val isArm32Only = !hasArm64 && (profile.primaryAbi == "armeabi-v7a" || abis.contains("armeabi-v7a"))
-        if (profile.primaryAbi != "arm64-v8a") {
+        val hasArm64 = abis.any { it.equals("arm64-v8a", ignoreCase = true) } ||
+            profile.supported64BitAbis.any { it.equals("arm64-v8a", ignoreCase = true) }
+        val isArm32Only = !hasArm64 && abis.any { it.equals("armeabi-v7a", ignoreCase = true) || it.equals("armeabi", ignoreCase = true) }
+        if (!hasArm64) {
             if (isArm32Only) {
-                reasons.add("Perangkat hanya mendukung ABI 32-bit (armeabi-v7a); Wine/Box64 ARM64 tidak dapat berjalan.")
+                reasons.add("Perangkat hanya mendukung ABI 32-bit (\${abis.joinToString()}); Wine/Box64 ARM64 tidak dapat berjalan.")
                 alternatives.add("Gunakan perangkat Android 10+ berarsitektur arm64-v8a, atau akses aplikasi Windows melalui remote desktop / cloud PC.")
             } else {
-                reasons.add("Host ABI '\${profile.primaryAbi}' ditolak; hanya arm64-v8a yang didukung.")
+                reasons.add("Tidak ada ABI arm64-v8a yang terdeteksi pada perangkat (ABI: \${abis.joinToString().ifBlank { "kosong" }}).")
                 alternatives.add("Pasang NEXORA pada perangkat Android 10+ arm64-v8a.")
+            }
+        } else {
+            if (profile.primaryAbi != "arm64-v8a") {
+                warnings.add("ABI utama (\${profile.primaryAbi.ifBlank { "kosong" }}) bukan arm64-v8a, tetapi arm64-v8a tetap didukung oleh Build.SUPPORTED_ABIS.")
+            }
+            if (!profile.osIs64Bit) {
+                warnings.add("CPU mendukung 64-bit namun Android OS berjalan dalam mode 32-bit — binary arm64-v8a tidak dapat dimuat langsung.")
+            }
+            if (!profile.appProcessIs64Bit) {
+                warnings.add("Proses aplikasi saat ini berjalan 32-bit (Process.is64Bit() = false); pasang APK khusus arm64-v8a agar berjalan 64-bit native.")
             }
         }
         if (profile.availableStorageBytes < MIN_REQUIRED_STORAGE_BYTES) {
@@ -646,8 +682,9 @@ class RuntimeCompatibilityManager {
             warnings.add("Vulkan tidak terdeteksi — DXVK & VKD3D dinonaktifkan, gunakan OpenGL ES fallback.")
         }
 
+        val deviceSupported = reasons.isEmpty()
         return CompatibilityDecision(
-            supported = reasons.isEmpty(),
+            supported = deviceSupported,
             selectedGraphics = selectedGraphics,
             turnipAllowed = isAdreno && profile.vulkanVersion > 0,
             dxvkAllowed = profile.vulkanVersion > 0,
@@ -657,6 +694,7 @@ class RuntimeCompatibilityManager {
             alternatives = alternatives,
             lowMemoryMode = tuning.lowMemoryMode,
             detectedAbis = abis,
+            deviceStatus = if (deviceSupported) DeviceCompatibilityStatus.DEVICE_SUPPORTED else DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
         )
     }
 
@@ -1226,6 +1264,13 @@ class RuntimePackageManager(
                     }
 
                     onProgress?.invoke(stagingArchive.length(), expectedTotal.coerceAtLeast(stagingArchive.length()), "Mengekstrak & memeriksa ELF64 ARM64")
+                    val archiveUrlOrName = (spec.releaseArtifactUrl ?: spec.bundledAssetPath ?: "").lowercase()
+                    if (archiveUrlOrName.endsWith(".tar.xz")) {
+                        // Honest guard: standard JDK ZipInputStream cannot decompress .tar.xz without an XZ codec library (e.g. org.tukaani:xz + commons-compress).
+                        throw IllegalStateException(
+                            "Arsip .tar.xz (\${spec.id}) lolos SHA-256, namun ekstraksi XZ native membutuhkan dependensi Apache Commons Compress + Tukaani XZ di build.gradle.kts."
+                        )
+                    }
                     val extractedFiles = integrityManager.extractZipSafely(stagingArchive, stagingExtractDir).getOrThrow()
                     if (extractedFiles <= 0) {
                         stagingArchive.delete()
@@ -1525,6 +1570,48 @@ class RuntimePackageManager(
         doc
     }
 
+    /**
+     * Resolves manifest.json from the official GitHub Releases Latest API endpoint and
+     * delegates strict HTTPS + SHA-256 validation to fetchOfficialManifest().
+     */
+    fun fetchLatestGitHubReleaseManifest(
+        releasesApiUrl: String = "https://api.github.com/repos/ArtProject01-newera/satu-dua/releases/latest",
+    ): Result<BuiltInRuntimeCatalogDocument> = runCatching {
+        val url = validateOfficialHttpsUrl(releasesApiUrl).getOrThrow()
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15_000
+            readTimeout = 30_000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            instanceFollowRedirects = true
+        }
+        val body = try {
+            if (conn.responseCode == 404) {
+                throw IllegalStateException("Rilis GitHub belum dipublikasikan (HTTP 404).")
+            }
+            if (conn.responseCode !in 200..299) {
+                throw IllegalStateException("HTTP \${conn.responseCode} saat memeriksa GitHub Releases.")
+            }
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+        val json = org.json.JSONObject(body)
+        val assets = json.optJSONArray("assets")
+            ?: throw IllegalStateException("Rilis GitHub tidak memiliki daftar asset.")
+        var manifestDownloadUrl: String? = null
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            if (asset.optString("name").equals("manifest.json", ignoreCase = true)) {
+                manifestDownloadUrl = asset.optString("browser_download_url").takeIf { it.isNotBlank() }
+                break
+            }
+        }
+        val resolvedUrl = manifestDownloadUrl
+            ?: throw IllegalStateException("Asset manifest.json tidak ditemukan pada rilis terbaru.")
+        fetchOfficialManifest(resolvedUrl).getOrThrow()
+    }
+
     private fun verifyNativeBinariesInDir(dir: File, spec: RuntimeComponentSpec) {
         if (spec.androidAbi != "arm64-v8a") return
         val nativeCandidates = dir.walkTopDown()
@@ -1687,12 +1774,19 @@ import kotlinx.coroutines.flow.asStateFlow
 
 enum class BuiltInEngineState {
     NOT_INSTALLED,
+    DEVICE_SUPPORTED,
+    DEVICE_UNSUPPORTED,
+    RUNTIME_MISSING,
     DOWNLOADING,
+    DOWNLOAD_FAILED,
+    CHECKSUM_FAILED,
     INSTALLING,
+    INSTALLATION_FAILED,
     VERIFYING,
     VERIFIED,
     CONFIGURING,
     TESTING,
+    INSTALLED,
     READY,
     ERROR,
     FAILED,
@@ -1732,11 +1826,13 @@ data class BootstrapSnapshot(
     val exeLauncherEnabled: Boolean = false,
     val activeComponentId: String = "",
     val activePhase: String = "",
+    val deviceStatus: DeviceCompatibilityStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
     val logs: List<RuntimeLogEntry> = emptyList(),
 ) {
     fun toJsonString(): String {
         val obj = org.json.JSONObject()
         obj.put("state", state.name)
+        obj.put("deviceStatus", deviceStatus.name)
         obj.put("stepIndex", stepIndex)
         obj.put("progressPercent", progressPercent)
         obj.put("message", message)
@@ -1829,7 +1925,7 @@ class RuntimeBootstrapper(
         val usedBytes = packageManager.installedStorageBytes()
         if (!decision.supported) {
             return emit(
-                state = BuiltInEngineState.UNSUPPORTED,
+                state = BuiltInEngineState.DEVICE_UNSUPPORTED,
                 step = 4,
                 progressPercent = 0,
                 msg = decision.reasons.joinToString(" "),
@@ -1839,6 +1935,7 @@ class RuntimeBootstrapper(
                 lowMemoryMode = decision.lowMemoryMode,
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
             )
         }
         val health = healthChecker.runChecks(required)
@@ -1858,11 +1955,12 @@ class RuntimeBootstrapper(
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
                 exeLauncherEnabled = true,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
             )
         } else {
             val missingIds = required.map { it.id }.filterNot { health.verifiedComponents.contains(it) }
             emit(
-                state = BuiltInEngineState.UNSUPPORTED,
+                state = BuiltInEngineState.RUNTIME_MISSING,
                 step = 6,
                 progressPercent = realPct,
                 msg = health.failures.joinToString(" "),
@@ -1874,6 +1972,7 @@ class RuntimeBootstrapper(
                 lowMemoryMode = decision.lowMemoryMode,
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
             )
         }
     }
@@ -1900,7 +1999,7 @@ class RuntimeBootstrapper(
         val decision = compatibilityManager.evaluateDevice(profile)
         if (!decision.supported) {
             return emit(
-                state = BuiltInEngineState.UNSUPPORTED,
+                state = BuiltInEngineState.DEVICE_UNSUPPORTED,
                 step = 4,
                 progressPercent = 0,
                 msg = decision.reasons.joinToString(" "),
@@ -1910,6 +2009,7 @@ class RuntimeBootstrapper(
                 lowMemoryMode = decision.lowMemoryMode,
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
             )
         }
 
@@ -1967,33 +2067,42 @@ class RuntimeBootstrapper(
                     missing.add(comp.id)
                     recordLog("WARN", 6, "Belum tersedia: \${comp.id} — \${res.reason}")
                 }
-                is PackageAcquireResult.Failed -> return emit(
-                    state = BuiltInEngineState.ERROR,
-                    step = 8,
-                    progressPercent = if (totalRequired > 0) (acquired.size * 100) / totalRequired else 0,
-                    msg = res.reason,
-                    gfx = decision.selectedGraphics,
-                    missing = missing,
-                    verifiedIds = acquired.toList(),
-                    failedIds = listOf(comp.id),
-                    totalRequired = totalRequired,
-                    storageUsedBytes = packageManager.installedStorageBytes(),
-                    downloadedBytes = cumulativeDownloaded,
-                    totalBytes = expectedTotalBytes,
-                    lowMemoryMode = decision.lowMemoryMode,
-                    detectedAbis = decision.detectedAbis,
-                    alternatives = decision.alternatives,
-                )
+                is PackageAcquireResult.Failed -> {
+                    val lowerReason = res.reason.lowercase()
+                    val mappedFailure = when {
+                        lowerReason.contains("sha-256") || lowerReason.contains("checksum") || lowerReason.contains("ukuran file") -> BuiltInEngineState.CHECKSUM_FAILED
+                        lowerReason.contains("http") || lowerReason.contains("mengunduh") || lowerReason.contains("jaringan") -> BuiltInEngineState.DOWNLOAD_FAILED
+                        else -> BuiltInEngineState.INSTALLATION_FAILED
+                    }
+                    return emit(
+                        state = mappedFailure,
+                        step = 8,
+                        progressPercent = if (totalRequired > 0) (acquired.size * 100) / totalRequired else 0,
+                        msg = res.reason,
+                        gfx = decision.selectedGraphics,
+                        missing = missing,
+                        verifiedIds = acquired.toList(),
+                        failedIds = listOf(comp.id),
+                        totalRequired = totalRequired,
+                        storageUsedBytes = packageManager.installedStorageBytes(),
+                        downloadedBytes = cumulativeDownloaded,
+                        totalBytes = expectedTotalBytes,
+                        lowMemoryMode = decision.lowMemoryMode,
+                        detectedAbis = decision.detectedAbis,
+                        alternatives = decision.alternatives,
+                        deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                    )
+                }
             }
         }
 
         if (missing.isNotEmpty()) {
             val realVerifiedPct = if (totalRequired > 0) (acquired.size * 100) / totalRequired else 0
             return emit(
-                state = BuiltInEngineState.UNSUPPORTED,
+                state = BuiltInEngineState.RUNTIME_MISSING,
                 step = 6,
                 progressPercent = realVerifiedPct,
-                msg = "Komponen inti belum tersedia/terverifikasi: \${missing.joinToString(", ")}. Alternatif: pasang artefak resmi bertanda tangan arm64-v8a dari CI.",
+                msg = "Perangkat mendukung ARM64-v8a (DEVICE_SUPPORTED), namun komponen runtime belum tersedia: \${missing.joinToString(", ")}.",
                 gfx = decision.selectedGraphics,
                 missing = missing,
                 verifiedIds = acquired.toList(),
@@ -2004,6 +2113,7 @@ class RuntimeBootstrapper(
                 lowMemoryMode = decision.lowMemoryMode,
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
             )
         }
 
@@ -2141,11 +2251,20 @@ class RuntimeBootstrapper(
         exeLauncherEnabled: Boolean = false,
         activeComponentId: String = "",
         activePhase: String = "",
+        deviceStatus: DeviceCompatibilityStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
     ): BootstrapSnapshot {
         val level = when (state) {
-            BuiltInEngineState.ERROR, BuiltInEngineState.FAILED -> "ERROR"
-            BuiltInEngineState.UNSUPPORTED -> "WARN"
-            BuiltInEngineState.READY -> "INFO"
+            BuiltInEngineState.ERROR,
+            BuiltInEngineState.FAILED,
+            BuiltInEngineState.DOWNLOAD_FAILED,
+            BuiltInEngineState.CHECKSUM_FAILED,
+            BuiltInEngineState.INSTALLATION_FAILED -> "ERROR"
+            BuiltInEngineState.UNSUPPORTED,
+            BuiltInEngineState.DEVICE_UNSUPPORTED,
+            BuiltInEngineState.RUNTIME_MISSING -> "WARN"
+            BuiltInEngineState.READY,
+            BuiltInEngineState.INSTALLED,
+            BuiltInEngineState.DEVICE_SUPPORTED -> "INFO"
             else -> "INFO"
         }
         recordLog(level, step, msg)
@@ -2156,9 +2275,17 @@ class RuntimeBootstrapper(
             BuiltInEngineState.DOWNLOADING -> "DOWNLOADING"
             BuiltInEngineState.INSTALLING, BuiltInEngineState.CONFIGURING -> "INSTALLING"
             BuiltInEngineState.VERIFYING, BuiltInEngineState.TESTING, BuiltInEngineState.VERIFIED -> "VERIFYING"
-            BuiltInEngineState.READY -> if (verifiedIds.isNotEmpty() && canOpenRuntime) "INSTALLED" else "NOT_INSTALLED"
-            BuiltInEngineState.ERROR, BuiltInEngineState.FAILED, BuiltInEngineState.UNSUPPORTED -> "FAILED"
-            BuiltInEngineState.NOT_INSTALLED -> "NOT_INSTALLED"
+            BuiltInEngineState.READY, BuiltInEngineState.INSTALLED -> if (verifiedIds.isNotEmpty() && canOpenRuntime) "INSTALLED" else "NOT_INSTALLED"
+            BuiltInEngineState.ERROR,
+            BuiltInEngineState.FAILED,
+            BuiltInEngineState.UNSUPPORTED,
+            BuiltInEngineState.DEVICE_UNSUPPORTED,
+            BuiltInEngineState.RUNTIME_MISSING,
+            BuiltInEngineState.DOWNLOAD_FAILED,
+            BuiltInEngineState.CHECKSUM_FAILED,
+            BuiltInEngineState.INSTALLATION_FAILED -> "FAILED"
+            BuiltInEngineState.NOT_INSTALLED,
+            BuiltInEngineState.DEVICE_SUPPORTED -> "NOT_INSTALLED"
         }
         repository.saveInstallationState(
             status = persistedStatus,
@@ -2185,6 +2312,7 @@ class RuntimeBootstrapper(
             exeLauncherEnabled = exeLauncherEnabled,
             activeComponentId = activeComponentId,
             activePhase = activePhase,
+            deviceStatus = deviceStatus,
             logs = operationLogs.toList(),
         )
         _snapshot.value = snap
@@ -2713,7 +2841,8 @@ class BuiltInRuntimeEngineTest {
                     availableStorageBytes = 10L * 1024L * 1024L * 1024L,
                 )
             )
-            assertEquals(BuiltInEngineState.UNSUPPORTED, snap.state)
+            assertEquals(BuiltInEngineState.RUNTIME_MISSING, snap.state)
+            assertEquals(DeviceCompatibilityStatus.DEVICE_SUPPORTED, snap.deviceStatus)
             assertEquals("Progress must never be faked at 50% when 0 components are installed", 0, snap.progressPercent)
             assertFalse(snap.canOpenRuntime)
             assertFalse(snap.exeLauncherEnabled)
@@ -2721,6 +2850,47 @@ class BuiltInRuntimeEngineTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun compatibilityDistinguishesArm32OnlyVsArm64With32BitProcessAndAndroid10() {
+        val manager = RuntimeCompatibilityManager()
+        val arm32Only = manager.evaluateDevice(
+            DeviceRuntimeProfile(
+                sdkInt = 29,
+                primaryAbi = "armeabi-v7a",
+                isArm64OnlyHost = false,
+                gpuVendor = "ARM",
+                gpuRenderer = "Mali-G52",
+                vulkanVersion = 0,
+                availableStorageBytes = 8L * 1024L * 1024L * 1024L,
+                supportedAbis = listOf("armeabi-v7a"),
+                cpuIs64Bit = false,
+                osIs64Bit = false,
+                appProcessIs64Bit = false,
+            )
+        )
+        assertFalse(arm32Only.supported)
+        assertEquals(DeviceCompatibilityStatus.DEVICE_UNSUPPORTED, arm32Only.deviceStatus)
+
+        val android10Arm64 = manager.evaluateDevice(
+            DeviceRuntimeProfile(
+                sdkInt = 29,
+                primaryAbi = "arm64-v8a",
+                isArm64OnlyHost = false,
+                gpuVendor = "Qualcomm",
+                gpuRenderer = "Adreno 640",
+                vulkanVersion = RuntimeCompatibilityManager.VULKAN_1_1,
+                availableStorageBytes = 8L * 1024L * 1024L * 1024L,
+                supportedAbis = listOf("arm64-v8a", "armeabi-v7a"),
+                cpuIs64Bit = true,
+                osIs64Bit = true,
+                appProcessIs64Bit = false,
+            )
+        )
+        assertTrue(android10Arm64.supported)
+        assertEquals(DeviceCompatibilityStatus.DEVICE_SUPPORTED, android10Arm64.deviceStatus)
+        assertTrue(android10Arm64.warnings.any { it.contains("Process.is64Bit()") })
     }
 
     @Test

@@ -1023,8 +1023,16 @@ class MainActivity : ComponentActivity() {
         view.evaluateJavascript(script, null)
     }
 
+    @Suppress("DEPRECATION")
     private fun buildDeviceRuntimeProfile(): DeviceRuntimeProfile {
-        val abis = Build.SUPPORTED_ABIS.toList()
+        val abis = Build.SUPPORTED_ABIS?.toList().orEmpty().filter { it.isNotBlank() }
+        val abis64 = Build.SUPPORTED_64_BIT_ABIS?.toList().orEmpty().filter { it.isNotBlank() }
+        val abis32 = Build.SUPPORTED_32_BIT_ABIS?.toList().orEmpty().filter { it.isNotBlank() }
+        val legacyAbi1 = Build.CPU_ABI.orEmpty()
+        val legacyAbi2 = Build.CPU_ABI2.orEmpty()
+        val appIs64Bit = runCatching { android.os.Process.is64Bit() }.getOrDefault(false)
+        val osHas64 = abis64.isNotEmpty()
+        val cpuHas64 = osHas64 || abis.any { it == "arm64-v8a" || it == "x86_64" } || legacyAbi1 == "arm64-v8a" || legacyAbi2 == "arm64-v8a"
         val appContainer = (application as? NexoraApplication)?.container
         val gpuCaps = runCatching { appContainer?.gpuDetector?.detect() }.getOrNull()
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -1038,10 +1046,11 @@ class MainActivity : ComponentActivity() {
         }
         val gpuVendor = gpuCaps?.vulkanInfo?.vendor?.ifBlank { gpuCaps.glesInfo.vendor }.orEmpty()
         val gpuRenderer = gpuCaps?.vulkanInfo?.renderer?.ifBlank { gpuCaps.glesInfo.renderer }.orEmpty()
+        val primaryAbi = abis.firstOrNull()?.ifBlank { legacyAbi1 } ?: legacyAbi1
         return DeviceRuntimeProfile(
             sdkInt = Build.VERSION.SDK_INT,
-            primaryAbi = abis.firstOrNull().orEmpty(),
-            isArm64OnlyHost = abis.contains("arm64-v8a"),
+            primaryAbi = primaryAbi,
+            isArm64OnlyHost = abis.contains("arm64-v8a") && abis32.isEmpty(),
             gpuVendor = gpuVendor,
             gpuRenderer = gpuRenderer,
             vulkanVersion = vkVersion,
@@ -1049,6 +1058,13 @@ class MainActivity : ComponentActivity() {
             supportedAbis = abis,
             totalRamBytes = memInfo.totalMem.coerceAtLeast(0L),
             cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+            cpuIs64Bit = cpuHas64,
+            osIs64Bit = osHas64,
+            appProcessIs64Bit = appIs64Bit,
+            supported64BitAbis = abis64,
+            supported32BitAbis = abis32,
+            legacyCpuAbi = legacyAbi1,
+            legacyCpuAbi2 = legacyAbi2,
         )
     }
 
@@ -1062,6 +1078,13 @@ class MainActivity : ComponentActivity() {
             put("sdkInt", profile.sdkInt)
             put("primaryAbi", profile.primaryAbi)
             put("supportedAbis", JSONArray(profile.supportedAbis))
+            put("supported64BitAbis", JSONArray(profile.supported64BitAbis))
+            put("supported32BitAbis", JSONArray(profile.supported32BitAbis))
+            put("legacyCpuAbi", profile.legacyCpuAbi)
+            put("legacyCpuAbi2", profile.legacyCpuAbi2)
+            put("cpuIs64Bit", profile.cpuIs64Bit)
+            put("osIs64Bit", profile.osIs64Bit)
+            put("appProcessIs64Bit", profile.appProcessIs64Bit)
             put("nativeArm64Probe", nativeArm64)
             put("hasVulkanLoader", hasVulkanLoader)
             put("gpuVendor", profile.gpuVendor)
@@ -1072,6 +1095,7 @@ class MainActivity : ComponentActivity() {
             put("cpuCores", profile.cpuCores)
             if (decision != null) {
                 put("supported", decision.supported)
+                put("deviceStatus", decision.deviceStatus.name)
                 put("selectedGraphics", decision.selectedGraphics.name)
                 put("turnipAllowed", decision.turnipAllowed)
                 put("dxvkAllowed", decision.dxvkAllowed)

@@ -89,3 +89,105 @@ test('buildSetupComponentRows lists all 5 setup components honestly and formatDo
   assert.equal(formatDownloadSpeed(2048), '2.0 KB/s');
   assert.equal(formatDownloadSpeed(2 * 1024 * 1024), '2.00 MB/s');
 });
+
+test('missing ARM64 runtime artifacts never misclassify as UNSUPPORTED_ARCHITECTURE', () => {
+  const err = categorizeSetupError(
+    'Komponen inti belum dibundel/terverifikasi di artefak build saat ini (wine-arm64, box64-dynarec, mesa-fallback). Status READY ditahan sampai binary arm64-v8a nyata dirilis melalui CI.'
+  );
+  assert.equal(err.code, 'RUNTIME_MISSING');
+  assert.notEqual(err.code, 'UNSUPPORTED_ARCHITECTURE');
+  assert.equal(categorizeSetupError('DOWNLOAD_FAILED: HTTP 503').code, 'DOWNLOAD_FAILED');
+  assert.equal(categorizeSetupError('INSTALLATION_FAILED: rollback selesai').code, 'INSTALLATION_FAILED');
+  assert.equal(categorizeSetupError('Perangkat hanya 32-bit armeabi-v7a').code, 'UNSUPPORTED_ARCHITECTURE');
+});
+
+test('mapNativeStateToFirstLaunchStatus handles all explicit V6 statuses', () => {
+  assert.equal(mapNativeStateToFirstLaunchStatus('DEVICE_SUPPORTED', 0), 'DEVICE_SUPPORTED');
+  assert.equal(mapNativeStateToFirstLaunchStatus('DEVICE_UNSUPPORTED', 0), 'DEVICE_UNSUPPORTED');
+  assert.equal(mapNativeStateToFirstLaunchStatus('RUNTIME_MISSING', 0), 'RUNTIME_MISSING');
+  assert.equal(mapNativeStateToFirstLaunchStatus('DOWNLOAD_FAILED', 0), 'DOWNLOAD_FAILED');
+  assert.equal(mapNativeStateToFirstLaunchStatus('CHECKSUM_FAILED', 0), 'CHECKSUM_FAILED');
+  assert.equal(mapNativeStateToFirstLaunchStatus('INSTALLATION_FAILED', 0), 'INSTALLATION_FAILED');
+  assert.equal(mapNativeStateToFirstLaunchStatus('INSTALLED', 0), 'RUNTIME_MISSING');
+  assert.equal(mapNativeStateToFirstLaunchStatus('INSTALLED', 3), 'INSTALLED');
+});
+
+test('evaluateArchitectureBreakdown distinguishes Android 10 ARM64, 32-bit-only, and 32-bit process on 64-bit CPU', async () => {
+  const { evaluateArchitectureBreakdown } = await import('./firstLaunchSetup.ts');
+
+  const arm64Ok = evaluateArchitectureBreakdown({
+    deviceReport: {
+      sdkInt: 29,
+      primaryAbi: 'arm64-v8a',
+      supportedAbis: ['arm64-v8a', 'armeabi-v7a'],
+      supported64BitAbis: ['arm64-v8a'],
+      supported32BitAbis: ['armeabi-v7a'],
+      legacyCpuAbi: 'arm64-v8a',
+      legacyCpuAbi2: 'armeabi-v7a',
+      cpuIs64Bit: true,
+      osIs64Bit: true,
+      appProcessIs64Bit: true,
+      nativeArm64Probe: true,
+      hasVulkanLoader: true,
+      gpuVendor: 'Qualcomm',
+      gpuRenderer: 'Adreno',
+      vulkanVersionRaw: 1,
+      availableStorageBytes: 4e9,
+      totalRamBytes: 4e9,
+      cpuCores: 8,
+    },
+  });
+  assert.equal(arm64Ok.source, 'android_native_jni');
+  assert.equal(arm64Ok.deviceStatus, 'DEVICE_SUPPORTED');
+  assert.equal(arm64Ok.cpuIs64Bit, true);
+  assert.equal(arm64Ok.osIs64Bit, true);
+  assert.equal(arm64Ok.appProcessIs64Bit, true);
+
+  const arm32Only = evaluateArchitectureBreakdown({
+    deviceReport: {
+      sdkInt: 29,
+      primaryAbi: 'armeabi-v7a',
+      supportedAbis: ['armeabi-v7a', 'armeabi'],
+      supported64BitAbis: [],
+      supported32BitAbis: ['armeabi-v7a', 'armeabi'],
+      legacyCpuAbi: 'armeabi-v7a',
+      legacyCpuAbi2: 'armeabi',
+      cpuIs64Bit: false,
+      osIs64Bit: false,
+      appProcessIs64Bit: false,
+      nativeArm64Probe: false,
+      hasVulkanLoader: false,
+      gpuVendor: 'ARM',
+      gpuRenderer: 'Mali',
+      vulkanVersionRaw: 0,
+      availableStorageBytes: 4e9,
+      totalRamBytes: 4e9,
+      cpuCores: 4,
+    },
+  });
+  assert.equal(arm32Only.deviceStatus, 'DEVICE_UNSUPPORTED');
+
+  const mixed32Process = evaluateArchitectureBreakdown({
+    deviceReport: {
+      sdkInt: 33,
+      primaryAbi: 'armeabi-v7a',
+      supportedAbis: ['armeabi-v7a', 'arm64-v8a'],
+      supported64BitAbis: ['arm64-v8a'],
+      supported32BitAbis: ['armeabi-v7a'],
+      cpuIs64Bit: true,
+      osIs64Bit: true,
+      appProcessIs64Bit: false,
+      nativeArm64Probe: false,
+      hasVulkanLoader: true,
+      gpuVendor: 'Qualcomm',
+      gpuRenderer: 'Adreno',
+      vulkanVersionRaw: 1,
+      availableStorageBytes: 4e9,
+      totalRamBytes: 4e9,
+      cpuCores: 8,
+    },
+  });
+  assert.equal(mixed32Process.deviceStatus, 'DEVICE_SUPPORTED');
+  assert.equal(mixed32Process.appProcessIs64Bit, false);
+  assert.ok(mixed32Process.warnings.some((w) => w.includes('Process.is64Bit()')));
+});

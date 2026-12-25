@@ -1,22 +1,55 @@
-import type { NativeRuntimeSnapshot } from './applicationLaunchManager';
+import type {
+  NativeRuntimeDeviceReport,
+  NativeRuntimeSnapshot,
+} from './applicationLaunchManager';
 import { BUILT_IN_ENGINE_COMPONENTS, type BuiltInEngineComponent } from './builtInRuntimeCatalog';
+
+export type DeviceCompatibilityState = 'DEVICE_SUPPORTED' | 'DEVICE_UNSUPPORTED';
 
 export type FirstLaunchStatus =
   | 'NOT_INSTALLED'
+  | 'DEVICE_SUPPORTED'
+  | 'DEVICE_UNSUPPORTED'
+  | 'RUNTIME_MISSING'
   | 'DOWNLOADING'
+  | 'DOWNLOAD_FAILED'
   | 'INSTALLING'
+  | 'INSTALLATION_FAILED'
   | 'VERIFYING'
+  | 'CHECKSUM_FAILED'
   | 'INSTALLED'
   | 'FAILED';
 
 export type SetupErrorCode =
+  | 'DEVICE_UNSUPPORTED'
+  | 'RUNTIME_MISSING'
   | 'DOWNLOAD_FAILED'
+  | 'CHECKSUM_FAILED'
+  | 'INSTALLATION_FAILED'
   | 'SHA256_MISMATCH'
   | 'INSUFFICIENT_STORAGE'
   | 'UNSUPPORTED_ARCHITECTURE'
   | 'MISSING_DEPENDENCIES'
   | 'GRAPHICS_UNAVAILABLE'
   | 'INIT_FAILED';
+
+export interface ArchitectureDetectionBreakdown {
+  source: 'android_native_jni' | 'browser_hint';
+  sdkInt: number | null;
+  primaryAbi: string;
+  supportedAbis: string[];
+  supported64BitAbis: string[];
+  supported32BitAbis: string[];
+  legacyCpuAbi: string;
+  legacyCpuAbi2: string;
+  cpuIs64Bit: boolean | null;
+  osIs64Bit: boolean | null;
+  appProcessIs64Bit: boolean | null;
+  hasArm64Abi: boolean;
+  deviceStatus: DeviceCompatibilityState;
+  warnings: string[];
+  reason: string;
+}
 
 export interface SetupErrorInfo {
   code: SetupErrorCode;
@@ -37,8 +70,11 @@ export interface SetupComponentRow {
   displayName: string;
   version: string;
   sizeBytes: number | null;
+  downloadUrl?: string;
+  sha256?: string;
+  fileName?: string;
   required: boolean;
-  downloadStatus: 'Menunggu' | 'Mengunduh' | 'Selesai' | 'Belum Tersedia' | 'Gagal';
+  downloadStatus: 'Menunggu' | 'Siap Unduh' | 'Mengunduh' | 'Selesai' | 'Belum Tersedia' | 'Gagal';
   verifyStatus: 'Menunggu' | 'Memverifikasi' | 'Terverifikasi' | 'Gagal';
   installStatus: 'Belum Terpasang' | 'Memasang' | 'Terpasang' | 'Gagal';
   note: string;
@@ -82,9 +118,15 @@ export const DEFAULT_FIRST_LAUNCH_MEMORY: FirstLaunchMemory = {
 
 const VALID_STATUSES: readonly FirstLaunchStatus[] = [
   'NOT_INSTALLED',
+  'DEVICE_SUPPORTED',
+  'DEVICE_UNSUPPORTED',
+  'RUNTIME_MISSING',
   'DOWNLOADING',
+  'DOWNLOAD_FAILED',
   'INSTALLING',
+  'INSTALLATION_FAILED',
   'VERIFYING',
+  'CHECKSUM_FAILED',
   'INSTALLED',
   'FAILED',
 ];
@@ -132,6 +174,118 @@ export function saveFirstLaunchMemory(memory: FirstLaunchMemory): void {
   }
 }
 
+export function evaluateArchitectureBreakdown(params: {
+  deviceReport?: NativeRuntimeDeviceReport | null;
+  browserHint?: {
+    isAndroid: boolean;
+    androidVersion: number | null;
+    abiDetected: string;
+    isArm64: boolean;
+  } | null;
+}): ArchitectureDetectionBreakdown {
+  const report = params.deviceReport;
+  if (report && typeof report.sdkInt === 'number') {
+    const supportedAbis = Array.isArray(report.supportedAbis)
+      ? report.supportedAbis.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [];
+    const supported64BitAbis = Array.isArray(report.supported64BitAbis)
+      ? report.supported64BitAbis.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : supportedAbis.filter((abi) => abi.includes('64'));
+    const supported32BitAbis = Array.isArray(report.supported32BitAbis)
+      ? report.supported32BitAbis.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : supportedAbis.filter((abi) => !abi.includes('64'));
+    const legacyCpuAbi = report.legacyCpuAbi?.trim() || report.primaryAbi || supportedAbis[0] || '';
+    const legacyCpuAbi2 = report.legacyCpuAbi2?.trim() || '';
+    const allAbis = [
+      ...supportedAbis,
+      ...supported64BitAbis,
+      legacyCpuAbi,
+      legacyCpuAbi2,
+    ].map((x) => x.toLowerCase());
+    const hasArm64Abi = allAbis.includes('arm64-v8a');
+    const cpuIs64Bit =
+      typeof report.cpuIs64Bit === 'boolean'
+        ? report.cpuIs64Bit
+        : supported64BitAbis.length > 0 || hasArm64Abi;
+    const osIs64Bit =
+      typeof report.osIs64Bit === 'boolean'
+        ? report.osIs64Bit
+        : supported64BitAbis.length > 0;
+    const appProcessIs64Bit =
+      typeof report.appProcessIs64Bit === 'boolean' ? report.appProcessIs64Bit : null;
+    const apiOk = report.sdkInt >= 29;
+    const warnings: string[] = [];
+    if (hasArm64Abi && report.primaryAbi && report.primaryAbi.toLowerCase() !== 'arm64-v8a') {
+      warnings.push(`Primary ABI ${report.primaryAbi}, namun arm64-v8a tetap didukung.`);
+    }
+    if (hasArm64Abi && osIs64Bit === false) {
+      warnings.push('Android OS melaporkan mode 32-bit meskipun CPU mendukung 64-bit.');
+    }
+    if (hasArm64Abi && appProcessIs64Bit === false) {
+      warnings.push('Proses aplikasi berjalan 32-bit (Process.is64Bit() = false); bangun/pasang APK arm64-v8a.');
+    }
+    const supported =
+      report.deviceStatus === 'DEVICE_SUPPORTED'
+        ? true
+        : report.deviceStatus === 'DEVICE_UNSUPPORTED'
+          ? false
+          : apiOk && hasArm64Abi;
+
+    let reason = 'Android 10+ dan ABI arm64-v8a didukung (konfirmasi native JNI).';
+    if (!apiOk) {
+      reason = `Android API ${report.sdkInt} berada di bawah minimum API 29 (Android 10).`;
+    } else if (!hasArm64Abi) {
+      reason = `Perangkat hanya melaporkan ABI [${supportedAbis.join(', ') || legacyCpuAbi || 'unknown'}] tanpa arm64-v8a.`;
+    }
+    return {
+      source: 'android_native_jni',
+      sdkInt: report.sdkInt,
+      primaryAbi: report.primaryAbi || supportedAbis[0] || legacyCpuAbi || 'unknown',
+      supportedAbis,
+      supported64BitAbis,
+      supported32BitAbis,
+      legacyCpuAbi,
+      legacyCpuAbi2,
+      cpuIs64Bit,
+      osIs64Bit,
+      appProcessIs64Bit,
+      hasArm64Abi,
+      deviceStatus: supported ? 'DEVICE_SUPPORTED' : 'DEVICE_UNSUPPORTED',
+      warnings,
+      reason,
+    };
+  }
+
+  const hint = params.browserHint;
+  const abi = hint?.abiDetected || 'unknown';
+  const isArm64Hint = Boolean(hint?.isArm64);
+  const warnings = [
+    'Mode preview browser tidak memiliki akses Build.SUPPORTED_ABIS / Process.is64Bit(). Gunakan APK Android native untuk deteksi akurat.',
+  ];
+  return {
+    source: 'browser_hint',
+    sdkInt: hint?.isAndroid && hint.androidVersion ? hint.androidVersion : null,
+    primaryAbi: abi,
+    supportedAbis: abi !== 'unknown' ? [abi] : [],
+    supported64BitAbis: isArm64Hint ? ['arm64-v8a'] : [],
+    supported32BitAbis: [],
+    legacyCpuAbi: '',
+    legacyCpuAbi2: '',
+    cpuIs64Bit: isArm64Hint ? true : null,
+    osIs64Bit: null,
+    appProcessIs64Bit: null,
+    hasArm64Abi: isArm64Hint,
+    deviceStatus:
+      hint?.isAndroid && (hint.androidVersion ?? 0) > 0 && (hint.androidVersion ?? 0) < 10
+        ? 'DEVICE_UNSUPPORTED'
+        : 'DEVICE_SUPPORTED',
+    warnings,
+    reason: hint?.isAndroid
+      ? 'Hint User-Agent Android (bukan sumber utama); verifikasi akhir wajib via Android JNI.'
+      : 'Preview browser — status perangkat ARM64 hanya dapat dipastikan pada APK Android 10+ native.',
+  };
+}
+
 export function mapNativeStateToFirstLaunchStatus(
   nativeState: string,
   verifiedCount: number
@@ -145,11 +299,25 @@ export function mapNativeStateToFirstLaunchStatus(
     case 'INSTALLING':
     case 'CONFIGURING':
       return 'INSTALLING';
+    case 'INSTALLED':
+      return verifiedCount > 0 ? 'INSTALLED' : 'RUNTIME_MISSING';
     case 'READY':
       return verifiedCount > 0 ? 'INSTALLED' : 'NOT_INSTALLED';
+    case 'DEVICE_SUPPORTED':
+      return 'DEVICE_SUPPORTED';
+    case 'DEVICE_UNSUPPORTED':
+    case 'UNSUPPORTED':
+      return 'DEVICE_UNSUPPORTED';
+    case 'RUNTIME_MISSING':
+      return 'RUNTIME_MISSING';
+    case 'DOWNLOAD_FAILED':
+      return 'DOWNLOAD_FAILED';
+    case 'CHECKSUM_FAILED':
+      return 'CHECKSUM_FAILED';
+    case 'INSTALLATION_FAILED':
+      return 'INSTALLATION_FAILED';
     case 'ERROR':
     case 'FAILED':
-    case 'UNSUPPORTED':
       return 'FAILED';
     default:
       return 'NOT_INSTALLED';
@@ -163,7 +331,7 @@ export function shouldShowFirstLaunchSetup(
 ): boolean {
   if (isNativeAndroid) {
     const isTrulyReady =
-      nativeSnapshot?.state === 'READY' &&
+      (nativeSnapshot?.state === 'READY' || nativeSnapshot?.state === 'INSTALLED') &&
       Boolean(nativeSnapshot?.canOpenRuntime) &&
       (nativeSnapshot?.verifiedComponentIds?.length ?? 0) > 0;
     return !isTrulyReady;
@@ -176,7 +344,12 @@ export function shouldShowFirstLaunchSetup(
 
 export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
   const lower = rawMessage.toLowerCase();
-  if (lower.includes('sha-256') || lower.includes('checksum') || lower.includes('hash')) {
+  if (
+    lower.includes('sha-256') ||
+    lower.includes('checksum') ||
+    lower.includes('checksum_failed') ||
+    lower.includes('hash')
+  ) {
     return {
       code: 'SHA256_MISMATCH',
       title: 'Verifikasi SHA-256 gagal',
@@ -192,7 +365,37 @@ export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
       solution: 'Kosongkan minimal 2 GB ruang penyimpanan internal lalu coba instalasi kembali.',
     };
   }
-  if (lower.includes('arm64') || lower.includes('armeabi') || lower.includes('abi') || lower.includes('x86')) {
+  // Check missing runtime artifacts BEFORE architecture keywords so strings like
+  // "wine-arm64 belum dibundel" are never misclassified as UNSUPPORTED_ARCHITECTURE.
+  if (
+    lower.includes('runtime_missing') ||
+    lower.includes('belum dibundel') ||
+    lower.includes('wine-arm64') ||
+    lower.includes('box64-dynarec') ||
+    lower.includes('mesa-fallback') ||
+    lower.includes('belum dirilis') ||
+    lower.includes('status ready ditahan')
+  ) {
+    return {
+      code: 'RUNTIME_MISSING',
+      title: 'Runtime belum tersedia di perangkat',
+      message: rawMessage,
+      solution: 'Perangkat Anda mungkin mendukung ARM64 (DEVICE_SUPPORTED), namun artefak runtime (Wine/Box64/Mesa) dengan URL HTTPS & SHA-256 resmi belum tersedia atau belum terpasang.',
+    };
+  }
+  if (
+    lower.includes('device_unsupported') ||
+    lower.includes('unsupported_architecture') ||
+    lower.includes('armeabi-v7a') ||
+    lower.includes('armeabi') ||
+    lower.includes('tidak mendukung arm64') ||
+    lower.includes('tanpa arm64') ||
+    lower.includes('hanya 32-bit') ||
+    lower.includes('32-bit only') ||
+    lower.includes('di bawah api 29') ||
+    (lower.includes('x86') && !lower.includes('box64')) ||
+    (lower.includes('abi') && (lower.includes('tidak didukung') || lower.includes('unsupported')))
+  ) {
     return {
       code: 'UNSUPPORTED_ARCHITECTURE',
       title: 'Arsitektur perangkat tidak didukung',
@@ -208,7 +411,13 @@ export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
       solution: 'Pastikan perangkat mendukung OpenGL ES 3.0+ atau Vulkan 1.1+, lalu jalankan ulang deteksi perangkat.',
     };
   }
-  if (lower.includes('http') || lower.includes('timeout') || lower.includes('download') || lower.includes('jaringan')) {
+  if (
+    lower.includes('download_failed') ||
+    lower.includes('http') ||
+    lower.includes('timeout') ||
+    lower.includes('download') ||
+    lower.includes('jaringan')
+  ) {
     return {
       code: 'DOWNLOAD_FAILED',
       title: 'Gagal mengunduh komponen',
@@ -216,7 +425,21 @@ export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
       solution: 'Periksa koneksi internet Anda. NEXORA mendukung retry dan resume otomatis pada unduhan berikutnya.',
     };
   }
-  if (lower.includes('belum tersedia') || lower.includes('belum dibundel') || lower.includes('missing') || lower.includes('tidak ditemukan') || lower.includes('manifest')) {
+  if (
+    lower.includes('installation_failed') ||
+    lower.includes('ekstrak') ||
+    lower.includes('extract') ||
+    lower.includes('rollback') ||
+    lower.includes('atomic')
+  ) {
+    return {
+      code: 'INSTALLATION_FAILED',
+      title: 'Instalasi komponen gagal',
+      message: rawMessage,
+      solution: 'Rollback otomatis menjaga file lama dan data pengguna tetap aman. Jalankan Repair setelah memastikan ruang penyimpanan cukup.',
+    };
+  }
+  if (lower.includes('belum tersedia') || lower.includes('missing') || lower.includes('tidak ditemukan') || lower.includes('manifest')) {
     return {
       code: 'MISSING_DEPENDENCIES',
       title: 'Komponen runtime resmi belum tersedia',
@@ -246,25 +469,42 @@ export function buildSetupComponentRows(params: {
   activePhase?: string;
   dxvkSupported: boolean;
   selectedGraphicsLabel: string;
+  manifestComponents?: ReadonlyArray<{
+    id: string;
+    name: string;
+    version: string;
+    fileSizeBytes: number;
+    downloadUrl: string;
+    sha256: string;
+    fileName?: string;
+    license?: string | null;
+  }>;
 }): SetupComponentRow[] {
   const verified = new Set(params.verifiedIds);
   const failed = new Set(params.failedIds);
+  const manifestMap = new Map(
+    (params.manifestComponents ?? []).map((entry) => [entry.id, entry])
+  );
 
   const findSpec = (id: string): BuiltInEngineComponent | undefined =>
     BUILT_IN_ENGINE_COMPONENTS.find((c) => c.id === id);
 
   const toRow = (id: string, displayName: string, noteOverride?: string, requiredOverride?: boolean): SetupComponentRow => {
     const spec = findSpec(id);
+    const remote = manifestMap.get(id);
     const isVerified = verified.has(id);
     const isFailed = failed.has(id);
     const isActive = params.activeComponentId === id;
-    const hasArtifact = Boolean(spec?.releaseArtifactUrl || spec?.bundledInBuild);
+    const hasArtifact = Boolean(remote?.downloadUrl || spec?.releaseArtifactUrl || spec?.bundledInBuild);
 
     return {
       id,
       displayName,
-      version: spec?.version ?? 'Belum dirilis',
-      sizeBytes: spec?.fileSizeBytes ?? null,
+      version: remote?.version ?? spec?.version ?? 'Belum dirilis',
+      sizeBytes: remote?.fileSizeBytes ?? spec?.fileSizeBytes ?? null,
+      downloadUrl: remote?.downloadUrl ?? spec?.releaseArtifactUrl ?? undefined,
+      sha256: remote?.sha256 ?? spec?.verifiedSha256 ?? undefined,
+      fileName: remote?.fileName,
       required: requiredOverride ?? spec?.required ?? false,
       downloadStatus: isVerified
         ? 'Selesai'
@@ -272,9 +512,11 @@ export function buildSetupComponentRows(params: {
           ? 'Gagal'
           : isActive
             ? 'Mengunduh'
-            : hasArtifact
-              ? 'Menunggu'
-              : 'Belum Tersedia',
+            : remote
+              ? 'Siap Unduh'
+              : hasArtifact
+                ? 'Menunggu'
+                : 'Belum Tersedia',
       verifyStatus: isVerified
         ? 'Terverifikasi'
         : isFailed
@@ -289,7 +531,9 @@ export function buildSetupComponentRows(params: {
           : isActive
             ? 'Memasang'
             : 'Belum Terpasang',
-      note: noteOverride ?? spec?.upstreamLatestRef ?? spec?.availabilityLabel ?? 'Menunggu artefak arm64-v8a resmi',
+      note: remote
+        ? `Rilis siap unduh (${remote.fileName ?? id}) · SHA-256 ${remote.sha256.slice(0, 12)}…`
+        : noteOverride ?? spec?.upstreamLatestRef ?? spec?.availabilityLabel ?? 'Menunggu artefak arm64-v8a resmi',
     };
   };
 

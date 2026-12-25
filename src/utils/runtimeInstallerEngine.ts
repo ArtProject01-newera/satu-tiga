@@ -10,12 +10,19 @@ import { probeBrowserGpu } from './gpuProbe';
 
 export type RuntimeInstallState =
   | 'NOT INSTALLED'
+  | 'DEVICE_SUPPORTED'
+  | 'DEVICE_UNSUPPORTED'
+  | 'RUNTIME_MISSING'
   | 'DOWNLOADING'
+  | 'DOWNLOAD_FAILED'
   | 'VERIFYING'
+  | 'CHECKSUM_FAILED'
   | 'INSTALLING'
+  | 'INSTALLATION_FAILED'
   | 'CONFIGURING'
   | 'TESTING'
   | 'VERIFIED'
+  | 'INSTALLED'
   | 'READY'
   | 'ERROR'
   | 'FAILED'
@@ -159,12 +166,19 @@ export function loadPersistedRuntimeStatus(): PersistedRuntimeStatus {
     const parsed = JSON.parse(raw) as Partial<PersistedRuntimeStatus>;
     const validStates: RuntimeInstallState[] = [
       'NOT INSTALLED',
+      'DEVICE_SUPPORTED',
+      'DEVICE_UNSUPPORTED',
+      'RUNTIME_MISSING',
       'DOWNLOADING',
+      'DOWNLOAD_FAILED',
       'VERIFYING',
+      'CHECKSUM_FAILED',
       'INSTALLING',
+      'INSTALLATION_FAILED',
       'CONFIGURING',
       'TESTING',
       'VERIFIED',
+      'INSTALLED',
       'READY',
       'ERROR',
       'FAILED',

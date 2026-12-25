@@ -53,6 +53,7 @@ export interface NativeRuntimeLogEntry {
 
 export interface NativeRuntimeSnapshot {
   state: string;
+  deviceStatus?: 'DEVICE_SUPPORTED' | 'DEVICE_UNSUPPORTED';
   stepIndex: number;
   progressPercent: number;
   message: string;
@@ -78,6 +79,14 @@ export interface NativeRuntimeDeviceReport {
   sdkInt: number;
   primaryAbi: string;
   supportedAbis: string[];
+  supported64BitAbis?: string[];
+  supported32BitAbis?: string[];
+  legacyCpuAbi?: string;
+  legacyCpuAbi2?: string;
+  cpuIs64Bit?: boolean;
+  osIs64Bit?: boolean;
+  appProcessIs64Bit?: boolean;
+  deviceStatus?: 'DEVICE_SUPPORTED' | 'DEVICE_UNSUPPORTED';
   nativeArm64Probe: boolean;
   hasVulkanLoader: boolean;
   gpuVendor: string;

@@ -1,0 +1,633 @@
+name: Build NEXORA Runtime Components (ARM64 Android Bionic)
+
+# Trigger otomatis saat ada tag rilis baru (mis. v1.0.0) atau dijalankan manual dari tab Actions.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag rilis GitHub tujuan (contoh: v0.1.0-runtime). Kosongkan untuk memakai ref saat ini."
+        required: false
+        type: string
+        default: ""
+      box64_ref:
+        description: "Tag/branch sumber Box64"
+        required: false
+        type: string
+        default: "v0.4.4"
+      wine_repo:
+        description: "URL repositori Git HTTPS untuk Wine ARM64/ARM64EC"
+        required: false
+        type: string
+        default: "https://github.com/wine-mirror/wine.git"
+      wine_ref:
+        description: "Tag/branch sumber Wine"
+        required: false
+        type: string
+        default: "wine-9.22"
+      mesa_ref:
+        description: "Tag/branch sumber Mesa/Turnip"
+        required: false
+        type: string
+        default: "mesa-24.3.4"
+      dxvk_ref:
+        description: "Tag/branch sumber DXVK"
+        required: false
+        type: string
+        default: "v2.5.1"
+
+# Prinsip hak akses minimal: job build hanya perlu akses baca repositori.
+permissions:
+  contents: read
+
+# Hindari bentrok jika workflow dijalankan berulang pada ref yang sama.
+concurrency:
+  group: build-runtime-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ANDROID_API_LEVEL: "29"
+  ANDROID_ABI: "arm64-v8a"
+  NDK_VERSION: "27.2.12479018"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. BOX64 v0.4.4 (Android NDK -> ARM64 / Android Bionic)
+  # ---------------------------------------------------------------------------
+  build-box64:
+    name: Build Box64 (ARM64 Bionic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      # Ambil kode sumber repositori ini agar tersedia metadata/skrip bila dibutuhkan.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Pasang dependensi build C/C++, Python, xz-utils, dan alat kompresi arsip.
+      - name: Install host build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git python3 xz-utils curl
+
+      # Pasang Android SDK & NDK r27c sebagai toolchain silang untuk target Android Bionic.
+      - name: Set up Android NDK r27c
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      # Unduh source code Box64 sesuai tag (default v0.4.4) dari repositori resmi ptitSeb/box64.
+      - name: Clone Box64 source
+        shell: bash
+        env:
+          BOX64_REF: ${{ inputs.box64_ref || 'v0.4.4' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$BOX64_REF" https://github.com/ptitSeb/box64.git "$RUNNER_TEMP/box64-src"
+          echo "BOX64_REF=$BOX64_REF" >> "$GITHUB_ENV"
+
+      # Kompilasi Box64 untuk ARM64 Android Bionic API 29.
+      # Catatan jujur: build Box64 Android Bionic mungkin memerlukan patch upstream
+      # untuk syscall/seccomp/W^X Android; job gagal jujur bila kompilasi tidak menghasilkan ELF64 valid.
+      - name: Compile Box64 for Android ARM64 Bionic
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          test -d "$NDK_HOME"
+          cmake -S "$RUNNER_TEMP/box64-src" -B "$RUNNER_TEMP/box64-build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_PLATFORM="android-$ANDROID_API_LEVEL" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DARM64=1 \
+            -DANDROID=1 \
+            -DBAD_SIGNAL=ON \
+            -DNO_LIB_INSTALL=ON \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/box64-out"
+          cmake --build "$RUNNER_TEMP/box64-build" --parallel "$(nproc)"
+          cmake --install "$RUNNER_TEMP/box64-build"
+
+      # Validasi header ELF64 AArch64 dan dependensi dinamis, lalu kemas menjadi .tar.xz.
+      - name: Verify ELF64 AArch64 & package Box64 (.tar.xz)
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="$LLVM_BIN/llvm-readelf"
+          BIN_FILE=$(find "$RUNNER_TEMP/box64-out" "$RUNNER_TEMP/box64-build" -maxdepth 4 -type f -name "box64" | head -n1 || true)
+          test -n "$BIN_FILE" && test -s "$BIN_FILE"
+
+          "$READELF" -h "$BIN_FILE" | tee "$RUNNER_TEMP/box64-elf-header.txt"
+          grep -q "ELF64" "$RUNNER_TEMP/box64-elf-header.txt"
+          grep -q "AArch64" "$RUNNER_TEMP/box64-elf-header.txt"
+          "$READELF" -d "$BIN_FILE" | tee "$RUNNER_TEMP/box64-elf-dynamic.txt"
+
+          SAFE_VER="${BOX64_REF//\//-}"
+          STAGE="$RUNNER_TEMP/stage-box64"
+          mkdir -p "$STAGE/bin" "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime"
+          cp "$BIN_FILE" "$STAGE/bin/box64"
+          cp "$RUNNER_TEMP/box64-elf-header.txt" "$RUNNER_TEMP/box64-elf-dynamic.txt" "$STAGE/meta/"
+
+          ARCHIVE_NAME="box64-${SAFE_VER}-android-arm64-bionic.tar.xz"
+          tar -C "$STAGE" -cJf "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME" .
+          test -s "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+
+          python3 - "$ARCHIVE_NAME" "$BOX64_REF" <<'PY'
+          import json, os, sys
+          archive_name, version = sys.argv[1], sys.argv[2]
+          meta = {
+              "id": "box64-dynarec",
+              "name": "Box64 Runtime",
+              "version": version,
+              "architecture": "arm64-v8a",
+              "target": "android-bionic-api29",
+              "license": "MIT",
+              "fileName": archive_name,
+          }
+          with open("dist-runtime/box64.meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+          PY
+
+      # Unggah arsip dan metadata Box64 ke penyimpanan artefak antar-job.
+      - name: Upload Box64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-box64
+          path: dist-runtime/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 2. WINE RUNTIME (ARM64 / ARM64EC untuk lingkungan Android)
+  # ---------------------------------------------------------------------------
+  build-wine:
+    name: Build Wine Runtime (ARM64 / ARM64EC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      # Ambil kode sumber repositori ini.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Pasang dependensi build Wine (autoconf, bison, flex, mingw-w64 untuk PE/ARM64EC, xz-utils).
+      - name: Install Wine cross-build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake bison flex gettext libtool pkg-config \
+            gcc g++ gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+            git python3 xz-utils make curl
+
+      # Pasang Android NDK r27c untuk toolchain Clang ARM64 Android Bionic.
+      - name: Set up Android NDK r27c
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      # Validasi URL HTTPS dan kloning source code Wine resmi (atau fork Android/ARM64EC yang ditentukan).
+      - name: Clone Wine source
+        shell: bash
+        env:
+          WINE_REPO: ${{ inputs.wine_repo || 'https://github.com/wine-mirror/wine.git' }}
+          WINE_REF: ${{ inputs.wine_ref || 'wine-9.22' }}
+        run: |
+          set -euo pipefail
+          case "$WINE_REPO" in
+            https://*) ;;
+            *) echo "ERROR: wine_repo wajib menggunakan protokol HTTPS." && exit 1 ;;
+          esac
+          git clone --depth 1 --branch "$WINE_REF" "$WINE_REPO" "$RUNNER_TEMP/wine-src"
+          echo "WINE_REF=$WINE_REF" >> "$GITHUB_ENV"
+
+      # Bangun wine-tools sisi host terlebih dahulu untuk kebutuhan cross-compile Wine.
+      - name: Build host Wine tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wine-tools"
+          cd "$RUNNER_TEMP/wine-tools"
+          "$RUNNER_TEMP/wine-src/configure" --enable-win64 --without-x --without-freetype --without-vulkan
+          make -j"$(nproc)" __tooldeps__
+
+      # Cross-compile Wine ARM64/ARM64EC menggunakan Android NDK Clang API 29.
+      # Catatan: dukungan ARM64EC/Bionic penuh memerlukan LLVM/fork Wine yang kompatibel Android.
+      - name: Cross-compile Wine for Android ARM64 Bionic
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          TARGET="aarch64-linux-android${ANDROID_API_LEVEL}"
+          mkdir -p "$RUNNER_TEMP/wine-android-build" "$RUNNER_TEMP/wine-out"
+          cd "$RUNNER_TEMP/wine-android-build"
+          CC="$NDK_BIN/${TARGET}-clang" \
+          CXX="$NDK_BIN/${TARGET}-clang++" \
+          AR="$NDK_BIN/llvm-ar" \
+          RANLIB="$NDK_BIN/llvm-ranlib" \
+          STRIP="$NDK_BIN/llvm-strip" \
+          "$RUNNER_TEMP/wine-src/configure" \
+            --host=aarch64-linux-android \
+            --with-wine-tools="$RUNNER_TEMP/wine-tools" \
+            --prefix="$RUNNER_TEMP/wine-out" \
+            --enable-win64 \
+            --enable-archs=arm64ec,aarch64 \
+            --without-x \
+            --without-wayland \
+            --without-pulse \
+            --without-alsa \
+            --without-dbus \
+            --without-cups \
+            --without-sane \
+            --without-gphoto
+          make -j"$(nproc)"
+          make install
+
+      # Validasi binary Wine ELF64 AArch64 dan kemas menjadi file .tar.xz.
+      - name: Verify ELF64 AArch64 & package Wine (.tar.xz)
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="$LLVM_BIN/llvm-readelf"
+          WINE_BIN=$(find "$RUNNER_TEMP/wine-out" -type f \( -name "wine" -o -name "wine64" \) | head -n1 || true)
+          test -n "$WINE_BIN" && test -s "$WINE_BIN"
+
+          "$READELF" -h "$WINE_BIN" | tee "$RUNNER_TEMP/wine-elf-header.txt"
+          grep -q "ELF64" "$RUNNER_TEMP/wine-elf-header.txt"
+          grep -q "AArch64" "$RUNNER_TEMP/wine-elf-header.txt"
+
+          SAFE_VER="${WINE_REF//\//-}"
+          mkdir -p "$GITHUB_WORKSPACE/dist-runtime"
+          ARCHIVE_NAME="wine-${SAFE_VER}-android-arm64-bionic.tar.xz"
+          tar -C "$RUNNER_TEMP/wine-out" -cJf "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME" .
+          test -s "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+
+          python3 - "$ARCHIVE_NAME" "$WINE_REF" <<'PY'
+          import json, sys
+          archive_name, version = sys.argv[1], sys.argv[2]
+          meta = {
+              "id": "wine-arm64",
+              "name": "Wine Runtime",
+              "version": version,
+              "architecture": "arm64-v8a",
+              "target": "android-bionic-api29-arm64ec",
+              "license": "LGPL-2.1-or-later",
+              "fileName": archive_name,
+          }
+          with open("dist-runtime/wine.meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+          PY
+
+      # Unggah arsip dan metadata Wine ke penyimpanan artefak antar-job.
+      - name: Upload Wine artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-wine
+          path: dist-runtime/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 3. MESA / TURNIP VULKAN ICD DRIVER (Adreno KGSL -> Android ARM64 Bionic)
+  # ---------------------------------------------------------------------------
+  build-mesa-turnip:
+    name: Build Mesa/Turnip Driver (ARM64 Bionic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      # Ambil kode sumber repositori ini.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Pasang Meson, Ninja, Bison, Flex, dan modul Python yang dibutuhkan Mesa.
+      - name: Install Mesa build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build bison flex git python3 python3-pip \
+            python3-mako python3-yaml xz-utils glslang-tools pkg-config
+
+      # Pasang Android NDK r27c untuk toolchain silang Android ARM64.
+      - name: Set up Android NDK r27c
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      # Unduh source code Mesa resmi dari freedesktop.org sesuai tag rilis.
+      - name: Clone Mesa source
+        shell: bash
+        env:
+          MESA_REF: ${{ inputs.mesa_ref || 'mesa-24.3.4' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git "$RUNNER_TEMP/mesa-src"
+          echo "MESA_REF=$MESA_REF" >> "$GITHUB_ENV"
+
+      # Buat file konfigurasi cross-compile Meson untuk Android API 29 ARM64 Bionic.
+      - name: Generate Meson Android cross-file
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          TARGET="aarch64-linux-android${ANDROID_API_LEVEL}"
+          cat > "$RUNNER_TEMP/android-aarch64-cross.txt" <<EOF
+          [binaries]
+          ar = '$NDK_BIN/llvm-ar'
+          c = ['$NDK_BIN/${TARGET}-clang']
+          cpp = ['$NDK_BIN/${TARGET}-clang++']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '$NDK_BIN/llvm-strip'
+          pkg-config = 'false'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+
+      # Kompilasi driver Vulkan Mesa Turnip (Adreno KGSL) dan kemas ke .tar.xz.
+      - name: Compile Mesa/Turnip & package (.tar.xz)
+        shell: bash
+        run: |
+          set -euo pipefail
+          meson setup "$RUNNER_TEMP/mesa-build" "$RUNNER_TEMP/mesa-src" \
+            --cross-file "$RUNNER_TEMP/android-aarch64-cross.txt" \
+            --buildtype=release \
+            --prefix="$RUNNER_TEMP/mesa-out" \
+            -Dplatforms=android \
+            -Dplatform-sdk-version="$ANDROID_API_LEVEL" \
+            -Dandroid-stub=true \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dllvm=disabled \
+            -Dshared-glapi=disabled \
+            -Dzstd=disabled
+          ninja -C "$RUNNER_TEMP/mesa-build" -j"$(nproc)"
+          ninja -C "$RUNNER_TEMP/mesa-build" install
+
+          LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ICD_SO=$(find "$RUNNER_TEMP/mesa-out" -type f -name "libvulkan_freedreno.so" | head -n1 || true)
+          test -n "$ICD_SO" && test -s "$ICD_SO"
+          "$LLVM_BIN/llvm-readelf" -h "$ICD_SO" | grep -q "ELF64"
+          "$LLVM_BIN/llvm-readelf" -h "$ICD_SO" | grep -q "AArch64"
+
+          SAFE_VER="${MESA_REF//\//-}"
+          mkdir -p "$GITHUB_WORKSPACE/dist-runtime"
+          ARCHIVE_NAME="mesa-turnip-${SAFE_VER}-android-arm64-bionic.tar.xz"
+          tar -C "$RUNNER_TEMP/mesa-out" -cJf "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME" .
+          test -s "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+
+          python3 - "$ARCHIVE_NAME" "$MESA_REF" <<'PY'
+          import json, sys
+          archive_name, version = sys.argv[1], sys.argv[2]
+          meta = {
+              "id": "mesa-turnip-adreno",
+              "name": "Mesa/Turnip Vulkan Driver",
+              "version": version,
+              "architecture": "arm64-v8a",
+              "target": "android-bionic-api29-kgsl",
+              "license": "MIT",
+              "fileName": archive_name,
+          }
+          with open("dist-runtime/mesa-turnip.meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+          PY
+
+      # Unggah arsip dan metadata Mesa/Turnip ke penyimpanan artefak antar-job.
+      - name: Upload Mesa/Turnip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-mesa-turnip
+          path: dist-runtime/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 4. DXVK DLL BUNDLE (Direct3D -> Vulkan DLL untuk prefix Wine)
+  # ---------------------------------------------------------------------------
+  build-dxvk:
+    name: Build DXVK DLL Bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      # Ambil kode sumber repositori ini.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Pasang Meson, Ninja, glslangValidator, dan MinGW-w64 untuk membangun DLL Windows DXVK dari source.
+      - name: Install DXVK build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build git glslang-tools \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+            gcc-mingw-w64-i686 g++-mingw-w64-i686 \
+            xz-utils python3
+
+      # Unduh source code DXVK resmi (termasuk submodule) sesuai tag.
+      - name: Clone DXVK source
+        shell: bash
+        env:
+          DXVK_REF: ${{ inputs.dxvk_ref || 'v2.5.1' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --recursive --branch "$DXVK_REF" https://github.com/doitsujin/dxvk.git "$RUNNER_TEMP/dxvk-src"
+          echo "DXVK_REF=$DXVK_REF" >> "$GITHUB_ENV"
+
+      # Kompilasi DLL x64 & x32 DXVK lalu kemas ke dalam satu arsip .tar.xz.
+      - name: Compile DXVK DLLs & package (.tar.xz)
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/dxvk-out"
+          mkdir -p "$STAGE/x64" "$STAGE/x32" "$GITHUB_WORKSPACE/dist-runtime"
+
+          meson setup "$RUNNER_TEMP/dxvk-build64" "$RUNNER_TEMP/dxvk-src" \
+            --cross-file "$RUNNER_TEMP/dxvk-src/build-win64.txt" \
+            --buildtype=release \
+            --prefix="$RUNNER_TEMP/dxvk-inst64" \
+            -Denable_tests=false
+          ninja -C "$RUNNER_TEMP/dxvk-build64" -j"$(nproc)" install
+          find "$RUNNER_TEMP/dxvk-inst64" -type f -name "*.dll" -exec cp {} "$STAGE/x64/" \;
+
+          meson setup "$RUNNER_TEMP/dxvk-build32" "$RUNNER_TEMP/dxvk-src" \
+            --cross-file "$RUNNER_TEMP/dxvk-src/build-win32.txt" \
+            --buildtype=release \
+            --prefix="$RUNNER_TEMP/dxvk-inst32" \
+            -Denable_tests=false
+          ninja -C "$RUNNER_TEMP/dxvk-build32" -j"$(nproc)" install
+          find "$RUNNER_TEMP/dxvk-inst32" -type f -name "*.dll" -exec cp {} "$STAGE/x32/" \;
+
+          test -n "$(find "$STAGE/x64" -name 'd3d11.dll')"
+          test -n "$(find "$STAGE/x32" -name 'd3d11.dll')"
+
+          SAFE_VER="${DXVK_REF//\//-}"
+          ARCHIVE_NAME="dxvk-${SAFE_VER}-dll-bundle.tar.xz"
+          tar -C "$STAGE" -cJf "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME" .
+          test -s "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+
+          python3 - "$ARCHIVE_NAME" "$DXVK_REF" <<'PY'
+          import json, sys
+          archive_name, version = sys.argv[1], sys.argv[2]
+          meta = {
+              "id": "dxvk-vulkan",
+              "name": "DXVK DLL Bundle",
+              "version": version,
+              "architecture": "x64+x32-pe-dll",
+              "target": "wine-vulkan-prefix",
+              "license": "zlib",
+              "fileName": archive_name,
+          }
+          with open("dist-runtime/dxvk.meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+          PY
+
+      # Unggah arsip dan metadata DXVK ke penyimpanan artefak antar-job.
+      - name: Upload DXVK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-dxvk
+          path: dist-runtime/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 5. GENERATE manifest.json, SHA256SUMS.txt & UPLOAD KE GITHUB RELEASES
+  # ---------------------------------------------------------------------------
+  publish-release:
+    name: Generate manifest.json & Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-box64
+      - build-wine
+      - build-mesa-turnip
+      - build-dxvk
+    # Hanya job rilis ini yang diberi hak tulis ke GitHub Releases.
+    permissions:
+      contents: write
+
+    steps:
+      # Tentukan tag rilis yang digunakan (tag Git v* atau input manual workflow_dispatch).
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag || '' }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [ -z "$TAG" ]; then
+            echo "ERROR: Tag rilis tidak ditemukan. Isi input release_tag atau dorong tag v*."
+            exit 1
+          fi
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
+
+      # Unduh seluruh arsip .tar.xz dan file metadata dari ke-4 job build di atas.
+      - name: Download all runtime artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      # Hitung ukuran byte & checksum SHA-256 asli dari setiap arsip, lalu buat manifest.json dan SHA256SUMS.txt.
+      - name: Build manifest.json and verify SHA-256 checksums
+        shell: bash
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+
+          # Hapus checksum lama bila ada lalu buat SHA256SUMS.txt baru untuk semua .tar.xz.
+          rm -f SHA256SUMS.txt manifest.json
+          shopt -s nullglob
+          ARCHIVES=( *.tar.xz )
+          if [ "${#ARCHIVES[@]}" -eq 0 ]; then
+            echo "ERROR: Tidak ada arsip .tar.xz yang dihasilkan."
+            exit 1
+          fi
+          sha256sum "${ARCHIVES[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import datetime, glob, hashlib, json, os, urllib.parse
+
+          repo = os.environ["REPO_SLUG"]
+          tag = os.environ["RELEASE_TAG"]
+          base_url = f"https://github.com/{repo}/releases/download/{urllib.parse.quote(tag, safe='')}"
+
+          components = []
+          for meta_path in sorted(glob.glob("*.meta.json")):
+              with open(meta_path, "r", encoding="utf-8") as f:
+                  meta = json.load(f)
+              fname = meta["fileName"]
+              if not os.path.isfile(fname):
+                  raise SystemExit(f"ERROR: File arsip tidak ditemukan: {fname}")
+              size_bytes = os.path.getsize(fname)
+              if size_bytes <= 0:
+                  raise SystemExit(f"ERROR: File arsip kosong: {fname}")
+              h = hashlib.sha256()
+              with open(fname, "rb") as af:
+                  for chunk in iter(lambda: af.read(1024 * 1024), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+
+              components.append({
+                  "id": meta["id"],
+                  "name": meta["name"],
+                  "version": meta["version"],
+                  "architecture": meta["architecture"],
+                  "target": meta.get("target"),
+                  "license": meta.get("license"),
+                  "fileName": fname,
+                  "fileSizeBytes": size_bytes,
+                  "downloadUrl": f"{base_url}/{urllib.parse.quote(fname, safe='')}",
+                  "sha256": digest,
+              })
+
+          manifest = {
+              "schemaVersion": 1,
+              "repository": repo,
+              "releaseTag": tag,
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "components": components,
+          }
+          with open("manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          print(f"manifest.json selesai dibuat dengan {len(components)} komponen terverifikasi.")
+          PY
+
+          cat manifest.json
+
+      # Unggah seluruh file .tar.xz, manifest.json, dan SHA256SUMS.txt ke GitHub Releases secara otomatis.
+      - name: Upload archives and manifest.json to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.value }}
+          name: "NEXORA Runtime ${{ steps.tag.outputs.value }}"
+          prerelease: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*.tar.xz
+            release-assets/manifest.json
+            release-assets/SHA256SUMS.txt
