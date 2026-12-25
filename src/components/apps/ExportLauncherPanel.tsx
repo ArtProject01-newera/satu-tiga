@@ -159,7 +159,7 @@ export function ExportLauncherPanel({ onRecordDownload }: ExportLauncherPanelPro
       recordInDownloads(
         fileName,
         res.sizeBytes,
-        `Paket source Android ARM64: ${fileName}\nJumlah file: ${res.fileCount}\nUkuran: ${formatExportSize(res.sizeBytes)}\nJalankan workflow NEXORA Export Builds (Android APK) untuk menghasilkan binary .apk valid.`
+        `Paket source Android ARM64: ${fileName}\nJumlah file: ${res.fileCount}\nUkuran: ${formatExportSize(res.sizeBytes)}\nJalankan workflow NEXORA Android Build atau NEXORA Release untuk menghasilkan binary .apk valid.`
       );
     } catch (err) {
       setAction({
@@ -265,7 +265,7 @@ export function ExportLauncherPanel({ onRecordDownload }: ExportLauncherPanelPro
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
             {catalog?.errorMessage
               ? catalog.errorMessage
-              : 'Jalankan workflow GitHub Actions "NEXORA Export Builds (Android APK)" pada runner ubuntu-latest untuk membangun, memvalidasi, dan mengunggah artifact APK Android ARM64.'}
+              : 'Jalankan workflow GitHub Actions "NEXORA Android Build" pada runner ubuntu-latest untuk membangun, memvalidasi, dan mengunggah artifact APK Android ARM64.'}
           </p>
         )}
 
@@ -379,7 +379,7 @@ export function ExportLauncherPanel({ onRecordDownload }: ExportLauncherPanelPro
           <li>Runner GitHub Actions: <span className="font-mono">ubuntu-latest</span></li>
           <li>Target ABI: <span className="font-mono">arm64-v8a</span> (Android 10+ / API 29)</li>
           <li>Verifikasi otomatis: struktur APK, <span className="font-mono">PK\x03\x04</span>, ABI, SHA-256</li>
-          <li>Artifact output: <span className="font-mono">NEXORA-android-apk</span> (<span className="font-mono">NEXORA-debug.apk</span>)</li>
+          <li>Artifact output: <span className="font-mono">NEXORA-debug-apk</span> / <span className="font-mono">NEXORA-release-apk</span></li>
         </ul>
       </section>
     </div>

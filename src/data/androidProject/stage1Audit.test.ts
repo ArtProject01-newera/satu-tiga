@@ -806,11 +806,8 @@ test('GitHub Actions workflows stay synced, hardened, and npm dependencies match
   }
   assert.ok(!fs.existsSync('electron'), 'electron/ directory must be removed completely');
   assert.ok(!fs.existsSync('scripts/build_windows_exe.mjs'), 'scripts/build_windows_exe.mjs must be removed completely');
-  const exportWf = fs.readFileSync('.github/workflows/nexora-export-builds.yml', 'utf8');
-  assert.ok(exportWf.includes('build-android-apk:'), 'nexora-export-builds.yml must retain build-android-apk job');
-  assert.ok(!exportWf.includes('build-windows-exe:'), 'nexora-export-builds.yml must NOT contain build-windows-exe job');
-  assert.ok(!/electron-builder|windows-latest|release-windows/i.test(exportWf), 'nexora-export-builds.yml must NOT reference Electron Builder or Windows packaging');
-  assert.ok(exportWf.includes('npm ci --include=optional --no-audit --no-fund'));
+  assert.ok(!fs.existsSync('.github/workflows/nexora-export-builds.yml'), 'nexora-export-builds.yml must be removed completely');
+  assert.ok(fs.existsSync('.github/workflows/nexora-runtime-build.yml'), 'nexora-runtime-build.yml must remain present');
 
   const workflows = [
     {

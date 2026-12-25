@@ -48,7 +48,7 @@ export interface GitHubReleaseRaw {
 }
 
 export function getExportWorkflowUrl(repo = DEFAULT_GITHUB_MANIFEST_REPO): string {
-  return `https://github.com/${repo}/actions/workflows/nexora-export-builds.yml`;
+  return `https://github.com/${repo}/actions/workflows/nexora-android-build.yml`;
 }
 
 export function getExportReleasesUrl(repo = DEFAULT_GITHUB_MANIFEST_REPO): string {
