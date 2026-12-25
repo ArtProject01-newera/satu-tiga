@@ -72,14 +72,18 @@ object BuiltInAppRegistry {
 
     val desktopIconIds: Set<String> = desktopShortcuts.map { it.id }.toSet()
 
+    /**
+     * Non-canonical desktop shortcuts to remove during migration.
+     * Excludes canonical desktop IDs ("files", "settings") and removes "chrome"
+     * from the desktop (replaced by internal "browser") while keeping Chrome in Start Menu.
+     */
     val legacyDeveloperDesktopIds: Set<String> = setOf(
-        "files",
         "runtime",
         "apk",
         "gpu",
         "sysinfo",
-        "settings",
         "roadmap",
+        "chrome",
     )
 
     val defaultTaskbarIds: List<String> = listOf("files", "browser", "settings")

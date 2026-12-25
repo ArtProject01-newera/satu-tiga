@@ -1226,6 +1226,10 @@ test('Persistent installation restoration uses atomic writes, SharedPreferences 
   assert.ok(unitTest.content.includes('import org.junit.Assert.assertNotNull'), 'BuiltInRuntimeEngineTest must import assertNotNull');
   assert.ok(unitTest.content.includes('fun restoreOnStartupRestoresReadyStateFromPersistedFilesWithoutNetwork('));
   assert.ok(unitTest.content.includes('fun restoreOnStartupDetectsSingleMissingComponentAndRepairsWithoutWipingHealthyOnes('));
+  assert.ok(
+    !/BuiltInRuntimeRepository\([^){}]*\)[ \t]*\{/.test(unitTest.content),
+    'BuiltInRuntimeEngineTest must pass assetOpener by named argument instead of trailing lambda (last param is backupPrefs: SharedPreferences?)'
+  );
 });
 
 test('real browser engine isolates untrusted web content, enforces strict SSL, and replaces portal homepage', () => {

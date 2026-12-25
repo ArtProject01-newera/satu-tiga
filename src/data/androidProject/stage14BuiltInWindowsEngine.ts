@@ -3728,13 +3728,16 @@ class BuiltInRuntimeEngineTest {
             val badSha = integrity.computeSha256(ByteArrayInputStream(badZip))
             val goodSha = integrity.computeSha256(ByteArrayInputStream(goodZip))
 
-            val repo = BuiltInRuntimeRepository(tempRoot) { path ->
-                when (path) {
-                    "bad.zip" -> ByteArrayInputStream(badZip)
-                    "good.zip" -> ByteArrayInputStream(goodZip)
-                    else -> null
-                }
-            }
+            val repo = BuiltInRuntimeRepository(
+                rootDir = tempRoot,
+                assetOpener = { path: String ->
+                    when (path) {
+                        "bad.zip" -> ByteArrayInputStream(badZip)
+                        "good.zip" -> ByteArrayInputStream(goodZip)
+                        else -> null
+                    }
+                },
+            )
             val pm = RuntimePackageManager(repo, integrity)
 
             val badSpec = RuntimeComponentSpec(
@@ -3804,9 +3807,12 @@ class BuiltInRuntimeEngineTest {
             val integrity = RuntimeIntegrityManager()
             val x86Zip = buildZipBytes(mapOf("lib/libx86.so" to syntheticElfHeader(1, 1, 3)))
             val x86Sha = integrity.computeSha256(ByteArrayInputStream(x86Zip))
-            val repo = BuiltInRuntimeRepository(tempRoot) { path ->
-                if (path == "x86.zip") ByteArrayInputStream(x86Zip) else null
-            }
+            val repo = BuiltInRuntimeRepository(
+                rootDir = tempRoot,
+                assetOpener = { path: String ->
+                    if (path == "x86.zip") ByteArrayInputStream(x86Zip) else null
+                },
+            )
             val pm = RuntimePackageManager(repo, integrity)
             val spec = RuntimeComponentSpec(
                 id = "box64-dynarec",
@@ -3980,9 +3986,12 @@ class BuiltInRuntimeEngineTest {
             val integrity = RuntimeIntegrityManager()
             val invalidElfZip = buildZipBytes(mapOf("lib/libcorrupt.so" to "not-an-elf-binary".toByteArray()))
             val sha = integrity.computeSha256(ByteArrayInputStream(invalidElfZip))
-            val repo = BuiltInRuntimeRepository(tempRoot) { path ->
-                if (path == "invalid_elf.zip") ByteArrayInputStream(invalidElfZip) else null
-            }
+            val repo = BuiltInRuntimeRepository(
+                rootDir = tempRoot,
+                assetOpener = { path: String ->
+                    if (path == "invalid_elf.zip") ByteArrayInputStream(invalidElfZip) else null
+                },
+            )
             val pm = RuntimePackageManager(repo, integrity)
             val spec = RuntimeComponentSpec(
                 id = "wine-arm64",
@@ -4014,9 +4023,12 @@ class BuiltInRuntimeEngineTest {
             val integrity = RuntimeIntegrityManager()
             val corruptBytes = "THIS_IS_NOT_A_VALID_ZIP_ARCHIVE".toByteArray()
             val corruptSha = integrity.computeSha256(ByteArrayInputStream(corruptBytes))
-            val repo = BuiltInRuntimeRepository(tempRoot) { path ->
-                if (path == "corrupt.zip") ByteArrayInputStream(corruptBytes) else null
-            }
+            val repo = BuiltInRuntimeRepository(
+                rootDir = tempRoot,
+                assetOpener = { path: String ->
+                    if (path == "corrupt.zip") ByteArrayInputStream(corruptBytes) else null
+                },
+            )
             val pm = RuntimePackageManager(repo, integrity)
             val spec = RuntimeComponentSpec(
                 id = "mesa-fallback",
@@ -4077,13 +4089,16 @@ class BuiltInRuntimeEngineTest {
             )
             val goodSha = integrity.computeSha256(ByteArrayInputStream(goodZip))
             val partialSha = integrity.computeSha256(ByteArrayInputStream(partialBadZip))
-            val repo = BuiltInRuntimeRepository(tempRoot) { path ->
-                when (path) {
-                    "good.zip" -> ByteArrayInputStream(goodZip)
-                    "partial_bad.zip" -> ByteArrayInputStream(partialBadZip)
-                    else -> null
-                }
-            }
+            val repo = BuiltInRuntimeRepository(
+                rootDir = tempRoot,
+                assetOpener = { path: String ->
+                    when (path) {
+                        "good.zip" -> ByteArrayInputStream(goodZip)
+                        "partial_bad.zip" -> ByteArrayInputStream(partialBadZip)
+                        else -> null
+                    }
+                },
+            )
             val pm = RuntimePackageManager(repo, integrity)
             val goodSpec = RuntimeComponentSpec(
                 id = "wine-arm64",
@@ -4124,12 +4139,15 @@ class BuiltInRuntimeEngineTest {
             val goodZip = buildZipBytes(mapOf("lib/libgood.so" to syntheticElfHeader(2, 1, 183)))
             val goodSha = integrity.computeSha256(ByteArrayInputStream(goodZip))
             var streamOpens = 0
-            val repo = BuiltInRuntimeRepository(tempRoot) { path ->
-                if (path == "good.zip") {
-                    streamOpens++
-                    ByteArrayInputStream(goodZip)
-                } else null
-            }
+            val repo = BuiltInRuntimeRepository(
+                rootDir = tempRoot,
+                assetOpener = { path: String ->
+                    if (path == "good.zip") {
+                        streamOpens++
+                        ByteArrayInputStream(goodZip)
+                    } else null
+                },
+            )
             val pm = RuntimePackageManager(repo, integrity)
             val spec = RuntimeComponentSpec(
                 id = "wine-arm64",
@@ -4175,13 +4193,16 @@ class BuiltInRuntimeEngineTest {
             val v2BadZip = buildZipBytes(mapOf("lib/libv.so" to syntheticElfHeader(2, 1, 62)))
             val v2BadSha = integrity.computeSha256(ByteArrayInputStream(v2BadZip))
 
-            val repo = BuiltInRuntimeRepository(tempRoot) { path ->
-                when (path) {
-                    "v1.zip" -> ByteArrayInputStream(v1Zip)
-                    "v2bad.zip" -> ByteArrayInputStream(v2BadZip)
-                    else -> null
-                }
-            }
+            val repo = BuiltInRuntimeRepository(
+                rootDir = tempRoot,
+                assetOpener = { path: String ->
+                    when (path) {
+                        "v1.zip" -> ByteArrayInputStream(v1Zip)
+                        "v2bad.zip" -> ByteArrayInputStream(v2BadZip)
+                        else -> null
+                    }
+                },
+            )
             val pm = RuntimePackageManager(repo, integrity)
             val v1Spec = RuntimeComponentSpec(
                 id = "box64-dynarec",
@@ -4349,7 +4370,7 @@ class BuiltInRuntimeEngineTest {
             )
 
             // Session 1: install and persist complete state + cached verified manifest
-            val repo1 = BuiltInRuntimeRepository(tempRoot, assetOpener)
+            val repo1 = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = assetOpener)
             repo1.saveVerifiedManifest(manifestJson)
             val parsedManifest = RuntimeCatalog.parseJson(manifestJson)
             val bs1 = RuntimeBootstrapper(
@@ -4371,7 +4392,7 @@ class BuiltInRuntimeEngineTest {
             assertTrue(persisted?.verifiedComponentIds?.containsAll(listOf("wine-arm64", "box64-dynarec")) == true)
 
             // Session 2: simulate cold restart / reboot with a brand-new RuntimeBootstrapper instance & failing network
-            val repo2 = BuiltInRuntimeRepository(tempRoot, assetOpener)
+            val repo2 = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = assetOpener)
             val bs2 = RuntimeBootstrapper(
                 repository = repo2,
                 compatibilityManager = RuntimeCompatibilityManager(),
@@ -4460,7 +4481,7 @@ class BuiltInRuntimeEngineTest {
                 cpuCores = 8,
             )
 
-            val repo = BuiltInRuntimeRepository(tempRoot, assetOpener)
+            val repo = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = assetOpener)
             repo.saveVerifiedManifest(manifestJson)
             val parsedManifest = RuntimeCatalog.parseJson(manifestJson)
             val bs = RuntimeBootstrapper(
@@ -4479,7 +4500,7 @@ class BuiltInRuntimeEngineTest {
             repo.componentDir("box64-dynarec").deleteRecursively()
 
             val bsAfterRestart = RuntimeBootstrapper(
-                repository = BuiltInRuntimeRepository(tempRoot, assetOpener),
+                repository = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = assetOpener),
                 compatibilityManager = RuntimeCompatibilityManager(),
                 packageManager = RuntimePackageManager(repo, integrity),
                 healthChecker = RuntimeHealthChecker(repo, integrity),

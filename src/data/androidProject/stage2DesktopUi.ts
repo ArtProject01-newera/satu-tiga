@@ -68,11 +68,21 @@ object DesktopIconMigration {
             .associateBy { it.appId }
 
         val missing = canonical.filter { it.id !in preserved.keys }
+        val hasLabelMismatch = canonical.any { descriptor ->
+            val current = preserved[descriptor.id]
+            current != null && current.label != descriptor.title
+        }
+        val seenSlots = mutableSetOf<Pair<Int, Int>>()
+        val hasSlotIssue = preserved.values.any { icon ->
+            icon.gridCol < 0 || icon.gridRow < 0 || !seenSlots.add(icon.gridCol to icon.gridRow)
+        }
         val needsMigration =
             existing.isEmpty() ||
                 currentVersion < targetVersion ||
                 idsToRemove.isNotEmpty() ||
-                missing.isNotEmpty()
+                missing.isNotEmpty() ||
+                hasLabelMismatch ||
+                hasSlotIssue
 
         if (!needsMigration) {
             return DesktopIconMigrationPlan(
@@ -82,32 +92,56 @@ object DesktopIconMigration {
             )
         }
 
-        val occupied = preserved.values.map { it.gridCol to it.gridRow }.toMutableSet()
+        val occupied = preserved.values
+            .filter { it.gridCol >= 0 && it.gridRow >= 0 }
+            .map { it.gridCol to it.gridRow }
+            .toMutableSet()
+        val claimedSlots = mutableSetOf<Pair<Int, Int>>()
+
         fun nextFreeSlot(preferredCol: Int, preferredRow: Int): Pair<Int, Int> {
-            if ((preferredCol to preferredRow) !in occupied) return preferredCol to preferredRow
+            val safeCol = preferredCol.coerceAtLeast(0)
+            val safeRow = preferredRow.coerceAtLeast(0)
+            if ((safeCol to safeRow) !in occupied) return safeCol to safeRow
             for (row in 0..32) {
-                val candidate = preferredCol to row
+                val candidate = safeCol to row
                 if (candidate !in occupied) return candidate
             }
-            for (col in 1..16) {
+            for (col in 0..16) {
                 for (row in 0..32) {
                     val candidate = col to row
                     if (candidate !in occupied) return candidate
                 }
             }
-            return preferredCol to preferredRow
+            return safeCol to safeRow
         }
 
         val upserts = mutableListOf<DesktopIconEntity>()
         canonical.forEachIndexed { index, descriptor ->
             val existingIcon = preserved[descriptor.id]
             if (existingIcon != null) {
-                if (existingIcon.label != descriptor.title) {
-                    upserts += existingIcon.copy(label = descriptor.title)
+                val currentSlot = existingIcon.gridCol to existingIcon.gridRow
+                val needsRelocation =
+                    existingIcon.gridCol < 0 ||
+                        existingIcon.gridRow < 0 ||
+                        currentSlot in claimedSlots
+                val (targetCol, targetRow) = if (needsRelocation) {
+                    nextFreeSlot(0, index)
+                } else {
+                    currentSlot
+                }
+                occupied += targetCol to targetRow
+                claimedSlots += targetCol to targetRow
+                if (needsRelocation || existingIcon.label != descriptor.title) {
+                    upserts += existingIcon.copy(
+                        label = descriptor.title,
+                        gridCol = targetCol,
+                        gridRow = targetRow
+                    )
                 }
             } else {
                 val (col, row) = nextFreeSlot(0, index)
                 occupied += col to row
+                claimedSlots += col to row
                 upserts += DesktopIconEntity(
                     appId = descriptor.id,
                     label = descriptor.title,
@@ -224,8 +258,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.RestoreFromTrash
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Store
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -314,9 +354,16 @@ fun DesktopShortcutsGrid(
                 ) {
                     val (iconVector, iconTint) = when (entity.appId.lowercase()) {
                         "thispc" -> Icons.Rounded.Computer to Color(0xFF2563EB)
-                        "uninstaller" -> Icons.Rounded.DeleteSweep to Color(0xFFD97706)
+                        "files" -> Icons.Rounded.Folder to Color(0xFFD97706)
+                        "settings" -> Icons.Rounded.Settings to Color(0xFF0284C7)
+                        "controlpanel" -> Icons.Rounded.Tune to Color(0xFF4F46E5)
+                        "recycle" -> Icons.Rounded.RestoreFromTrash to Color(0xFF0EA5E9)
+                        "taskmanager" -> Icons.Rounded.Speed to Color(0xFF0D9488)
+                        "terminal" -> Icons.Rounded.Terminal to Color(0xFF1E293B)
+                        "appstore" -> Icons.Rounded.Store to Color(0xFF2563EB)
+                        "browser" -> Icons.Rounded.Language to Color(0xFF059669)
+                        "uninstaller" -> Icons.Rounded.DeleteSweep to Color(0xFFDC2626)
                         "chrome" -> Icons.Rounded.Language to Color(0xFF059669)
-                        "recycle" -> Icons.Rounded.RestoreFromTrash to Color(0xFF0284C7)
                         else -> Icons.Rounded.Apps to Color(0xFF475569)
                     }
                     Box(
@@ -727,16 +774,44 @@ import org.junit.Test
 
 class DesktopIconMigrationTest {
 
+    private fun applyPlan(
+        existing: List<DesktopIconEntity>,
+        plan: DesktopIconMigrationPlan
+    ): List<DesktopIconEntity> {
+        val afterRemove = existing
+            .filterNot { it.appId in plan.idsToRemove.toSet() }
+            .associateBy { it.appId }
+            .toMutableMap()
+        plan.iconsToUpsert.forEach { afterRemove[it.appId] = it }
+        return afterRemove.values.toList()
+    }
+
     @Test
     fun freshInstallSeedsCanonicalDesktopShortcutsInOrder() {
+        val expectedCanonical = BuiltInAppRegistry.desktopShortcuts
         val plan = DesktopIconMigration.planMigration(existing = emptyList(), currentVersion = 1)
         assertTrue(plan.requiresUpdate)
         assertTrue(plan.idsToRemove.isEmpty())
         assertEquals(
-            listOf("thispc", "uninstaller", "chrome", "recycle"),
+            expectedCanonical.map { it.id },
             plan.iconsToUpsert.map { it.appId }
         )
-        assertEquals(listOf(0, 1, 2, 3), plan.iconsToUpsert.map { it.gridRow })
+        assertEquals(
+            expectedCanonical.map { it.title },
+            plan.iconsToUpsert.map { it.label }
+        )
+        assertEquals(
+            List(expectedCanonical.size) { 0 },
+            plan.iconsToUpsert.map { it.gridCol }
+        )
+        assertEquals(
+            expectedCanonical.indices.toList(),
+            plan.iconsToUpsert.map { it.gridRow }
+        )
+        assertEquals(
+            expectedCanonical.size,
+            plan.iconsToUpsert.map { it.gridCol to it.gridRow }.toSet().size
+        )
     }
 
     @Test
@@ -749,17 +824,36 @@ class DesktopIconMigrationTest {
             DesktopIconEntity("sysinfo", "System Info", 1, 0),
             DesktopIconEntity("settings", "Settings", 1, 1),
             DesktopIconEntity("roadmap", "Build & CI", 1, 2),
+            DesktopIconEntity("chrome", "Chrome", 1, 3),
         )
         val plan = DesktopIconMigration.planMigration(existing = legacy, currentVersion = 1)
         assertTrue(plan.requiresUpdate)
         assertEquals(
-            setOf("files", "runtime", "apk", "gpu", "sysinfo", "settings", "roadmap"),
+            setOf("runtime", "apk", "gpu", "sysinfo", "roadmap", "chrome"),
             plan.idsToRemove.toSet()
         )
+        val migrated = applyPlan(legacy, plan)
         assertEquals(
-            listOf("thispc", "uninstaller", "chrome", "recycle"),
-            plan.iconsToUpsert.map { it.appId }
+            BuiltInAppRegistry.desktopIconIds,
+            migrated.map { it.appId }.toSet()
         )
+        // Canonical icons that overlapped legacy records keep their positions and update labels
+        val byId = migrated.associateBy { it.appId }
+        assertEquals(0 to 0, byId.getValue("files").let { it.gridCol to it.gridRow })
+        assertEquals("File Explorer", byId.getValue("files").label)
+        assertEquals(1 to 1, byId.getValue("settings").let { it.gridCol to it.gridRow })
+        assertEquals(
+            migrated.size,
+            migrated.map { it.gridCol to it.gridRow }.toSet().size
+        )
+        // Migration is idempotent once applied at the current canonical version
+        val secondPass = DesktopIconMigration.planMigration(
+            existing = migrated,
+            currentVersion = BuiltInAppRegistry.DESKTOP_SHORTCUTS_VERSION
+        )
+        assertFalse(secondPass.requiresUpdate)
+        assertTrue(secondPass.idsToRemove.isEmpty())
+        assertTrue(secondPass.iconsToUpsert.isEmpty())
     }
 
     @Test
@@ -768,25 +862,41 @@ class DesktopIconMigrationTest {
             DesktopIconEntity("runtime", "Runtime Manager", 0, 0),
             DesktopIconEntity("chrome", "Chrome", 2, 1),
             DesktopIconEntity("thispc", "This PC", 0, 2),
+            DesktopIconEntity("settings", "Settings", 3, 1),
+            DesktopIconEntity("uninstaller", "Uninstaller", 0, 0),
         )
         val plan = DesktopIconMigration.planMigration(existing = existing, currentVersion = 1)
         assertTrue(plan.requiresUpdate)
-        assertEquals(listOf("runtime"), plan.idsToRemove)
-        // Existing chrome and thispc keep their positions (not re-upserted)
-        assertEquals(setOf("uninstaller", "recycle"), plan.iconsToUpsert.map { it.appId }.toSet())
-        val occupiedAfter = plan.iconsToUpsert.map { it.gridCol to it.gridRow }.toSet()
-        assertFalse((2 to 1) in occupiedAfter)
-        assertFalse((0 to 2) in occupiedAfter)
+        assertEquals(setOf("runtime", "chrome"), plan.idsToRemove.toSet())
+        // Existing canonical icons keep their exact user-arranged positions (not re-upserted)
+        val upsertedIds = plan.iconsToUpsert.map { it.appId }.toSet()
+        assertFalse("thispc" in upsertedIds)
+        assertFalse("settings" in upsertedIds)
+        assertFalse("uninstaller" in upsertedIds)
+        assertEquals(
+            BuiltInAppRegistry.desktopIconIds - setOf("thispc", "settings", "uninstaller"),
+            upsertedIds
+        )
+        val reservedSlots = setOf(0 to 2, 3 to 1, 0 to 0)
+        val newSlots = plan.iconsToUpsert.map { it.gridCol to it.gridRow }
+        assertEquals(newSlots.size, newSlots.toSet().size)
+        assertTrue(newSlots.none { it in reservedSlots })
+        val migrated = applyPlan(existing, plan)
+        assertEquals(
+            BuiltInAppRegistry.desktopIconIds,
+            migrated.map { it.appId }.toSet()
+        )
+        assertEquals(
+            migrated.size,
+            migrated.map { it.gridCol to it.gridRow }.toSet().size
+        )
     }
 
     @Test
     fun upToDateCanonicalDesktopSkipsMigration() {
-        val current = listOf(
-            DesktopIconEntity("thispc", "This PC", 0, 0),
-            DesktopIconEntity("uninstaller", "Uninstaller", 0, 1),
-            DesktopIconEntity("chrome", "Chrome", 0, 2),
-            DesktopIconEntity("recycle", "Recycle Bin", 0, 3),
-        )
+        val current = BuiltInAppRegistry.desktopShortcuts.mapIndexed { index, descriptor ->
+            DesktopIconEntity(descriptor.id, descriptor.title, 0, index)
+        }
         val plan = DesktopIconMigration.planMigration(
             existing = current,
             currentVersion = BuiltInAppRegistry.DESKTOP_SHORTCUTS_VERSION
