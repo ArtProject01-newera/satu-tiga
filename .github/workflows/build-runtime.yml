@@ -209,6 +209,232 @@ jobs:
           git clone --depth 1 --branch "$WINE_REF" "$WINE_REPO" "$RUNNER_TEMP/wine-src"
           echo "WINE_REF=$WINE_REF" >> "$GITHUB_ENV"
 
+      # Periksa deklarasi start_device_callback & android_start_device lalu perbaiki konversi pointer-ke-UINT64 secara aman tanpa mengubah ABI.
+      - name: Patch wineandroid.drv start_device_callback type (ABI-safe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/wine-src/dlls/wineandroid.drv" <<'PY'
+          import pathlib, re, sys
+
+          drv_dir = pathlib.Path(sys.argv[1])
+          if not drv_dir.is_dir():
+              print(f"SKIP: {drv_dir} tidak ditemukan.")
+              sys.exit(0)
+
+          print("=== Audit seluruh referensi start_device_callback & android_start_device ===")
+          uint64_decl_found = False
+          func_decl_lines = []
+          for path in sorted(drv_dir.rglob("*")):
+              if not path.is_file() or path.suffix not in {".c", ".h", ".in"}:
+                  continue
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              for idx, line in enumerate(text.splitlines(), start=1):
+                  if "start_device_callback" in line or "android_start_device" in line:
+                      print(f"  {path.name}:{idx}: {line.strip()}")
+                  if re.search(r"\bUINT64\s+start_device_callback\s*;", line):
+                      uint64_decl_found = True
+                  if re.search(r"\bNTSTATUS\b.*\bandroid_start_device\s*\(", line):
+                      func_decl_lines.append(f"{path.name}:{idx}: {line.strip()}")
+
+          dllmain = drv_dir / "dllmain.c"
+          if not dllmain.is_file():
+              print(f"SKIP: {dllmain} tidak ditemukan.")
+              sys.exit(0)
+
+          src = dllmain.read_text(encoding="utf-8")
+          newline = "\r\n" if "\r\n" in src else "\n"
+          normalized = src.replace("\r\n", "\n")
+
+          # Cek apakah ada assignment langsung tanpa cast ke UINT64.
+          assign_re = re.compile(
+              r"(\b(?:[A-Za-z_]\w*\s*(?:\.|->)\s*)?start_device_callback\s*=\s*)android_start_device(\s*;)"
+          )
+          matches = list(assign_re.finditer(normalized))
+
+          if not matches:
+              print("INFO: Tidak ditemukan assignment uncast `start_device_callback = android_start_device;` (kemungkinan sudah diperbaiki upstream).")
+              sys.exit(0)
+
+          if not uint64_decl_found:
+              raise SystemExit(
+                  "ERROR: Ditemukan assignment uncast ke start_device_callback, tetapi deklarasi `UINT64 start_device_callback;` tidak ditemukan di dlls/wineandroid.drv. Hentikan agar tidak salah cast."
+              )
+
+          print(f"Verified ABI field type: UINT64 start_device_callback")
+          if func_decl_lines:
+              print("Verified callback declarations:")
+              for dl in func_decl_lines:
+                  print(f"  {dl}")
+
+          # Gunakan (UINT64)(UINT_PTR) agar konversi function pointer -> integer berukuran pointer -> UINT64
+          # aman pada ARM64, ARM64EC, maupun ARM32 tanpa sign-extension atau perubahan ABI.
+          patched = assign_re.sub(r"\1(UINT64)(UINT_PTR)android_start_device\2", normalized)
+
+          # Pastikan masih tidak ada assignment uncast yang tersisa.
+          leftover = list(assign_re.finditer(patched))
+          if leftover:
+              raise SystemExit(f"ERROR: Masih ada {len(leftover)} assignment uncast start_device_callback.")
+
+          # Tambahkan compile-time check tepat sebelum blok assignment tidak diperlukan bila UINT_PTR standar,
+          # tetapi pastikan dllmain.c memang menyertakan tipe integer Windows (windef/windows/winternl).
+          dllmain.write_text(patched.replace("\n", newline), encoding="utf-8")
+          print(f"Patched {len(matches)} assignment(s) in {dllmain}:")
+          for idx, line in enumerate(patched.splitlines(), start=1):
+              if "start_device_callback" in line:
+                  print(f"  {idx}: {line.strip()}")
+          PY
+
+      # Ganti repository jcenter() yang dihapus di Gradle modern dengan google() dan mavenCentral() tanpa menghapus dependency.
+      - name: Patch wineandroid.drv Gradle repositories (replace jcenter)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v gradle >/dev/null 2>&1; then
+            echo "=== Host Gradle Version ==="
+            gradle --version || true
+          else
+            echo "INFO: gradle belum ditemukan di PATH."
+          fi
+
+          python3 - "$RUNNER_TEMP/wine-src/dlls/wineandroid.drv" <<'PY'
+          import pathlib, re, sys
+
+          drv_dir = pathlib.Path(sys.argv[1])
+          if not drv_dir.is_dir():
+              print(f"SKIP: {drv_dir} tidak ditemukan.")
+              sys.exit(0)
+
+          gradle_files = sorted(
+              p for p in drv_dir.rglob("*")
+              if p.is_file() and (p.name.endswith(".gradle") or p.name.endswith(".gradle.in"))
+          )
+          if not gradle_files:
+              print("INFO: Tidak ada file *.gradle / *.gradle.in di dlls/wineandroid.drv.")
+              sys.exit(0)
+
+          def strip_comments(text: str) -> str:
+              text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+              text = re.sub(r"//[^\n]*", "", text)
+              return text
+
+          def patch_repositories_blocks(text: str) -> tuple[str, bool]:
+              changed = False
+              offset = 0
+              repo_re = re.compile(r"\brepositories\s*\{")
+              while True:
+                  m = repo_re.search(text, offset)
+                  if not m:
+                      break
+                  open_brace = m.end() - 1
+                  depth = 0
+                  i = open_brace
+                  while i < len(text):
+                      if text[i] == "{":
+                          depth += 1
+                      elif text[i] == "}":
+                          depth -= 1
+                          if depth == 0:
+                              break
+                      i += 1
+                  if depth != 0:
+                      offset = m.end()
+                      continue
+
+                  body_start = open_brace + 1
+                  body_end = i
+                  body = text[body_start:body_end]
+                  code_only = strip_comments(body)
+
+                  has_jcenter = bool(re.search(r"\bjcenter\s*\(\s*\)", code_only))
+                  has_maven_central = bool(re.search(r"\bmavenCentral\s*\(\s*\)", code_only))
+                  has_google = bool(re.search(r"\bgoogle\s*\(\s*\)", code_only))
+
+                  new_body = body
+                  if has_jcenter:
+                      # Komentar tidak diubah; hanya pemanggilan jcenter() aktif di dalam repositories {}.
+                      lines = new_body.splitlines(keepends=True)
+                      rebuilt = []
+                      replaced_once = False
+                      for line in lines:
+                          if re.match(r"^\s*//", line):
+                              rebuilt.append(line)
+                              continue
+                          if re.search(r"\bjcenter\s*\(\s*\)", line):
+                              if not has_maven_central and not replaced_once:
+                                  rebuilt.append(re.sub(r"\bjcenter\s*\(\s*\)", "mavenCentral()", line))
+                                  replaced_once = True
+                                  has_maven_central = True
+                              else:
+                                  # Jika mavenCentral() sudah ada, hapus baris jcenter() duplikat saja.
+                                  if re.match(r"^\s*jcenter\s*\(\s*\)\s*;?\s*(?://.*)?$", line):
+                                      continue
+                                  rebuilt.append(re.sub(r"\bjcenter\s*\(\s*\)", "", line))
+                              changed = True
+                          else:
+                              rebuilt.append(line)
+                      new_body = "".join(rebuilt)
+
+                  if not has_google:
+                      # Tambahkan google() di dalam block repositories {} bila belum ada.
+                      indent_match = re.search(r"\n([ \t]+)\S", new_body)
+                      inner_indent = indent_match.group(1) if indent_match else "        "
+                      sep = "" if new_body.startswith("\n") else "\n"
+                      insertion = f"\n{inner_indent}google(){sep}"
+                      new_body = insertion + new_body
+                      changed = True
+
+                  if not has_maven_central:
+                      indent_match = re.search(r"\n([ \t]+)\S", new_body)
+                      inner_indent = indent_match.group(1) if indent_match else "        "
+                      sep = "" if new_body.rstrip(" \t").endswith("\n") else "\n"
+                      insertion = f"{sep}{inner_indent}mavenCentral()\n"
+                      new_body = new_body.rstrip(" \t") + insertion
+                      changed = True
+
+                  if new_body != body:
+                      text = text[:body_start] + new_body + text[body_end:]
+                      offset = body_start + len(new_body) + 1
+                  else:
+                      offset = body_end + 1
+              return text, changed
+
+          for gf in gradle_files:
+              raw = gf.read_text(encoding="utf-8")
+              newline = "\r\n" if "\r\n" in raw else "\n"
+              normalized = raw.replace("\r\n", "\n")
+
+              print(f"=== {gf} (sebelum patch) ===")
+              for idx, line in enumerate(normalized.splitlines(), start=1):
+                  if any(k in line for k in ("jcenter", "mavenCentral", "google()", "classpath", "com.android", "GradleVersion", "compileSdk", "targetSdk")):
+                      print(f"  {idx}: {line}")
+
+              patched, did_change = patch_repositories_blocks(normalized)
+
+              # Safety net: tangkap pemanggilan jcenter() aktif di luar block repositories {} biasa (mis. one-liner / custom closure).
+              active_lines = []
+              for line in patched.splitlines():
+                  stripped = line.strip()
+                  if stripped.startswith("//") or stripped.startswith("*"):
+                      continue
+                  if re.search(r"\bjcenter\s*\(\s*\)", line):
+                      active_lines.append(stripped)
+              if active_lines:
+                  raise SystemExit(
+                      f"ERROR: Masih ada jcenter() aktif di {gf}: {active_lines}"
+                  )
+
+              if did_change:
+                  gf.write_text(patched.replace("\n", newline), encoding="utf-8")
+                  print(f"Patched Gradle repositories in {gf}")
+                  print(f"=== {gf} (sesudah patch) ===")
+                  for idx, line in enumerate(patched.splitlines(), start=1):
+                      if any(k in line for k in ("jcenter", "mavenCentral", "google()", "classpath", "com.android", "repositories")):
+                          print(f"  {idx}: {line}")
+              else:
+                  print(f"INFO: Tidak ada perubahan repository yang diperlukan di {gf}.")
+          PY
+
       # Bangun wine-tools sisi host terlebih dahulu (termasuk nls/locale.nls untuk wrc) untuk kebutuhan cross-compile Wine.
       - name: Build host Wine tools
         shell: bash
@@ -258,6 +484,14 @@ jobs:
             --without-sane \
             --without-gphoto \
             --without-freetype
+          if [ -f "$RUNNER_TEMP/wine-android-build/dlls/wineandroid.drv/build.gradle" ]; then
+            echo "=== Verifikasi hasil generate dlls/wineandroid.drv/build.gradle ==="
+            if grep -nE '^[[:space:]]*jcenter[[:space:]]*\(' "$RUNNER_TEMP/wine-android-build/dlls/wineandroid.drv/build.gradle"; then
+              echo "ERROR: build.gradle hasil configure masih mengandung jcenter()!"
+              exit 1
+            fi
+            echo "PASS: Generated build.gradle bebas dari jcenter()."
+          fi
           mkdir -p "$RUNNER_TEMP/wine-android-build/nls"
           cp -f "$RUNNER_TEMP/wine-tools/nls/locale.nls" "$RUNNER_TEMP/wine-android-build/nls/locale.nls"
           make -j"$(nproc)"
