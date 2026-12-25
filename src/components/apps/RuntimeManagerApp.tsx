@@ -60,6 +60,13 @@ import type {
   NativeRuntimeSnapshot,
 } from '../../utils/applicationLaunchManager';
 import { evaluateArchitectureBreakdown } from '../../utils/firstLaunchSetup';
+import {
+  detectDeviceCapabilities,
+  evaluateDualArchitecture,
+  resolveHonestUiDualArchStatus,
+  type RuntimeSelectionMode,
+  type RuntimeTargetAbi,
+} from '../../utils/dualArchitectureEngine';
 
 type RuntimeCenterTab = 'center' | 'components' | 'exe' | 'licenses';
 
@@ -81,6 +88,11 @@ const RUNTIME_SOURCE_SHORTCUTS = [
   { label: 'WindowsExeLauncher.kt', path: 'runtime/builtin/src/main/java/com/nexora/runtime/builtin/WindowsExeLauncher.kt' },
   { label: 'NativeEngineProbe.kt', path: 'runtime/builtin/src/main/java/com/nexora/runtime/builtin/NativeEngineProbe.kt' },
   { label: 'NativeRuntimeProbe.kt', path: 'runtime/wine-adapter/src/main/java/com/nexora/runtime/wine/NativeRuntimeProbe.kt' },
+  { label: 'DeviceDetector.kt', path: 'runtime/builtin/src/main/java/com/nexora/runtime/builtin/DeviceDetector.kt' },
+  { label: 'ArchitectureManager.kt', path: 'runtime/builtin/src/main/java/com/nexora/runtime/builtin/ArchitectureManager.kt' },
+  { label: 'RuntimeManager.kt', path: 'runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeManager.kt' },
+  { label: 'DualArchitectureEngineTest.kt', path: 'runtime/builtin/src/test/java/com/nexora/runtime/builtin/DualArchitectureEngineTest.kt' },
+  { label: 'DUAL_ARCH_ENGINE.md', path: 'docs/DUAL_ARCH_ENGINE.md' },
   { label: 'THIRD_PARTY_NOTICES.md', path: 'THIRD_PARTY_NOTICES.md' },
   { label: 'nexora-runtime-build.yml', path: '.github/workflows/nexora-runtime-build.yml' },
 ];
@@ -186,6 +198,8 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
   const [licenseAccepted, setLicenseAccepted] = useState(false);
   const [userConsentGranted, setUserConsentGranted] = useState(false);
   const [componentActionError, setComponentActionError] = useState<string | null>(null);
+  const [archMode, setArchMode] = useState<RuntimeSelectionMode>('AUTO');
+  const [manualAbi, setManualAbi] = useState<RuntimeTargetAbi | null>(null);
   const [operationLogs, setOperationLogs] = useState<
     Array<{ id: string; time: string; level: 'INFO' | 'WARN' | 'ERROR'; message: string }>
   >([]);
@@ -806,6 +820,57 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
     ? archBreakdown.deviceStatus === 'DEVICE_SUPPORTED'
     : Boolean(preflight?.isAndroid && (preflight.androidVersion ?? 0) >= 10 && preflight?.isArm64);
 
+  const dualDeviceSummary = useMemo(
+    () =>
+      detectDeviceCapabilities({
+        hardwareCpuArch: archBreakdown.cpuIs64Bit ? 'aarch64' : archBreakdown.primaryAbi,
+        supportedAbis:
+          archBreakdown.supportedAbis.length > 0
+            ? archBreakdown.supportedAbis
+            : archBreakdown.primaryAbi !== 'unknown'
+              ? [archBreakdown.primaryAbi]
+              : [],
+        supported64BitAbis: archBreakdown.supported64BitAbis,
+        supported32BitAbis: archBreakdown.supported32BitAbis,
+        appProcessIs64Bit: Boolean(archBreakdown.appProcessIs64Bit),
+        appProcessAbi:
+          archBreakdown.appProcessIs64Bit && archBreakdown.hasArm64Abi
+            ? 'arm64-v8a'
+            : archBreakdown.supported32BitAbis[0] ?? archBreakdown.primaryAbi,
+        nativeLibraryLoaded: archBreakdown.source === 'android_native_jni',
+        nativeElfValidForProcess: archBreakdown.source === 'android_native_jni',
+        androidApiLevel: deviceReport?.sdkInt ?? 0,
+        totalRamBytes: deviceReport?.totalRamBytes ?? 0,
+        availableRamBytes: deviceReport?.totalRamBytes ?? 0,
+        availableStorageBytes: deviceReport?.availableStorageBytes ?? 0,
+        openGlEsMajor: deviceReport ? 3 : 0,
+        openGlEsMinor: 0,
+        vulkanAvailable: Boolean(deviceReport && deviceReport.vulkanVersionRaw > 0),
+        vulkanApiVersion: deviceReport?.vulkanVersionRaw ?? 0,
+        gpuVendor: gpu.vendor,
+        gpuRenderer: deviceReport?.gpuRenderer || gpu.renderer,
+        turnipVerified: false,
+      }),
+    [archBreakdown, deviceReport, gpu.renderer, gpu.vendor]
+  );
+
+  const dualArchEval = useMemo(
+    () => evaluateDualArchitecture(dualDeviceSummary, archMode, manualAbi),
+    [dualDeviceSummary, archMode, manualAbi]
+  );
+
+  const dualLifecycleStatus = useMemo(
+    () =>
+      resolveHonestUiDualArchStatus({
+        archEval: dualArchEval,
+        runtimeState: persisted.state,
+        verifiedRequiredCount: displayedVerifiedCount,
+        requiredTotalCount: displayedRequiredTotal,
+        hasFailedComponents: failedComponentIds.length > 0,
+      }),
+    [dualArchEval, persisted.state, displayedVerifiedCount, displayedRequiredTotal, failedComponentIds.length]
+  );
+
   const systemCompatible =
     archBreakdown.deviceStatus === 'DEVICE_SUPPORTED' &&
     (persisted.state === 'READY' || persisted.state === 'INSTALLED');
@@ -890,14 +955,28 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
                   {archBreakdown.source === 'android_native_jni' && (
                     <span
                       className={`px-2 py-0.5 rounded-md border font-mono text-[10.5px] font-semibold tracking-wide whitespace-nowrap ${
-                        archBreakdown.deviceStatus === 'DEVICE_SUPPORTED'
+                        dualArchEval.status === 'SUPPORTED_ARM64' || dualArchEval.status === 'SUPPORTED_ARMV7'
                           ? 'text-emerald-100 bg-emerald-500/20 border-emerald-300/40'
-                          : 'text-rose-100 bg-rose-500/25 border-rose-300/45'
+                          : dualArchEval.status === 'PARTIALLY_SUPPORTED'
+                            ? 'text-amber-100 bg-amber-500/25 border-amber-300/45'
+                            : 'text-rose-100 bg-rose-500/25 border-rose-300/45'
                       }`}
                     >
-                      {archBreakdown.deviceStatus}
+                      {dualArchEval.status}
                     </span>
                   )}
+                  <span
+                    className={`px-2 py-0.5 rounded-md border font-mono text-[10.5px] font-semibold tracking-wide whitespace-nowrap ${
+                      dualLifecycleStatus === 'INSTALLATION_COMPLETE'
+                        ? 'text-emerald-100 bg-emerald-500/20 border-emerald-300/40'
+                        : dualLifecycleStatus === 'RUNTIME_VERIFICATION_FAILED' ||
+                            dualLifecycleStatus === 'UNSUPPORTED_ARCHITECTURE'
+                          ? 'text-rose-100 bg-rose-500/25 border-rose-300/45'
+                          : 'text-amber-100 bg-amber-500/20 border-amber-300/40'
+                    }`}
+                  >
+                    {dualLifecycleStatus}
+                  </span>
                 </div>
                 <p className="text-[11.5px] sm:text-xs text-blue-100/85 leading-relaxed max-w-3xl">
                   Tekan <strong>Install</strong> untuk mendeteksi perangkat, mengunduh &amp; memverifikasi komponen yang kompatibel, lalu menyiapkan lingkungan Windows secara otomatis.
@@ -936,6 +1015,45 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
                   {isLowMemory && (
                     <span className="text-amber-200 font-semibold">Mode Hemat RAM</span>
                   )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[10.5px] font-mono">
+                  <span className="text-sky-200/75">Mode Runtime:</span>
+                  {(['AUTO', 'arm64-v8a', 'armeabi-v7a'] as const).map((option) => {
+                    const isSelected =
+                      option === 'AUTO'
+                        ? archMode === 'AUTO'
+                        : archMode === 'MANUAL' && manualAbi === option;
+                    const isBlocked =
+                      (option === 'arm64-v8a' && !dualArchEval.canSwitchToArm64) ||
+                      (option === 'armeabi-v7a' && !dualArchEval.canSwitchToArmv7);
+                    return (
+                      <button
+                        key={option}
+                        type="button"
+                        disabled={isBlocked}
+                        title={isBlocked ? 'Tidak kompatibel dengan ABI / bitness proses perangkat saat ini.' : undefined}
+                        onClick={() => {
+                          if (option === 'AUTO') {
+                            setArchMode('AUTO');
+                            setManualAbi(null);
+                          } else {
+                            setArchMode('MANUAL');
+                            setManualAbi(option);
+                          }
+                        }}
+                        className={`px-2 py-0.5 rounded-md border transition-colors ${
+                          isSelected
+                            ? 'bg-sky-400/30 border-sky-200/70 text-white font-semibold'
+                            : 'bg-white/10 border-white/20 text-blue-100/85 hover:bg-white/15'
+                        } disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer`}
+                      >
+                        {option === 'AUTO' ? 'AUTO' : option === 'arm64-v8a' ? 'ARM64' : 'ARMv7'}
+                      </button>
+                    );
+                  })}
+                  <span className="text-sky-100/80">
+                    Grafis: {dualDeviceSummary.graphics.recommendedBackend}
+                  </span>
                 </div>
 
                 {/* Real Measured Progress Bar */}

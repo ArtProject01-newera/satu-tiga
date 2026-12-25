@@ -1,4 +1,4 @@
-name: NEXORA Runtime Native ARM64 Build
+name: NEXORA Runtime Native Dual-ABI Build
 
 on:
   push:
@@ -11,6 +11,7 @@ on:
       - "src/utils/builtInRuntimeCatalog.ts"
       - "src/utils/elfInspector.ts"
       - "src/utils/runtimeSelfTest.ts"
+      - "scripts/build_runtime_manifest.mjs"
       - ".github/workflows/nexora-runtime-build.yml"
   pull_request:
     branches:
@@ -142,8 +143,10 @@ jobs:
             exit 1
           fi
 
+          mkdir -p "$GITHUB_WORKSPACE/runtime-artifacts/native/arm64-v8a"
           cp "$SO_FILE" "$GITHUB_WORKSPACE/runtime-artifacts/native/libnexora_native.so"
-          SO_COPY="$GITHUB_WORKSPACE/runtime-artifacts/native/libnexora_native.so"
+          cp "$SO_FILE" "$GITHUB_WORKSPACE/runtime-artifacts/native/arm64-v8a/libnexora_native.so"
+          SO_COPY="$GITHUB_WORKSPACE/runtime-artifacts/native/arm64-v8a/libnexora_native.so"
 
           ELF_HEADER=$("$READELF" -h "$SO_COPY")
           echo "$ELF_HEADER" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-header.txt"
@@ -219,19 +222,32 @@ jobs:
             fi
           done
 
-          # Verify NDK libc++_shared.so exists for both ABIs with matching ELF architectures
+          # Verify NDK libc++_shared.so exists for both ABIs with matching ELF architectures (fail loudly if missing).
+          SYSROOT_LIB="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib"
           CXX_ARM64=$(find core/native/build -name "libc++_shared.so" -path "*arm64-v8a*" | head -n1 || true)
+          if [ -z "$CXX_ARM64" ] && [ -f "$SYSROOT_LIB/aarch64-linux-android/libc++_shared.so" ]; then
+            CXX_ARM64="$SYSROOT_LIB/aarch64-linux-android/libc++_shared.so"
+          fi
+          if [ -z "$CXX_ARM64" ] || [ ! -f "$CXX_ARM64" ]; then
+            echo "ERROR: libc++_shared.so for arm64-v8a not found in build output or NDK sysroot." >&2
+            exit 1
+          fi
+          CXX64_HDR=$("$READELF" -h "$CXX_ARM64")
+          grep -q "ELF64" <<< "$CXX64_HDR" && grep -qE "Machine:[[:space:]]+AArch64$" <<< "$CXX64_HDR"
+          cp "$CXX_ARM64" "$GITHUB_WORKSPACE/runtime-artifacts/native/libc++_shared.so"
+          cp "$CXX_ARM64" "$GITHUB_WORKSPACE/runtime-artifacts/native/arm64-v8a/libc++_shared.so"
+
           CXX_ARM32=$(find core/native/build -name "libc++_shared.so" -path "*armeabi-v7a*" | head -n1 || true)
-          if [ -n "$CXX_ARM64" ] && [ -f "$CXX_ARM64" ]; then
-            CXX64_HDR=$("$READELF" -h "$CXX_ARM64")
-            grep -q "ELF64" <<< "$CXX64_HDR" && grep -q "AArch64" <<< "$CXX64_HDR"
-            cp "$CXX_ARM64" "$GITHUB_WORKSPACE/runtime-artifacts/native/libc++_shared.so"
+          if [ -z "$CXX_ARM32" ] && [ -f "$SYSROOT_LIB/arm-linux-androideabi/libc++_shared.so" ]; then
+            CXX_ARM32="$SYSROOT_LIB/arm-linux-androideabi/libc++_shared.so"
           fi
-          if [ -n "$CXX_ARM32" ] && [ -f "$CXX_ARM32" ]; then
-            CXX32_HDR=$("$READELF" -h "$CXX_ARM32")
-            grep -q "ELF32" <<< "$CXX32_HDR" && grep -qE "Machine:[[:space:]]+ARM$" <<< "$CXX32_HDR"
-            cp "$CXX_ARM32" "$GITHUB_WORKSPACE/runtime-artifacts/native/armeabi-v7a/libc++_shared.so"
+          if [ -z "$CXX_ARM32" ] || [ ! -f "$CXX_ARM32" ]; then
+            echo "ERROR: libc++_shared.so for armeabi-v7a not found in build output or NDK sysroot." >&2
+            exit 1
           fi
+          CXX32_HDR=$("$READELF" -h "$CXX_ARM32")
+          grep -q "ELF32" <<< "$CXX32_HDR" && grep -qE "Machine:[[:space:]]+ARM$" <<< "$CXX32_HDR"
+          cp "$CXX_ARM32" "$GITHUB_WORKSPACE/runtime-artifacts/native/armeabi-v7a/libc++_shared.so"
 
           ARM32_SIZE=$(stat -c%s "$ARM32_SO_COPY")
           ARM32_SHA256=$(sha256sum "$ARM32_SO_COPY" | awk '{print $1}')
@@ -241,7 +257,14 @@ jobs:
             echo "ERROR: Anti-substitution check failed — arm64-v8a and armeabi-v7a binaries have identical SHA-256!" >&2
             exit 1
           fi
-          (cd "$GITHUB_WORKSPACE/runtime-artifacts/native" && sha256sum "libnexora_native.so" "armeabi-v7a/libnexora_native.so" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt")
+          (cd "$GITHUB_WORKSPACE/runtime-artifacts/native" && sha256sum \
+            "libnexora_native.so" \
+            "libc++_shared.so" \
+            "arm64-v8a/libnexora_native.so" \
+            "arm64-v8a/libc++_shared.so" \
+            "armeabi-v7a/libnexora_native.so" \
+            "armeabi-v7a/libc++_shared.so" \
+            > "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt")
           (cd "$GITHUB_WORKSPACE/runtime-artifacts/native" && sha256sum -c "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt")
 
           CATALOG_PATH="runtime/builtin/src/main/assets/builtin-runtime-catalog.json"
@@ -393,7 +416,11 @@ jobs:
           tar -czf "$GITHUB_WORKSPACE/runtime-artifacts/nexora-runtime-native-arm64.tar.gz" \
             -C "$GITHUB_WORKSPACE/runtime-artifacts" \
             native/libnexora_native.so \
+            native/libc++_shared.so \
+            native/arm64-v8a/libnexora_native.so \
+            native/arm64-v8a/libc++_shared.so \
             native/armeabi-v7a/libnexora_native.so \
+            native/armeabi-v7a/libc++_shared.so \
             reports/SHA256SUMS.txt \
             reports/runtime-manifest-arm64.json
 
@@ -402,7 +429,11 @@ jobs:
         run: |
           set -euo pipefail
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/native/libnexora_native.so"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/native/libc++_shared.so"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/native/arm64-v8a/libnexora_native.so"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/native/arm64-v8a/libc++_shared.so"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/native/armeabi-v7a/libnexora_native.so"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/native/armeabi-v7a/libc++_shared.so"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-header.txt"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-header-armeabi-v7a.txt"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-dynamic.txt"

@@ -1,0 +1,220 @@
+name: NEXORA Build Runtime ARM64 (arm64-v8a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag rilis GitHub tujuan (mis. v0.2.0-arm64). Kosongkan untuk ref saat ini."
+        required: false
+        type: string
+        default: ""
+      box64_ref:
+        description: "Tag/branch sumber Box64"
+        required: false
+        type: string
+        default: "v0.4.4"
+      wine_ref:
+        description: "Tag/branch sumber Wine"
+        required: false
+        type: string
+        default: "wine-9.22"
+      mesa_ref:
+        description: "Tag/branch sumber Mesa/Turnip"
+        required: false
+        type: string
+        default: "mesa-24.3.4"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ANDROID_API_LEVEL: "29"
+  NDK_VERSION: "27.2.12479018"
+  TARGET_ABI: "arm64-v8a"
+  CCACHE_DIR: "/tmp/ccache"
+
+jobs:
+  native-bridge-arm64:
+    name: Build & Verify Native Bridge (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Resolve Android project directory
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "settings.gradle.kts" ] && [ -f "app/build.gradle.kts" ]; then
+            PROJECT_DIR="$PWD"
+          else
+            PROJECT_DIR="$RUNNER_TEMP/nexora-arm64"
+            if [ -f "package-lock.json" ]; then npm ci; else npm install --no-audit --no-fund; fi
+            mkdir -p "$PROJECT_DIR"
+            OUT_DIR="$PROJECT_DIR" npx tsx -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              import { ALL_ANDROID_SOURCE_FILES } from "./src/data/androidProject/index.ts";
+              const root = process.env.OUT_DIR!;
+              for (const f of ALL_ANDROID_SOURCE_FILES) {
+                const t = path.join(root, f.path);
+                fs.mkdirSync(path.dirname(t), { recursive: true });
+                fs.writeFileSync(t, f.content, "utf8");
+              }
+            '
+            rm -rf dist && npm run build
+            mkdir -p "$PROJECT_DIR/app/src/main/assets"
+            cp -R dist/. "$PROJECT_DIR/app/src/main/assets/"
+          fi
+          chmod +x "$PROJECT_DIR/scripts/verify_apk_arm64.sh"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK, NDK r27c, CMake 3.22.1
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.10.2"
+          cache-disabled: false
+          cache-read-only: true
+          workflow-job-context: "build-arm64"
+
+      - name: Build native bridge, unit tests & verify ELF64 AArch64
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          GRADLE_CMD=gradle
+          [ -f ./gradlew ] && chmod +x ./gradlew && GRADLE_CMD=./gradlew
+          mkdir -p "$GITHUB_WORKSPACE/out-arm64/lib/arm64-v8a" "$GITHUB_WORKSPACE/out-arm64/reports"
+          $GRADLE_CMD verifyAllowedAbiPolicy :core:native:assembleRelease :runtime:builtin:testDebugUnitTest :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/out-arm64/reports/gradle-arm64.log"
+          LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SO_FILE=$(find core/native/build -name "libnexora_native.so" -path "*arm64-v8a*" | head -n1 || true)
+          test -n "$SO_FILE" && test -s "$SO_FILE"
+          "$LLVM_BIN/llvm-readelf" -h "$SO_FILE" | tee "$GITHUB_WORKSPACE/out-arm64/reports/elf-header-arm64.txt"
+          grep -q "ELF64" "$GITHUB_WORKSPACE/out-arm64/reports/elf-header-arm64.txt"
+          grep -qE "Machine:[[:space:]]+AArch64$" "$GITHUB_WORKSPACE/out-arm64/reports/elf-header-arm64.txt"
+          "$LLVM_BIN/llvm-readelf" -d "$SO_FILE" | tee "$GITHUB_WORKSPACE/out-arm64/reports/elf-dynamic-arm64.txt"
+          if grep -qE "libc\.so\.6|ld-linux" "$GITHUB_WORKSPACE/out-arm64/reports/elf-dynamic-arm64.txt"; then
+            echo "ERROR: libnexora_native.so arm64-v8a linked against glibc."
+            exit 1
+          fi
+          cp "$SO_FILE" "$GITHUB_WORKSPACE/out-arm64/lib/arm64-v8a/libnexora_native.so"
+          APK_ARM64=$(find app/build/outputs/apk/release -name "app-arm64-v8a-release*.apk" | head -n1 || true)
+          test -n "$APK_ARM64" && test -s "$APK_ARM64"
+          cp "$APK_ARM64" "$GITHUB_WORKSPACE/out-arm64/NEXORA-ARM64.apk"
+          bash scripts/verify_apk_arm64.sh "$APK_ARM64" false "arm64-v8a" 2>&1 | tee "$GITHUB_WORKSPACE/out-arm64/reports/apk-verify-arm64.txt"
+          (cd "$GITHUB_WORKSPACE/out-arm64" && sha256sum NEXORA-ARM64.apk lib/arm64-v8a/libnexora_native.so > reports/SHA256SUMS-arm64.txt)
+
+      - name: Upload ARM64 APK & Native Bridge artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-arm64-build
+          path: out-arm64/
+          if-no-files-found: warn
+          retention-days: 30
+
+  box64-arm64:
+    name: Build Box64 (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install dependencies & ccache
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build git python3 xz-utils curl ccache
+
+      - name: Set up Android NDK r27c
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Restore ccache (Box64 ARM64)
+        uses: actions/cache@v5
+        with:
+          path: /tmp/ccache
+          key: ccache-arm64-box64-${{ inputs.box64_ref || 'v0.4.4' }}
+
+      - name: Build, verify ELF64 AArch64 & package Box64
+        shell: bash
+        env:
+          BOX64_REF: ${{ inputs.box64_ref || 'v0.4.4' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$BOX64_REF" https://github.com/ptitSeb/box64.git "$RUNNER_TEMP/box64-src"
+          NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          cmake -S "$RUNNER_TEMP/box64-src" -B "$RUNNER_TEMP/box64-build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="arm64-v8a" -DANDROID_PLATFORM="android-$ANDROID_API_LEVEL" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_BUILD_TYPE=Release -DARM64=1 -DANDROID=1 -DBAD_SIGNAL=ON -DNO_LIB_INSTALL=ON \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+          cmake --build "$RUNNER_TEMP/box64-build" --parallel "$(nproc)"
+          LLVM_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$LLVM_BIN/llvm-readelf" -h "$RUNNER_TEMP/box64-build/box64" | tee "$RUNNER_TEMP/box64-hdr.txt"
+          grep -q "ELF64" "$RUNNER_TEMP/box64-hdr.txt"
+          grep -qE "Machine:[[:space:]]+AArch64$" "$RUNNER_TEMP/box64-hdr.txt"
+          "$LLVM_BIN/llvm-readelf" -d "$RUNNER_TEMP/box64-build/box64" | tee "$RUNNER_TEMP/box64-dyn.txt"
+          if grep -qE "libc\.so\.6|ld-linux" "$RUNNER_TEMP/box64-dyn.txt"; then
+            echo "ERROR: Box64 linked against glibc."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/stage/bin" "$GITHUB_WORKSPACE/dist-arm64"
+          cp "$RUNNER_TEMP/box64-build/box64" "$RUNNER_TEMP/stage/bin/box64"
+          tar -C "$RUNNER_TEMP/stage" -cJf "$GITHUB_WORKSPACE/dist-arm64/box64-${BOX64_REF}-android-arm64-bionic.tar.xz" .
+          (cd "$GITHUB_WORKSPACE/dist-arm64" && sha256sum *.tar.xz > SHA256SUMS-box64.txt)
+
+      - name: Upload Box64 ARM64 artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-arm64-box64
+          path: dist-arm64/
+          if-no-files-found: error
+          retention-days: 14
+
+  arm64-summary:
+    name: ARM64 Build Summary
+    if: always()
+    needs: [native-bridge-arm64, box64-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce honest ARM64 gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "native-bridge-arm64=${{ needs.native-bridge-arm64.result }}"
+          echo "box64-arm64=${{ needs.box64-arm64.result }}"
+          for r in "${{ needs.native-bridge-arm64.result }}" "${{ needs.box64-arm64.result }}"; do
+            if [ "$r" != "success" ]; then
+              echo "ERROR: ARM64 build incomplete or failed ($r). Do not report skipped/failed jobs as success."
+              exit 1
+            fi
+          done

@@ -1,6 +1,6 @@
-name: Build NEXORA Runtime Components (ARM64 Android Bionic)
+name: Build NEXORA Runtime Components (ARM64 & ARMv7 Android Bionic)
 
-# Trigger otomatis saat ada tag rilis baru (mis. v1.0.0) atau dijalankan manual dari tab Actions.
+# Trigger otomatis saat ada tag rilis baru (mis. v0.2.0) atau dijalankan manual dari tab Actions.
 on:
   push:
     tags:
@@ -8,17 +8,37 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag rilis GitHub tujuan (contoh: v0.1.0-runtime). Kosongkan untuk memakai ref saat ini."
+        description: "Tag rilis GitHub tujuan (contoh: v0.2.0-runtime). Kosongkan untuk memakai ref saat ini."
         required: false
         type: string
         default: ""
+      include_arm64:
+        description: "Bangun komponen runtime ARM64 (Box64, Wine 64-bit, Mesa Turnip ARM64, DXVK)"
+        required: false
+        type: boolean
+        default: true
+      include_armv7:
+        description: "Bangun komponen runtime ARMv7 32-bit (Box86, Wine 32-bit, Mesa Turnip ARMv7)"
+        required: false
+        type: boolean
+        default: true
+      publish_release:
+        description: "Publikasikan arsip & manifest ARM64 ke GitHub Releases (selalu otomatis pada push tag v*)"
+        required: false
+        type: boolean
+        default: true
       box64_ref:
-        description: "Tag/branch sumber Box64"
+        description: "Tag/branch sumber Box64 (ARM64)"
         required: false
         type: string
         default: "v0.4.4"
+      box86_ref:
+        description: "Tag/branch sumber Box86 (ARMv7)"
+        required: false
+        type: string
+        default: "v0.3.8"
       wine_repo:
-        description: "URL repositori Git HTTPS untuk Wine ARM64/ARM64EC"
+        description: "URL repositori Git HTTPS untuk Wine"
         required: false
         type: string
         default: "https://github.com/wine-mirror/wine.git"
@@ -37,16 +57,6 @@ on:
         required: false
         type: string
         default: "v2.5.1"
-      include_armv7:
-        description: "Bangun komponen eksperimental ARMv7 32-bit (Box86, Wine 32-bit, Mesa Turnip ARMv7) tanpa continue-on-error"
-        required: false
-        type: boolean
-        default: false
-      box86_ref:
-        description: "Tag/branch sumber Box86 (khusus ARMv7 jika include_armv7=true)"
-        required: false
-        type: string
-        default: "v0.3.8"
 
 # Prinsip hak akses minimal: job build hanya perlu akses baca repositori.
 permissions:
@@ -59,39 +69,48 @@ concurrency:
 
 env:
   ANDROID_API_LEVEL: "29"
-  ANDROID_ABI: "arm64-v8a"
   NDK_VERSION: "27.2.12479018"
+  CCACHE_DIR: "/tmp/ccache"
+  CCACHE_MAXSIZE: "1500M"
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # 1. BOX64 v0.4.4 (Android NDK -> ARM64 / Android Bionic)
-  # ---------------------------------------------------------------------------
+  # ===========================================================================
+  # BAGIAN A: RUNTIME ARM64 (arm64-v8a / Android Bionic API 29)
+  # ===========================================================================
+
+  # 1. BOX64 (ARM64 Android Bionic)
   build-box64:
-    name: Build Box64 (ARM64 Bionic)
+    name: Build Box64 (ARM64 arm64-v8a)
+    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64 == true
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
-      # Ambil kode sumber repositori ini agar tersedia metadata/skrip bila dibutuhkan.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      # Pasang dependensi build C/C++, Python, xz-utils, dan alat kompresi arsip.
-      - name: Install host build dependencies
+      - name: Install host build dependencies & ccache
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build git python3 xz-utils curl
+            build-essential cmake ninja-build git python3 xz-utils curl ccache
 
-      # Pasang Android SDK & NDK r27c sebagai toolchain silang untuk target Android Bionic.
       - name: Set up Android NDK r27c
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
 
-      # Unduh source code Box64 sesuai tag (default v0.4.4) dari repositori resmi ptitSeb/box64.
+      - name: Restore ccache (Box64 ARM64)
+        uses: actions/cache@v5
+        with:
+          path: /tmp/ccache
+          key: ccache-box64-arm64-${{ inputs.box64_ref || 'v0.4.4' }}-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          restore-keys: |
+            ccache-box64-arm64-${{ inputs.box64_ref || 'v0.4.4' }}-
+            ccache-box64-arm64-
+
       - name: Clone Box64 source
         shell: bash
         env:
@@ -101,31 +120,39 @@ jobs:
           git clone --depth 1 --branch "$BOX64_REF" https://github.com/ptitSeb/box64.git "$RUNNER_TEMP/box64-src"
           echo "BOX64_REF=$BOX64_REF" >> "$GITHUB_ENV"
 
-      # Kompilasi Box64 untuk ARM64 Android Bionic API 29.
-      # Catatan jujur: build Box64 Android Bionic mungkin memerlukan patch upstream
-      # untuk syscall/seccomp/W^X Android; job gagal jujur bila kompilasi tidak menghasilkan ELF64 valid.
       - name: Compile Box64 for Android ARM64 Bionic
         shell: bash
         run: |
           set -euo pipefail
           NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
           test -d "$NDK_HOME"
+          CPUS=$(nproc)
+          RAM_MB=$(free -m | awk '/Mem:/ {print $2}')
+          JOBS=$(( RAM_MB / 1500 ))
+          [ "$JOBS" -lt 1 ] && JOBS=1
+          [ "$JOBS" -gt "$CPUS" ] && JOBS="$CPUS"
+          echo "Build parallelism: JOBS=$JOBS (CPUS=$CPUS, RAM_MB=$RAM_MB)"
+          ccache -z || true
+
           cmake -S "$RUNNER_TEMP/box64-src" -B "$RUNNER_TEMP/box64-build" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI="$ANDROID_ABI" \
+            -DANDROID_ABI="arm64-v8a" \
             -DANDROID_PLATFORM="android-$ANDROID_API_LEVEL" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
             -DARM64=1 \
             -DANDROID=1 \
             -DBAD_SIGNAL=ON \
             -DNO_LIB_INSTALL=ON \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
             -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/box64-out"
-          cmake --build "$RUNNER_TEMP/box64-build" --parallel "$(nproc)"
+          cmake --build "$RUNNER_TEMP/box64-build" --parallel "$JOBS"
+          ccache -s || true
           mkdir -p "$RUNNER_TEMP/box64-out/bin"
           cp "$RUNNER_TEMP/box64-build/box64" "$RUNNER_TEMP/box64-out/bin/box64"
 
-      # Validasi header ELF64 AArch64 dan dependensi dinamis, lalu kemas menjadi .tar.xz.
-      - name: Verify ELF64 AArch64 & package Box64 (.tar.xz)
+      - name: Verify ELF64 AArch64, Bionic linkage & package Box64 (.tar.xz)
         shell: bash
         run: |
           set -euo pipefail
@@ -136,58 +163,92 @@ jobs:
 
           "$READELF" -h "$BIN_FILE" | tee "$RUNNER_TEMP/box64-elf-header.txt"
           grep -q "ELF64" "$RUNNER_TEMP/box64-elf-header.txt"
-          grep -q "AArch64" "$RUNNER_TEMP/box64-elf-header.txt"
+          grep -qE "Machine:[[:space:]]+AArch64$" "$RUNNER_TEMP/box64-elf-header.txt"
+          if grep -qE "ELF32|Machine:[[:space:]]+ARM$" "$RUNNER_TEMP/box64-elf-header.txt"; then
+            echo "ERROR: Kontaminasi ELF32/ARMv7 terdeteksi pada Box64 ARM64."
+            exit 1
+          fi
           "$READELF" -d "$BIN_FILE" | tee "$RUNNER_TEMP/box64-elf-dynamic.txt"
+          if grep -qE "libc\.so\.6|ld-linux" "$RUNNER_TEMP/box64-elf-dynamic.txt"; then
+            echo "ERROR: Box64 ARM64 tertaut ke glibc Linux, bukan Android Bionic."
+            exit 1
+          fi
+          "$READELF" -l "$BIN_FILE" | tee "$RUNNER_TEMP/box64-elf-segments.txt"
 
           SAFE_VER="${BOX64_REF//\//-}"
           STAGE="$RUNNER_TEMP/stage-box64"
           mkdir -p "$STAGE/bin" "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime"
           cp "$BIN_FILE" "$STAGE/bin/box64"
-          cp "$RUNNER_TEMP/box64-elf-header.txt" "$RUNNER_TEMP/box64-elf-dynamic.txt" "$STAGE/meta/"
+          cp "$RUNNER_TEMP/box64-elf-header.txt" "$RUNNER_TEMP/box64-elf-dynamic.txt" "$RUNNER_TEMP/box64-elf-segments.txt" "$STAGE/meta/"
 
           ARCHIVE_NAME="box64-${SAFE_VER}-android-arm64-bionic.tar.xz"
-          tar -C "$STAGE" -cJf "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME" .
-          test -s "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+          ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
+          test -s "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" | grep -q "bin/box64"
 
-          python3 - "$ARCHIVE_NAME" "$BOX64_REF" <<'PY'
-          import json, os, sys
-          archive_name, version = sys.argv[1], sys.argv[2]
+          ARCHIVE_NAME="$ARCHIVE_NAME" BOX64_REF="$BOX64_REF" SEG_PATH="$RUNNER_TEMP/box64-elf-segments.txt" \
+          python3 - <<'PY'
+          import json, os
+          aligns = []
+          with open(os.environ["SEG_PATH"], "r", encoding="utf-8") as sf:
+              for line in sf:
+                  if line.strip().startswith("LOAD"):
+                      parts = line.split()
+                      if parts and parts[-1].startswith("0x"):
+                          aligns.append(int(parts[-1], 16))
+          max_align = max(aligns) if aligns else None
           meta = {
               "id": "box64-dynarec",
               "name": "Box64 Runtime",
-              "version": version,
+              "version": os.environ["BOX64_REF"],
               "architecture": "arm64-v8a",
+              "androidAbi": "arm64-v8a",
               "target": "android-bionic-api29",
               "license": "MIT",
-              "fileName": archive_name,
+              "fileName": os.environ["ARCHIVE_NAME"],
+              "maxLoadAlignBytes": max_align,
+              "pageSize16kAligned": all(a >= 16384 for a in aligns) if aligns else None,
           }
-          with open("dist-runtime/box64.meta.json", "w", encoding="utf-8") as f:
+          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime", "box64.meta.json")
+          with open(out_path, "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
           PY
 
-      # Unggah arsip dan metadata Box64 ke penyimpanan artefak antar-job.
-      - name: Upload Box64 artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Box64 ARM64 artifact
+        uses: actions/upload-artifact@v6
         with:
           name: runtime-box64
           path: dist-runtime/
+          if-no-files-found: error
           retention-days: 7
 
-  # ---------------------------------------------------------------------------
-  # 2. WINE RUNTIME (ARM64 / ARM64EC untuk lingkungan Android)
-  # ---------------------------------------------------------------------------
+  # 2. WINE RUNTIME (ARM64 / ARM64EC Android Bionic)
   build-wine:
-    name: Build Wine Runtime (ARM64 / ARM64EC)
+    name: Build Wine Runtime (ARM64 arm64-v8a)
+    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64 == true
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
     steps:
-      # Ambil kode sumber repositori ini.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      # Pasang dependensi build Wine (autoconf, bison, flex, mingw-w64 untuk PE/ARM64EC, xz-utils).
-      - name: Install Wine cross-build dependencies
+      - name: Configure swapfile if runner RAM < 10GB
+        shell: bash
+        run: |
+          set -euo pipefail
+          RAM_MB=$(free -m | awk '/Mem:/ {print $2}')
+          echo "Runner RAM: ${RAM_MB} MB"
+          if [ "$RAM_MB" -lt 10240 ] && [ ! -f /swapfile-nexora ]; then
+            sudo fallocate -l 4G /swapfile-nexora || sudo dd if=/dev/zero of=/swapfile-nexora bs=1M count=4096
+            sudo chmod 600 /swapfile-nexora
+            sudo mkswap /swapfile-nexora
+            sudo swapon /swapfile-nexora
+            free -h
+          fi
+
+      - name: Install Wine ARM64 cross-build dependencies & ccache
         shell: bash
         run: |
           set -euo pipefail
@@ -196,15 +257,22 @@ jobs:
             autoconf automake bison flex gettext libtool pkg-config \
             gcc g++ gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
-            git python3 xz-utils make curl
+            git python3 xz-utils make curl ccache
 
-      # Pasang Android NDK r27c untuk toolchain Clang ARM64 Android Bionic.
       - name: Set up Android NDK r27c
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
 
-      # Validasi URL HTTPS dan kloning source code Wine resmi (atau fork Android/ARM64EC yang ditentukan).
+      - name: Restore ccache (Wine ARM64)
+        uses: actions/cache@v5
+        with:
+          path: /tmp/ccache
+          key: ccache-wine-arm64-${{ inputs.wine_ref || 'wine-9.22' }}-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          restore-keys: |
+            ccache-wine-arm64-${{ inputs.wine_ref || 'wine-9.22' }}-
+            ccache-wine-arm64-
+
       - name: Clone Wine source
         shell: bash
         env:
@@ -219,7 +287,6 @@ jobs:
           git clone --depth 1 --branch "$WINE_REF" "$WINE_REPO" "$RUNNER_TEMP/wine-src"
           echo "WINE_REF=$WINE_REF" >> "$GITHUB_ENV"
 
-      # Periksa deklarasi start_device_callback & android_start_device lalu perbaiki konversi pointer-ke-UINT64 secara aman tanpa mengubah ABI.
       - name: Patch wineandroid.drv start_device_callback type (ABI-safe)
         shell: bash
         run: |
@@ -232,20 +299,13 @@ jobs:
               print(f"SKIP: {drv_dir} tidak ditemukan.")
               sys.exit(0)
 
-          print("=== Audit seluruh referensi start_device_callback & android_start_device ===")
           uint64_decl_found = False
-          func_decl_lines = []
           for path in sorted(drv_dir.rglob("*")):
               if not path.is_file() or path.suffix not in {".c", ".h", ".in"}:
                   continue
               text = path.read_text(encoding="utf-8", errors="ignore")
-              for idx, line in enumerate(text.splitlines(), start=1):
-                  if "start_device_callback" in line or "android_start_device" in line:
-                      print(f"  {path.name}:{idx}: {line.strip()}")
-                  if re.search(r"\bUINT64\s+start_device_callback\s*;", line):
-                      uint64_decl_found = True
-                  if re.search(r"\bNTSTATUS\b.*\bandroid_start_device\s*\(", line):
-                      func_decl_lines.append(f"{path.name}:{idx}: {line.strip()}")
+              if re.search(r"\bUINT64\s+start_device_callback\s*;", text):
+                  uint64_decl_found = True
 
           dllmain = drv_dir / "dllmain.c"
           if not dllmain.is_file():
@@ -256,57 +316,27 @@ jobs:
           newline = "\r\n" if "\r\n" in src else "\n"
           normalized = src.replace("\r\n", "\n")
 
-          # Cek apakah ada assignment langsung tanpa cast ke UINT64.
           assign_re = re.compile(
               r"(\b(?:[A-Za-z_]\w*\s*(?:\.|->)\s*)?start_device_callback\s*=\s*)android_start_device(\s*;)"
           )
           matches = list(assign_re.finditer(normalized))
-
           if not matches:
-              print("INFO: Tidak ditemukan assignment uncast `start_device_callback = android_start_device;` (kemungkinan sudah diperbaiki upstream).")
+              print("INFO: Tidak ditemukan assignment uncast start_device_callback.")
               sys.exit(0)
-
           if not uint64_decl_found:
-              raise SystemExit(
-                  "ERROR: Ditemukan assignment uncast ke start_device_callback, tetapi deklarasi `UINT64 start_device_callback;` tidak ditemukan di dlls/wineandroid.drv. Hentikan agar tidak salah cast."
-              )
+              raise SystemExit("ERROR: Deklarasi UINT64 start_device_callback tidak ditemukan di dlls/wineandroid.drv.")
 
-          print(f"Verified ABI field type: UINT64 start_device_callback")
-          if func_decl_lines:
-              print("Verified callback declarations:")
-              for dl in func_decl_lines:
-                  print(f"  {dl}")
-
-          # Gunakan (UINT64)(UINT_PTR) agar konversi function pointer -> integer berukuran pointer -> UINT64
-          # aman pada ARM64, ARM64EC, maupun ARM32 tanpa sign-extension atau perubahan ABI.
           patched = assign_re.sub(r"\1(UINT64)(UINT_PTR)android_start_device\2", normalized)
-
-          # Pastikan masih tidak ada assignment uncast yang tersisa.
-          leftover = list(assign_re.finditer(patched))
-          if leftover:
-              raise SystemExit(f"ERROR: Masih ada {len(leftover)} assignment uncast start_device_callback.")
-
-          # Tambahkan compile-time check tepat sebelum blok assignment tidak diperlukan bila UINT_PTR standar,
-          # tetapi pastikan dllmain.c memang menyertakan tipe integer Windows (windef/windows/winternl).
+          if list(assign_re.finditer(patched)):
+              raise SystemExit("ERROR: Masih ada assignment uncast start_device_callback.")
           dllmain.write_text(patched.replace("\n", newline), encoding="utf-8")
-          print(f"Patched {len(matches)} assignment(s) in {dllmain}:")
-          for idx, line in enumerate(patched.splitlines(), start=1):
-              if "start_device_callback" in line:
-                  print(f"  {idx}: {line.strip()}")
+          print(f"Patched {len(matches)} assignment(s) in {dllmain}.")
           PY
 
-      # Ganti repository jcenter() yang dihapus di Gradle modern dengan google() dan mavenCentral() tanpa menghapus dependency.
       - name: Patch wineandroid.drv Gradle repositories (replace jcenter)
         shell: bash
         run: |
           set -euo pipefail
-          if command -v gradle >/dev/null 2>&1; then
-            echo "=== Host Gradle Version ==="
-            gradle --version || true
-          else
-            echo "INFO: gradle belum ditemukan di PATH."
-          fi
-
           python3 - "$RUNNER_TEMP/wine-src/dlls/wineandroid.drv" <<'PY'
           import pathlib, re, sys
 
@@ -320,7 +350,7 @@ jobs:
               if p.is_file() and (p.name.endswith(".gradle") or p.name.endswith(".gradle.in"))
           )
           if not gradle_files:
-              print("INFO: Tidak ada file *.gradle / *.gradle.in di dlls/wineandroid.drv.")
+              print("INFO: Tidak ada file *.gradle / *.gradle.in.")
               sys.exit(0)
 
           def strip_comments(text: str) -> str:
@@ -350,23 +380,17 @@ jobs:
                   if depth != 0:
                       offset = m.end()
                       continue
-
-                  body_start = open_brace + 1
-                  body_end = i
+                  body_start, body_end = open_brace + 1, i
                   body = text[body_start:body_end]
                   code_only = strip_comments(body)
-
                   has_jcenter = bool(re.search(r"\bjcenter\s*\(\s*\)", code_only))
                   has_maven_central = bool(re.search(r"\bmavenCentral\s*\(\s*\)", code_only))
                   has_google = bool(re.search(r"\bgoogle\s*\(\s*\)", code_only))
-
                   new_body = body
                   if has_jcenter:
-                      # Komentar tidak diubah; hanya pemanggilan jcenter() aktif di dalam repositories {}.
-                      lines = new_body.splitlines(keepends=True)
                       rebuilt = []
                       replaced_once = False
-                      for line in lines:
+                      for line in new_body.splitlines(keepends=True):
                           if re.match(r"^\s*//", line):
                               rebuilt.append(line)
                               continue
@@ -375,33 +399,26 @@ jobs:
                                   rebuilt.append(re.sub(r"\bjcenter\s*\(\s*\)", "mavenCentral()", line))
                                   replaced_once = True
                                   has_maven_central = True
+                              elif re.match(r"^\s*jcenter\s*\(\s*\)\s*;?\s*(?://.*)?$", line):
+                                  continue
                               else:
-                                  # Jika mavenCentral() sudah ada, hapus baris jcenter() duplikat saja.
-                                  if re.match(r"^\s*jcenter\s*\(\s*\)\s*;?\s*(?://.*)?$", line):
-                                      continue
                                   rebuilt.append(re.sub(r"\bjcenter\s*\(\s*\)", "", line))
                               changed = True
                           else:
                               rebuilt.append(line)
                       new_body = "".join(rebuilt)
-
                   if not has_google:
-                      # Tambahkan google() di dalam block repositories {} bila belum ada.
                       indent_match = re.search(r"\n([ \t]+)\S", new_body)
                       inner_indent = indent_match.group(1) if indent_match else "        "
                       sep = "" if new_body.startswith("\n") else "\n"
-                      insertion = f"\n{inner_indent}google(){sep}"
-                      new_body = insertion + new_body
+                      new_body = f"\n{inner_indent}google(){sep}" + new_body
                       changed = True
-
                   if not has_maven_central:
                       indent_match = re.search(r"\n([ \t]+)\S", new_body)
                       inner_indent = indent_match.group(1) if indent_match else "        "
                       sep = "" if new_body.rstrip(" \t").endswith("\n") else "\n"
-                      insertion = f"{sep}{inner_indent}mavenCentral()\n"
-                      new_body = new_body.rstrip(" \t") + insertion
+                      new_body = new_body.rstrip(" \t") + f"{sep}{inner_indent}mavenCentral()\n"
                       changed = True
-
                   if new_body != body:
                       text = text[:body_start] + new_body + text[body_end:]
                       offset = body_start + len(new_body) + 1
@@ -412,70 +429,58 @@ jobs:
           for gf in gradle_files:
               raw = gf.read_text(encoding="utf-8")
               newline = "\r\n" if "\r\n" in raw else "\n"
-              normalized = raw.replace("\r\n", "\n")
-
-              print(f"=== {gf} (sebelum patch) ===")
-              for idx, line in enumerate(normalized.splitlines(), start=1):
-                  if any(k in line for k in ("jcenter", "mavenCentral", "google()", "classpath", "com.android", "GradleVersion", "compileSdk", "targetSdk")):
-                      print(f"  {idx}: {line}")
-
-              patched, did_change = patch_repositories_blocks(normalized)
-
-              # Safety net: tangkap pemanggilan jcenter() aktif di luar block repositories {} biasa (mis. one-liner / custom closure).
-              active_lines = []
+              patched, did_change = patch_repositories_blocks(raw.replace("\r\n", "\n"))
               for line in patched.splitlines():
-                  stripped = line.strip()
-                  if stripped.startswith("//") or stripped.startswith("*"):
-                      continue
-                  if re.search(r"\bjcenter\s*\(\s*\)", line):
-                      active_lines.append(stripped)
-              if active_lines:
-                  raise SystemExit(
-                      f"ERROR: Masih ada jcenter() aktif di {gf}: {active_lines}"
-                  )
-
+                  s = line.strip()
+                  if not s.startswith("//") and not s.startswith("*") and re.search(r"\bjcenter\s*\(\s*\)", line):
+                      raise SystemExit(f"ERROR: Masih ada jcenter() aktif di {gf}: {s}")
               if did_change:
                   gf.write_text(patched.replace("\n", newline), encoding="utf-8")
                   print(f"Patched Gradle repositories in {gf}")
-                  print(f"=== {gf} (sesudah patch) ===")
-                  for idx, line in enumerate(patched.splitlines(), start=1):
-                      if any(k in line for k in ("jcenter", "mavenCentral", "google()", "classpath", "com.android", "repositories")):
-                          print(f"  {idx}: {line}")
-              else:
-                  print(f"INFO: Tidak ada perubahan repository yang diperlukan di {gf}.")
           PY
 
-      # Bangun wine-tools sisi host terlebih dahulu (termasuk nls/locale.nls untuk wrc) untuk kebutuhan cross-compile Wine.
-      - name: Build host Wine tools
+      - name: Build host Wine tools (with nls/locale.nls)
         shell: bash
         run: |
           set -euo pipefail
+          CPUS=$(nproc)
           mkdir -p "$RUNNER_TEMP/wine-tools"
           cd "$RUNNER_TEMP/wine-tools"
           "$RUNNER_TEMP/wine-src/configure" --prefix="$RUNNER_TEMP/wine-tools" --enable-win64 --without-x --without-freetype --without-vulkan
-          make -j"$(nproc)" __tooldeps__
+          make -j"$CPUS" __tooldeps__
           if [ -f "$RUNNER_TEMP/wine-src/nls/locale.nls" ]; then
             mkdir -p "$RUNNER_TEMP/wine-tools/nls"
             cp -f "$RUNNER_TEMP/wine-src/nls/locale.nls" "$RUNNER_TEMP/wine-tools/nls/locale.nls"
           else
-            make -j"$(nproc)" nls/locale.nls
+            make -j"$CPUS" nls/locale.nls
           fi
           test -s "$RUNNER_TEMP/wine-tools/nls/locale.nls"
           mkdir -p "$RUNNER_TEMP/wine-tools/share/wine/nls"
           cp -f "$RUNNER_TEMP/wine-tools/nls/locale.nls" "$RUNNER_TEMP/wine-tools/share/wine/nls/locale.nls"
 
-      # Cross-compile Wine ARM64/ARM64EC menggunakan Android NDK Clang API 29.
-      # Catatan: dukungan ARM64EC/Bionic penuh memerlukan LLVM/fork Wine yang kompatibel Android.
       - name: Cross-compile Wine for Android ARM64 Bionic
         shell: bash
         run: |
           set -euo pipefail
           NDK_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           TARGET="aarch64-linux-android${ANDROID_API_LEVEL}"
-          mkdir -p "$RUNNER_TEMP/wine-android-build" "$RUNNER_TEMP/wine-out"
+          CPUS=$(nproc)
+          RAM_MB=$(free -m | awk '/Mem:/ {print $2}')
+          JOBS=$(( RAM_MB / 1800 ))
+          [ "$JOBS" -lt 1 ] && JOBS=1
+          [ "$JOBS" -gt "$CPUS" ] && JOBS="$CPUS"
+          echo "Wine ARM64 parallelism: JOBS=$JOBS (CPUS=$CPUS, RAM_MB=$RAM_MB)"
+          ccache -z || true
+
+          WRAP_DIR="$RUNNER_TEMP/ccache-wrappers"
+          mkdir -p "$WRAP_DIR" "$RUNNER_TEMP/wine-android-build" "$RUNNER_TEMP/wine-out"
+          printf '#!/usr/bin/env bash\nexec ccache "%s/%s-clang" "$@"\n' "$NDK_BIN" "$TARGET" > "$WRAP_DIR/${TARGET}-clang"
+          printf '#!/usr/bin/env bash\nexec ccache "%s/%s-clang++" "$@"\n' "$NDK_BIN" "$TARGET" > "$WRAP_DIR/${TARGET}-clang++"
+          chmod +x "$WRAP_DIR/${TARGET}-clang" "$WRAP_DIR/${TARGET}-clang++"
+
           cd "$RUNNER_TEMP/wine-android-build"
-          CC="$NDK_BIN/${TARGET}-clang" \
-          CXX="$NDK_BIN/${TARGET}-clang++" \
+          CC="$WRAP_DIR/${TARGET}-clang" \
+          CXX="$WRAP_DIR/${TARGET}-clang++" \
           AR="$NDK_BIN/llvm-ar" \
           RANLIB="$NDK_BIN/llvm-ranlib" \
           STRIP="$NDK_BIN/llvm-strip" \
@@ -495,44 +500,29 @@ jobs:
             --without-gphoto \
             --without-freetype
           if [ -f "$RUNNER_TEMP/wine-android-build/dlls/wineandroid.drv/build.gradle" ]; then
-            echo "=== Verifikasi hasil generate dlls/wineandroid.drv/build.gradle ==="
             if grep -nE '^[[:space:]]*jcenter[[:space:]]*\(' "$RUNNER_TEMP/wine-android-build/dlls/wineandroid.drv/build.gradle"; then
-              echo "ERROR: build.gradle hasil configure masih mengandung jcenter()!"
+              echo "ERROR: Generated wineandroid.drv/build.gradle masih mengandung jcenter()!"
               exit 1
             fi
-            echo "PASS: Generated build.gradle bebas dari jcenter()."
           fi
-          # Opsi B: lewati target opsional dlls/wineandroid.drv/wine-debug.apk (AGP 2.2.1 lawas tidak kompatibel dengan Gradle 9 / JDK 25).
-          # Driver native & DLL wineandroid.drv serta seluruh binary/library Wine ARM64 tetap dikompilasi dan di-install penuh.
           python3 - "$RUNNER_TEMP/wine-android-build/Makefile" <<'PY'
           import pathlib, re, sys
 
           makefile_path = pathlib.Path(sys.argv[1])
           if not makefile_path.is_file():
-              print(f"SKIP: {makefile_path} tidak ditemukan.")
               sys.exit(0)
-
           target = "dlls/wineandroid.drv/wine-debug.apk"
           token_re = re.compile(r"(?<!\S)" + re.escape(target) + r"(?!\S)")
           target_rule_re = re.compile(r"^" + re.escape(target) + r"\s*:")
           lines = makefile_path.read_text(encoding="utf-8").splitlines(keepends=True)
-
-          out = []
-          removed_refs = 0
-          skipped_rules = 0
-          skipped_installs = 0
-          in_apk_rule = False
-          in_continued_apk_rule_header = False
-
+          out, in_apk_rule, in_cont = [], False, False
           for line in lines:
               stripped = line.rstrip("\r\n")
               eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
-
-              if in_continued_apk_rule_header:
+              if in_cont:
                   if not stripped.endswith("\\"):
-                      in_continued_apk_rule_header = False
+                      in_cont = False
                   continue
-
               if in_apk_rule:
                   if stripped.startswith("\t"):
                       continue
@@ -540,52 +530,31 @@ jobs:
                       out.append(line)
                       continue
                   in_apk_rule = False
-
               if target_rule_re.match(stripped):
-                  skipped_rules += 1
-                  out.append(f".PHONY: {target}{eol}")
-                  out.append(f"{target}:{eol}")
-                  out.append(chr(9) + f'@echo "Skipping optional {target} (not required for Wine ARM64 runtime tarball)"{eol}')
+                  out.append(f".PHONY: {target}{eol}{target}:{eol}\t@echo \"Skipping optional {target}\"{eol}")
                   if stripped.endswith("\\"):
-                      in_continued_apk_rule_header = True
+                      in_cont = True
                   in_apk_rule = True
                   continue
-
               if stripped.startswith("\t") and token_re.search(stripped):
-                  skipped_installs += 1
-                  out.append(chr(9) + f'@echo "Skipping optional install/action for {target}"{eol}')
+                  out.append(f"\t@echo \"Skipping optional install/action for {target}\"{eol}")
                   continue
-
               if token_re.search(stripped):
-                  # Hapus hanya token dlls/wineandroid.drv/wine-debug.apk tanpa merusak target lain atau line continuation '\'.
                   had_cont = stripped.endswith("\\")
                   body = stripped[:-1] if had_cont else stripped
-                  new_body = token_re.sub("", body)
-                  new_body = re.sub(r"[ \t]{2,}", " ", new_body).rstrip(" \t")
-                  # Jika baris menjadi assignment kosong atau hanya spasi sebelum '\', pertahankan struktur valid Make.
-                  if had_cont:
-                      new_line = f"{new_body} \\{eol}" if new_body else f"\\{eol}"
-                  else:
-                      new_line = f"{new_body}{eol}"
-                  out.append(new_line)
-                  removed_refs += 1
+                  new_body = re.sub(r"[ \t]{2,}", " ", token_re.sub("", body)).rstrip(" \t")
+                  out.append((f"{new_body} \\{eol}" if new_body else f"\\{eol}") if had_cont else f"{new_body}{eol}")
                   continue
-
               out.append(line)
-
           makefile_path.write_text("".join(out), encoding="utf-8")
-          print(
-              f"Patched {makefile_path}: skipped_rules={skipped_rules}, "
-              f"removed_refs={removed_refs}, skipped_installs={skipped_installs}"
-          )
           PY
           mkdir -p "$RUNNER_TEMP/wine-android-build/nls"
           cp -f "$RUNNER_TEMP/wine-tools/nls/locale.nls" "$RUNNER_TEMP/wine-android-build/nls/locale.nls"
-          make -j"$(nproc)"
+          make -j"$JOBS"
           make install
+          ccache -s || true
 
-      # Validasi binary Wine ELF64 AArch64 dan kemas menjadi file .tar.xz.
-      - name: Verify ELF64 AArch64 & package Wine (.tar.xz)
+      - name: Verify ELF64 AArch64, Bionic linkage & package Wine (.tar.xz)
         shell: bash
         run: |
           set -euo pipefail
@@ -596,68 +565,87 @@ jobs:
 
           "$READELF" -h "$WINE_BIN" | tee "$RUNNER_TEMP/wine-elf-header.txt"
           grep -q "ELF64" "$RUNNER_TEMP/wine-elf-header.txt"
-          grep -q "AArch64" "$RUNNER_TEMP/wine-elf-header.txt"
+          grep -qE "Machine:[[:space:]]+AArch64$" "$RUNNER_TEMP/wine-elf-header.txt"
+          if grep -qE "ELF32|Machine:[[:space:]]+ARM$" "$RUNNER_TEMP/wine-elf-header.txt"; then
+            echo "ERROR: Kontaminasi ELF32/ARMv7 terdeteksi pada Wine ARM64."
+            exit 1
+          fi
+          "$READELF" -d "$WINE_BIN" | tee "$RUNNER_TEMP/wine-elf-dynamic.txt"
+          if grep -qE "libc\.so\.6|ld-linux" "$RUNNER_TEMP/wine-elf-dynamic.txt"; then
+            echo "ERROR: Wine ARM64 tertaut ke glibc Linux, bukan Android Bionic."
+            exit 1
+          fi
+          "$READELF" -l "$WINE_BIN" | tee "$RUNNER_TEMP/wine-elf-segments.txt"
 
           SAFE_VER="${WINE_REF//\//-}"
-          mkdir -p "$GITHUB_WORKSPACE/dist-runtime"
+          mkdir -p "$RUNNER_TEMP/wine-out/meta" "$GITHUB_WORKSPACE/dist-runtime"
+          cp "$RUNNER_TEMP/wine-elf-header.txt" "$RUNNER_TEMP/wine-elf-dynamic.txt" "$RUNNER_TEMP/wine-elf-segments.txt" "$RUNNER_TEMP/wine-out/meta/"
           ARCHIVE_NAME="wine-${SAFE_VER}-android-arm64-bionic.tar.xz"
-          tar -C "$RUNNER_TEMP/wine-out" -cJf "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME" .
-          test -s "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+          ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+          tar -C "$RUNNER_TEMP/wine-out" -cJf "$ARCHIVE_PATH" .
+          test -s "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" | grep -qE "bin/wine(64)?$"
 
-          python3 - "$ARCHIVE_NAME" "$WINE_REF" <<'PY'
-          import json, sys
-          archive_name, version = sys.argv[1], sys.argv[2]
+          ARCHIVE_NAME="$ARCHIVE_NAME" WINE_REF="$WINE_REF" \
+          python3 - <<'PY'
+          import json, os
           meta = {
               "id": "wine-arm64",
               "name": "Wine Runtime",
-              "version": version,
+              "version": os.environ["WINE_REF"],
               "architecture": "arm64-v8a",
+              "androidAbi": "arm64-v8a",
               "target": "android-bionic-api29-arm64ec",
               "license": "LGPL-2.1-or-later",
-              "fileName": archive_name,
+              "fileName": os.environ["ARCHIVE_NAME"],
           }
-          with open("dist-runtime/wine.meta.json", "w", encoding="utf-8") as f:
+          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime", "wine.meta.json")
+          with open(out_path, "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
           PY
 
-      # Unggah arsip dan metadata Wine ke penyimpanan artefak antar-job.
-      - name: Upload Wine artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Wine ARM64 artifact
+        uses: actions/upload-artifact@v6
         with:
           name: runtime-wine
           path: dist-runtime/
+          if-no-files-found: error
           retention-days: 7
 
-  # ---------------------------------------------------------------------------
-  # 3. MESA / TURNIP VULKAN ICD DRIVER (Adreno KGSL -> Android ARM64 Bionic)
-  # ---------------------------------------------------------------------------
+  # 3. MESA / TURNIP VULKAN ICD DRIVER (ARM64 Android Bionic)
   build-mesa-turnip:
-    name: Build Mesa/Turnip Driver (ARM64 Bionic)
+    name: Build Mesa/Turnip Driver (ARM64 arm64-v8a)
+    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64 == true
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 50
 
     steps:
-      # Ambil kode sumber repositori ini.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      # Pasang Meson, Ninja, Bison, Flex, dan modul Python yang dibutuhkan Mesa.
-      - name: Install Mesa build dependencies
+      - name: Install Mesa build dependencies & ccache
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential meson ninja-build bison flex git python3 python3-pip \
-            python3-mako python3-yaml xz-utils glslang-tools pkg-config
+            python3-mako python3-yaml xz-utils glslang-tools pkg-config ccache
 
-      # Pasang Android NDK r27c untuk toolchain silang Android ARM64.
       - name: Set up Android NDK r27c
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
 
-      # Unduh source code Mesa resmi dari freedesktop.org sesuai tag rilis.
+      - name: Restore ccache (Mesa Turnip ARM64)
+        uses: actions/cache@v5
+        with:
+          path: /tmp/ccache
+          key: ccache-mesa-arm64-${{ inputs.mesa_ref || 'mesa-24.3.4' }}-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          restore-keys: |
+            ccache-mesa-arm64-${{ inputs.mesa_ref || 'mesa-24.3.4' }}-
+            ccache-mesa-arm64-
+
       - name: Clone Mesa source
         shell: bash
         env:
@@ -667,8 +655,7 @@ jobs:
           git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git "$RUNNER_TEMP/mesa-src"
           echo "MESA_REF=$MESA_REF" >> "$GITHUB_ENV"
 
-      # Buat file konfigurasi cross-compile Meson untuk Android API 29 ARM64 Bionic.
-      - name: Generate Meson Android cross-file
+      - name: Generate Meson Android ARM64 cross-file
         shell: bash
         run: |
           set -euo pipefail
@@ -677,8 +664,8 @@ jobs:
           cat > "$RUNNER_TEMP/android-aarch64-cross.txt" <<EOF
           [binaries]
           ar = '$NDK_BIN/llvm-ar'
-          c = ['$NDK_BIN/${TARGET}-clang']
-          cpp = ['$NDK_BIN/${TARGET}-clang++']
+          c = ['ccache', '$NDK_BIN/${TARGET}-clang']
+          cpp = ['ccache', '$NDK_BIN/${TARGET}-clang++']
           c_ld = 'lld'
           cpp_ld = 'lld'
           strip = '$NDK_BIN/llvm-strip'
@@ -691,11 +678,18 @@ jobs:
           endian = 'little'
           EOF
 
-      # Kompilasi driver Vulkan Mesa Turnip (Adreno KGSL) dan kemas ke .tar.xz.
-      - name: Compile Mesa/Turnip & package (.tar.xz)
+      - name: Compile Mesa/Turnip ARM64 & package (.tar.xz)
         shell: bash
         run: |
           set -euo pipefail
+          CPUS=$(nproc)
+          RAM_MB=$(free -m | awk '/Mem:/ {print $2}')
+          JOBS=$(( RAM_MB / 1800 ))
+          [ "$JOBS" -lt 1 ] && JOBS=1
+          [ "$JOBS" -gt "$CPUS" ] && JOBS="$CPUS"
+          echo "Mesa ARM64 parallelism: JOBS=$JOBS (CPUS=$CPUS, RAM_MB=$RAM_MB)"
+          ccache -z || true
+
           meson setup "$RUNNER_TEMP/mesa-build" "$RUNNER_TEMP/mesa-src" \
             --cross-file "$RUNNER_TEMP/android-aarch64-cross.txt" \
             --buildtype=release \
@@ -711,60 +705,72 @@ jobs:
             -Dllvm=disabled \
             -Dshared-glapi=disabled \
             -Dzstd=disabled
-          ninja -C "$RUNNER_TEMP/mesa-build" -j"$(nproc)"
+          ninja -C "$RUNNER_TEMP/mesa-build" -j"$JOBS"
           ninja -C "$RUNNER_TEMP/mesa-build" install
+          ccache -s || true
 
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="$LLVM_BIN/llvm-readelf"
           ICD_SO=$(find "$RUNNER_TEMP/mesa-out" -type f -name "libvulkan_freedreno.so" | head -n1 || true)
           test -n "$ICD_SO" && test -s "$ICD_SO"
-          "$LLVM_BIN/llvm-readelf" -h "$ICD_SO" | grep -q "ELF64"
-          "$LLVM_BIN/llvm-readelf" -h "$ICD_SO" | grep -q "AArch64"
+          "$READELF" -h "$ICD_SO" | tee "$RUNNER_TEMP/turnip64-elf-header.txt"
+          grep -q "ELF64" "$RUNNER_TEMP/turnip64-elf-header.txt"
+          grep -qE "Machine:[[:space:]]+AArch64$" "$RUNNER_TEMP/turnip64-elf-header.txt"
+          "$READELF" -d "$ICD_SO" | tee "$RUNNER_TEMP/turnip64-elf-dynamic.txt"
+          if grep -qE "libc\.so\.6|ld-linux" "$RUNNER_TEMP/turnip64-elf-dynamic.txt"; then
+            echo "ERROR: libvulkan_freedreno.so ARM64 tertaut ke glibc Linux."
+            exit 1
+          fi
 
           SAFE_VER="${MESA_REF//\//-}"
-          mkdir -p "$GITHUB_WORKSPACE/dist-runtime"
+          STAGE="$RUNNER_TEMP/stage-turnip64"
+          mkdir -p "$STAGE/lib" "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime"
+          cp "$ICD_SO" "$STAGE/lib/libvulkan_freedreno.so"
+          cp "$RUNNER_TEMP/turnip64-elf-header.txt" "$RUNNER_TEMP/turnip64-elf-dynamic.txt" "$STAGE/meta/"
           ARCHIVE_NAME="mesa-turnip-${SAFE_VER}-android-arm64-bionic.tar.xz"
-          tar -C "$RUNNER_TEMP/mesa-out" -cJf "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME" .
-          test -s "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+          ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
+          test -s "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" | grep -q "lib/libvulkan_freedreno.so"
 
-          python3 - "$ARCHIVE_NAME" "$MESA_REF" <<'PY'
-          import json, sys
-          archive_name, version = sys.argv[1], sys.argv[2]
+          ARCHIVE_NAME="$ARCHIVE_NAME" MESA_REF="$MESA_REF" \
+          python3 - <<'PY'
+          import json, os
           meta = {
               "id": "mesa-turnip-adreno",
               "name": "Mesa/Turnip Vulkan Driver",
-              "version": version,
+              "version": os.environ["MESA_REF"],
               "architecture": "arm64-v8a",
+              "androidAbi": "arm64-v8a",
               "target": "android-bionic-api29-kgsl",
               "license": "MIT",
-              "fileName": archive_name,
+              "fileName": os.environ["ARCHIVE_NAME"],
           }
-          with open("dist-runtime/mesa-turnip.meta.json", "w", encoding="utf-8") as f:
+          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime", "mesa-turnip.meta.json")
+          with open(out_path, "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
           PY
 
-      # Unggah arsip dan metadata Mesa/Turnip ke penyimpanan artefak antar-job.
-      - name: Upload Mesa/Turnip artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Mesa/Turnip ARM64 artifact
+        uses: actions/upload-artifact@v6
         with:
           name: runtime-mesa-turnip
           path: dist-runtime/
+          if-no-files-found: error
           retention-days: 7
 
-  # ---------------------------------------------------------------------------
-  # 4. DXVK DLL BUNDLE (Direct3D -> Vulkan DLL untuk prefix Wine)
-  # ---------------------------------------------------------------------------
+  # 4. DXVK DLL BUNDLE (Direct3D -> Vulkan PE DLLs untuk prefix Wine)
   build-dxvk:
-    name: Build DXVK DLL Bundle
+    name: Build DXVK DLL Bundle (x64 + x32 PE)
+    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64 == true
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     steps:
-      # Ambil kode sumber repositori ini.
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      # Pasang Meson, Ninja, glslangValidator, dan MinGW-w64 untuk membangun DLL Windows DXVK dari source.
-      - name: Install DXVK build dependencies
+      - name: Install DXVK build dependencies & ccache
         shell: bash
         run: |
           set -euo pipefail
@@ -773,9 +779,17 @@ jobs:
             build-essential meson ninja-build git glslang-tools \
             gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
             gcc-mingw-w64-i686 g++-mingw-w64-i686 \
-            xz-utils python3
+            xz-utils python3 ccache
 
-      # Unduh source code DXVK resmi (termasuk submodule) sesuai tag.
+      - name: Restore ccache (DXVK)
+        uses: actions/cache@v5
+        with:
+          path: /tmp/ccache
+          key: ccache-dxvk-${{ inputs.dxvk_ref || 'v2.5.1' }}-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          restore-keys: |
+            ccache-dxvk-${{ inputs.dxvk_ref || 'v2.5.1' }}-
+            ccache-dxvk-
+
       - name: Clone DXVK source
         shell: bash
         env:
@@ -785,7 +799,6 @@ jobs:
           git clone --depth 1 --recursive --branch "$DXVK_REF" https://github.com/doitsujin/dxvk.git "$RUNNER_TEMP/dxvk-src"
           echo "DXVK_REF=$DXVK_REF" >> "$GITHUB_ENV"
 
-      # Patch konflik redefinisi struct D3D9 di d3d9_include.h bila header MinGW-w64 sudah mendefinisikannya.
       - name: Patch MinGW-w64 d3d9_include.h header conflict
         shell: bash
         run: |
@@ -807,10 +820,7 @@ jobs:
               try:
                   res = subprocess.run(
                       [compiler, "-E", "-x", "c++", "-v", "/dev/null"],
-                      stdout=subprocess.DEVNULL,
-                      stderr=subprocess.PIPE,
-                      text=True,
-                      check=False,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False,
                   )
                   in_dirs = False
                   for line in res.stderr.splitlines():
@@ -829,20 +839,13 @@ jobs:
 
           existing_headers = [p for p in candidate_headers if p.exists()]
           if not existing_headers:
-              print("SKIP: no mingw-w64 d3d9types.h found.")
               sys.exit(0)
-
-          sys_src = "\n".join(
-              p.read_text(encoding="utf-8", errors="ignore") for p in existing_headers
-          )
-          print(f"Checked MinGW headers: {[str(p) for p in existing_headers]}")
-
+          sys_src = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in existing_headers)
           raw_src = inc_path.read_text(encoding="utf-8")
           newline = "\r\n" if "\r\n" in raw_src else "\n"
           src = raw_src.replace("\r\n", "\n")
 
           def inside_dxvk_namespace(text: str, pos: int) -> bool:
-              # Skip definitions already moved inside `namespace dxvk { ... }` (DXVK commit 62b99d7 / 2.6.1+).
               ns_matches = list(re.finditer(r"\bnamespace\s+dxvk\s*\{", text[:pos]))
               for m in reversed(ns_matches):
                   depth = 0
@@ -860,18 +863,14 @@ jobs:
               last_if0 = prefix.rfind("#if 0 /* patched:")
               if last_if0 == -1:
                   return False
-              last_endif = prefix.rfind("#endif")
-              return last_if0 > last_endif
+              return last_if0 > prefix.rfind("#endif")
 
-          def patch_duplicate_typedef(
-              text: str, struct_name: str, alias_name: str, ptr_alias: str | None
-          ) -> tuple[str, bool]:
+          def patch_duplicate_typedef(text: str, struct_name: str, alias_name: str, ptr_alias: str | None) -> tuple[str, bool]:
               pattern = re.compile(
                   rf"typedef\s+struct\s+{re.escape(struct_name)}\b\s*(?://[^\n]*\n\s*|/\*.*?\*/\s*)*\{{",
                   re.DOTALL,
               )
-              offset = 0
-              changed_any = False
+              offset, changed_any = 0, False
               while True:
                   m = pattern.search(text, offset)
                   if not m:
@@ -880,9 +879,7 @@ jobs:
                   if inside_dxvk_namespace(text, start) or inside_disabled_block(text, start):
                       offset = m.end()
                       continue
-                  brace = m.end() - 1
-                  depth = 0
-                  i = brace
+                  depth, i = 0, m.end() - 1
                   while i < len(text):
                       if text[i] == "{":
                           depth += 1
@@ -897,15 +894,10 @@ jobs:
                       continue
                   end = semi + 1
                   block = text[start:end]
-                  replacement_lines = [
-                      f"#if 0 /* patched: already defined in mingw-w64 d3d9types.h ({struct_name}) */",
-                      block,
-                      "#endif",
-                  ]
-                  # Keep pointer typedef if mingw-w64 omits LP* (e.g. LPD3DDEVINFO_RESOURCEMANAGER).
+                  repl_lines = [f"#if 0 /* patched: already defined in mingw-w64 d3d9types.h ({struct_name}) */", block, "#endif"]
                   if ptr_alias and ptr_alias in block and not re.search(rf"\b{re.escape(ptr_alias)}\b", sys_src):
-                      replacement_lines.append(f"typedef {alias_name}* {ptr_alias};")
-                  replacement = "\n".join(replacement_lines)
+                      repl_lines.append(f"typedef {alias_name}* {ptr_alias};")
+                  replacement = "\n".join(repl_lines)
                   text = text[:start] + replacement + text[end:]
                   offset = start + len(replacement)
                   changed_any = True
@@ -920,103 +912,96 @@ jobs:
               ("_D3DDEVINFO_D3D9CACHEUTILIZATION", "D3DDEVINFO_D3D9CACHEUTILIZATION", None),
               ("_D3DDEVINFO_D3D9BANDWIDTHTIMINGS", "D3DDEVINFO_D3D9BANDWIDTHTIMINGS", None),
           ]
-
           changed = False
           for struct_name, alias_name, ptr_alias in targets:
               if re.search(rf"\bstruct\s+{re.escape(struct_name)}\b", sys_src):
                   src, did = patch_duplicate_typedef(src, struct_name, alias_name, ptr_alias)
                   if did:
-                      print(f"Patched duplicate global typedef {struct_name} in {inc_path}")
+                      print(f"Patched duplicate global typedef {struct_name}")
                       changed = True
-                  else:
-                      # Fail loudly if a conflicting global definition somehow stayed unpatched.
-                      for m in re.finditer(rf"typedef\s+struct\s+{re.escape(struct_name)}\b", src):
-                          if not inside_dxvk_namespace(src, m.start()) and not inside_disabled_block(src, m.start()):
-                              raise SystemExit(
-                                  f"ERROR: Found unpatched duplicate global struct {struct_name} in {inc_path}"
-                              )
-
           if changed:
               inc_path.write_text(src.replace("\n", newline), encoding="utf-8")
-              print("--- Relevant section of patched d3d9_include.h ---")
-              for idx, line in enumerate(src.splitlines(), start=1):
-                  if any(k in line for k in ("D3DDEVINFO_RESOURCEMANAGER", "D3DRESOURCESTATS", "patched:")):
-                      print(f"{idx}: {line}")
-          else:
-              print("No duplicate global D3D9 struct patch needed.")
           PY
 
-      # Kompilasi DLL x64 & x32 DXVK lalu kemas ke dalam satu arsip .tar.xz.
-      - name: Compile DXVK DLLs & package (.tar.xz)
+      - name: Compile DXVK DLLs (x64 + x32) & package (.tar.xz)
         shell: bash
         run: |
           set -euo pipefail
+          CPUS=$(nproc)
+          RAM_MB=$(free -m | awk '/Mem:/ {print $2}')
+          JOBS=$(( RAM_MB / 1500 ))
+          [ "$JOBS" -lt 1 ] && JOBS=1
+          [ "$JOBS" -gt "$CPUS" ] && JOBS="$CPUS"
           STAGE="$RUNNER_TEMP/dxvk-out"
           mkdir -p "$STAGE/x64" "$STAGE/x32" "$GITHUB_WORKSPACE/dist-runtime"
+          ccache -z || true
 
           meson setup "$RUNNER_TEMP/dxvk-build64" "$RUNNER_TEMP/dxvk-src" \
             --cross-file "$RUNNER_TEMP/dxvk-src/build-win64.txt" \
             --buildtype=release \
             --prefix="$RUNNER_TEMP/dxvk-inst64"
-          ninja -C "$RUNNER_TEMP/dxvk-build64" -j"$(nproc)" install
+          ninja -C "$RUNNER_TEMP/dxvk-build64" -j"$JOBS" install
           find "$RUNNER_TEMP/dxvk-inst64" -type f -name "*.dll" -exec cp {} "$STAGE/x64/" \;
 
           meson setup "$RUNNER_TEMP/dxvk-build32" "$RUNNER_TEMP/dxvk-src" \
             --cross-file "$RUNNER_TEMP/dxvk-src/build-win32.txt" \
             --buildtype=release \
             --prefix="$RUNNER_TEMP/dxvk-inst32"
-          ninja -C "$RUNNER_TEMP/dxvk-build32" -j"$(nproc)" install
+          ninja -C "$RUNNER_TEMP/dxvk-build32" -j"$JOBS" install
           find "$RUNNER_TEMP/dxvk-inst32" -type f -name "*.dll" -exec cp {} "$STAGE/x32/" \;
+          ccache -s || true
 
           test -n "$(find "$STAGE/x64" -name 'd3d11.dll')"
           test -n "$(find "$STAGE/x32" -name 'd3d11.dll')"
 
           SAFE_VER="${DXVK_REF//\//-}"
           ARCHIVE_NAME="dxvk-${SAFE_VER}-dll-bundle.tar.xz"
-          tar -C "$STAGE" -cJf "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME" .
-          test -s "$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+          ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
+          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
+          test -s "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" | grep -q "x64/d3d11.dll"
+          tar -tJf "$ARCHIVE_PATH" | grep -q "x32/d3d11.dll"
 
-          python3 - "$ARCHIVE_NAME" "$DXVK_REF" <<'PY'
-          import json, sys
-          archive_name, version = sys.argv[1], sys.argv[2]
+          ARCHIVE_NAME="$ARCHIVE_NAME" DXVK_REF="$DXVK_REF" \
+          python3 - <<'PY'
+          import json, os
           meta = {
               "id": "dxvk-vulkan",
               "name": "DXVK DLL Bundle",
-              "version": version,
+              "version": os.environ["DXVK_REF"],
               "architecture": "x64+x32-pe-dll",
+              "androidAbi": "x64+x32-pe-dll",
               "target": "wine-vulkan-prefix",
               "license": "zlib",
-              "fileName": archive_name,
+              "fileName": os.environ["ARCHIVE_NAME"],
           }
-          with open("dist-runtime/dxvk.meta.json", "w", encoding="utf-8") as f:
+          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime", "dxvk.meta.json")
+          with open(out_path, "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
           PY
 
-      # Unggah arsip dan metadata DXVK ke penyimpanan artefak antar-job.
       - name: Upload DXVK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: runtime-dxvk
           path: dist-runtime/
+          if-no-files-found: error
           retention-days: 7
 
-  # ---------------------------------------------------------------------------
-  # 5. GENERATE manifest.json, SHA256SUMS.txt & UPLOAD KE GITHUB RELEASES
-  # ---------------------------------------------------------------------------
+  # 5. PACKAGE, VALIDATE & PUBLISH ARM64 MANIFEST (tanpa kontaminasi ARMv7)
   publish-release:
-    name: Generate manifest.json & Publish GitHub Release
+    name: Validate & Publish ARM64 Runtime Manifest
+    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64 == true
     runs-on: ubuntu-latest
     needs:
       - build-box64
       - build-wine
       - build-mesa-turnip
       - build-dxvk
-    # Hanya job rilis ini yang diberi hak tulis ke GitHub Releases.
     permissions:
       contents: write
 
     steps:
-      # Tentukan tag rilis yang digunakan (tag Git v* atau input manual workflow_dispatch).
       - name: Resolve release tag
         id: tag
         shell: bash
@@ -1032,29 +1017,43 @@ jobs:
           fi
           echo "value=$TAG" >> "$GITHUB_OUTPUT"
 
-      # Unduh seluruh arsip .tar.xz dan file metadata dari ke-4 job build di atas.
-      - name: Download all runtime artifacts
-        uses: actions/download-artifact@v4
+      - name: Download ARM64 runtime artifacts (explicit ABI-isolated names)
+        uses: actions/download-artifact@v6
         with:
-          path: release-assets
-          merge-multiple: true
+          name: runtime-box64
+          path: release-assets-arm64
 
-      # Hitung ukuran byte & checksum SHA-256 asli dari setiap arsip, lalu buat manifest.json dan SHA256SUMS.txt.
-      - name: Build manifest.json and verify SHA-256 checksums
+      - name: Download Wine ARM64 artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: runtime-wine
+          path: release-assets-arm64
+
+      - name: Download Mesa Turnip ARM64 artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: runtime-mesa-turnip
+          path: release-assets-arm64
+
+      - name: Download DXVK artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: runtime-dxvk
+          path: release-assets-arm64
+
+      - name: Validate completeness, anti-contamination, SHA-256 & build manifest.json
         shell: bash
         env:
           REPO_SLUG: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.tag.outputs.value }}
         run: |
           set -euo pipefail
-          cd release-assets
-
-          # Hapus checksum lama bila ada lalu buat SHA256SUMS.txt baru untuk semua .tar.xz.
+          cd release-assets-arm64
           rm -f SHA256SUMS.txt manifest.json
           shopt -s nullglob
           ARCHIVES=( *.tar.xz )
-          if [ "${#ARCHIVES[@]}" -eq 0 ]; then
-            echo "ERROR: Tidak ada arsip .tar.xz yang dihasilkan."
+          if [ "${#ARCHIVES[@]}" -ne 4 ]; then
+            echo "ERROR: Diharapkan tepat 4 arsip ARM64/PE, ditemukan: ${#ARCHIVES[@]} (${ARCHIVES[*]:-none})"
             exit 1
           fi
           sha256sum "${ARCHIVES[@]}" > SHA256SUMS.txt
@@ -1066,11 +1065,17 @@ jobs:
           repo = os.environ["REPO_SLUG"]
           tag = os.environ["RELEASE_TAG"]
           base_url = f"https://github.com/{repo}/releases/download/{urllib.parse.quote(tag, safe='')}"
-
+          expected_ids = {"box64-dynarec", "wine-arm64", "mesa-turnip-adreno", "dxvk-vulkan"}
+          found_ids = set()
           components = []
+
           for meta_path in sorted(glob.glob("*.meta.json")):
               with open(meta_path, "r", encoding="utf-8") as f:
                   meta = json.load(f)
+              cid = meta["id"]
+              abi = meta.get("androidAbi") or meta.get("architecture")
+              if abi in {"armeabi-v7a", "armv7"}:
+                  raise SystemExit(f"ERROR: Kontaminasi ARMv7 terdeteksi pada manifest ARM64: {cid} ({abi})")
               fname = meta["fileName"]
               if not os.path.isfile(fname):
                   raise SystemExit(f"ERROR: File arsip tidak ditemukan: {fname}")
@@ -1081,39 +1086,54 @@ jobs:
               with open(fname, "rb") as af:
                   for chunk in iter(lambda: af.read(1024 * 1024), b""):
                       h.update(chunk)
-              digest = h.hexdigest()
-
+              found_ids.add(cid)
               components.append({
-                  "id": meta["id"],
+                  "id": cid,
                   "name": meta["name"],
                   "version": meta["version"],
                   "architecture": meta["architecture"],
+                  "androidAbi": abi,
                   "target": meta.get("target"),
                   "license": meta.get("license"),
                   "fileName": fname,
                   "fileSizeBytes": size_bytes,
                   "downloadUrl": f"{base_url}/{urllib.parse.quote(fname, safe='')}",
-                  "sha256": digest,
+                  "sha256": h.hexdigest(),
               })
 
+          missing = expected_ids - found_ids
+          if missing:
+              raise SystemExit(f"ERROR: Komponen ARM64 wajib belum lengkap: {sorted(missing)}")
+
           manifest = {
-              "schemaVersion": 1,
+              "schemaVersion": 2,
               "repository": repo,
               "releaseTag": tag,
+              "targetAbi": "arm64-v8a",
               "publishedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "components": components,
           }
           with open("manifest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
               f.write("\n")
-          print(f"manifest.json selesai dibuat dengan {len(components)} komponen terverifikasi.")
+          print(f"PASS: manifest.json ARM64 selesai dengan {len(components)} komponen terverifikasi.")
           PY
-
           cat manifest.json
 
-      # Unggah seluruh file .tar.xz, manifest.json, dan SHA256SUMS.txt ke GitHub Releases secara otomatis.
-      - name: Upload archives and manifest.json to GitHub Releases
-        uses: softprops/action-gh-release@v2
+      - name: Upload ARM64 runtime bundle artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-arm64-bundle
+          path: |
+            release-assets-arm64/*.tar.xz
+            release-assets-arm64/manifest.json
+            release-assets-arm64/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload ARM64 archives & manifest.json to GitHub Releases
+        if: github.event_name == 'push' || inputs.publish_release == true
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.value }}
           name: "NEXORA Runtime ${{ steps.tag.outputs.value }}"
@@ -1121,36 +1141,48 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release-assets/*.tar.xz
-            release-assets/manifest.json
-            release-assets/SHA256SUMS.txt
+            release-assets-arm64/*.tar.xz
+            release-assets-arm64/manifest.json
+            release-assets-arm64/SHA256SUMS.txt
 
-  # ---------------------------------------------------------------------------
-  # 6. ARMv7 32-bit RUNTIME JOBS (opt-in via inputs.include_armv7=true)
-  # Tidak menggunakan continue-on-error; rilis ARM64 v0.1.0-runtime tetap utuh.
-  # ---------------------------------------------------------------------------
+  # ===========================================================================
+  # BAGIAN B: RUNTIME ARMv7 32-BIT (armeabi-v7a / AKTIF SECARA DEFAULT)
+  # Tidak menggunakan continue-on-error; gagal jujur bila sumber upstream
+  # membutuhkan patch Android Bionic tambahan.
+  # ===========================================================================
+
+  # 6. BOX86 (ARMv7 armeabi-v7a)
   build-box86-armv7:
     name: Build Box86 (ARMv7 armeabi-v7a)
-    if: inputs.include_armv7 == true
+    if: github.event_name != 'workflow_dispatch' || inputs.include_armv7 == true
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Install host build dependencies
+      - name: Install host build dependencies & ccache
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build git python3 xz-utils curl
+            build-essential cmake ninja-build git python3 xz-utils curl ccache
 
       - name: Set up Android NDK r27c
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Restore ccache (Box86 ARMv7)
+        uses: actions/cache@v5
+        with:
+          path: /tmp/ccache
+          key: ccache-box86-armv7-${{ inputs.box86_ref || 'v0.3.8' }}-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          restore-keys: |
+            ccache-box86-armv7-${{ inputs.box86_ref || 'v0.3.8' }}-
+            ccache-box86-armv7-
 
       - name: Clone Box86 source
         shell: bash
@@ -1166,21 +1198,34 @@ jobs:
         run: |
           set -euo pipefail
           NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          CPUS=$(nproc)
+          RAM_MB=$(free -m | awk '/Mem:/ {print $2}')
+          JOBS=$(( RAM_MB / 1500 ))
+          [ "$JOBS" -lt 1 ] && JOBS=1
+          [ "$JOBS" -gt "$CPUS" ] && JOBS="$CPUS"
+          echo "Box86 ARMv7 parallelism: JOBS=$JOBS (CPUS=$CPUS, RAM_MB=$RAM_MB)"
+          echo "NOTE: Upstream ptitSeb/box86 menargetkan Linux ARM32 glibc; jika kompilasi gagal karena API glibc/Bionic, log error asli akan ditampilkan."
+          ccache -z || true
+
           cmake -S "$RUNNER_TEMP/box86-src" -B "$RUNNER_TEMP/box86-build" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI="armeabi-v7a" \
             -DANDROID_PLATFORM="android-$ANDROID_API_LEVEL" \
             -DANDROID_STL=c++_shared \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
             -DARM=1 \
             -DARM_DYNAREC=ON \
             -DCMAKE_C_FLAGS="-D_FILE_OFFSET_BITS=64" \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=4096" \
             -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/box86-out"
-          cmake --build "$RUNNER_TEMP/box86-build" --parallel "$(nproc)"
+          cmake --build "$RUNNER_TEMP/box86-build" --parallel "$JOBS"
+          ccache -s || true
           mkdir -p "$RUNNER_TEMP/box86-out/bin"
           cp "$RUNNER_TEMP/box86-build/box86" "$RUNNER_TEMP/box86-out/bin/box86"
 
-      - name: Verify ELF32 ARM (EM_ARM=40) & package Box86 (.tar.xz)
+      - name: Verify ELF32 ARM (EM_ARM=40), Bionic linkage & package Box86 (.tar.xz)
         shell: bash
         run: |
           set -euo pipefail
@@ -1190,69 +1235,113 @@ jobs:
           test -n "$BIN_FILE" && test -s "$BIN_FILE"
           "$READELF" -h "$BIN_FILE" | tee "$RUNNER_TEMP/box86-elf-header.txt"
           grep -q "ELF32" "$RUNNER_TEMP/box86-elf-header.txt"
-          grep -q "ARM$" "$RUNNER_TEMP/box86-elf-header.txt"
+          grep -qE "Machine:[[:space:]]+ARM$" "$RUNNER_TEMP/box86-elf-header.txt"
           if grep -qE "ELF64|AArch64" "$RUNNER_TEMP/box86-elf-header.txt"; then
             echo "ERROR: Kontaminasi ELF64/ARM64 terdeteksi pada Box86 ARMv7."
             exit 1
           fi
           "$READELF" -d "$BIN_FILE" | tee "$RUNNER_TEMP/box86-elf-dynamic.txt"
-          if grep -qE "libc\.so\.6|ld-linux" "$RUNNER_TEMP/box86-elf-dynamic.txt"; then
-            echo "ERROR: Box86 tertaut ke glibc Linux, bukan Android Bionic."
+          if grep -qE "libc\.so\.6|ld-linux|/system/lib64" "$RUNNER_TEMP/box86-elf-dynamic.txt"; then
+            echo "ERROR: Box86 tertaut ke glibc Linux atau /system/lib64, bukan Android Bionic 32-bit."
             exit 1
           fi
+          "$READELF" -l "$BIN_FILE" | tee "$RUNNER_TEMP/box86-elf-segments.txt"
+
           SAFE_VER="${BOX86_REF//\//-}"
           STAGE="$RUNNER_TEMP/stage-box86"
           mkdir -p "$STAGE/bin" "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime-armv7"
           cp "$BIN_FILE" "$STAGE/bin/box86"
-          cp "$RUNNER_TEMP/box86-elf-header.txt" "$RUNNER_TEMP/box86-elf-dynamic.txt" "$STAGE/meta/"
+          cp "$RUNNER_TEMP/box86-elf-header.txt" "$RUNNER_TEMP/box86-elf-dynamic.txt" "$RUNNER_TEMP/box86-elf-segments.txt" "$STAGE/meta/"
           ARCHIVE_NAME="box86-${SAFE_VER}-android-armv7-bionic.tar.xz"
-          tar -C "$STAGE" -cJf "$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME" .
-          python3 - "$ARCHIVE_NAME" "$BOX86_REF" <<'PY'
-          import json, sys
-          archive_name, version = sys.argv[1], sys.argv[2]
-          with open("dist-runtime-armv7/box86.meta.json", "w", encoding="utf-8") as f:
-              json.dump({
-                  "id": "box86-dynarec",
-                  "name": "Box86 (x86 32-bit -> ARMv7)",
-                  "version": version,
-                  "architecture": "armeabi-v7a",
-                  "androidAbi": "armeabi-v7a",
-                  "target": "x86",
-                  "license": "MIT",
-                  "fileName": archive_name,
-              }, f, indent=2)
+          ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME"
+          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
+          test -s "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" | grep -q "bin/box86"
+
+          ARCHIVE_NAME="$ARCHIVE_NAME" BOX86_REF="$BOX86_REF" SEG_PATH="$RUNNER_TEMP/box86-elf-segments.txt" \
+          python3 - <<'PY'
+          import json, os
+          aligns = []
+          with open(os.environ["SEG_PATH"], "r", encoding="utf-8") as sf:
+              for line in sf:
+                  if line.strip().startswith("LOAD"):
+                      parts = line.split()
+                      if parts and parts[-1].startswith("0x"):
+                          aligns.append(int(parts[-1], 16))
+          max_align = max(aligns) if aligns else None
+          meta = {
+              "id": "box86-dynarec",
+              "name": "Box86 (x86 32-bit -> ARMv7)",
+              "version": os.environ["BOX86_REF"],
+              "architecture": "armeabi-v7a",
+              "androidAbi": "armeabi-v7a",
+              "target": "x86",
+              "license": "MIT",
+              "fileName": os.environ["ARCHIVE_NAME"],
+              "maxLoadAlignBytes": max_align,
+              "pageSize4kAligned": all(a >= 4096 for a in aligns) if aligns else None,
+          }
+          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime-armv7", "box86.meta.json")
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
           PY
 
       - name: Upload Box86 ARMv7 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: runtime-box86-armv7
           path: dist-runtime-armv7/
+          if-no-files-found: error
           retention-days: 7
 
+  # 7. WINE 32-BIT (ARMv7 armeabi-v7a)
   build-wine32-armv7:
     name: Build Wine 32-bit (ARMv7 armeabi-v7a)
-    if: inputs.include_armv7 == true
+    if: github.event_name != 'workflow_dispatch' || inputs.include_armv7 == true
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Install host build dependencies
+      - name: Configure swapfile if runner RAM < 10GB
+        shell: bash
+        run: |
+          set -euo pipefail
+          RAM_MB=$(free -m | awk '/Mem:/ {print $2}')
+          echo "Runner RAM: ${RAM_MB} MB"
+          if [ "$RAM_MB" -lt 10240 ] && [ ! -f /swapfile-nexora ]; then
+            sudo fallocate -l 4G /swapfile-nexora || sudo dd if=/dev/zero of=/swapfile-nexora bs=1M count=4096
+            sudo chmod 600 /swapfile-nexora
+            sudo mkswap /swapfile-nexora
+            sudo swapon /swapfile-nexora
+            free -h
+          fi
+
+      - name: Install Wine 32-bit cross-build dependencies & ccache
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential autoconf bison flex git python3 xz-utils pkg-config curl \
+            autoconf automake bison flex gettext libtool pkg-config \
+            build-essential git python3 xz-utils make curl ccache \
             gcc-mingw-w64-i686 g++-mingw-w64-i686
 
       - name: Set up Android NDK r27c
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Restore ccache (Wine 32-bit ARMv7)
+        uses: actions/cache@v5
+        with:
+          path: /tmp/ccache
+          key: ccache-wine32-armv7-${{ inputs.wine_ref || 'wine-9.22' }}-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          restore-keys: |
+            ccache-wine32-armv7-${{ inputs.wine_ref || 'wine-9.22' }}-
+            ccache-wine32-armv7-
 
       - name: Clone Wine source
         shell: bash
@@ -1261,43 +1350,224 @@ jobs:
           WINE_REF: ${{ inputs.wine_ref || 'wine-9.22' }}
         run: |
           set -euo pipefail
+          case "$WINE_REPO" in
+            https://*) ;;
+            *) echo "ERROR: wine_repo wajib menggunakan protokol HTTPS." && exit 1 ;;
+          esac
           git clone --depth 1 --branch "$WINE_REF" "$WINE_REPO" "$RUNNER_TEMP/wine-src"
           echo "WINE_REF=$WINE_REF" >> "$GITHUB_ENV"
 
-      - name: Build host Wine tools
+      - name: Patch wineandroid.drv start_device_callback type (ABI-safe)
         shell: bash
         run: |
           set -euo pipefail
+          python3 - "$RUNNER_TEMP/wine-src/dlls/wineandroid.drv" <<'PY'
+          import pathlib, re, sys
+
+          drv_dir = pathlib.Path(sys.argv[1])
+          if not drv_dir.is_dir():
+              sys.exit(0)
+          uint64_decl_found = any(
+              re.search(r"\bUINT64\s+start_device_callback\s*;", p.read_text(encoding="utf-8", errors="ignore"))
+              for p in drv_dir.rglob("*")
+              if p.is_file() and p.suffix in {".c", ".h", ".in"}
+          )
+          dllmain = drv_dir / "dllmain.c"
+          if not dllmain.is_file():
+              sys.exit(0)
+          src = dllmain.read_text(encoding="utf-8")
+          newline = "\r\n" if "\r\n" in src else "\n"
+          normalized = src.replace("\r\n", "\n")
+          assign_re = re.compile(r"(\b(?:[A-Za-z_]\w*\s*(?:\.|->)\s*)?start_device_callback\s*=\s*)android_start_device(\s*;)")
+          matches = list(assign_re.finditer(normalized))
+          if not matches:
+              sys.exit(0)
+          if not uint64_decl_found:
+              raise SystemExit("ERROR: Deklarasi UINT64 start_device_callback tidak ditemukan.")
+          patched = assign_re.sub(r"\1(UINT64)(UINT_PTR)android_start_device\2", normalized)
+          dllmain.write_text(patched.replace("\n", newline), encoding="utf-8")
+          print(f"Patched {len(matches)} assignment(s) in {dllmain}.")
+          PY
+
+      - name: Patch wineandroid.drv Gradle repositories (replace jcenter)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/wine-src/dlls/wineandroid.drv" <<'PY'
+          import pathlib, re, sys
+
+          drv_dir = pathlib.Path(sys.argv[1])
+          if not drv_dir.is_dir():
+              sys.exit(0)
+          gradle_files = sorted(p for p in drv_dir.rglob("*") if p.is_file() and (p.name.endswith(".gradle") or p.name.endswith(".gradle.in")))
+          def strip_comments(t):
+              return re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", t, flags=re.DOTALL))
+          for gf in gradle_files:
+              raw = gf.read_text(encoding="utf-8")
+              newline = "\r\n" if "\r\n" in raw else "\n"
+              text = raw.replace("\r\n", "\n")
+              changed, offset = False, 0
+              repo_re = re.compile(r"\brepositories\s*\{")
+              while True:
+                  m = repo_re.search(text, offset)
+                  if not m:
+                      break
+                  open_brace, depth = m.end() - 1, 0
+                  i = open_brace
+                  while i < len(text):
+                      if text[i] == "{": depth += 1
+                      elif text[i] == "}":
+                          depth -= 1
+                          if depth == 0: break
+                      i += 1
+                  if depth != 0:
+                      offset = m.end()
+                      continue
+                  body = text[open_brace + 1:i]
+                  code_only = strip_comments(body)
+                  has_jc = bool(re.search(r"\bjcenter\s*\(\s*\)", code_only))
+                  has_mc = bool(re.search(r"\bmavenCentral\s*\(\s*\)", code_only))
+                  has_g = bool(re.search(r"\bgoogle\s*\(\s*\)", code_only))
+                  new_body = body
+                  if has_jc:
+                      rebuilt, rep = [], False
+                      for line in new_body.splitlines(keepends=True):
+                          if re.match(r"^\s*//", line):
+                              rebuilt.append(line)
+                          elif re.search(r"\bjcenter\s*\(\s*\)", line):
+                              if not has_mc and not rep:
+                                  rebuilt.append(re.sub(r"\bjcenter\s*\(\s*\)", "mavenCentral()", line))
+                                  rep, has_mc = True, True
+                              elif re.match(r"^\s*jcenter\s*\(\s*\)\s*;?\s*(?://.*)?$", line):
+                                  pass
+                              else:
+                                  rebuilt.append(re.sub(r"\bjcenter\s*\(\s*\)", "", line))
+                              changed = True
+                          else:
+                              rebuilt.append(line)
+                      new_body = "".join(rebuilt)
+                  if not has_g:
+                      new_body = "\n        google()\n" + new_body.lstrip("\n")
+                      changed = True
+                  if not has_mc:
+                      new_body = new_body.rstrip(" \t") + "\n        mavenCentral()\n"
+                      changed = True
+                  if new_body != body:
+                      text = text[:open_brace + 1] + new_body + text[i:]
+                      offset = open_brace + 1 + len(new_body) + 1
+                  else:
+                      offset = i + 1
+              if changed:
+                  gf.write_text(text.replace("\n", newline), encoding="utf-8")
+                  print(f"Patched Gradle repositories in {gf}")
+          PY
+
+      - name: Build host Wine tools (x86_64 host + nls/locale.nls)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CPUS=$(nproc)
           mkdir -p "$RUNNER_TEMP/wine-tools-build"
           cd "$RUNNER_TEMP/wine-tools-build"
-          "$RUNNER_TEMP/wine-src/configure" --prefix="$RUNNER_TEMP/wine-tools" --without-x --without-freetype --without-vulkan
-          make -j"$(nproc)" __tooldeps__
+          # Ubuntu x86_64 runner memerlukan --enable-win64 saat membangun __tooldeps__ host tanpa multilib 32-bit.
+          "$RUNNER_TEMP/wine-src/configure" --prefix="$RUNNER_TEMP/wine-tools-build" --enable-win64 --without-x --without-freetype --without-vulkan
+          make -j"$CPUS" __tooldeps__
+          if [ -f "$RUNNER_TEMP/wine-src/nls/locale.nls" ]; then
+            mkdir -p "$RUNNER_TEMP/wine-tools-build/nls"
+            cp -f "$RUNNER_TEMP/wine-src/nls/locale.nls" "$RUNNER_TEMP/wine-tools-build/nls/locale.nls"
+          else
+            make -j"$CPUS" nls/locale.nls
+          fi
+          test -s "$RUNNER_TEMP/wine-tools-build/nls/locale.nls"
+          mkdir -p "$RUNNER_TEMP/wine-tools-build/share/wine/nls"
+          cp -f "$RUNNER_TEMP/wine-tools-build/nls/locale.nls" "$RUNNER_TEMP/wine-tools-build/share/wine/nls/locale.nls"
 
       - name: Cross-compile Wine 32-bit for Android ARMv7 (armeabi-v7a)
         shell: bash
         run: |
           set -euo pipefail
           NDK_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CC="$NDK_BIN/armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang"
-          export CXX="$NDK_BIN/armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang++"
+          CPUS=$(nproc)
+          RAM_MB=$(free -m | awk '/Mem:/ {print $2}')
+          JOBS=$(( RAM_MB / 1800 ))
+          [ "$JOBS" -lt 1 ] && JOBS=1
+          [ "$JOBS" -gt "$CPUS" ] && JOBS="$CPUS"
+          echo "Wine 32-bit ARMv7 parallelism: JOBS=$JOBS (CPUS=$CPUS, RAM_MB=$RAM_MB)"
+          ccache -z || true
+
+          TARGET="armv7a-linux-androideabi${ANDROID_API_LEVEL}"
+          WRAP_DIR="$RUNNER_TEMP/ccache-wrappers-armv7"
+          mkdir -p "$WRAP_DIR" "$RUNNER_TEMP/wine32-build" "$RUNNER_TEMP/wine32-out"
+          printf '#!/usr/bin/env bash\nexec ccache "%s/%s-clang" "$@"\n' "$NDK_BIN" "$TARGET" > "$WRAP_DIR/${TARGET}-clang"
+          printf '#!/usr/bin/env bash\nexec ccache "%s/%s-clang++" "$@"\n' "$NDK_BIN" "$TARGET" > "$WRAP_DIR/${TARGET}-clang++"
+          chmod +x "$WRAP_DIR/${TARGET}-clang" "$WRAP_DIR/${TARGET}-clang++"
+
+          export CC="$WRAP_DIR/${TARGET}-clang"
+          export CXX="$WRAP_DIR/${TARGET}-clang++"
           export AR="$NDK_BIN/llvm-ar"
           export RANLIB="$NDK_BIN/llvm-ranlib"
           export STRIP="$NDK_BIN/llvm-strip"
           export CFLAGS="-O2 -fPIC -D_FILE_OFFSET_BITS=64"
           export LDFLAGS="-Wl,-z,max-page-size=4096"
-          mkdir -p "$RUNNER_TEMP/wine32-build" "$RUNNER_TEMP/wine32-out"
           cd "$RUNNER_TEMP/wine32-build"
           "$RUNNER_TEMP/wine-src/configure" \
             --host=armv7a-linux-androideabi \
             --with-wine-tools="$RUNNER_TEMP/wine-tools-build" \
             --enable-archs=i386 \
-            --without-x --without-freetype --without-alsa --without-pulse --without-oss \
-            --without-udev --without-dbus --without-gstreamer --without-krb5 --without-ldap \
+            --without-x --without-wayland --without-freetype --without-alsa --without-pulse --without-oss \
+            --without-udev --without-dbus --without-cups --without-sane --without-gphoto \
+            --without-gstreamer --without-krb5 --without-ldap \
             --prefix="$RUNNER_TEMP/wine32-out"
-          make -j"$(nproc)"
+          # Lewati target opsional dlls/wineandroid.drv/wine-debug.apk (AGP 2.2.1 lawas).
+          python3 - "$RUNNER_TEMP/wine32-build/Makefile" <<'PY'
+          import pathlib, re, sys
+          makefile_path = pathlib.Path(sys.argv[1])
+          if not makefile_path.is_file():
+              sys.exit(0)
+          target = "dlls/wineandroid.drv/wine-debug.apk"
+          token_re = re.compile(r"(?<!\S)" + re.escape(target) + r"(?!\S)")
+          target_rule_re = re.compile(r"^" + re.escape(target) + r"\s*:")
+          lines = makefile_path.read_text(encoding="utf-8").splitlines(keepends=True)
+          out, in_apk_rule, in_cont = [], False, False
+          for line in lines:
+              stripped = line.rstrip("\r\n")
+              eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+              if in_cont:
+                  if not stripped.endswith("\\"):
+                      in_cont = False
+                  continue
+              if in_apk_rule:
+                  if stripped.startswith("\t"):
+                      continue
+                  if stripped == "" or stripped.startswith("#"):
+                      out.append(line)
+                      continue
+                  in_apk_rule = False
+              if target_rule_re.match(stripped):
+                  out.append(f".PHONY: {target}{eol}{target}:{eol}\t@echo \"Skipping optional {target}\"{eol}")
+                  if stripped.endswith("\\"):
+                      in_cont = True
+                  in_apk_rule = True
+                  continue
+              if stripped.startswith("\t") and token_re.search(stripped):
+                  out.append(f"\t@echo \"Skipping optional install/action for {target}\"{eol}")
+                  continue
+              if token_re.search(stripped):
+                  had_cont = stripped.endswith("\\")
+                  body = stripped[:-1] if had_cont else stripped
+                  new_body = re.sub(r"[ \t]{2,}", " ", token_re.sub("", body)).rstrip(" \t")
+                  out.append((f"{new_body} \\{eol}" if new_body else f"\\{eol}") if had_cont else f"{new_body}{eol}")
+                  continue
+              out.append(line)
+          makefile_path.write_text("".join(out), encoding="utf-8")
+          PY
+          mkdir -p "$RUNNER_TEMP/wine32-build/nls"
+          cp -f "$RUNNER_TEMP/wine-tools-build/nls/locale.nls" "$RUNNER_TEMP/wine32-build/nls/locale.nls"
+          make -j"$JOBS"
           make install
+          ccache -s || true
 
-      - name: Verify ELF32 ARM Wine 32-bit & package (.tar.xz)
+      - name: Verify ELF32 ARM Wine 32-bit, Bionic linkage & package (.tar.xz)
         shell: bash
         run: |
           set -euo pipefail
@@ -1307,69 +1577,88 @@ jobs:
           test -n "$WINE_BIN" && test -s "$WINE_BIN"
           "$READELF" -h "$WINE_BIN" | tee "$RUNNER_TEMP/wine32-elf-header.txt"
           grep -q "ELF32" "$RUNNER_TEMP/wine32-elf-header.txt"
-          grep -q "ARM$" "$RUNNER_TEMP/wine32-elf-header.txt"
+          grep -qE "Machine:[[:space:]]+ARM$" "$RUNNER_TEMP/wine32-elf-header.txt"
           if grep -qE "ELF64|AArch64" "$RUNNER_TEMP/wine32-elf-header.txt"; then
             echo "ERROR: Kontaminasi ELF64/ARM64 terdeteksi pada Wine 32-bit."
             exit 1
           fi
           "$READELF" -d "$WINE_BIN" | tee "$RUNNER_TEMP/wine32-elf-dynamic.txt"
-          if grep -qE "libc\.so\.6|ld-linux" "$RUNNER_TEMP/wine32-elf-dynamic.txt"; then
-            echo "ERROR: Wine 32-bit tertaut ke glibc Linux, bukan Android Bionic."
+          if grep -qE "libc\.so\.6|ld-linux|/system/lib64" "$RUNNER_TEMP/wine32-elf-dynamic.txt"; then
+            echo "ERROR: Wine 32-bit tertaut ke glibc Linux atau /system/lib64, bukan Android Bionic 32-bit."
             exit 1
           fi
+          "$READELF" -l "$WINE_BIN" | tee "$RUNNER_TEMP/wine32-elf-segments.txt"
+
           SAFE_VER="${WINE_REF//\//-}"
           STAGE="$RUNNER_TEMP/stage-wine32"
           mkdir -p "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime-armv7"
           cp -a "$RUNNER_TEMP/wine32-out/." "$STAGE/"
-          cp "$RUNNER_TEMP/wine32-elf-header.txt" "$RUNNER_TEMP/wine32-elf-dynamic.txt" "$STAGE/meta/"
+          cp "$RUNNER_TEMP/wine32-elf-header.txt" "$RUNNER_TEMP/wine32-elf-dynamic.txt" "$RUNNER_TEMP/wine32-elf-segments.txt" "$STAGE/meta/"
           ARCHIVE_NAME="wine32-${SAFE_VER}-android-armv7-bionic.tar.xz"
-          tar -C "$STAGE" -cJf "$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME" .
-          python3 - "$ARCHIVE_NAME" "$WINE_REF" <<'PY'
-          import json, sys
-          archive_name, version = sys.argv[1], sys.argv[2]
-          with open("dist-runtime-armv7/wine32.meta.json", "w", encoding="utf-8") as f:
-              json.dump({
-                  "id": "wine-arm32",
-                  "name": "Wine 32-bit (Android ARMv7)",
-                  "version": version,
-                  "architecture": "armeabi-v7a",
-                  "androidAbi": "armeabi-v7a",
-                  "target": "x86",
-                  "license": "LGPL-2.1",
-                  "fileName": archive_name,
-              }, f, indent=2)
+          ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME"
+          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
+          test -s "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" | grep -qE "bin/wine$"
+
+          ARCHIVE_NAME="$ARCHIVE_NAME" WINE_REF="$WINE_REF" \
+          python3 - <<'PY'
+          import json, os
+          meta = {
+              "id": "wine-arm32",
+              "name": "Wine 32-bit (Android ARMv7)",
+              "version": os.environ["WINE_REF"],
+              "architecture": "armeabi-v7a",
+              "androidAbi": "armeabi-v7a",
+              "target": "x86",
+              "license": "LGPL-2.1",
+              "fileName": os.environ["ARCHIVE_NAME"],
+          }
+          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime-armv7", "wine32.meta.json")
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
           PY
 
       - name: Upload Wine 32-bit ARMv7 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: runtime-wine32-armv7
           path: dist-runtime-armv7/
+          if-no-files-found: error
           retention-days: 7
 
+  # 8. MESA TURNIP (ARMv7 armeabi-v7a)
   build-mesa-turnip-armv7:
     name: Build Mesa Turnip (ARMv7 armeabi-v7a)
-    if: inputs.include_armv7 == true
+    if: github.event_name != 'workflow_dispatch' || inputs.include_armv7 == true
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Install host build dependencies
+      - name: Install host build dependencies & ccache
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential meson ninja-build python3 python3-mako python3-yaml \
-            bison flex git xz-utils pkg-config glslang-tools
+            bison flex git xz-utils pkg-config glslang-tools ccache
 
       - name: Set up Android NDK r27c
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Restore ccache (Mesa Turnip ARMv7)
+        uses: actions/cache@v5
+        with:
+          path: /tmp/ccache
+          key: ccache-mesa-armv7-${{ inputs.mesa_ref || 'mesa-24.3.4' }}-${{ hashFiles('.github/workflows/build-runtime.yml') }}
+          restore-keys: |
+            ccache-mesa-armv7-${{ inputs.mesa_ref || 'mesa-24.3.4' }}-
+            ccache-mesa-armv7-
 
       - name: Clone Mesa source
         shell: bash
@@ -1385,13 +1674,24 @@ jobs:
         run: |
           set -euo pipefail
           NDK_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CPUS=$(nproc)
+          RAM_MB=$(free -m | awk '/Mem:/ {print $2}')
+          JOBS=$(( RAM_MB / 1800 ))
+          [ "$JOBS" -lt 1 ] && JOBS=1
+          [ "$JOBS" -gt "$CPUS" ] && JOBS="$CPUS"
+          echo "Mesa ARMv7 parallelism: JOBS=$JOBS (CPUS=$CPUS, RAM_MB=$RAM_MB)"
+          ccache -z || true
+
+          # Wajib pkg-config='false' agar library host x86_64 tidak bocor ke build silang ARMv7.
           cat > "$RUNNER_TEMP/mesa-armv7-cross.txt" <<EOF
           [binaries]
-          c = '$NDK_BIN/armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang'
-          cpp = '$NDK_BIN/armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang++'
           ar = '$NDK_BIN/llvm-ar'
+          c = ['ccache', '$NDK_BIN/armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang']
+          cpp = ['ccache', '$NDK_BIN/armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang++']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
           strip = '$NDK_BIN/llvm-strip'
-          pkg-config = '/usr/bin/pkg-config'
+          pkg-config = 'false'
 
           [host_machine]
           system = 'android'
@@ -1401,13 +1701,24 @@ jobs:
           EOF
           meson setup "$RUNNER_TEMP/mesa-armv7-build" "$RUNNER_TEMP/mesa-src" \
             --cross-file "$RUNNER_TEMP/mesa-armv7-cross.txt" \
-            -Dplatforms=android -Dandroid-stub=true -Dgallium-drivers= \
-            -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl -Dbuildtype=release \
-            --prefix="$RUNNER_TEMP/mesa-armv7-out"
-          ninja -C "$RUNNER_TEMP/mesa-armv7-build"
+            --buildtype=release \
+            --prefix="$RUNNER_TEMP/mesa-armv7-out" \
+            -Dplatforms=android \
+            -Dplatform-sdk-version="$ANDROID_API_LEVEL" \
+            -Dandroid-stub=true \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dllvm=disabled \
+            -Dshared-glapi=disabled \
+            -Dzstd=disabled
+          ninja -C "$RUNNER_TEMP/mesa-armv7-build" -j"$JOBS"
           ninja -C "$RUNNER_TEMP/mesa-armv7-build" install
+          ccache -s || true
 
-      - name: Verify ELF32 ARM libvulkan_freedreno.so & package (.tar.xz)
+      - name: Verify ELF32 ARM libvulkan_freedreno.so, Bionic linkage & package (.tar.xz)
         shell: bash
         run: |
           set -euo pipefail
@@ -1417,56 +1728,86 @@ jobs:
           test -n "$SO_FILE" && test -s "$SO_FILE"
           "$READELF" -h "$SO_FILE" | tee "$RUNNER_TEMP/turnip32-elf-header.txt"
           grep -q "ELF32" "$RUNNER_TEMP/turnip32-elf-header.txt"
-          grep -q "ARM$" "$RUNNER_TEMP/turnip32-elf-header.txt"
+          grep -qE "Machine:[[:space:]]+ARM$" "$RUNNER_TEMP/turnip32-elf-header.txt"
+          if grep -qE "ELF64|AArch64" "$RUNNER_TEMP/turnip32-elf-header.txt"; then
+            echo "ERROR: Kontaminasi ELF64/ARM64 terdeteksi pada Mesa Turnip ARMv7."
+            exit 1
+          fi
+          "$READELF" -d "$SO_FILE" | tee "$RUNNER_TEMP/turnip32-elf-dynamic.txt"
+          if grep -qE "libc\.so\.6|ld-linux|/system/lib64" "$RUNNER_TEMP/turnip32-elf-dynamic.txt"; then
+            echo "ERROR: libvulkan_freedreno.so ARMv7 tertaut ke glibc Linux atau /system/lib64."
+            exit 1
+          fi
+
           SAFE_VER="${MESA_REF//\//-}"
           STAGE="$RUNNER_TEMP/stage-turnip32"
           mkdir -p "$STAGE/lib" "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime-armv7"
           cp "$SO_FILE" "$STAGE/lib/libvulkan_freedreno.so"
-          cp "$RUNNER_TEMP/turnip32-elf-header.txt" "$STAGE/meta/"
+          cp "$RUNNER_TEMP/turnip32-elf-header.txt" "$RUNNER_TEMP/turnip32-elf-dynamic.txt" "$STAGE/meta/"
           ARCHIVE_NAME="mesa-turnip-${SAFE_VER}-android-armv7-bionic.tar.xz"
-          tar -C "$STAGE" -cJf "$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME" .
-          python3 - "$ARCHIVE_NAME" "$MESA_REF" <<'PY'
-          import json, sys
-          archive_name, version = sys.argv[1], sys.argv[2]
-          with open("dist-runtime-armv7/turnip32.meta.json", "w", encoding="utf-8") as f:
-              json.dump({
-                  "id": "mesa-turnip-armv7",
-                  "name": "Mesa Turnip Adreno Vulkan (ARMv7)",
-                  "version": version,
-                  "architecture": "armeabi-v7a",
-                  "androidAbi": "armeabi-v7a",
-                  "target": "all_d3d",
-                  "license": "MIT",
-                  "fileName": archive_name,
-              }, f, indent=2)
+          ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME"
+          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
+          test -s "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" | grep -q "lib/libvulkan_freedreno.so"
+
+          ARCHIVE_NAME="$ARCHIVE_NAME" MESA_REF="$MESA_REF" \
+          python3 - <<'PY'
+          import json, os
+          meta = {
+              "id": "mesa-turnip-armv7",
+              "name": "Mesa Turnip Adreno Vulkan (ARMv7)",
+              "version": os.environ["MESA_REF"],
+              "architecture": "armeabi-v7a",
+              "androidAbi": "armeabi-v7a",
+              "target": "all_d3d",
+              "license": "MIT",
+              "fileName": os.environ["ARCHIVE_NAME"],
+          }
+          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime-armv7", "turnip32.meta.json")
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
           PY
 
       - name: Upload Mesa Turnip ARMv7 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: runtime-turnip-armv7
           path: dist-runtime-armv7/
+          if-no-files-found: error
           retention-days: 7
 
+  # 9. PACKAGE & VALIDATE ARMv7 MANIFEST (tanpa kontaminasi ARM64)
   publish-armv7-manifest:
-    name: Generate manifest-armv7.json & SHA256SUMS.txt
-    if: inputs.include_armv7 == true
+    name: Validate & Bundle ARMv7 Runtime Manifest
+    if: github.event_name != 'workflow_dispatch' || inputs.include_armv7 == true
     needs:
       - build-box86-armv7
       - build-wine32-armv7
       - build-mesa-turnip-armv7
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
 
     steps:
-      - name: Download ARMv7 runtime artifacts
-        uses: actions/download-artifact@v4
+      - name: Download Box86 ARMv7 artifact
+        uses: actions/download-artifact@v6
         with:
+          name: runtime-box86-armv7
           path: release-assets-armv7
-          merge-multiple: true
 
-      - name: Build manifest-armv7.json and verify SHA-256
+      - name: Download Wine 32-bit ARMv7 artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: runtime-wine32-armv7
+          path: release-assets-armv7
+
+      - name: Download Mesa Turnip ARMv7 artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: runtime-turnip-armv7
+          path: release-assets-armv7
+
+      - name: Validate completeness, anti-contamination, SHA-256 & build manifest-armv7.json
         shell: bash
         env:
           REPO_SLUG: ${{ github.repository }}
@@ -1477,7 +1818,10 @@ jobs:
           rm -f SHA256SUMS.txt manifest-armv7.json
           shopt -s nullglob
           ARCHIVES=( *.tar.xz )
-          test "${#ARCHIVES[@]}" -gt 0
+          if [ "${#ARCHIVES[@]}" -ne 3 ]; then
+            echo "ERROR: Diharapkan tepat 3 arsip ARMv7, ditemukan: ${#ARCHIVES[@]} (${ARCHIVES[*]:-none})"
+            exit 1
+          fi
           sha256sum "${ARCHIVES[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           python3 - <<'PY'
@@ -1485,21 +1829,30 @@ jobs:
           repo = os.environ["REPO_SLUG"]
           tag = os.environ["RELEASE_TAG"]
           base_url = f"https://github.com/{repo}/releases/download/{urllib.parse.quote(tag, safe='')}"
+          expected_ids = {"box86-dynarec", "wine-arm32", "mesa-turnip-armv7"}
+          found_ids = set()
           components = []
           for meta_path in sorted(glob.glob("*.meta.json")):
               with open(meta_path, "r", encoding="utf-8") as f:
                   meta = json.load(f)
+              cid = meta["id"]
+              abi = meta.get("androidAbi") or meta.get("architecture")
+              if abi != "armeabi-v7a":
+                  raise SystemExit(f"ERROR: Kontaminasi non-ARMv7 terdeteksi pada manifest ARMv7: {cid} ({abi})")
               fname = meta["fileName"]
+              if not os.path.isfile(fname) or os.path.getsize(fname) <= 0:
+                  raise SystemExit(f"ERROR: Arsip ARMv7 hilang/kosong: {fname}")
               h = hashlib.sha256()
               with open(fname, "rb") as af:
                   for chunk in iter(lambda: af.read(1024 * 1024), b""):
                       h.update(chunk)
+              found_ids.add(cid)
               components.append({
-                  "id": meta["id"],
+                  "id": cid,
                   "name": meta["name"],
                   "version": meta["version"],
                   "architecture": meta["architecture"],
-                  "androidAbi": meta["androidAbi"],
+                  "androidAbi": abi,
                   "target": meta.get("target"),
                   "license": meta.get("license"),
                   "fileName": fname,
@@ -1507,6 +1860,9 @@ jobs:
                   "downloadUrl": f"{base_url}/{urllib.parse.quote(fname, safe='')}",
                   "sha256": h.hexdigest(),
               })
+          missing = expected_ids - found_ids
+          if missing:
+              raise SystemExit(f"ERROR: Komponen ARMv7 wajib belum lengkap: {sorted(missing)}")
           with open("manifest-armv7.json", "w", encoding="utf-8") as f:
               json.dump({
                   "schemaVersion": 2,
@@ -1517,13 +1873,69 @@ jobs:
                   "components": components,
               }, f, indent=2)
               f.write("\n")
+          print(f"PASS: manifest-armv7.json selesai dengan {len(components)} komponen terverifikasi.")
           PY
+          cat manifest-armv7.json
 
-      - name: Upload ARMv7 manifest artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload ARMv7 runtime bundle artifact
+        uses: actions/upload-artifact@v6
         with:
-          name: runtime-armv7-manifest
+          name: runtime-armv7-bundle
           path: |
+            release-assets-armv7/*.tar.xz
             release-assets-armv7/manifest-armv7.json
             release-assets-armv7/SHA256SUMS.txt
+          if-no-files-found: error
           retention-days: 30
+
+  # 10. RINGKASAN STATUS BUILD (JUJUR, TANPA MENYEMBUNYIKAN KEGAGALAN)
+  runtime-build-summary:
+    name: Runtime Build Summary (ARM64 & ARMv7)
+    if: always()
+    needs:
+      - build-box64
+      - build-wine
+      - build-mesa-turnip
+      - build-dxvk
+      - publish-release
+      - build-box86-armv7
+      - build-wine32-armv7
+      - build-mesa-turnip-armv7
+      - publish-armv7-manifest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write honest build summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## NEXORA Runtime Components Build Summary"
+            echo ""
+            echo "| Job | Status |"
+            echo "| --- | --- |"
+            echo "| build-box64 (ARM64) | ${{ needs.build-box64.result }} |"
+            echo "| build-wine (ARM64) | ${{ needs.build-wine.result }} |"
+            echo "| build-mesa-turnip (ARM64) | ${{ needs.build-mesa-turnip.result }} |"
+            echo "| build-dxvk (x64+x32 PE) | ${{ needs.build-dxvk.result }} |"
+            echo "| publish-release (ARM64) | ${{ needs.publish-release.result }} |"
+            echo "| build-box86-armv7 (ARMv7) | ${{ needs.build-box86-armv7.result }} |"
+            echo "| build-wine32-armv7 (ARMv7) | ${{ needs.build-wine32-armv7.result }} |"
+            echo "| build-mesa-turnip-armv7 (ARMv7) | ${{ needs.build-mesa-turnip-armv7.result }} |"
+            echo "| publish-armv7-manifest (ARMv7) | ${{ needs.publish-armv7-manifest.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+          for res in \
+            "${{ needs.build-box64.result }}" \
+            "${{ needs.build-wine.result }}" \
+            "${{ needs.build-mesa-turnip.result }}" \
+            "${{ needs.build-dxvk.result }}" \
+            "${{ needs.publish-release.result }}" \
+            "${{ needs.build-box86-armv7.result }}" \
+            "${{ needs.build-wine32-armv7.result }}" \
+            "${{ needs.build-mesa-turnip-armv7.result }}" \
+            "${{ needs.publish-armv7-manifest.result }}"; do
+            if [ "$res" = "failure" ] || [ "$res" = "cancelled" ]; then
+              echo "ERROR: Satu atau lebih job runtime gagal/dibatalkan ($res)."
+              exit 1
+            fi
+          done

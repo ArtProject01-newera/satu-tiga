@@ -1,0 +1,66 @@
+name: NEXORA Validate Runtime & Manifests
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "scripts/build_runtime_manifest.mjs"
+      - "src/utils/dualArchitectureEngine.ts"
+      - "src/utils/dualArchitectureEngine.test.ts"
+      - "src/data/androidProject/stage18DualArchitectureEngine.ts"
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-runtime:
+    name: Validate Dual-ABI Engine, Scripts, Manifests & Workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Install Node dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "package-lock.json" ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Run TypeScript typecheck & Dual-Architecture test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run lint
+          npx tsx --test src/utils/dualArchitectureEngine.test.ts src/utils/builtInRuntimeCatalog.test.ts src/utils/windowsInstaller.test.ts
+
+      - name: Validate manifest builder script & anti-contamination checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check scripts/build_runtime_manifest.mjs
+          python3 - <<'PY'
+          import ast, pathlib, re, subprocess, tempfile, textwrap
+          forbidden = "continue-on-" + "error:"
+          for wf in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              text = wf.read_text(encoding="utf-8")
+              if forbidden in text:
+                  raise SystemExit(f"ERROR: {forbidden} forbidden in {wf}")
+              for m in re.finditer(r"python3 [^\n]*<<'PY'\n([\s\S]*?)\n([ \t]*)PY", text):
+                  ast.parse(textwrap.dedent(m.group(1)), filename=str(wf))
+              print(f"OK: {wf}")
+          PY
+          echo "PASS: Runtime validation checks completed."

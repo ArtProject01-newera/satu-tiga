@@ -63,6 +63,22 @@ function detectAbiForArtifact(fileName, defaultAbi) {
   return defaultAbi;
 }
 
+function isXzArchive(buf) {
+  return (
+    buf.length >= 6 &&
+    buf[0] === 0xfd &&
+    buf[1] === 0x37 &&
+    buf[2] === 0x7a &&
+    buf[3] === 0x58 &&
+    buf[4] === 0x5a &&
+    buf[5] === 0x00
+  );
+}
+
+function isZipArchive(buf) {
+  return buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07);
+}
+
 function sha256File(filePath) {
   const hash = crypto.createHash('sha256');
   const data = fs.readFileSync(filePath);
@@ -72,14 +88,24 @@ function sha256File(filePath) {
 
 const args = parseArgs(process.argv);
 if (!args.dir || !args.out) {
-  console.error('Usage: node scripts/build_runtime_manifest.mjs --dir <artifact-dir> --out <RuntimeManifest.json> [--abi arm64-v8a|armeabi-v7a] [--base-url https://...]');
+  console.error('Usage: node scripts/build_runtime_manifest.mjs --dir <artifact-dir> --out <RuntimeManifest.json> [--abi arm64-v8a|armeabi-v7a] [--require-ids id1,id2] [--base-url https://...]');
   process.exit(1);
 }
 
-const targetAbi = args.abi === 'armeabi-v7a' ? 'armeabi-v7a' : 'arm64-v8a';
+const explicitAbi = args.abi === 'armeabi-v7a' || args.abi === 'arm64-v8a' ? args.abi : null;
+if (args.abi && !explicitAbi) {
+  throw new Error(`--abi tidak valid: ${args.abi} (gunakan arm64-v8a atau armeabi-v7a)`);
+}
+const targetAbi = explicitAbi ?? 'arm64-v8a';
+const requiredIds = args['require-ids']
+  ? args['require-ids'].split(',').map((s) => s.trim()).filter(Boolean)
+  : [];
 const baseUrl = validateHttpsBaseUrl(args['base-url']);
 const dir = path.resolve(args.dir);
 const files = fs.readdirSync(dir).filter((f) => f.endsWith('.zip') || f.endsWith('.tar.xz') || f.endsWith('.so'));
+if (files.length === 0) {
+  throw new Error(`Tidak ada arsip runtime (.tar.xz, .zip, atau .so) di ${dir}`);
+}
 const components = [];
 
 for (const fileName of files) {
@@ -89,6 +115,18 @@ for (const fileName of files) {
     throw new Error(`Artifact kosong ditolak: ${fileName}`);
   }
   const artifactAbi = detectAbiForArtifact(fileName, targetAbi);
+  if (explicitAbi === 'armeabi-v7a' && artifactAbi === 'arm64-v8a') {
+    throw new Error(`Kontaminasi ARM64 ditolak pada manifest armeabi-v7a: ${fileName}`);
+  }
+  if (explicitAbi === 'arm64-v8a' && artifactAbi === 'armeabi-v7a') {
+    throw new Error(`Kontaminasi ARMv7 ditolak pada manifest arm64-v8a: ${fileName}`);
+  }
+  if (fileName.endsWith('.tar.xz') && !isXzArchive(buf)) {
+    throw new Error(`Artifact .tar.xz tidak memiliki header XZ valid: ${fileName}`);
+  }
+  if (fileName.endsWith('.zip') && !isZipArchive(buf)) {
+    throw new Error(`Artifact .zip tidak memiliki header ZIP valid: ${fileName}`);
+  }
   if (fileName.endsWith('.so')) {
     if (artifactAbi === 'armeabi-v7a' && !isElf32Arm(buf)) {
       throw new Error(`Artifact .so ARMv7 bukan ELF32 EM_ARM (40): ${fileName}`);
@@ -108,6 +146,14 @@ for (const fileName of files) {
     officialDownloadUrl: baseUrl ? `${baseUrl}/${encodeURIComponent(fileName)}` : null,
     minAndroidApi: 29,
   });
+}
+
+if (requiredIds.length > 0) {
+  const foundIds = new Set(components.map((c) => c.id));
+  const missing = requiredIds.filter((req) => !foundIds.has(req));
+  if (missing.length > 0) {
+    throw new Error(`Komponen wajib belum lengkap di manifest ${targetAbi}: ${missing.join(', ')}`);
+  }
 }
 
 const manifest = {
