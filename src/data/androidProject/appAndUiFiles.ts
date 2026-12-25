@@ -5,7 +5,7 @@ export const appAndUiFiles: SourceFileEntry[] = [
     path: 'app/build.gradle.kts',
     module: ':app',
     language: 'gradle',
-    description: 'Konfigurasi build aplikasi NEXORA dengan minSdk 29 dan abiFilters arm64-v8a only.',
+    description: 'Konfigurasi build aplikasi NEXORA dengan minSdk 29 dan split APK terpisah untuk arm64-v8a dan armeabi-v7a.',
     content: `plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -24,16 +24,16 @@ android {
         versionName = "0.2.0-desktop"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        ndk {
-            abiFilters.clear()
-            abiFilters += "arm64-v8a"
-        }
     }
 
+    // Separate per-ABI APKs with identical package name, versionCode, versionName, and signing.
+    // Note: AGP forbids combining defaultConfig.ndk.abiFilters with splits.abi.
     splits {
         abi {
-            isEnable = false
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
         }
     }
 
@@ -53,10 +53,6 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             isDebuggable = true
-            ndk {
-                abiFilters.clear()
-                abiFilters += "arm64-v8a"
-            }
         }
         release {
             isMinifyEnabled = true
@@ -67,8 +63,6 @@ android {
             )
             signingConfig = signingConfigs.findByName("release")
             ndk {
-                abiFilters.clear()
-                abiFilters += "arm64-v8a"
                 debugSymbolLevel = "SYMBOL_TABLE"
             }
         }
@@ -162,7 +156,7 @@ dependencies {
     module: ':app',
     language: 'properties',
     description: 'Aturan R8/ProGuard agar JNI bridge dan kontrak Room tetap aman saat minify.',
-    content: `# Keep JNI bridge methods for arm64-v8a native library
+    content: `# Keep JNI bridge methods for arm64-v8a and armeabi-v7a native libraries
 -keep class com.nexora.nativecore.NexoraNativeBridge { *; }
 -keep class com.nexora.runtime.wine.NativeRuntimeProbe { *; }
 -keep class com.nexora.runtime.builtin.NativeEngineProbe { *; }
@@ -544,7 +538,7 @@ class NexoraApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         NexoraStartupTracker.markAppCreate(SystemClock.elapsedRealtime())
-        NexoraLogger.info("App", "Memulai NEXORA Desktop Environment (arm64-v8a target)")
+        NexoraLogger.info("App", "Memulai NEXORA Desktop Environment (arm64-v8a & armeabi-v7a)")
         container = DefaultNexoraContainer(this)
 
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
@@ -1582,7 +1576,7 @@ android {
         minSdk = 29
         ndk {
             abiFilters.clear()
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
 
@@ -2012,7 +2006,7 @@ android {
         minSdk = 29
         ndk {
             abiFilters.clear()
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
     buildFeatures { compose = true }
@@ -2678,7 +2672,7 @@ fun NexoraDesktopShell(
                             ) {
                                 Text("Build & CI (Advanced Tool)", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    "Target build: arm64-v8a · minSdk 29 (Android 10+) · Database: \${container.database.openHelper.databaseName ?: "nexora.db"}",
+                                    "Target build: arm64-v8a / armeabi-v7a · minSdk 29 (Android 10+) · Database: \${container.database.openHelper.databaseName ?: "nexora.db"}",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 Text(

@@ -498,7 +498,7 @@ export function evaluateBuiltInCatalogReadiness(
 
 export const ZERO_CONFIG_PIPELINE_STEPS = [
   { id: 1, label: 'Deteksi perangkat', detail: 'Memeriksa host OS & lingkungan runtime' },
-  { id: 2, label: 'Deteksi ARM64-v8a', detail: 'Memastikan ABI Android adalah arm64-v8a only' },
+  { id: 2, label: 'Deteksi ABI perangkat', detail: 'App mendukung arm64-v8a & armeabi-v7a; Wine/Box64 khusus arm64-v8a' },
   { id: 3, label: 'Deteksi GPU otomatis', detail: 'Memilih Vulkan/OpenGL ES & menolak Turnip di non-Adreno' },
   { id: 4, label: 'Periksa ruang penyimpanan', detail: 'Minimal 2 GB ruang kosong direkomendasikan' },
   { id: 5, label: 'Muat katalog bawaan developer', detail: 'BuiltInRuntimeRepository tanpa input URL manual' },

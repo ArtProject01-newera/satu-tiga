@@ -212,29 +212,46 @@ class NexoraPerfAndMemoryTest {
     path: 'scripts/verify_apk_arm64.sh',
     module: 'ci',
     language: 'bash',
-    description: 'Skrip verifikasi APK ARM64-only: periksa ABI lib/, minSdk 29 via aapt2, dan validasi signature via apksigner.',
+    description: 'Skrip verifikasi APK per-ABI (arm64-v8a / armeabi-v7a): periksa folder lib/, header ELF64/ELF32, minSdk 29 via aapt2, asset web, dan validasi signature via apksigner.',
     content: `#!/usr/bin/env bash
 set -euo pipefail
 
 APK="\${1:-}"
 REQUIRE_RELEASE_SIGNATURE="\${2:-false}"
+EXPECTED_ABI="\${3:-arm64-v8a}"
 
 if [ -z "$APK" ] || [ ! -f "$APK" ]; then
   echo "ERROR: Berkas APK tidak ditemukan: $APK" >&2
   exit 1
 fi
 
-echo "==> Memvalidasi APK: $APK"
-ABIS=$(unzip -Z1 "$APK" "lib/*" 2>/dev/null | cut -d/ -f2 | sort -u || true)
-echo "ABI native terdeteksi: \${ABIS:-<none>}"
-
-if [ -n "$ABIS" ] && [ "$ABIS" != "arm64-v8a" ]; then
-  echo "ERROR: APK wajib HANYA memuat arm64-v8a, ditemukan: $ABIS" >&2
+if [ "$EXPECTED_ABI" != "arm64-v8a" ] && [ "$EXPECTED_ABI" != "armeabi-v7a" ]; then
+  echo "ERROR: EXPECTED_ABI tidak didukung: $EXPECTED_ABI (hanya arm64-v8a atau armeabi-v7a)" >&2
   exit 1
 fi
 
-if [ "$ABIS" != "arm64-v8a" ]; then
-  echo "ERROR: Library native arm64-v8a (libnexora_native.so) tidak ditemukan di APK!" >&2
+echo "==> Memvalidasi APK: $APK (expected ABI: $EXPECTED_ABI)"
+ABIS=$(unzip -Z1 "$APK" "lib/*" 2>/dev/null | cut -d/ -f2 | sort -u || true)
+echo "ABI native terdeteksi: \${ABIS:-<none>}"
+
+if [ -n "$ABIS" ] && [ "$ABIS" != "$EXPECTED_ABI" ]; then
+  echo "ERROR: APK wajib HANYA memuat $EXPECTED_ABI, ditemukan: $ABIS" >&2
+  exit 1
+fi
+
+if [ "$ABIS" != "$EXPECTED_ABI" ]; then
+  echo "ERROR: Library native $EXPECTED_ABI (libnexora_native.so) tidak ditemukan di APK!" >&2
+  exit 1
+fi
+
+echo "==> Memvalidasi paket library native wajib di lib/$EXPECTED_ABI/..."
+SO_LIST=$(unzip -Z1 "$APK" "lib/$EXPECTED_ABI/*.so" 2>/dev/null || true)
+if ! grep -qx "lib/$EXPECTED_ABI/libnexora_native.so" <<< "$SO_LIST"; then
+  echo "ERROR: lib/$EXPECTED_ABI/libnexora_native.so tidak ditemukan di APK!" >&2
+  exit 1
+fi
+if ! grep -qx "lib/$EXPECTED_ABI/libc++_shared.so" <<< "$SO_LIST"; then
+  echo "ERROR: lib/$EXPECTED_ABI/libc++_shared.so tidak ditemukan di APK!" >&2
   exit 1
 fi
 
@@ -247,16 +264,44 @@ fi
 if [ -n "$READELF_BIN" ]; then
   TMP_SO_DIR=$(mktemp -d)
   trap 'rm -rf "$TMP_SO_DIR"' EXIT
-  unzip -q "$APK" "lib/arm64-v8a/*.so" -d "$TMP_SO_DIR"
-  for so in "$TMP_SO_DIR"/lib/arm64-v8a/*.so; do
+  unzip -q "$APK" "lib/$EXPECTED_ABI/*.so" -d "$TMP_SO_DIR"
+  SO_COUNT=0
+  for so in "$TMP_SO_DIR"/lib/"$EXPECTED_ABI"/*.so; do
     [ -f "$so" ] || continue
-    HDR=$("$READELF_BIN" -h "$so")
-    if ! grep -q "ELF64" <<< "$HDR" || ! grep -q "AArch64" <<< "$HDR"; then
-      echo "ERROR: Library $(basename "$so") bukan ELF64 AArch64 yang valid!" >&2
+    SO_COUNT=$((SO_COUNT + 1))
+    SO_BYTES=$(stat -c%s "$so")
+    if [ "$SO_BYTES" -le 0 ]; then
+      echo "ERROR: Library $(basename "$so") kosong (0 byte)!" >&2
       exit 1
     fi
-    echo "ELF OK: $(basename "$so") ($(stat -c%s "$so") bytes) -> ELF64 AArch64"
+    HDR=$("$READELF_BIN" -h "$so")
+    if [ "$EXPECTED_ABI" = "arm64-v8a" ]; then
+      if ! grep -q "ELF64" <<< "$HDR" || ! grep -q "AArch64" <<< "$HDR"; then
+        echo "ERROR: Library $(basename "$so") bukan ELF64 AArch64 yang valid!" >&2
+        exit 1
+      fi
+      echo "ELF OK: $(basename "$so") ($SO_BYTES bytes) -> ELF64 AArch64"
+    else
+      if ! grep -q "ELF32" <<< "$HDR" || ! grep -qE "Machine:[[:space:]]+ARM$" <<< "$HDR"; then
+        echo "ERROR: Library $(basename "$so") bukan ELF32 ARM yang valid!" >&2
+        exit 1
+      fi
+      echo "ELF OK: $(basename "$so") ($SO_BYTES bytes) -> ELF32 ARM"
+    fi
+    DYN=$("$READELF_BIN" -d "$so")
+    if grep -qE "libc\\.so\\.6|ld-linux" <<< "$DYN"; then
+      echo "ERROR: Library $(basename "$so") menautkan glibc (libc.so.6/ld-linux) yang tidak kompatibel dengan Android Bionic!" >&2
+      exit 1
+    fi
+    if [ "$EXPECTED_ABI" = "armeabi-v7a" ] && grep -q "/system/lib64" <<< "$DYN"; then
+      echo "ERROR: Library 32-bit $(basename "$so") mereferensikan /system/lib64!" >&2
+      exit 1
+    fi
   done
+  if [ "$SO_COUNT" -eq 0 ]; then
+    echo "ERROR: Tidak ada file .so di lib/$EXPECTED_ABI/!" >&2
+    exit 1
+  fi
   rm -rf "$TMP_SO_DIR"
   trap - EXIT
 fi
@@ -309,7 +354,7 @@ if command -v apksigner >/dev/null 2>&1; then
   fi
 fi
 
-echo "PASS: APK lulus validasi ARM64-v8a only, web asset parity & integritas."
+echo "PASS: APK lulus validasi ABI $EXPECTED_ABI, DT_NEEDED Bionic, web asset parity & integritas."
 `,
   },
   {

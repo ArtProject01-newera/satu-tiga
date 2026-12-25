@@ -25,16 +25,22 @@ test('every module declared in settings.gradle.kts has its own build.gradle.kts'
     const gradleFile = findSourceFileByPath(gradlePath);
     assert.ok(gradleFile, `Modul ${mod} kehilangan ${gradlePath}`);
     assert.match(gradleFile.content, /minSdk\s*=\s*29/, `${gradlePath} wajib minSdk = 29`);
-    assert.match(
-      gradleFile.content,
-      /abiFilters\s*\+=\s*"arm64-v8a"/,
-      `${gradlePath} wajib mengunci abiFilters arm64-v8a`
-    );
+    if (mod === ':app') {
+      const codeOnly = gradleFile.content.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+      assert.match(codeOnly, /include\("arm64-v8a",\s*"armeabi-v7a"\)/, `${gradlePath} wajib menyertakan split ABI arm64-v8a & armeabi-v7a`);
+      assert.ok(!codeOnly.includes('abiFilters'), `${gradlePath} tidak boleh menggabungkan ndk.abiFilters dengan splits.abi`);
+    } else {
+      assert.match(
+        gradleFile.content,
+        /abiFilters\s*\+=\s*listOf\("arm64-v8a",\s*"armeabi-v7a"\)/,
+        `${gradlePath} wajib mengunci abiFilters arm64-v8a dan armeabi-v7a`
+      );
+    }
   }
 });
 
 test('no forbidden ABIs appear in build scripts or CMakeLists.txt', () => {
-  const forbidden = ['"armeabi-v7a"', '"x86"', '"x86_64"'];
+  const forbidden = ['"armeabi"', '"x86"', '"x86_64"', '"mips"', '"mips64"'];
   const buildFiles = ALL_ANDROID_SOURCE_FILES.filter(
     (f) =>
       f.path.endsWith('build.gradle.kts') || f.path.endsWith('CMakeLists.txt')
@@ -93,7 +99,9 @@ test('Stage 1 DI, Manifest resources, API 29 guards, and C++20 JNI contract are 
   const cmake = findSourceFileByPath('core/native/src/main/cpp/CMakeLists.txt');
   assert.ok(cmake);
   assert.ok(cmake.content.includes('CMAKE_CXX_STANDARD 20'));
-  assert.ok(cmake.content.includes('NOT ANDROID_ABI STREQUAL "arm64-v8a"'));
+  assert.ok(cmake.content.includes('arm64-v8a'));
+  assert.ok(cmake.content.includes('armeabi-v7a'));
+  assert.ok(cmake.content.includes('_FILE_OFFSET_BITS=64'));
 });
 
 test('Stage 2 Jetpack Compose desktop shell components are wired and complete', () => {
@@ -379,19 +387,25 @@ test('Stage 7 audit fixes, perf/memory guards, APK verification, and GitHub Acti
     assert.ok(pane.content.includes('Dispatchers.IO'), `${panePath} wajib memakai Dispatchers.IO`);
   }
 
-  // GitHub Actions 3-workflow suite: build, quality check, and hardened signed release
+  // GitHub Actions 3-workflow suite: build, quality check, and hardened signed release (dual-ABI)
   const buildCi = findSourceFileByPath('.github/workflows/nexora-android-build.yml')!;
   const qualityCi = findSourceFileByPath('.github/workflows/nexora-quality-check.yml')!;
   const releaseCi = findSourceFileByPath('.github/workflows/nexora-release.yml')!;
   assert.ok(buildCi.content.includes('name: NEXORA Android Build'));
-  assert.ok(buildCi.content.includes('NEXORA-debug.apk'));
-  assert.ok(buildCi.content.includes('NEXORA-release-unsigned.apk'));
+  assert.ok(buildCi.content.includes('NEXORA-ARM64-debug.apk'));
+  assert.ok(buildCi.content.includes('NEXORA-ARMv7-32bit-debug.apk'));
+  assert.ok(buildCi.content.includes('NEXORA-ARM64.apk'));
+  assert.ok(buildCi.content.includes('NEXORA-ARMv7-32bit.apk'));
+  assert.ok(buildCi.content.includes('verifyAllowedAbiPolicy'));
+  assert.ok(buildCi.content.includes('testDebugUnitTest'));
   assert.ok(buildCi.content.includes('scripts/verify_apk_arm64.sh'));
   assert.ok(qualityCi.content.includes('name: NEXORA Quality Check'));
   assert.ok(qualityCi.content.includes('lintDebug'));
   assert.ok(qualityCi.content.includes('testDebugUnitTest'));
   assert.ok(qualityCi.content.includes('THIRD_PARTY_NOTICES.md'));
   assert.ok(releaseCi.content.includes('name: NEXORA Release'));
+  assert.ok(releaseCi.content.includes('NEXORA-ARM64.apk'));
+  assert.ok(releaseCi.content.includes('NEXORA-ARMv7-32bit.apk'));
   assert.ok(releaseCi.content.includes('NEXORA_KEYSTORE_BASE64'));
   assert.ok(releaseCi.content.includes('scripts/verify_apk_arm64.sh'));
   assert.ok(releaseCi.content.includes('if: always()'));
@@ -878,7 +892,7 @@ test('Runtime Manager ARM64 engine wiring, JNI bridges, atomic installer, and CI
   const builtinGradle = findSourceFileByPath('runtime/builtin/build.gradle.kts');
   assert.ok(builtinGradle, 'runtime/builtin/build.gradle.kts wajib ada');
   assert.ok(builtinGradle.content.includes('minSdk = 29'));
-  assert.ok(builtinGradle.content.includes('abiFilters += "arm64-v8a"'));
+  assert.ok(builtinGradle.content.includes('abiFilters += listOf("arm64-v8a", "armeabi-v7a")'));
   assert.ok(!builtinGradle.content.includes('kotlinx.serialization'));
 
   const catalogKt = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeCatalog.kt')!;
@@ -890,14 +904,20 @@ test('Runtime Manager ARM64 engine wiring, JNI bridges, atomic installer, and CI
   assert.ok(cmake.content.includes('runtime_installer_jni.cpp'));
   assert.ok(cmake.content.includes('runtime_engine_probe_jni.cpp'));
   assert.ok(cmake.content.includes('max-page-size=16384'));
+  assert.ok(cmake.content.includes('max-page-size=4096'));
 
   const nativeRuntimeProbe = findSourceFileByPath('runtime/wine-adapter/src/main/java/com/nexora/runtime/wine/NativeRuntimeProbe.kt')!;
   assert.ok(nativeRuntimeProbe.content.includes('getPageSizeBytes'));
   assert.ok(nativeRuntimeProbe.content.includes('getAvailableStorageBytes'));
   assert.ok(nativeRuntimeProbe.content.includes('isArm64Compiled'));
+  assert.ok(nativeRuntimeProbe.content.includes('isArm32Compiled'));
+  assert.ok(nativeRuntimeProbe.content.includes('getPointerSizeBytes'));
 
   const nativeEngineProbe = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/NativeEngineProbe.kt')!;
   assert.ok(nativeEngineProbe.content.includes('isArm64Abi'));
+  assert.ok(nativeEngineProbe.content.includes('isArm32Abi'));
+  assert.ok(nativeEngineProbe.content.includes('getCompiledAbi'));
+  assert.ok(nativeEngineProbe.content.includes('getPointerSizeBytes'));
   assert.ok(nativeEngineProbe.content.includes('hasVulkanLoader'));
 
   const appGradle = findSourceFileByPath('app/build.gradle.kts')!;
@@ -925,6 +945,18 @@ test('Runtime Manager ARM64 engine wiring, JNI bridges, atomic installer, and CI
   const verifyScript = findSourceFileByPath('scripts/verify_apk_arm64.sh')!;
   assert.ok(verifyScript.content.includes('ELF64'));
   assert.ok(verifyScript.content.includes('AArch64'));
+  assert.ok(verifyScript.content.includes('ELF32'));
+  assert.ok(verifyScript.content.includes('armeabi-v7a'));
+  assert.ok(verifyScript.content.includes('libc++_shared.so'));
+  assert.ok(verifyScript.content.includes('libnexora_native.so'));
+  assert.ok(verifyScript.content.includes('libc\\.so\\.6'));
+  assert.ok(verifyScript.content.includes('PASS: APK lulus validasi ABI $EXPECTED_ABI'));
+
+  const auditDoc = findSourceFileByPath('docs/ARMV7_NATIVE_AUDIT.md');
+  assert.ok(auditDoc, 'docs/ARMV7_NATIVE_AUDIT.md wajib ada');
+  assert.ok(auditDoc.content.includes('27.2.12479018'));
+  assert.ok(auditDoc.content.includes('libc++_shared.so'));
+  assert.ok(auditDoc.content.includes('Tidak Tersedia / Belum Teruji'));
 
   const runtimeWfPath = '.github/workflows/nexora-runtime-build.yml';
   const diskWf = fs.readFileSync(runtimeWfPath, 'utf8');
@@ -933,6 +965,11 @@ test('Runtime Manager ARM64 engine wiring, JNI bridges, atomic installer, and CI
   assert.equal(embeddedWf.content, diskWf, `${runtimeWfPath} harus sinkron byte-for-byte dengan buildAndCiFiles.ts`);
   assert.ok(diskWf.includes('llvm-readelf'));
   assert.ok(diskWf.includes('llvm-nm'));
+  assert.ok(diskWf.includes('REQUIRED_JNI_SYMBOLS'));
+  assert.ok(diskWf.includes('elf-dynamic-armeabi-v7a.txt'));
+  assert.ok(diskWf.includes('elf-segments-armeabi-v7a.txt'));
+  assert.ok(diskWf.includes('jni-exports-armeabi-v7a.txt'));
+  assert.ok(diskWf.includes('distinctFromArm64'));
   assert.ok(diskWf.includes('runtime-verification-report.json'));
 });
 

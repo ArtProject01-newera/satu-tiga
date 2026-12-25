@@ -350,6 +350,9 @@ data class NativeCapabilityReport(
     val isArm64: Boolean
         get() = cpuSummary.startsWith("arm64-v8a")
 
+    val isArm32: Boolean
+        get() = cpuSummary.startsWith("armeabi-v7a")
+
     val hasVulkan: Boolean
         get() = vulkanVersionRaw > 0
 }
@@ -359,13 +362,17 @@ data class NativeCapabilityReport(
     path: 'runtime/api/src/main/java/com/nexora/runtime/api/CpuArchitecture.kt',
     module: ':runtime:api',
     language: 'kotlin',
-    description: 'Validator arsitektur ABI yang mengunci NEXORA ke arm64-v8a only.',
+    description: 'Validator arsitektur ABI untuk host aplikasi dual-ABI (arm64-v8a & armeabi-v7a) serta runtime Windows 64-bit (arm64-v8a only).',
     content: `package com.nexora.runtime.api
 
 object Arm64Policy {
     const val ALLOWED_ABI = "arm64-v8a"
+    const val ARM32_ABI = "armeabi-v7a"
+    val ALLOWED_APP_ABIS: Set<String> = setOf(ALLOWED_ABI, ARM32_ABI)
 
     fun isAllowedAbi(abi: String): Boolean = abi.trim().equals(ALLOWED_ABI, ignoreCase = false)
+
+    fun isSupportedAppAbi(abi: String): Boolean = ALLOWED_APP_ABIS.contains(abi.trim())
 
     fun assertDeviceSupportsArm64(supportedAbis: List<String>): Result<Unit> {
         return if (supportedAbis.any { isAllowedAbi(it) }) {
@@ -373,7 +380,19 @@ object Arm64Policy {
         } else {
             Result.failure(
                 UnsupportedOperationException(
-                    "Perangkat tidak mendukung ABI wajib '$ALLOWED_ABI'. Terdeteksi: $supportedAbis"
+                    "Perangkat tidak mendukung ABI wajib '$ALLOWED_ABI' untuk runtime Windows/Box64. Terdeteksi: $supportedAbis"
+                )
+            )
+        }
+    }
+
+    fun assertDeviceSupportsAppAbi(supportedAbis: List<String>): Result<Unit> {
+        return if (supportedAbis.any { isSupportedAppAbi(it) }) {
+            Result.success(Unit)
+        } else {
+            Result.failure(
+                UnsupportedOperationException(
+                    "Perangkat tidak mendukung ABI aplikasi ($ALLOWED_ABI / $ARM32_ABI). Terdeteksi: $supportedAbis"
                 )
             )
         }
@@ -429,16 +448,16 @@ class NexoraShellSmokeTest {
 
 ## Komponen yang Diimplementasikan
 - **Multi-module Gradle Kotlin DSL**: \`:app\`, \`:core:ui\`, \`:core:windowmanager\`, \`:core:data\`, \`:core:system\`, \`:core:native\`, \`:runtime:api\`, \`:runtime:wine-adapter\`, \`:runtime:box64-validator\`.
-- **Android Target & ABI Gate**: \`minSdk = 29\` (Android 10+), \`targetSdk = 35\`, \`abiFilters += "arm64-v8a"\` di seluruh modul + fatal error CMake bila bukan \`arm64-v8a\`.
+- **Android Target & ABI Gate**: \`minSdk = 29\` (Android 10+), \`targetSdk = 35\`, dual-ABI splits \`arm64-v8a\` & \`armeabi-v7a\` + fatal error CMake untuk ABI lain.
 - **Entry Point & Simple DI**: \`NexoraApplication\`, \`DefaultNexoraContainer\` (constructor injection & lazy singletons tanpa Hilt/Dagger), dan \`MainActivity\` edge-to-edge.
 - **Native C++20 / JNI / CMake**: \`nexora_native.h\`, \`nexora_native.cpp\`, \`gpu_probe.cpp\`, \`cpu_features.cpp\`, \`consumer-rules.pro\`, dan \`NexoraNativeBridge.kt\`.
 - **AndroidManifest & Resources**: Icon adaptif vector, tema \`Theme.NEXORA\`, \`strings.xml\`, \`colors.xml\`, \`network_security_config.xml\` (no cleartext), \`data_extraction_rules.xml\`.
 - **Perbaikan Kompatibilitas API 29**: \`PendingIntent.FLAG_MUTABLE\` di-guard untuk \`SDK_INT >= 31\`, dan \`NexoraDesktopShell\` menggunakan \`wineBackend.status().state.name\`.
-- **GitHub Actions CI**: Verifikasi ABI \`arm64-v8a\`, \`verifyNoEmptySourceFiles\`, \`testDebugUnitTest\`, \`:app:assembleDebug\`, dan \`:app:assembleRelease\`.
+- **GitHub Actions CI**: Verifikasi ABI \`arm64-v8a\` & \`armeabi-v7a\`, \`verifyNoEmptySourceFiles\`, \`testDebugUnitTest\`, \`:app:assembleDebug\`, dan \`:app:assembleRelease\`.
 
 ## Perintah Verifikasi Lokal
 \`\`\`bash
-gradle verifyArm64OnlyPolicy verifyNoEmptySourceFiles
+gradle verifyAllowedAbiPolicy verifyNoEmptySourceFiles
 gradle testDebugUnitTest
 gradle :app:assembleDebug
 \`\`\`

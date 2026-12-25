@@ -5,7 +5,7 @@ export const nativeAndRuntimeFiles: SourceFileEntry[] = [
     path: 'core/native/build.gradle.kts',
     module: ':core:native',
     language: 'gradle',
-    description: 'Konfigurasi NDK C++20 + CMake yang dikunci ketat ke arm64-v8a.',
+    description: 'Konfigurasi NDK C++20 + CMake untuk arm64-v8a dan armeabi-v7a.',
     content: `plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
@@ -22,13 +22,14 @@ android {
 
         ndk {
             abiFilters.clear()
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++20", "-Wall", "-Wextra", "-O2")
-                arguments += listOf("-DANDROID_ABI=arm64-v8a", "-DANDROID_STL=c++_shared")
+                cppFlags += listOf("-std=c++20", "-Wall", "-Wextra", "-O2", "-D_FILE_OFFSET_BITS=64")
+                // Do not hardcode -DANDROID_ABI so AGP compiles both arm64-v8a and armeabi-v7a.
+                arguments += listOf("-DANDROID_STL=c++_shared")
             }
         }
     }
@@ -52,12 +53,12 @@ android {
     path: 'core/native/src/main/cpp/CMakeLists.txt',
     module: ':core:native',
     language: 'cmake',
-    description: 'Build C++20 NDK dengan validasi keras agar hanya arm64-v8a yang diizinkan.',
+    description: 'Build C++20 NDK dengan validasi ABI ketat untuk arm64-v8a (64-bit) dan armeabi-v7a (32-bit).',
     content: `cmake_minimum_required(VERSION 3.22.1)
 project(nexora_native LANGUAGES CXX)
 
-if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
-    message(FATAL_ERROR "NEXORA hanya mendukung ABI arm64-v8a. Ditemukan: \${ANDROID_ABI}")
+if(NOT ANDROID_ABI STREQUAL "arm64-v8a" AND NOT ANDROID_ABI STREQUAL "armeabi-v7a")
+    message(FATAL_ERROR "NEXORA hanya mendukung ABI arm64-v8a atau armeabi-v7a. Ditemukan: \${ANDROID_ABI}")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -72,20 +73,30 @@ add_library(nexora_native SHARED
     runtime_engine_probe_jni.cpp
 )
 
-# Release-safe size and symbol visibility optimizations without altering floating-point math
+# Release-safe size and symbol visibility optimizations without altering floating-point math.
+# _FILE_OFFSET_BITS=64 prevents 32-bit off_t/statvfs overflow on armeabi-v7a.
 target_compile_options(nexora_native PRIVATE
     -fvisibility=hidden
     -ffunction-sections
     -fdata-sections
     -O2
+    -D_FILE_OFFSET_BITS=64
 )
 
-# Android 15+ 16KB page size compatibility + dead section stripping for arm64-v8a native libraries
-target_link_options(nexora_native PRIVATE
-    "-Wl,-z,max-page-size=16384"
-    "-Wl,--gc-sections"
-    "-Wl,-O1"
-)
+# Page size alignment: 16KB for arm64-v8a (Android 15+), 4KB for armeabi-v7a (32-bit devices).
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    target_link_options(nexora_native PRIVATE
+        "-Wl,-z,max-page-size=16384"
+        "-Wl,--gc-sections"
+        "-Wl,-O1"
+    )
+else()
+    target_link_options(nexora_native PRIVATE
+        "-Wl,-z,max-page-size=4096"
+        "-Wl,--gc-sections"
+        "-Wl,-O1"
+    )
+endif()
 
 find_library(log-lib log)
 find_library(dl-lib dl)
@@ -310,10 +321,14 @@ std::string probeGpuDetailsJson() {
                     uint32_t count = 0;
                     if (pEnumDevices(instance, &count, nullptr) == VK_SUCCESS && count > 0) {
                         vulkanDeviceCount = count;
-                        std::vector<VkPhysicalDevice> devices(count);
-                        if (pEnumDevices(instance, &count, devices.data()) == VK_SUCCESS) {
+                        // Cap vector allocation to prevent runaway memory use on 32-bit address spaces.
+                        constexpr uint32_t kMaxSafeVkCount = 64u;
+                        uint32_t fetchCount = count > kMaxSafeVkCount ? kMaxSafeVkCount : count;
+                        std::vector<VkPhysicalDevice> devices(fetchCount);
+                        if (pEnumDevices(instance, &fetchCount, devices.data()) == VK_SUCCESS && fetchCount > 0) {
                             VkPhysicalDeviceProperties props{};
                             pGetProps(devices[0], &props);
+                            props.deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1] = '\\0';
                             vulkanApiVersionRaw = props.apiVersion;
                             vulkanDriverVersionRaw = props.driverVersion;
                             vulkanVendorHex = formatHexVendor(props.vendorID);
@@ -325,11 +340,12 @@ std::string probeGpuDetailsJson() {
                                 uint32_t qCount = 0;
                                 pGetQueues(devices[0], &qCount, nullptr);
                                 if (qCount > 0) {
-                                    std::vector<VkQueueFamilyProperties> queues(qCount);
-                                    pGetQueues(devices[0], &qCount, queues.data());
-                                    for (const auto& q : queues) {
-                                        if (q.queueFlags & VK_QUEUE_GRAPHICS_BIT) vulkanHasGraphicsQueue = true;
-                                        if (q.queueFlags & VK_QUEUE_COMPUTE_BIT) vulkanHasComputeQueue = true;
+                                    uint32_t safeQCount = qCount > kMaxSafeVkCount ? kMaxSafeVkCount : qCount;
+                                    std::vector<VkQueueFamilyProperties> queues(safeQCount);
+                                    pGetQueues(devices[0], &safeQCount, queues.data());
+                                    for (uint32_t qi = 0; qi < safeQCount; ++qi) {
+                                        if (queues[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) vulkanHasGraphicsQueue = true;
+                                        if (queues[qi].queueFlags & VK_QUEUE_COMPUTE_BIT) vulkanHasComputeQueue = true;
                                     }
                                 }
                             }
@@ -500,14 +516,14 @@ std::string probeGpuDetailsJson() {
     path: 'core/native/src/main/cpp/cpu_features.cpp',
     module: ':core:native',
     language: 'cpp',
-    description: 'Deteksi arsitektur ARM64, jumlah core online, dan ekstensi CPU (NEON, FP16, AES, SHA2, CRC32, ATOMICS, DOTPROD, SVE) melalui getauxval.',
+    description: 'Deteksi arsitektur ARM64 (arm64-v8a) dan ARMv7 32-bit (armeabi-v7a), jumlah core online, dan ekstensi CPU melalui getauxval.',
     content: `#include "nexora_native.h"
 
 #include <sstream>
 #include <string>
 #include <sys/auxv.h>
 #include <unistd.h>
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__arm__)
 #include <asm/hwcap.h>
 #endif
 
@@ -539,6 +555,33 @@ std::string detectCpuSummary() {
     if ((hwcap & HWCAP_SVE) != 0) out += " +SVE";
 #endif
     return out;
+#elif defined(__arm__)
+    const unsigned long hwcap = getauxval(AT_HWCAP);
+#ifdef AT_HWCAP2
+    const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+#else
+    const unsigned long hwcap2 = 0;
+#endif
+    std::string out = "armeabi-v7a";
+#ifdef HWCAP_NEON
+    if ((hwcap & HWCAP_NEON) != 0) out += " +NEON";
+#endif
+#ifdef HWCAP_VFPv4
+    if ((hwcap & HWCAP_VFPv4) != 0) out += " +VFPv4";
+#endif
+#ifdef HWCAP_IDIVA
+    if ((hwcap & HWCAP_IDIVA) != 0) out += " +IDIVA";
+#endif
+#ifdef HWCAP2_AES
+    if ((hwcap2 & HWCAP2_AES) != 0) out += " +AES";
+#endif
+#ifdef HWCAP2_SHA2
+    if ((hwcap2 & HWCAP2_SHA2) != 0) out += " +SHA2";
+#endif
+#ifdef HWCAP2_CRC32
+    if ((hwcap2 & HWCAP2_CRC32) != 0) out += " +CRC32";
+#endif
+    return out;
 #else
     return "unsupported-abi";
 #endif
@@ -547,6 +590,7 @@ std::string detectCpuSummary() {
 std::string probeCpuDetailsJson() {
     const long onlineCores = sysconf(_SC_NPROCESSORS_ONLN);
     bool isArm64 = false;
+    bool isArm32 = false;
     bool neon = false;
     bool fp16 = false;
     bool aes = false;
@@ -555,9 +599,11 @@ std::string probeCpuDetailsJson() {
     bool atomics = false;
     bool dotprod = false;
     bool sve = false;
+    const char* abiName = "unsupported-abi";
 
 #if defined(__aarch64__)
     isArm64 = true;
+    abiName = "arm64-v8a";
     const unsigned long hwcap = getauxval(AT_HWCAP);
 #ifdef HWCAP_ASIMD
     neon = (hwcap & HWCAP_ASIMD) != 0;
@@ -583,12 +629,36 @@ std::string probeCpuDetailsJson() {
 #ifdef HWCAP_SVE
     sve = (hwcap & HWCAP_SVE) != 0;
 #endif
+#elif defined(__arm__)
+    isArm32 = true;
+    abiName = "armeabi-v7a";
+    const unsigned long hwcap = getauxval(AT_HWCAP);
+#ifdef AT_HWCAP2
+    const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+#else
+    const unsigned long hwcap2 = 0;
+#endif
+#ifdef HWCAP_NEON
+    neon = (hwcap & HWCAP_NEON) != 0;
+#endif
+#ifdef HWCAP2_AES
+    aes = (hwcap2 & HWCAP2_AES) != 0;
+#endif
+#ifdef HWCAP2_SHA2
+    sha2 = (hwcap2 & HWCAP2_SHA2) != 0;
+#endif
+#ifdef HWCAP2_CRC32
+    crc32 = (hwcap2 & HWCAP2_CRC32) != 0;
+#endif
 #endif
 
+    const unsigned long pointerBits = static_cast<unsigned long>(sizeof(void*) * 8u);
     std::ostringstream oss;
     oss << "{"
-        << "\\"abi\\":\\"" << (isArm64 ? "arm64-v8a" : "unsupported-abi") << "\\","
+        << "\\"abi\\":\\"" << abiName << "\\","
         << "\\"isArm64\\":" << (isArm64 ? "true" : "false") << ","
+        << "\\"isArm32\\":" << (isArm32 ? "true" : "false") << ","
+        << "\\"pointerBits\\":" << pointerBits << ","
         << "\\"onlineCores\\":" << (onlineCores > 0 ? onlineCores : 0) << ","
         << "\\"summary\\":\\"" << detectCpuSummary() << "\\","
         << "\\"features\\":{"
@@ -708,7 +778,7 @@ android {
         minSdk = 29
         ndk {
             abiFilters.clear()
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
     compileOptions {
@@ -862,7 +932,7 @@ android {
         minSdk = 29
         ndk {
             abiFilters.clear()
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
     compileOptions {
@@ -1072,7 +1142,7 @@ android {
         minSdk = 29
         ndk {
             abiFilters.clear()
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
     compileOptions {

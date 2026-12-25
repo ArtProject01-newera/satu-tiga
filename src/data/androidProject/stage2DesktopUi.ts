@@ -537,7 +537,7 @@ fun StartMenuAndAppDrawer(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("NEXORA · arm64-v8a · API 29+", style = MaterialTheme.typography.labelSmall)
+                Text("NEXORA · ARM64 / ARMv7 · API 29+", style = MaterialTheme.typography.labelSmall)
                 TextButton(onClick = onToggleTheme) {
                     Text(if (darkTheme) "Mode Terang" else "Mode Gelap")
                 }

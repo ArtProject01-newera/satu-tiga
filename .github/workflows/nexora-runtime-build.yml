@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   build-runtime-native:
-    name: Build & Verify ARM64-v8a Native Runtime Bridge
+    name: Build & Verify Dual-ABI Native Bridge (arm64-v8a & armeabi-v7a)
     runs-on: ubuntu-latest
     timeout-minutes: 35
 
@@ -116,15 +116,15 @@ jobs:
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           fi
 
-      - name: Build :core:native & :runtime:builtin (arm64-v8a) and run JUnit tests
+      - name: Build :core:native & :runtime:builtin (arm64-v8a & armeabi-v7a) and run JUnit tests
         id: build_native
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD verifyArm64OnlyPolicy :core:native:assembleRelease :runtime:builtin:compileDebugKotlin :runtime:builtin:compileReleaseKotlin :runtime:builtin:testDebugUnitTest :runtime:builtin:testReleaseUnitTest :runtime:builtin:assembleDebug :runtime:builtin:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/runtime-artifacts/reports/gradle-runtime.log"
+          $GRADLE_CMD verifyAllowedAbiPolicy :core:native:assembleRelease :runtime:builtin:compileDebugKotlin :runtime:builtin:compileReleaseKotlin :runtime:builtin:testDebugUnitTest :runtime:builtin:testReleaseUnitTest :runtime:builtin:assembleDebug :runtime:builtin:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/runtime-artifacts/reports/gradle-runtime.log"
 
-      - name: Inspect ELF64 AArch64 headers, dynamic deps, 16KB alignment, JNI exports, and SHA-256 manifest
+      - name: Inspect ELF64 (arm64-v8a) & ELF32 (armeabi-v7a) headers, dynamic deps, alignment, JNI exports, and SHA-256 manifest
         id: verify_elf
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
@@ -150,57 +150,148 @@ jobs:
           grep -q "ELF64" <<< "$ELF_HEADER"
           grep -q "AArch64" <<< "$ELF_HEADER"
 
+          REQUIRED_JNI_SYMBOLS=(
+            "Java_com_nexora_nativecore_NexoraNativeBridge_probeVulkanInstanceVersion"
+            "Java_com_nexora_nativecore_NexoraNativeBridge_probeEglAvailability"
+            "Java_com_nexora_nativecore_NexoraNativeBridge_getCpuSummary"
+            "Java_com_nexora_nativecore_NexoraNativeBridge_probeGpuDetailsJson"
+            "Java_com_nexora_nativecore_NexoraNativeBridge_probeCpuDetailsJson"
+            "Java_com_nexora_runtime_wine_NativeRuntimeProbe_getPageSizeBytes"
+            "Java_com_nexora_runtime_wine_NativeRuntimeProbe_getAvailableStorageBytes"
+            "Java_com_nexora_runtime_wine_NativeRuntimeProbe_isArm64Compiled"
+            "Java_com_nexora_runtime_wine_NativeRuntimeProbe_isArm32Compiled"
+            "Java_com_nexora_runtime_wine_NativeRuntimeProbe_getPointerSizeBytes"
+            "Java_com_nexora_runtime_builtin_NativeEngineProbe_isArm64Abi"
+            "Java_com_nexora_runtime_builtin_NativeEngineProbe_isArm32Abi"
+            "Java_com_nexora_runtime_builtin_NativeEngineProbe_getCompiledAbi"
+            "Java_com_nexora_runtime_builtin_NativeEngineProbe_getPointerSizeBytes"
+            "Java_com_nexora_runtime_builtin_NativeEngineProbe_hasVulkanLoader"
+          )
+
           ELF_DYNAMIC=$("$READELF" -d "$SO_COPY")
           echo "$ELF_DYNAMIC" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-dynamic.txt"
+          if grep -qE "libc\.so\.6|ld-linux" <<< "$ELF_DYNAMIC"; then
+            echo "ERROR: arm64-v8a libnexora_native.so links against glibc!" >&2
+            exit 1
+          fi
 
           ELF_SEGMENTS=$("$READELF" -l "$SO_COPY")
           echo "$ELF_SEGMENTS" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-segments.txt"
 
           JNI_EXPORTS=$("$NM" -D --defined-only "$SO_COPY")
           echo "$JNI_EXPORTS" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/jni-exports.txt"
-          grep -q "Java_com_nexora_runtime_wine_NativeRuntimeProbe_getPageSizeBytes" <<< "$JNI_EXPORTS"
-          grep -q "Java_com_nexora_runtime_wine_NativeRuntimeProbe_getAvailableStorageBytes" <<< "$JNI_EXPORTS"
-          grep -q "Java_com_nexora_runtime_wine_NativeRuntimeProbe_isArm64Compiled" <<< "$JNI_EXPORTS"
-          grep -q "Java_com_nexora_runtime_builtin_NativeEngineProbe_isArm64Abi" <<< "$JNI_EXPORTS"
-          grep -q "Java_com_nexora_runtime_builtin_NativeEngineProbe_hasVulkanLoader" <<< "$JNI_EXPORTS"
+          for sym in "${REQUIRED_JNI_SYMBOLS[@]}"; do
+            if ! grep -q "$sym" <<< "$JNI_EXPORTS"; then
+              echo "ERROR: Missing arm64-v8a JNI export: $sym" >&2
+              exit 1
+            fi
+          done
 
+          SO_ARM32=$(find core/native/build -name "libnexora_native.so" -path "*armeabi-v7a*" | head -n1 || true)
+          if [ -z "$SO_ARM32" ] || [ ! -f "$SO_ARM32" ]; then
+            echo "ERROR: libnexora_native.so for armeabi-v7a was not produced."
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/runtime-artifacts/native/armeabi-v7a"
+          ARM32_SO_COPY="$GITHUB_WORKSPACE/runtime-artifacts/native/armeabi-v7a/libnexora_native.so"
+          cp "$SO_ARM32" "$ARM32_SO_COPY"
+          ARM32_HDR=$("$READELF" -h "$ARM32_SO_COPY")
+          echo "$ARM32_HDR" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-header-armeabi-v7a.txt"
+          grep -q "ELF32" <<< "$ARM32_HDR"
+          grep -qE "Machine:[[:space:]]+ARM$" <<< "$ARM32_HDR"
+
+          ARM32_DYNAMIC=$("$READELF" -d "$ARM32_SO_COPY")
+          echo "$ARM32_DYNAMIC" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-dynamic-armeabi-v7a.txt"
+          if grep -qE "libc\.so\.6|ld-linux|/system/lib64" <<< "$ARM32_DYNAMIC"; then
+            echo "ERROR: armeabi-v7a libnexora_native.so links against glibc or /system/lib64!" >&2
+            exit 1
+          fi
+
+          ARM32_SEGMENTS=$("$READELF" -l "$ARM32_SO_COPY")
+          echo "$ARM32_SEGMENTS" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-segments-armeabi-v7a.txt"
+
+          ARM32_JNI=$("$NM" -D --defined-only "$ARM32_SO_COPY")
+          echo "$ARM32_JNI" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/jni-exports-armeabi-v7a.txt"
+          for sym in "${REQUIRED_JNI_SYMBOLS[@]}"; do
+            if ! grep -q "$sym" <<< "$ARM32_JNI"; then
+              echo "ERROR: Missing armeabi-v7a JNI export: $sym" >&2
+              exit 1
+            fi
+          done
+
+          # Verify NDK libc++_shared.so exists for both ABIs with matching ELF architectures
+          CXX_ARM64=$(find core/native/build -name "libc++_shared.so" -path "*arm64-v8a*" | head -n1 || true)
+          CXX_ARM32=$(find core/native/build -name "libc++_shared.so" -path "*armeabi-v7a*" | head -n1 || true)
+          if [ -n "$CXX_ARM64" ] && [ -f "$CXX_ARM64" ]; then
+            CXX64_HDR=$("$READELF" -h "$CXX_ARM64")
+            grep -q "ELF64" <<< "$CXX64_HDR" && grep -q "AArch64" <<< "$CXX64_HDR"
+            cp "$CXX_ARM64" "$GITHUB_WORKSPACE/runtime-artifacts/native/libc++_shared.so"
+          fi
+          if [ -n "$CXX_ARM32" ] && [ -f "$CXX_ARM32" ]; then
+            CXX32_HDR=$("$READELF" -h "$CXX_ARM32")
+            grep -q "ELF32" <<< "$CXX32_HDR" && grep -qE "Machine:[[:space:]]+ARM$" <<< "$CXX32_HDR"
+            cp "$CXX_ARM32" "$GITHUB_WORKSPACE/runtime-artifacts/native/armeabi-v7a/libc++_shared.so"
+          fi
+
+          ARM32_SIZE=$(stat -c%s "$ARM32_SO_COPY")
+          ARM32_SHA256=$(sha256sum "$ARM32_SO_COPY" | awk '{print $1}')
           SO_SIZE=$(stat -c%s "$SO_COPY")
           SO_SHA256=$(sha256sum "$SO_COPY" | awk '{print $1}')
-          (cd "$GITHUB_WORKSPACE/runtime-artifacts/native" && sha256sum "libnexora_native.so" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt")
+          if [ "$SO_SHA256" = "$ARM32_SHA256" ]; then
+            echo "ERROR: Anti-substitution check failed — arm64-v8a and armeabi-v7a binaries have identical SHA-256!" >&2
+            exit 1
+          fi
+          (cd "$GITHUB_WORKSPACE/runtime-artifacts/native" && sha256sum "libnexora_native.so" "armeabi-v7a/libnexora_native.so" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt")
           (cd "$GITHUB_WORKSPACE/runtime-artifacts/native" && sha256sum -c "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt")
 
           CATALOG_PATH="runtime/builtin/src/main/assets/builtin-runtime-catalog.json"
           DYNAMIC_PATH="$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-dynamic.txt"
           SEGMENTS_PATH="$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-segments.txt"
+          ARM32_DYNAMIC_PATH="$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-dynamic-armeabi-v7a.txt"
+          ARM32_SEGMENTS_PATH="$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-segments-armeabi-v7a.txt"
           REPORT_PATH="$GITHUB_WORKSPACE/runtime-artifacts/reports/runtime-verification-report.json"
           MANIFEST_PATH="$GITHUB_WORKSPACE/runtime-artifacts/reports/runtime-manifest-arm64.json"
 
           CATALOG_PATH="$CATALOG_PATH" \
           DYNAMIC_PATH="$DYNAMIC_PATH" \
           SEGMENTS_PATH="$SEGMENTS_PATH" \
+          ARM32_DYNAMIC_PATH="$ARM32_DYNAMIC_PATH" \
+          ARM32_SEGMENTS_PATH="$ARM32_SEGMENTS_PATH" \
           REPORT_PATH="$REPORT_PATH" \
           MANIFEST_PATH="$MANIFEST_PATH" \
           SO_SIZE="$SO_SIZE" \
           SO_SHA256="$SO_SHA256" \
+          ARM32_SIZE="$ARM32_SIZE" \
+          ARM32_SHA256="$ARM32_SHA256" \
           python3 - <<'PY'
           import json, os, re
 
+          def parse_needed(path):
+              with open(path, "r", encoding="utf-8") as f:
+                  return re.findall(r"Shared library:\s*\[([^\]]+)\]", f.read())
+
+          def parse_load_aligns(path):
+              aligns = []
+              with open(path, "r", encoding="utf-8") as f:
+                  for line in f:
+                      if line.strip().startswith("LOAD"):
+                          parts = line.split()
+                          if parts and parts[-1].startswith("0x"):
+                              aligns.append(int(parts[-1], 16))
+              return aligns
+
           with open(os.environ["CATALOG_PATH"], "r", encoding="utf-8") as f:
               catalog = json.load(f)
-          with open(os.environ["DYNAMIC_PATH"], "r", encoding="utf-8") as f:
-              dyn_text = f.read()
-          with open(os.environ["SEGMENTS_PATH"], "r", encoding="utf-8") as f:
-              seg_text = f.read()
 
-          needed = re.findall(r"Shared library:\s*\[([^\]]+)\]", dyn_text)
-          load_aligns = []
-          for line in seg_text.splitlines():
-              if line.strip().startswith("LOAD"):
-                  parts = line.split()
-                  if parts and parts[-1].startswith("0x"):
-                      load_aligns.append(int(parts[-1], 16))
+          needed = parse_needed(os.environ["DYNAMIC_PATH"])
+          load_aligns = parse_load_aligns(os.environ["SEGMENTS_PATH"])
           max_align = max(load_aligns) if load_aligns else None
           aligned_16k = all(a >= 16384 for a in load_aligns) if load_aligns else None
+
+          arm32_needed = parse_needed(os.environ["ARM32_DYNAMIC_PATH"])
+          arm32_aligns = parse_load_aligns(os.environ["ARM32_SEGMENTS_PATH"])
+          arm32_max_align = max(arm32_aligns) if arm32_aligns else None
+          arm32_aligned_4k = all(a >= 4096 for a in arm32_aligns) if arm32_aligns else None
 
           components = catalog.get("components", [])
           bundled = [
@@ -212,9 +303,13 @@ jobs:
 
           so_size = int(os.environ["SO_SIZE"])
           so_sha = os.environ["SO_SHA256"]
+          arm32_size = int(os.environ["ARM32_SIZE"])
+          arm32_sha = os.environ["ARM32_SHA256"]
 
           report = {
               "targetAbi": "arm64-v8a",
+              "supportedAppAbis": ["arm64-v8a", "armeabi-v7a"],
+              "windowsRuntimeAbis": ["arm64-v8a"],
               "minAndroidApi": 29,
               "nativeBridgeBuilt": True,
               "nativeBridge": {
@@ -226,18 +321,33 @@ jobs:
                   "neededLibraries": needed,
                   "maxLoadAlignBytes": max_align,
                   "pageSize16kAligned": aligned_16k,
-                  "jniSymbolsVerified": True
+                  "jniSymbolsVerified": True,
+                  "jniExportCount": 15
+              },
+              "armeabiV7aNativeBridge": {
+                  "fileName": "armeabi-v7a/libnexora_native.so",
+                  "elfClass": "ELF32",
+                  "machine": "ARM",
+                  "sizeBytes": arm32_size,
+                  "sha256": arm32_sha,
+                  "neededLibraries": arm32_needed,
+                  "maxLoadAlignBytes": arm32_max_align,
+                  "pageSize4kAligned": arm32_aligned_4k,
+                  "distinctFromArm64": so_sha != arm32_sha,
+                  "jniSymbolsVerified": True,
+                  "jniExportCount": 15
               },
               "upstreamCatalogTotal": len(components),
               "upstreamComponentsBundled": len(bundled),
               "upstreamComponentsReady": bundled,
               "honestRuntimeStatus": "READY" if len(bundled) >= 3 else "UNSUPPORTED",
-              "note": "libnexora_native.so bridge verified. Upstream Wine/Box64/Mesa/DXVK/VKD3D binaries are NOT claimed ready until genuinely compiled, signed, and hashed."
+              "note": "libnexora_native.so verified for both arm64-v8a (ELF64) and armeabi-v7a (ELF32) with all 15 JNI symbols and Bionic DT_NEEDED checks. Upstream Wine/Box64/Mesa/DXVK/VKD3D binaries remain arm64-v8a-only and are NOT claimed ready until genuinely compiled, signed, and hashed."
           }
 
           manifest = {
               "schemaVersion": 1,
               "targetAbi": "arm64-v8a",
+              "supportedAppAbis": ["arm64-v8a", "armeabi-v7a"],
               "minAndroidApi": 29,
               "nativeBridge": {
                   "id": "nexora-native-bridge",
@@ -248,6 +358,16 @@ jobs:
                   "neededLibraries": needed,
                   "pageSize16kAligned": aligned_16k
               },
+              "armeabiV7aNativeBridge": {
+                  "id": "nexora-native-bridge-armv7",
+                  "fileName": "armeabi-v7a/libnexora_native.so",
+                  "androidAbi": "armeabi-v7a",
+                  "fileSizeBytes": arm32_size,
+                  "sha256": arm32_sha,
+                  "neededLibraries": arm32_needed,
+                  "pageSize4kAligned": arm32_aligned_4k,
+                  "distinctFromArm64": so_sha != arm32_sha
+              },
               "components": components
           }
 
@@ -257,9 +377,15 @@ jobs:
               json.dump(manifest, f, indent=2)
 
           if so_size <= 0 or not re.fullmatch(r"[0-9a-f]{64}", so_sha):
-              raise SystemExit("Invalid native bridge size or SHA-256 checksum.")
+              raise SystemExit("Invalid arm64-v8a native bridge size or SHA-256 checksum.")
+          if arm32_size <= 0 or not re.fullmatch(r"[0-9a-f]{64}", arm32_sha):
+              raise SystemExit("Invalid armeabi-v7a native bridge size or SHA-256 checksum.")
+          if so_sha == arm32_sha:
+              raise SystemExit("arm64-v8a and armeabi-v7a native bridges must not be identical.")
           if aligned_16k is False:
-              raise SystemExit(f"libnexora_native.so is NOT 16KB aligned (align={max_align}).")
+              raise SystemExit(f"libnexora_native.so (arm64-v8a) is NOT 16KB aligned (align={max_align}).")
+          if arm32_aligned_4k is False:
+              raise SystemExit(f"libnexora_native.so (armeabi-v7a) is NOT 4KB aligned (align={arm32_max_align}).")
           PY
 
           cat "$GITHUB_WORKSPACE/runtime-artifacts/reports/runtime-verification-report.json"
@@ -267,6 +393,7 @@ jobs:
           tar -czf "$GITHUB_WORKSPACE/runtime-artifacts/nexora-runtime-native-arm64.tar.gz" \
             -C "$GITHUB_WORKSPACE/runtime-artifacts" \
             native/libnexora_native.so \
+            native/armeabi-v7a/libnexora_native.so \
             reports/SHA256SUMS.txt \
             reports/runtime-manifest-arm64.json
 
@@ -275,16 +402,21 @@ jobs:
         run: |
           set -euo pipefail
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/native/libnexora_native.so"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/native/armeabi-v7a/libnexora_native.so"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-header.txt"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-header-armeabi-v7a.txt"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-dynamic.txt"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-dynamic-armeabi-v7a.txt"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-segments.txt"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-segments-armeabi-v7a.txt"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/jni-exports.txt"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/jni-exports-armeabi-v7a.txt"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/runtime-verification-report.json"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/runtime-manifest-arm64.json"
           test -s "$GITHUB_WORKSPACE/runtime-artifacts/nexora-runtime-native-arm64.tar.gz"
           (cd "$GITHUB_WORKSPACE/runtime-artifacts/native" && sha256sum -c "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt")
-          echo "All native runtime bridge validation gates passed."
+          echo "All dual-ABI native runtime bridge validation gates passed."
 
       - name: Upload native runtime bridge & verification report
         if: always()

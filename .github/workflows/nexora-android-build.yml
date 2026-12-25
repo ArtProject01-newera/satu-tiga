@@ -17,10 +17,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-android-arm64:
-    name: Build Debug & Release APKs (arm64-v8a)
+  build-android-dual-abi:
+    name: Build Debug & Release APKs (arm64-v8a & armeabi-v7a)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 50
 
     steps:
       - name: Checkout repository
@@ -152,35 +152,48 @@ jobs:
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           fi
 
-      - name: Verify ARM64-v8a policy, non-empty sources, and clean stale build outputs
+      - name: Verify dual-ABI policy (arm64-v8a & armeabi-v7a), non-empty sources, and clean stale build outputs
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD clean verifyArm64OnlyPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-policy.log"
+          $GRADLE_CMD clean verifyAllowedAbiPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-policy.log"
 
-      - name: Compile C++20 NDK native library (arm64-v8a)
+      - name: Compile C++20 NDK native library (arm64-v8a & armeabi-v7a)
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
           $GRADLE_CMD :core:native:externalNativeBuildDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-cmake-ndk.log"
 
-      - name: Build Debug APK (arm64-v8a)
+      - name: Run unit tests (testDebugUnitTest)
+        id: unit_tests
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          $GRADLE_CMD testDebugUnitTest --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-unit-tests.log"
+
+      - name: Build & verify Debug APKs (ARM64 + ARMv7 32-bit)
         id: build_debug
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
           $GRADLE_CMD :app:assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-debug-build.log"
-          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -f "$DEBUG_APK" ]; then
-            echo "ERROR: Expected Debug APK not found: $DEBUG_APK"
-            ls -la app/build/outputs/apk/debug/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
-            exit 1
-          fi
-          cp "$DEBUG_APK" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-debug.apk"
-          bash scripts/verify_apk_arm64.sh "$DEBUG_APK" false 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-report.txt"
+          DEBUG_ARM64="app/build/outputs/apk/debug/app-arm64-v8a-debug.apk"
+          DEBUG_ARM32="app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk"
+          for f in "$DEBUG_ARM64" "$DEBUG_ARM32"; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: Expected Debug APK not found: $f"
+              ls -la app/build/outputs/apk/debug/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
+              exit 1
+            fi
+          done
+          cp "$DEBUG_ARM64" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-ARM64-debug.apk"
+          cp "$DEBUG_ARM32" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-ARMv7-32bit-debug.apk"
+          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM64" false "arm64-v8a" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-arm64-report.txt"
+          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM32" false "armeabi-v7a" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-armv7-report.txt"
 
       - name: Decode Release Keystore from GitHub Secrets (if configured)
         id: keystore
@@ -200,13 +213,13 @@ jobs:
             fi
             echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "NEXORA_KEYSTORE_PATH=$RUNNER_TEMP/nexora-release.jks" >> "$GITHUB_ENV"
-            echo "INFO: Release signing secrets detected; building signed release APK."
+            echo "INFO: Release signing secrets detected; building signed release APKs."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "INFO: Release signing secrets incomplete or absent; building unsigned release APK."
+            echo "INFO: Release signing secrets incomplete or absent; building unsigned release APKs."
           fi
 
-      - name: Build Release APK (arm64-v8a)
+      - name: Build & verify Release APKs (NEXORA-ARM64.apk & NEXORA-ARMv7-32bit.apk)
         id: build_release
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
@@ -218,24 +231,25 @@ jobs:
           set -euo pipefail
           $GRADLE_CMD :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-release-build.log"
           if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
-            RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
-            if [ ! -f "$RELEASE_APK" ]; then
-              echo "ERROR: Expected signed Release APK not found: $RELEASE_APK"
-              ls -la app/build/outputs/apk/release/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
-              exit 1
-            fi
-            cp "$RELEASE_APK" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-release.apk"
-            bash scripts/verify_apk_arm64.sh "$RELEASE_APK" true 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-report.txt"
+            REL_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
+            REL_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"
+            VERIFY_SIG="true"
           else
-            RELEASE_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
-            if [ ! -f "$RELEASE_APK" ]; then
-              echo "ERROR: Expected unsigned Release APK not found: $RELEASE_APK"
+            REL_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release-unsigned.apk"
+            REL_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release-unsigned.apk"
+            VERIFY_SIG="false"
+          fi
+          for f in "$REL_ARM64" "$REL_ARM32"; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: Expected Release APK not found: $f"
               ls -la app/build/outputs/apk/release/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
               exit 1
             fi
-            cp "$RELEASE_APK" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-release-unsigned.apk"
-            bash scripts/verify_apk_arm64.sh "$RELEASE_APK" false 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-report.txt"
-          fi
+          done
+          cp "$REL_ARM64" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-ARM64.apk"
+          cp "$REL_ARM32" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-ARMv7-32bit.apk"
+          bash scripts/verify_apk_arm64.sh "$REL_ARM64" "$VERIFY_SIG" "arm64-v8a" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-arm64-report.txt"
+          bash scripts/verify_apk_arm64.sh "$REL_ARM32" "$VERIFY_SIG" "armeabi-v7a" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-armv7-report.txt"
 
       - name: Securely delete temporary keystore
         if: always()
@@ -258,8 +272,9 @@ jobs:
             echo "Commit: $GITHUB_SHA"
             echo "Project layout: ${{ steps.project.outputs.layout || 'unknown' }}"
             echo "Gradle command: ${{ steps.gradle_cmd.outputs.cmd || 'unknown' }}"
-            echo "Target ABI: arm64-v8a only"
+            echo "Target ABIs: arm64-v8a, armeabi-v7a"
             echo "minSdk: 29 (Android 10+)"
+            echo "Unit tests outcome: ${{ steps.unit_tests.outcome }}"
             echo "Debug build outcome: ${{ steps.build_debug.outcome }}"
             echo "Release build outcome: ${{ steps.build_release.outcome }}"
             echo "Release signed: ${{ steps.keystore.outputs.signed || 'unknown' }}"
@@ -273,21 +288,25 @@ jobs:
           fi
           cat "$GITHUB_WORKSPACE/ci-artifacts/reports/build-status.txt"
 
-      - name: Upload Debug APK artifact (NEXORA-debug.apk)
+      - name: Upload Debug APK artifacts (ARM64 + ARMv7 32-bit)
         if: steps.build_debug.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
-          name: NEXORA-debug-apk
-          path: ci-artifacts/apks/NEXORA-debug.apk
+          name: NEXORA-debug-apks
+          path: |
+            ci-artifacts/apks/NEXORA-ARM64-debug.apk
+            ci-artifacts/apks/NEXORA-ARMv7-32bit-debug.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Release APK artifact
+      - name: Upload Release APK artifacts (NEXORA-ARM64.apk & NEXORA-ARMv7-32bit.apk)
         if: steps.build_release.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
-          name: NEXORA-release-apk
-          path: ci-artifacts/apks/NEXORA-release*.apk
+          name: NEXORA-release-apks
+          path: |
+            ci-artifacts/apks/NEXORA-ARM64.apk
+            ci-artifacts/apks/NEXORA-ARMv7-32bit.apk
           if-no-files-found: error
           retention-days: 30
 

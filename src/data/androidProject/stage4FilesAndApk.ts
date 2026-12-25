@@ -220,21 +220,27 @@ class ApkArm64Inspector(private val context: Context? = null) {
         }
 
         val hasArm64 = abis.contains("arm64-v8a")
+        val hasArm32 = abis.contains("armeabi-v7a")
         val foreignAbis = abis.filter { it != "arm64-v8a" }
 
         val status = when {
             !hasManifest -> ApkArm64Status.INVALID_ARCHIVE
             abis.isEmpty() -> {
-                notes += "Tidak ada native library (.so); APK DEX/resource murni kompatibel dengan ARM64."
+                notes += "Tidak ada native library (.so); APK DEX/resource murni kompatibel dengan ARM64 & ARMv7."
                 ApkArm64Status.NO_NATIVE_LIBS
             }
             hasArm64 && foreignAbis.isEmpty() -> {
-                notes += "Hanya berisi native library arm64-v8a (patuh kebijakan NEXORA)."
+                notes += "Hanya berisi native library arm64-v8a (patuh kebijakan ARM64 NEXORA)."
                 ApkArm64Status.ARM64_ONLY
             }
             hasArm64 && foreignAbis.isNotEmpty() -> {
                 notes += "APK multi-ABI terdeteksi (\${foreignAbis.joinToString(", ")} ikut disertakan)."
                 ApkArm64Status.MULTI_ABI_WITH_ARM64
+            }
+            hasArm32 -> {
+                notes += "APK 32-bit armeabi-v7a terdeteksi: dapat berjalan pada perangkat ARMv7, namun fitur Wine/Box64 memerlukan arm64-v8a."
+                blocking += "APK tidak menyediakan lib/arm64-v8a/ (hanya ditemukan: \${foreignAbis.joinToString(", ")})."
+                ApkArm64Status.INCOMPATIBLE_ABI
             }
             else -> {
                 blocking += "APK tidak menyediakan lib/arm64-v8a/ (hanya ditemukan: \${foreignAbis.joinToString(", ")})."
@@ -1047,6 +1053,27 @@ class ApkArm64InspectorTest {
         assertFalse(report.arm64Compliant)
         assertEquals(ApkArm64Status.INCOMPATIBLE_ABI, report.arm64Status)
         assertTrue(report.blockingErrors.isNotEmpty())
+    }
+
+    @Test
+    fun notesArmv7ApkRequiresArm64ForWindowsRuntime() {
+        val zip = buildZip(
+            mapOf(
+                "AndroidManifest.xml" to byteArrayOf(1),
+                "classes.dex" to byteArrayOf(2),
+                "lib/armeabi-v7a/libnexora_native.so" to byteArrayOf(3)
+            )
+        )
+        val report = inspector.inspectZipStream(
+            input = ByteArrayInputStream(zip),
+            displayName = "nexora-armv7.apk",
+            sizeBytes = zip.size.toLong(),
+            sha256 = "d".repeat(64),
+            headerBytes = zip.copyOf(4)
+        )
+        assertFalse(report.arm64Compliant)
+        assertEquals(ApkArm64Status.INCOMPATIBLE_ABI, report.arm64Status)
+        assertTrue(report.notes.any { it.contains("armeabi-v7a") && it.contains("arm64-v8a") })
     }
 
     @Test

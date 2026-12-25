@@ -19,7 +19,7 @@ android {
         minSdk = 29
         ndk {
             abiFilters.clear()
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
     compileOptions {
@@ -349,7 +349,7 @@ android {
         minSdk = 29
         ndk {
             abiFilters.clear()
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
     compileOptions {
@@ -1069,7 +1069,7 @@ class ApkPackageInstallerManager(private val context: Context) {
             }
             if (!report.arm64Compliant) {
                 val reason = report.blockingErrors.firstOrNull()
-                    ?: "APK tidak memenuhi kebijakan ARM64-v8a NEXORA."
+                    ?: "APK tidak memenuhi kebijakan ABI NEXORA (arm64-v8a / armeabi-v7a)."
                 ApkInstallStateBus.update(InstallSessionState.Blocked(reason))
                 return Result.failure(IllegalArgumentException(reason))
             }
@@ -1148,7 +1148,7 @@ class ApkPackageInstallerManager(private val context: Context) {
             PackageInstaller.STATUS_FAILURE_CONFLICT ->
                 "Konflik tanda tangan (signature) dengan paket yang sudah terpasang. Copot versi lama bila aman."
             PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
-                "APK tidak kompatibel dengan arm64-v8a atau versi Android perangkat (API 29+)."
+                "APK tidak kompatibel dengan ABI perangkat (arm64-v8a / armeabi-v7a) atau versi Android (API 29+)."
             PackageInstaller.STATUS_FAILURE_INVALID ->
                 "Arsip APK rusak atau tanda tangan V2/V3 tidak valid. Verifikasi ulang SHA-256."
             PackageInstaller.STATUS_FAILURE_STORAGE ->
@@ -1395,6 +1395,7 @@ object CompatibilityEvaluator {
         gpuSummary: String
     ): DeviceCompatibilityReport {
         val hasArm64 = supportedAbis.contains("arm64-v8a")
+        val hasArm32 = supportedAbis.contains("armeabi-v7a")
         val checks = listOf(
             DeviceCompatibilityCheck(
                 id = "sdk",
@@ -1404,9 +1405,13 @@ object CompatibilityEvaluator {
             ),
             DeviceCompatibilityCheck(
                 id = "abi",
-                label = "Arsitektur CPU arm64-v8a",
+                label = "Arsitektur CPU (ARM64 Runtime / ARMv7 App)",
                 status = if (hasArm64) CheckStatus.PASS else CheckStatus.FAIL,
-                detail = if (hasArm64) "Mendukung arm64-v8a (\${supportedAbis.joinToString()})" else "ABI arm64-v8a tidak ditemukan"
+                detail = when {
+                    hasArm64 -> "Mendukung arm64-v8a (\${supportedAbis.joinToString()})"
+                    hasArm32 -> "Hanya armeabi-v7a: shell NEXORA berjalan native, namun Wine/Box64 memerlukan arm64-v8a"
+                    else -> "ABI arm64-v8a maupun armeabi-v7a tidak ditemukan"
+                }
             ),
             DeviceCompatibilityCheck(
                 id = "ram",

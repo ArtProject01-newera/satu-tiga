@@ -6,7 +6,7 @@ export const stage14BuiltInWindowsEngineFiles: SourceFileEntry[] = [
     module: ':runtime:builtin',
     language: 'gradle',
     description:
-      'Modul Gradle resmi :runtime:builtin (Android 10+ API 29, arm64-v8a only) tanpa dependensi kotlinx.serialization eksternal.',
+      'Modul Gradle resmi :runtime:builtin (Android 10+ API 29, arm64-v8a & armeabi-v7a) tanpa dependensi kotlinx.serialization eksternal.',
     content: `plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
@@ -19,7 +19,7 @@ android {
         minSdk = 29
         ndk {
             abiFilters.clear()
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
     compileOptions {
@@ -51,7 +51,7 @@ dependencies {
     module: ':runtime:builtin',
     language: 'kotlin',
     description:
-      'Wrapper Kotlin JNI yang cocok dengan runtime_engine_probe_jni.cpp (isArm64Abi & hasVulkanLoader) dengan guard pemuatan libnexora_native aman.',
+      'Wrapper Kotlin JNI yang cocok dengan runtime_engine_probe_jni.cpp (isArm64Abi, isArm32Abi, getCompiledAbi, getPointerSizeBytes, hasVulkanLoader) dengan guard pemuatan libnexora_native aman.',
     content: `package com.nexora.runtime.builtin
 
 /**
@@ -67,10 +67,22 @@ object NativeEngineProbe {
     }
 
     private external fun isArm64Abi(): Boolean
+    private external fun isArm32Abi(): Boolean
+    private external fun getCompiledAbi(): String
+    private external fun getPointerSizeBytes(): Int
     private external fun hasVulkanLoader(): Boolean
 
     fun checkIsArm64Abi(): Boolean =
         if (isLibraryLoaded) runCatching { isArm64Abi() }.getOrDefault(false) else false
+
+    fun checkIsArm32Abi(): Boolean =
+        if (isLibraryLoaded) runCatching { isArm32Abi() }.getOrDefault(false) else false
+
+    fun checkCompiledAbi(): String =
+        if (isLibraryLoaded) runCatching { getCompiledAbi() }.getOrDefault("unknown") else "unloaded"
+
+    fun checkPointerSizeBytes(): Int =
+        if (isLibraryLoaded) runCatching { getPointerSizeBytes() }.getOrDefault(-1) else -1
 
     fun checkHasVulkanLoader(): Boolean =
         if (isLibraryLoaded) runCatching { hasVulkanLoader() }.getOrDefault(false) else false
@@ -898,8 +910,8 @@ class RuntimeCompatibilityManager {
         val isArm32Only = !hasArm64 && abis.any { it.equals("armeabi-v7a", ignoreCase = true) || it.equals("armeabi", ignoreCase = true) }
         if (!hasArm64) {
             if (isArm32Only) {
-                reasons.add("Perangkat hanya mendukung ABI 32-bit (\${abis.joinToString()}); Wine/Box64 ARM64 tidak dapat berjalan.")
-                alternatives.add("Gunakan perangkat Android 10+ berarsitektur arm64-v8a, atau akses aplikasi Windows melalui remote desktop / cloud PC.")
+                reasons.add("Perangkat hanya mendukung ABI 32-bit (\${abis.joinToString()}); Wine/Box64 ARM64 tidak dapat berjalan di proses 32-bit.")
+                alternatives.add("Aplikasi NEXORA ARMv7-32bit (desktop shell, Browser, File Explorer, Floating Windows, APK Manager) tetap berjalan native. Untuk runtime Windows/Box64 diperlukan perangkat Android 10+ arm64-v8a.")
             } else {
                 reasons.add("Tidak ada ABI arm64-v8a yang terdeteksi pada perangkat (ABI: \${abis.joinToString().ifBlank { "kosong" }}).")
                 alternatives.add("Pasang NEXORA pada perangkat Android 10+ arm64-v8a.")
@@ -5921,9 +5933,8 @@ class RuntimeComponentTester(
     module: ':core:native',
     language: 'cpp',
     description:
-      'C++20 JNI probe verifying arm64-v8a ABI, Vulkan availability, and Adreno vendor ID so Turnip is never forced on unsupported GPUs.',
+      'C++20 JNI probe verifying arm64-v8a/armeabi-v7a ABI, pointer size, and Vulkan availability so Turnip/ARM64 runtimes are never forced on unsupported devices.',
     content: `#include <jni.h>
-#include <string>
 #include <dlfcn.h>
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -5936,6 +5947,40 @@ Java_com_nexora_runtime_builtin_NativeEngineProbe_isArm64Abi(
 #else
     return JNI_FALSE;
 #endif
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_runtime_builtin_NativeEngineProbe_isArm32Abi(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+#if defined(__arm__) && !defined(__aarch64__)
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nexora_runtime_builtin_NativeEngineProbe_getCompiledAbi(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+#if defined(__aarch64__)
+    return env->NewStringUTF("arm64-v8a");
+#elif defined(__arm__)
+    return env->NewStringUTF("armeabi-v7a");
+#else
+    return env->NewStringUTF("unsupported-abi");
+#endif
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_nexora_runtime_builtin_NativeEngineProbe_getPointerSizeBytes(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    return static_cast<jint>(sizeof(void*));
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

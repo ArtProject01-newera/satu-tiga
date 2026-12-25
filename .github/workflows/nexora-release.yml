@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: "Release version label (e.g. 0.1.0-alpha1). Leave empty to read from app/build.gradle.kts."
+        description: "Release version label (e.g. 0.2.0-desktop). Leave empty to read from app/build.gradle.kts."
         required: false
         type: string
         default: ""
@@ -34,9 +34,9 @@ concurrency:
 
 jobs:
   build-release:
-    name: Build & Verify Release APK (arm64-v8a)
+    name: Build & Verify Release APKs (arm64-v8a & armeabi-v7a)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 50
 
     steps:
       - name: Checkout repository
@@ -153,7 +153,8 @@ jobs:
             "commit": "$GITHUB_SHA",
             "ref": "$GITHUB_REF",
             "builtAtUtc": "$TIMESTAMP",
-            "abi": "arm64-v8a",
+            "abis": ["arm64-v8a", "armeabi-v7a"],
+            "artifacts": ["NEXORA-ARM64.apk", "NEXORA-ARMv7-32bit.apk"],
             "minSdk": 29
           }
           EOF
@@ -193,12 +194,12 @@ jobs:
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           fi
 
-      - name: Verify ARM64 policy before release build
+      - name: Verify dual-ABI policy before release build
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD verifyArm64OnlyPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/gradle-policy.log"
+          $GRADLE_CMD verifyAllowedAbiPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/gradle-policy.log"
 
       - name: Decode Release Keystore from GitHub Secrets (if configured)
         id: keystore
@@ -218,13 +219,13 @@ jobs:
             fi
             echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "NEXORA_KEYSTORE_PATH=$RUNNER_TEMP/nexora-release.jks" >> "$GITHUB_ENV"
-            echo "INFO: Signing secrets found; assembling signed release APK."
+            echo "INFO: Signing secrets found; assembling signed release APKs."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "INFO: Signing secrets not configured; assembling unsigned release APK."
+            echo "INFO: Signing secrets not configured; assembling unsigned release APKs."
           fi
 
-      - name: Assemble Release APK (arm64-v8a)
+      - name: Assemble Release APKs (NEXORA-ARM64.apk & NEXORA-ARMv7-32bit.apk)
         id: assemble_release
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
@@ -234,30 +235,33 @@ jobs:
           NEXORA_KEY_PASSWORD: ${{ secrets.NEXORA_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD clean :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/gradle-release.log"
+          $GRADLE_CMD clean testDebugUnitTest :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/gradle-release.log"
           if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
-            SRC_APK="app/build/outputs/apk/release/app-release.apk"
-            DEST_APK="$GITHUB_WORKSPACE/release-artifacts/apks/NEXORA-release.apk"
-            if [ ! -f "$SRC_APK" ]; then
-              echo "ERROR: Expected signed Release APK not found: $SRC_APK"
-              ls -la app/build/outputs/apk/release/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
-              exit 1
-            fi
-            cp "$SRC_APK" "$DEST_APK"
-            bash scripts/verify_apk_arm64.sh "$SRC_APK" true 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/abi-and-signature-report.txt"
+            SRC_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
+            SRC_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"
+            VERIFY_SIG="true"
           else
-            SRC_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
-            DEST_APK="$GITHUB_WORKSPACE/release-artifacts/apks/NEXORA-release-unsigned.apk"
-            if [ ! -f "$SRC_APK" ]; then
-              echo "ERROR: Expected unsigned Release APK not found: $SRC_APK"
+            SRC_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release-unsigned.apk"
+            SRC_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release-unsigned.apk"
+            VERIFY_SIG="false"
+          fi
+          for f in "$SRC_ARM64" "$SRC_ARM32"; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: Expected Release APK not found: $f"
               ls -la app/build/outputs/apk/release/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
               exit 1
             fi
-            cp "$SRC_APK" "$DEST_APK"
-            bash scripts/verify_apk_arm64.sh "$SRC_APK" false 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/abi-and-signature-report.txt"
-          fi
+          done
+          cp "$SRC_ARM64" "$GITHUB_WORKSPACE/release-artifacts/apks/NEXORA-ARM64.apk"
+          cp "$SRC_ARM32" "$GITHUB_WORKSPACE/release-artifacts/apks/NEXORA-ARMv7-32bit.apk"
+          {
+            echo "=== ARM64 (arm64-v8a) ==="
+            bash scripts/verify_apk_arm64.sh "$SRC_ARM64" "$VERIFY_SIG" "arm64-v8a"
+            echo ""
+            echo "=== ARMv7 32-bit (armeabi-v7a) ==="
+            bash scripts/verify_apk_arm64.sh "$SRC_ARM32" "$VERIFY_SIG" "armeabi-v7a"
+          } 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/abi-and-signature-report.txt"
           (cd "$GITHUB_WORKSPACE/release-artifacts/apks" && sha256sum *.apk > "$GITHUB_WORKSPACE/release-artifacts/reports/SHA256SUMS.txt")
-          echo "apk_path=$DEST_APK" >> "$GITHUB_OUTPUT"
 
       - name: Securely delete temporary keystore
         if: always()
@@ -279,6 +283,7 @@ jobs:
             echo "Tag: ${{ steps.version.outputs.tag || 'unknown' }}"
             echo "Commit: $GITHUB_SHA"
             echo "Event: $GITHUB_EVENT_NAME"
+            echo "ABIs: arm64-v8a, armeabi-v7a"
             echo "Signed: ${{ steps.keystore.outputs.signed || 'unknown' }}"
             echo "Build outcome: ${{ steps.assemble_release.outcome }}"
             echo "Create GitHub Release requested: ${{ inputs.create_github_release || false }}"
@@ -286,13 +291,14 @@ jobs:
           } > "$GITHUB_WORKSPACE/release-artifacts/reports/release-status.txt"
           cat "$GITHUB_WORKSPACE/release-artifacts/reports/release-status.txt"
 
-      - name: Upload Release APK artifact
+      - name: Upload Release APK artifacts
         if: steps.assemble_release.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
-          name: NEXORA-release-artifact
+          name: NEXORA-release-artifacts
           path: |
-            release-artifacts/apks/*.apk
+            release-artifacts/apks/NEXORA-ARM64.apk
+            release-artifacts/apks/NEXORA-ARMv7-32bit.apk
             release-artifacts/reports/version-info.json
             release-artifacts/reports/SHA256SUMS.txt
           if-no-files-found: error
@@ -320,7 +326,8 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release-artifacts/apks/*.apk
+            release-artifacts/apks/NEXORA-ARM64.apk
+            release-artifacts/apks/NEXORA-ARMv7-32bit.apk
             release-artifacts/reports/version-info.json
             release-artifacts/reports/SHA256SUMS.txt
             release-artifacts/reports/abi-and-signature-report.txt

@@ -167,13 +167,13 @@ jobs:
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           fi
 
-      - name: Gradle validation & ARM64-only ABI gate
+      - name: Gradle validation & dual-ABI policy gate
         id: gradle_validate
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD projects verifyArm64OnlyPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/gradle-validation.log"
+          $GRADLE_CMD projects verifyAllowedAbiPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/gradle-validation.log"
 
       - name: Dependency verification report
         id: deps_check
@@ -184,7 +184,7 @@ jobs:
           $GRADLE_CMD :app:dependencies --configuration debugRuntimeClasspath --stacktrace > "$GITHUB_WORKSPACE/ci-reports/dependencies-debug.txt" 2>&1
           echo "PASS: Dependency graph generated for :app (debugRuntimeClasspath)."
 
-      - name: C++20 native compile validation (NDK r27c + CMake 3.22.1, arm64-v8a)
+      - name: C++20 native compile validation (NDK r27c + CMake 3.22.1, arm64-v8a & armeabi-v7a)
         id: cpp_check
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
@@ -235,7 +235,7 @@ jobs:
             echo "Project layout: ${{ steps.project.outputs.layout || 'unknown' }}"
             echo "TypeScript lint & source audit: ${{ steps.ts_audit.outcome }}"
             echo "Manifest & license validation: ${{ steps.manifest_check.outcome }}"
-            echo "Gradle & ARM64 policy validation: ${{ steps.gradle_validate.outcome }}"
+            echo "Gradle & dual-ABI policy validation: ${{ steps.gradle_validate.outcome }}"
             echo "Dependency verification: ${{ steps.deps_check.outcome }}"
             echo "C++20 NDK compile validation: ${{ steps.cpp_check.outcome }}"
             echo "Kotlin compile & Android lint: ${{ steps.lint_check.outcome }}"

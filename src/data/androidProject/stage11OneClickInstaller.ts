@@ -887,18 +887,20 @@ fun RuntimeInstallerScreen(
     module: ':core:native',
     language: 'cpp',
     description:
-      'Probe C++20 JNI untuk verifikasi ABI ARM64, page size kernel (4KB/16KB), dan ketersediaan sysinfo tanpa root.',
+      'Probe C++20 JNI untuk verifikasi ABI ARM64/ARMv7, ukuran pointer, page size kernel (4KB/16KB), dan storage bebas tanpa overflow 32-bit.',
     content: `#include <jni.h>
+#include <cstdint>
+#include <limits>
 #include <sys/statvfs.h>
 #include <unistd.h>
-#include <string>
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_nexora_runtime_wine_NativeRuntimeProbe_getPageSizeBytes(
     JNIEnv* /*env*/,
     jclass /*clazz*/
 ) {
-    return static_cast<jlong>(sysconf(_SC_PAGESIZE));
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    return pageSize > 0 ? static_cast<jlong>(pageSize) : -1;
 }
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -914,7 +916,14 @@ Java_com_nexora_runtime_wine_NativeRuntimeProbe_getAvailableStorageBytes(
     const int rc = statvfs(path, &stat);
     env->ReleaseStringUTFChars(pathStr, path);
     if (rc != 0) return -1;
-    return static_cast<jlong>(stat.f_bavail) * static_cast<jlong>(stat.f_frsize);
+    const uint64_t blocks = static_cast<uint64_t>(stat.f_bavail);
+    const uint64_t blockSize = static_cast<uint64_t>(stat.f_frsize);
+    if (blocks == 0 || blockSize == 0) return 0;
+    const uint64_t maxSigned = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    if (blocks > maxSigned / blockSize) {
+        return static_cast<jlong>(maxSigned);
+    }
+    return static_cast<jlong>(blocks * blockSize);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -928,6 +937,26 @@ Java_com_nexora_runtime_wine_NativeRuntimeProbe_isArm64Compiled(
     return JNI_FALSE;
 #endif
 }
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_runtime_wine_NativeRuntimeProbe_isArm32Compiled(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/
+) {
+#if defined(__arm__) && !defined(__aarch64__)
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_nexora_runtime_wine_NativeRuntimeProbe_getPointerSizeBytes(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/
+) {
+    return static_cast<jint>(sizeof(void*));
+}
 `,
   },
   {
@@ -935,7 +964,7 @@ Java_com_nexora_runtime_wine_NativeRuntimeProbe_isArm64Compiled(
     module: ':runtime:wine-adapter',
     language: 'kotlin',
     description:
-      'Wrapper Kotlin JNI yang cocok dengan runtime_installer_jni.cpp (getPageSizeBytes, getAvailableStorageBytes, isArm64Compiled) dengan guard pemuatan aman.',
+      'Wrapper Kotlin JNI yang cocok dengan runtime_installer_jni.cpp (ARM64/ARMv7, pointer size, page size, storage) dengan guard pemuatan aman.',
     content: `package com.nexora.runtime.wine
 
 /**
@@ -958,6 +987,12 @@ object NativeRuntimeProbe {
     @JvmStatic
     external fun isArm64Compiled(): Boolean
 
+    @JvmStatic
+    external fun isArm32Compiled(): Boolean
+
+    @JvmStatic
+    external fun getPointerSizeBytes(): Int
+
     fun safePageSizeBytes(): Long =
         if (isLibraryLoaded) runCatching { getPageSizeBytes() }.getOrDefault(-1L) else -1L
 
@@ -966,6 +1001,12 @@ object NativeRuntimeProbe {
 
     fun safeIsArm64Compiled(): Boolean =
         if (isLibraryLoaded) runCatching { isArm64Compiled() }.getOrDefault(false) else false
+
+    fun safeIsArm32Compiled(): Boolean =
+        if (isLibraryLoaded) runCatching { isArm32Compiled() }.getOrDefault(false) else false
+
+    fun safePointerSizeBytes(): Int =
+        if (isLibraryLoaded) runCatching { getPointerSizeBytes() }.getOrDefault(-1) else -1
 }
 `,
   },
