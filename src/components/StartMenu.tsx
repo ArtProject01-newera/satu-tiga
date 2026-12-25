@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Box,
   ChevronRight,
   Grid,
   List,
@@ -14,6 +15,13 @@ import {
 } from 'lucide-react';
 import { ANDROID_INTENT_APPS, APP_MAP, BUILT_IN_START_APPS } from '../data/desktopApps';
 import type { AppId, SettingsSectionId, ThemeMode } from '../data/types';
+import {
+  createInstallId,
+  executeWindowsPackageViaBridge,
+  inspectWindowsPackageBytes,
+  loadInstalledWindowsApps,
+  markInstalledWindowsAppLaunched,
+} from '../utils/windowsInstaller';
 import { AppIcon } from './AppIcon';
 
 interface StartMenuProps {
@@ -67,6 +75,14 @@ export function StartMenu({
       .slice(0, 4)
       .map((id) => APP_MAP[id]);
   }, [recentAppIds]);
+
+  const installedWindowsApps = useMemo(() => {
+    if (!isOpen) return [];
+    const q = query.trim().toLowerCase();
+    return loadInstalledWindowsApps().filter(
+      (app) => !q || app.name.toLowerCase().includes(q) || app.fileName.toLowerCase().includes(q)
+    );
+  }, [isOpen, query]);
 
   if (!isOpen) return null;
 
@@ -272,6 +288,45 @@ export function StartMenu({
                   <span className="text-[10.5px] font-medium text-center leading-tight line-clamp-1">
                     {app.shortName}
                   </span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Installed Windows Apps (only shown when genuinely installed via Wine runtime) */}
+        {!allAppsMode && installedWindowsApps.length > 0 && (
+          <section className="pt-3 border-t border-blue-400/15 space-y-2.5">
+            <h3 className="text-xs font-semibold text-slate-800 dark:text-blue-100">
+              Installed Windows Apps
+            </h3>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {installedWindowsApps.map((winApp) => (
+                <button
+                  key={winApp.id}
+                  type="button"
+                  onClick={() => {
+                    const inspection = inspectWindowsPackageBytes(
+                      winApp.fileName,
+                      0,
+                      new Uint8Array(0),
+                      winApp.installPath
+                    );
+                    executeWindowsPackageViaBridge(inspection, 'run', createInstallId());
+                    markInstalledWindowsAppLaunched(winApp.id);
+                    onClose();
+                  }}
+                  className="p-2.5 rounded-xl hover:bg-sky-500/15 border border-transparent hover:border-sky-400/25 flex items-center gap-2.5 text-left transition-colors"
+                >
+                  <div className="w-8 h-8 rounded-lg bg-[#1f2024] border border-white/10 flex items-center justify-center shrink-0">
+                    <Box className="w-4 h-4 text-[#4cc2ff]" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold truncate">{winApp.name}</div>
+                    <div className="text-[10px] text-slate-500 dark:text-sky-300/80 truncate">
+                      Wine · {winApp.architecture}
+                    </div>
+                  </div>
                 </button>
               ))}
             </div>

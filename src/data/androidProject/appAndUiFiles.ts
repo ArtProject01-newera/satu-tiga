@@ -626,6 +626,7 @@ import com.nexora.runtime.builtin.BootstrapOperationMode
 import com.nexora.runtime.builtin.DeviceRuntimeProfile
 import com.nexora.runtime.builtin.ExeLaunchResult
 import com.nexora.runtime.builtin.NativeEngineProbe
+import com.nexora.runtime.builtin.WindowsInstallOutcome
 import com.nexora.system.apps.AndroidAppLauncher
 import com.nexora.system.apps.AndroidWindowCompatibility
 import com.nexora.system.apps.UniversalAppCatalog
@@ -887,6 +888,12 @@ class MainActivity : ComponentActivity() {
                         }.getOrDefault("[]")
                     },
                     onLaunchWindowsExe = { path -> executeWindowsExe(path) },
+                    onInspectWindowsPackageJson = { path -> inspectWindowsPackage(path) },
+                    onInstallWindowsPackageJson = { path, installId, mode -> installWindowsPackage(path, installId, mode) },
+                    onCancelWindowsInstall = { installId ->
+                        (application as? NexoraApplication)?.container?.windowsExeLauncher?.cancelInstall(installId) ?: false
+                    },
+                    onGetInstalledWindowsAppsJson = { "[]" },
                     isNativeBrowserAvailable = { browserEngine != null },
                     onBrowserSyncViewport = { tabId, url, xCss, yCss, wCss, hCss, visible, desktopMode, zoomPct, cookies ->
                         browserEngine?.syncViewport(tabId, url, xCss, yCss, wCss, hCss, visible, desktopMode, zoomPct, cookies) ?: false
@@ -1369,6 +1376,103 @@ class MainActivity : ComponentActivity() {
         return true
     }
 
+    private fun resolveSafeWindowsPackageFile(rawPath: String): File? {
+        val cleaned = rawPath.trim()
+        if (cleaned.isEmpty() || cleaned.contains('\\u0000')) return null
+        val pkgFile = runCatching { File(cleaned).canonicalFile }.getOrNull() ?: return null
+        val dataRoot = runCatching { applicationInfo.dataDir?.let { File(it).canonicalPath } }.getOrNull()
+        val isSensitiveInternal = dataRoot != null && (
+            pkgFile.path.startsWith("$dataRoot/shared_prefs") ||
+                pkgFile.path.startsWith("$dataRoot/databases") ||
+                pkgFile.path.contains("/.staging/") ||
+                pkgFile.path.contains("/.backup/")
+            )
+        val ext = pkgFile.name.substringAfterLast('.', "").lowercase(Locale.US)
+        val allowedExt = ext == "exe" || ext == "msi" || ext == "bat" || ext == "cmd"
+        if (isSensitiveInternal || !allowedExt || !pkgFile.exists() || !pkgFile.isFile || !pkgFile.canRead()) {
+            return null
+        }
+        return pkgFile
+    }
+
+    private fun inspectWindowsPackage(rawPath: String): String {
+        val obj = JSONObject()
+        val appContainer = (application as? NexoraApplication)?.container
+            ?: return obj.put("kind", "UNSUPPORTED")
+                .put("isExecutable", false)
+                .put("reasons", JSONArray(listOf("Container runtime belum siap.")))
+                .toString()
+        val pkgFile = resolveSafeWindowsPackageFile(rawPath)
+            ?: return obj.put("kind", "UNSUPPORTED")
+                .put("isExecutable", false)
+                .put("reasons", JSONArray(listOf("Berkas paket Windows tidak valid, berada di direktori terlarang, atau tidak dapat dibaca.")))
+                .toString()
+        val info = appContainer.windowsExeLauncher.inspectPackage(pkgFile)
+        return obj
+            .put("fileName", info.fileName)
+            .put("filePath", info.filePath)
+            .put("kind", info.kind.name)
+            .put("installerFamily", info.installerFamily)
+            .put("guestArch", info.guestArch?.name ?: "UNKNOWN")
+            .put("isInstaller", info.isInstaller)
+            .put("isExecutable", info.isExecutable)
+            .put("reasons", JSONArray(info.reasons))
+            .toString()
+    }
+
+    private fun installWindowsPackage(rawPath: String, installId: String, mode: String): String {
+        val obj = JSONObject()
+        val appContainer = (application as? NexoraApplication)?.container
+            ?: return obj.put("status", "blocked")
+                .put("reasons", JSONArray(listOf("Container runtime belum siap.")))
+                .put("alternatives", JSONArray(listOf("Muat ulang aplikasi NEXORA.")))
+                .toString()
+        val pkgFile = resolveSafeWindowsPackageFile(rawPath)
+            ?: return obj.put("status", "blocked")
+                .put("reasons", JSONArray(listOf("Berkas paket Windows (.exe/.msi/.bat/.cmd) tidak valid, berada di direktori terlarang, atau tidak dapat dibaca.")))
+                .put("alternatives", JSONArray(listOf("Pilih berkas .EXE, .MSI, .BAT, atau .CMD yang valid melalui penyimpanan lokal.")))
+                .toString()
+        val safeInstallId = installId.trim().take(64).ifEmpty { "wininst-default" }
+        val safeMode = if (mode.equals("run", ignoreCase = true)) "run" else "install"
+        return when (val res = appContainer.windowsExeLauncher.installOrRunPackage(pkgFile, buildDeviceRuntimeProfile(), safeInstallId, safeMode)) {
+            is WindowsInstallOutcome.Installed -> obj
+                .put("status", "installed")
+                .put("exitCode", res.exitCode)
+                .put("installPath", res.installPath)
+                .put("containerId", res.containerId)
+                .put("guestArch", res.guestArch?.name ?: "UNKNOWN")
+                .put("logs", JSONArray(res.logs))
+                .put("message", res.message)
+                .toString()
+            is WindowsInstallOutcome.Running -> obj
+                .put("status", "running")
+                .put("pid", res.pid)
+                .put("guestArch", res.guestArch?.name ?: "UNKNOWN")
+                .put("logs", JSONArray(res.logs))
+                .put("message", res.message)
+                .toString()
+            is WindowsInstallOutcome.Cancelled -> obj
+                .put("status", "cancelled")
+                .put("logs", JSONArray(res.logs))
+                .put("message", res.message)
+                .toString()
+            is WindowsInstallOutcome.Failed -> obj
+                .put("status", "failed")
+                .put("exitCode", res.exitCode)
+                .put("logs", JSONArray(res.logs))
+                .put("reasons", JSONArray(res.reasons))
+                .put("alternatives", JSONArray(res.alternatives))
+                .toString()
+            is WindowsInstallOutcome.Blocked -> obj
+                .put("status", "blocked")
+                .put("guestArch", res.guestArch?.name ?: "UNKNOWN")
+                .put("logs", JSONArray(res.logs))
+                .put("reasons", JSONArray(res.reasons))
+                .put("alternatives", JSONArray(res.alternatives))
+                .toString()
+        }
+    }
+
     private fun executeWindowsExe(rawPath: String): String {
         val obj = JSONObject()
         val appContainer = (application as? NexoraApplication)?.container
@@ -1378,27 +1482,11 @@ class MainActivity : ComponentActivity() {
                 .put("alternatives", JSONArray(listOf("Muat ulang aplikasi NEXORA.")))
                 .toString()
         }
-        val cleaned = rawPath.trim()
-        if (cleaned.isEmpty() || cleaned.contains('\\u0000')) {
-            return obj.put("status", "blocked")
-                .put("reasons", JSONArray(listOf("Path executable tidak valid atau kosong.")))
-                .put("alternatives", JSONArray(listOf("Pilih berkas .EXE yang valid melalui penyimpanan lokal.")))
+        val exeFile = resolveSafeWindowsPackageFile(rawPath)
+            ?: return obj.put("status", "blocked")
+                .put("reasons", JSONArray(listOf("Berkas paket Windows tidak valid, berada di direktori terlarang, atau tidak dapat dibaca.")))
+                .put("alternatives", JSONArray(listOf("Pilih berkas .EXE, .MSI, .BAT, atau .CMD yang valid melalui penyimpanan lokal.")))
                 .toString()
-        }
-        val exeFile = runCatching { File(cleaned).canonicalFile }.getOrNull()
-        val dataRoot = runCatching { applicationInfo.dataDir?.let { File(it).canonicalPath } }.getOrNull()
-        val isSensitiveInternal = dataRoot != null && exeFile != null && (
-            exeFile.path.startsWith("$dataRoot/shared_prefs") ||
-                exeFile.path.startsWith("$dataRoot/databases") ||
-                exeFile.path.contains("/.staging/") ||
-                exeFile.path.contains("/.backup/")
-            )
-        if (exeFile == null || isSensitiveInternal || !exeFile.name.lowercase(Locale.US).endsWith(".exe") || !exeFile.exists() || !exeFile.isFile || !exeFile.canRead()) {
-            return obj.put("status", "blocked")
-                .put("reasons", JSONArray(listOf("Berkas EXE tidak valid, berada di direktori terlarang, atau tidak dapat dibaca.")))
-                .put("alternatives", JSONArray(listOf("Pilih berkas .EXE yang valid melalui penyimpanan lokal.")))
-                .toString()
-        }
         return when (val res = appContainer.windowsExeLauncher.launch(exeFile, buildDeviceRuntimeProfile())) {
             is ExeLaunchResult.Launched -> obj
                 .put("status", "launched")
@@ -1421,6 +1509,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        (application as? NexoraApplication)?.container?.windowsExeLauncher?.cancelAllInstalls()
         (application as? NexoraApplication)?.container?.runtimeBootstrapper?.setSnapshotListener(null)
         runtimeExecutor.shutdownNow()
         fileChooserCallback?.onReceiveValue(null)

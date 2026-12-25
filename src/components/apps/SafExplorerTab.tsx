@@ -2,17 +2,23 @@ import { useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUpDown,
+  Box,
   ChevronRight,
+  Download,
   FileCode2,
   Folder,
   FolderOpen,
   FolderUp,
   Home,
+  MoreHorizontal,
   Package,
+  Play,
   RefreshCw,
   Search,
+  Settings,
   ShieldAlert,
   ShieldCheck,
+  Terminal,
   Upload,
 } from 'lucide-react';
 import {
@@ -21,6 +27,14 @@ import {
   type ExplorerSortField,
 } from '../../utils/apkInspector';
 import { computeSha256Hex, formatBytes } from '../../utils/cryptoAndApk';
+import { triggerSafeBlobDownload } from '../../utils/launcherExport';
+import {
+  inspectWindowsPackageFile,
+  isWindowsExecutableFileName,
+  type WindowsInstallMode,
+  type WindowsPackageInspection,
+} from '../../utils/windowsInstaller';
+import { WindowsInstallerModal } from './WindowsInstallerModal';
 
 export interface LocalSafNode {
   path: string; // normalized relative path with forward slashes, e.g. "APKs/demo.apk"
@@ -36,6 +50,7 @@ export interface LocalSafNode {
 
 interface SafExplorerTabProps {
   onInspectApkFile: (file: File) => void;
+  onOpenRuntimeManager?: () => void;
 }
 
 interface DirectoryPickerHandle {
@@ -168,7 +183,10 @@ function buildNodesFromFileList(files: FileList): { rootName: string; nodes: Loc
   return { rootName: detectedRoot, nodes: Array.from(map.values()) };
 }
 
-export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
+export function SafExplorerTab({
+  onInspectApkFile,
+  onOpenRuntimeManager,
+}: SafExplorerTabProps) {
   const [rootLabel, setRootLabel] = useState<string | null>(null);
   const [nodes, setNodes] = useState<LocalSafNode[]>([]);
   const [currentPath, setCurrentPath] = useState<string>('');
@@ -183,6 +201,10 @@ export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
   const [shaCache, setShaCache] = useState<Record<string, string>>({});
   const [hashingPath, setHashingPath] = useState<string | null>(null);
   const [textPreview, setTextPreview] = useState<{ path: string; content: string } | null>(null);
+  const [winInspection, setWinInspection] = useState<WindowsPackageInspection | null>(null);
+  const [winCache, setWinCache] = useState<Record<string, WindowsPackageInspection>>({});
+  const [winModalMode, setWinModalMode] = useState<WindowsInstallMode>('install');
+  const [openWithPath, setOpenWithPath] = useState<string | null>(null);
 
   const dirInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
@@ -291,6 +313,7 @@ export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
   );
 
   const handleSelectEntry = async (node: LocalSafNode) => {
+    setOpenWithPath(null);
     if (node.isDirectory) {
       setCurrentPath(node.path);
       setSelectedPath(null);
@@ -300,6 +323,15 @@ export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
     }
     setSelectedPath(node.path);
     setTextPreview(null);
+    if (node.file && isWindowsExecutableFileName(node.name)) {
+      try {
+        const info = await inspectWindowsPackageFile(node.file, node.path);
+        setWinCache((prev) => ({ ...prev, [node.path]: info }));
+      } catch {
+        // ignore inspection failure
+      }
+      return;
+    }
     if (node.file && node.sizeBytes <= 128 * 1024 && TEXT_EXTENSIONS.has(node.extension)) {
       try {
         const text = await node.file.text();
@@ -307,6 +339,24 @@ export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
       } catch {
         // Ignore unreadable preview
       }
+    }
+  };
+
+  const handleOpenWindowsPackage = async (
+    node: LocalSafNode,
+    mode?: WindowsInstallMode
+  ) => {
+    if (!node.file) return;
+    setOpenWithPath(null);
+    try {
+      const info = winCache[node.path] ?? (await inspectWindowsPackageFile(node.file, node.path));
+      setWinCache((prev) => ({ ...prev, [node.path]: info }));
+      setWinModalMode(mode ?? (info.isInstaller ? 'install' : 'run'));
+      setWinInspection(info);
+    } catch (err) {
+      setErrorBanner(
+        `Gagal membaca paket Windows: ${err instanceof Error ? err.message : 'kesalahan tidak dikenal'}.`
+      );
     }
   };
 
@@ -587,11 +637,14 @@ export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
               ) : (
                 visibleEntries.map((entry) => {
                   const isApk = !entry.isDirectory && entry.extension === 'apk';
+                  const isWinPkg = !entry.isDirectory && isWindowsExecutableFileName(entry.name);
+                  const isScript = entry.extension === 'bat' || entry.extension === 'cmd';
                   const isSelected = selectedPath === entry.path;
+                  const cachedWin = winCache[entry.path];
                   return (
                     <div
                       key={entry.path}
-                      className={`px-4 py-2 flex items-center gap-3 text-xs transition-colors ${
+                      className={`relative px-4 py-2 flex items-center gap-3 text-xs transition-colors ${
                         isSelected
                           ? 'bg-blue-600/10'
                           : 'hover:bg-slate-50 dark:hover:bg-slate-900/50'
@@ -600,12 +653,21 @@ export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
                       <button
                         type="button"
                         onClick={() => handleSelectEntry(entry)}
+                        onDoubleClick={() => {
+                          if (isWinPkg && entry.file) void handleOpenWindowsPackage(entry);
+                        }}
                         className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
                       >
                         {entry.isDirectory ? (
                           <Folder className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
                         ) : isApk ? (
                           <Package className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        ) : isWinPkg ? (
+                          isScript ? (
+                            <Terminal className="w-4 h-4 text-amber-500 shrink-0" />
+                          ) : (
+                            <Box className="w-4 h-4 text-sky-500 shrink-0" />
+                          )
                         ) : (
                           <FileCode2 className="w-4 h-4 text-slate-400 shrink-0" />
                         )}
@@ -613,6 +675,13 @@ export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
                           <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
                             {entry.name}
                           </div>
+                          {isWinPkg && (
+                            <div className="text-[10px] text-sky-600 dark:text-sky-400 truncate">
+                              {cachedWin
+                                ? `${cachedWin.kindLabel} · ${cachedWin.architectureLabel} · ${cachedWin.compatibilityLabel}`
+                                : `Paket Windows (.${entry.extension})`}
+                            </div>
+                          )}
                           {recursiveSearch && entry.parentPath && (
                             <div className="text-[10px] font-mono text-slate-500 truncate">
                               {entry.parentPath}/
@@ -638,6 +707,76 @@ export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
                         >
                           Inspeksi APK
                         </button>
+                      )}
+
+                      {isWinPkg && entry.file && (
+                        <div className="flex items-center gap-1 shrink-0 relative">
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenWindowsPackage(entry)}
+                            className="h-6 px-2.5 rounded bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                          >
+                            <Play className="w-3 h-3" />
+                            {cachedWin?.isInstaller || entry.extension === 'msi'
+                              ? 'Install'
+                              : 'Run'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenWithPath((prev) => (prev === entry.path ? null : entry.path))
+                            }
+                            aria-label={`Open With ${entry.name}`}
+                            className="h-6 w-6 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center text-slate-600 dark:text-slate-300"
+                          >
+                            <MoreHorizontal className="w-3.5 h-3.5" />
+                          </button>
+
+                          {openWithPath === entry.path && (
+                            <div className="absolute right-0 top-7 z-30 w-56 rounded-lg bg-white dark:bg-[#141926] border border-slate-200 dark:border-slate-700 shadow-xl p-1 text-[11.5px] space-y-0.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenWindowsPackage(entry, 'install')}
+                                className="w-full px-2.5 py-1.5 rounded hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100"
+                              >
+                                <Box className="w-3.5 h-3.5 text-sky-500" />
+                                Install dengan Wine Runtime
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenWindowsPackage(entry, 'run')}
+                                className="w-full px-2.5 py-1.5 rounded hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100"
+                              >
+                                <Play className="w-3.5 h-3.5 text-sky-500" />
+                                Jalankan di Wine Container
+                              </button>
+                              {onOpenRuntimeManager && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenWithPath(null);
+                                    onOpenRuntimeManager();
+                                  }}
+                                  className="w-full px-2.5 py-1.5 rounded hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100"
+                                >
+                                  <Settings className="w-3.5 h-3.5 text-slate-400" />
+                                  Buka Runtime &amp; Components
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setOpenWithPath(null);
+                                  triggerSafeBlobDownload(entry.file!, entry.name);
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100"
+                              >
+                                <Download className="w-3.5 h-3.5 text-slate-400" />
+                                Simpan Salinan
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       )}
                     </div>
                   );
@@ -721,6 +860,42 @@ export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
                           Inspeksi di APK Manager
                         </button>
                       )}
+
+                      {isWindowsExecutableFileName(selectedNode.name) && (
+                        <div className="space-y-2 pt-1 border-t border-slate-200 dark:border-slate-800">
+                          {winCache[selectedNode.path] && (
+                            <div className="text-[11px] space-y-1 text-slate-600 dark:text-slate-300">
+                              <div className="font-semibold text-sky-600 dark:text-sky-400">
+                                {winCache[selectedNode.path].kindLabel}
+                              </div>
+                              <div>
+                                Arsitektur: {winCache[selectedNode.path].architectureLabel}
+                              </div>
+                              <div>
+                                Status: {winCache[selectedNode.path].compatibilityLabel}
+                              </div>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenWindowsPackage(selectedNode)}
+                            className="w-full h-8 px-3 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            <Box className="w-3.5 h-3.5" />
+                            Install / Run (Wine)
+                          </button>
+                          {onOpenRuntimeManager && (
+                            <button
+                              type="button"
+                              onClick={onOpenRuntimeManager}
+                              className="w-full h-7 px-2.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 transition-colors"
+                            >
+                              <Settings className="w-3 h-3" />
+                              Buka Runtime Manager
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -737,14 +912,26 @@ export function SafExplorerTab({ onInspectApkFile }: SafExplorerTabProps) {
                 </div>
               ) : (
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Pilih salah satu berkas untuk melihat metadata lengkap, hash SHA-256, atau
-                  memeriksa kompatibilitas APK ARM64.
+                  Pilih salah satu berkas untuk melihat metadata lengkap, hash SHA-256,
+                  memeriksa kompatibilitas APK ARM64, atau menjalankan paket Windows (.exe, .msi, .bat, .cmd).
                 </p>
               )}
             </aside>
           </div>
         </div>
       )}
+
+      <WindowsInstallerModal
+        inspection={winInspection}
+        initialMode={winModalMode}
+        onClose={() => setWinInspection(null)}
+        onOpenRuntimeManager={onOpenRuntimeManager}
+        onDownloadCopy={(info) => {
+          if (info.fileRef) {
+            triggerSafeBlobDownload(info.fileRef, info.fileName);
+          }
+        }}
+      />
     </div>
   );
 }

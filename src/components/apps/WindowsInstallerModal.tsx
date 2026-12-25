@@ -1,0 +1,393 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Box,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  FileCode2,
+  Minus,
+  Play,
+  RefreshCw,
+  Settings,
+  Terminal,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { formatBytes } from '../../utils/cryptoAndApk';
+import {
+  cancelWindowsPackageExecution,
+  createInstallId,
+  executeWindowsPackageViaBridge,
+  type InstalledWindowsApp,
+  type WindowsInstallEvent,
+  type WindowsInstallMode,
+  type WindowsPackageInspection,
+} from '../../utils/windowsInstaller';
+
+interface WindowsInstallerModalProps {
+  inspection: WindowsPackageInspection | null;
+  initialMode?: WindowsInstallMode;
+  onClose: () => void;
+  onOpenRuntimeManager?: () => void;
+  onDownloadCopy?: (inspection: WindowsPackageInspection) => void;
+  onInstalledApp?: (app: InstalledWindowsApp) => void;
+}
+
+export function WindowsInstallerModal({
+  inspection,
+  initialMode,
+  onClose,
+  onOpenRuntimeManager,
+  onDownloadCopy,
+  onInstalledApp,
+}: WindowsInstallerModalProps) {
+  const [minimized, setMinimized] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
+  const [session, setSession] = useState<WindowsInstallEvent | null>(null);
+  const [isProcessing, setIsProcessing] = useState(false);
+
+  const defaultMode: WindowsInstallMode = useMemo(() => {
+    if (initialMode) return initialMode;
+    return inspection?.isInstaller ? 'install' : 'run';
+  }, [initialMode, inspection?.isInstaller]);
+
+  useEffect(() => {
+    setSession(null);
+    setMinimized(false);
+    setShowLogs(false);
+    setIsProcessing(false);
+  }, [inspection?.filePath, inspection?.fileName]);
+
+  if (!inspection) return null;
+
+  const canRunDirectly =
+    inspection.isExecutable &&
+    inspection.compatibilityVerdict === 'READY';
+
+  const status = session?.status ?? (inspection.compatibilityVerdict === 'UNSUPPORTED' ? 'blocked' : 'ready');
+
+  const statusLabel = (() => {
+    if (isProcessing) return defaultMode === 'install' ? 'Installing...' : 'Starting...';
+    if (session) return session.phaseLabel;
+    switch (inspection.compatibilityVerdict) {
+      case 'READY':
+        return inspection.isInstaller
+          ? 'Ready to install via Wine runtime'
+          : 'Ready to run via Wine runtime';
+      case 'NEEDS_RUNTIME':
+        return 'Wine / Box64 runtime required';
+      case 'WEB_PREVIEW':
+        return 'Requires Android APK with Wine runtime';
+      case 'UNSUPPORTED':
+      default:
+        return 'Incompatible package';
+    }
+  })();
+
+  const handleStart = (mode: WindowsInstallMode) => {
+    const installId = createInstallId();
+    setIsProcessing(true);
+    // Honest state: immediately invoke native runtime bridge; never fake progress ticks
+    const result = executeWindowsPackageViaBridge(inspection, mode, installId);
+    setSession(result);
+    setIsProcessing(false);
+    if (result.status === 'failed' || result.status === 'blocked') {
+      setShowLogs(true);
+    }
+    if (result.status === 'succeeded' && result.installedApp && onInstalledApp) {
+      onInstalledApp(result.installedApp);
+    }
+  };
+
+  const handleCancel = () => {
+    if (session?.installId && (isProcessing || session.status === 'installing' || session.status === 'running')) {
+      cancelWindowsPackageExecution(session.installId);
+      setSession({
+        ...session,
+        status: 'cancelled',
+        phaseLabel: 'Dibatalkan',
+        message: 'Permintaan pembatalan dikirim ke proses Wine runtime.',
+        logs: [...session.logs, 'CANCEL: Proses dibatalkan oleh pengguna.'],
+        finishedAtMs: Date.now(),
+      });
+      setIsProcessing(false);
+      return;
+    }
+    onClose();
+  };
+
+  const PackageIcon =
+    inspection.kind === 'MSI_INSTALLER' || inspection.kind === 'EXE_INSTALLER'
+      ? Box
+      : inspection.kind === 'BATCH_SCRIPT' || inspection.kind === 'CMD_SCRIPT'
+        ? Terminal
+        : FileCode2;
+
+  const progressColor =
+    status === 'succeeded'
+      ? 'bg-[#4cc2ff]'
+      : status === 'failed' || status === 'blocked'
+        ? 'bg-rose-500'
+        : status === 'cancelled'
+          ? 'bg-slate-400'
+          : status === 'ready'
+            ? 'bg-[#4cc2ff]/45'
+            : 'bg-[#4cc2ff]';
+
+  const activeIssues =
+    session && session.errorReasons.length > 0 ? session.errorReasons : inspection.blockers;
+  const activeAlternatives =
+    session && session.alternatives.length > 0 ? session.alternatives : inspection.alternatives;
+
+  if (minimized) {
+    return (
+      <div className="fixed bottom-16 right-4 z-[9900]">
+        <button
+          type="button"
+          onClick={() => setMinimized(false)}
+          className="flex items-center gap-2.5 px-3.5 py-2 rounded-lg bg-[#1f2024] border border-white/15 shadow-2xl text-white text-xs hover:bg-[#282a30] transition-colors"
+        >
+          <PackageIcon className="w-4 h-4 text-[#4cc2ff]" />
+          <span className="font-medium max-w-[180px] truncate">{inspection.appTitle}</span>
+          <span className="text-[10px] text-[#7cc4fa]">{statusLabel}</span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-[9850] flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Windows Installer: ${inspection.appTitle}`}
+    >
+      <div className="w-full max-w-[540px] rounded-[10px] bg-[#1f2024] border border-white/[0.11] shadow-[0_24px_70px_rgba(0,0,0,0.65)] overflow-hidden text-white animate-nexora-pop">
+        {/* Top window controls matching reference aesthetic */}
+        <div className="flex items-center justify-end h-8 px-1.5">
+          <button
+            type="button"
+            onClick={() => setMinimized(true)}
+            aria-label="Minimize installer"
+            className="w-10 h-7 rounded-[4px] flex items-center justify-center text-white/70 hover:text-white hover:bg-white/10 transition-colors"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close installer"
+            className="w-10 h-7 rounded-[4px] flex items-center justify-center text-white/70 hover:text-white hover:bg-rose-600 transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* Main body */}
+        <div className="px-7 pt-1 pb-6 space-y-4">
+          {/* App header row */}
+          <div className="flex items-center gap-4">
+            <div className="w-14 h-14 rounded-[10px] bg-[#2a2d35] border border-white/10 flex items-center justify-center shrink-0">
+              <PackageIcon className="w-8 h-8 text-[#2f9bff]" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <h2 className="text-[20px] font-semibold tracking-tight text-white leading-tight truncate">
+                {inspection.appTitle}
+              </h2>
+              <div className="text-[13px] font-medium text-[#5bb6ff] leading-snug truncate">
+                {inspection.publisherLabel}
+              </div>
+              <div className="text-[12px] text-[#7cc4fa]/85 font-mono leading-snug truncate">
+                {inspection.versionLabel} · {inspection.kindLabel}
+              </div>
+            </div>
+          </div>
+
+          {/* Crisp description paragraph */}
+          <p className="text-[13px] leading-relaxed text-[#d4d6dc]">
+            {inspection.description}
+          </p>
+
+          {/* Compact technical metadata */}
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-white/55">
+            <span className="truncate max-w-full" title={inspection.filePath}>
+              {inspection.filePath}
+            </span>
+            <span>{formatBytes(inspection.sizeBytes)}</span>
+            <span>{inspection.architectureLabel}</span>
+          </div>
+
+          {/* Status line + crisp thin cyan progress bar */}
+          <div className="space-y-2 pt-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[13px] font-semibold text-white">
+                {status === 'succeeded' && (
+                  <CheckCircle2 className="w-4 h-4 text-[#4cc2ff] shrink-0" />
+                )}
+                {(status === 'failed' || status === 'blocked') && (
+                  <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                )}
+                {status === 'cancelled' && (
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                )}
+                <span>{statusLabel}</span>
+              </div>
+              {session?.exitCode !== undefined && session.exitCode !== null && (
+                <span className="text-[11px] font-mono text-white/55">
+                  exit {session.exitCode}
+                </span>
+              )}
+            </div>
+
+            <div className="w-full h-[3px] rounded-full bg-white/15 overflow-hidden">
+              {isProcessing || status === 'installing' || status === 'running' ? (
+                <div className="h-full w-2/5 bg-[#4cc2ff] rounded-full animate-pulse" />
+              ) : (
+                <div
+                  className={`h-full transition-all duration-300 ${progressColor} ${
+                    status === 'ready' ? 'w-1/2' : 'w-full'
+                  }`}
+                />
+              )}
+            </div>
+          </div>
+
+          {/* Honest blockers / error summary */}
+          {activeIssues.length > 0 && status !== 'succeeded' && (
+            <div className="rounded-[6px] bg-white/[0.04] border border-white/10 p-3 space-y-1.5 text-[12px]">
+              <div className="font-medium text-amber-300">
+                {status === 'failed' ? 'Penyebab Kegagalan' : 'Persyaratan Kompatibilitas'}
+              </div>
+              <ul className="space-y-1 text-[#d4d6dc] list-disc pl-4">
+                {activeIssues.map((reason, idx) => (
+                  <li key={idx}>{reason}</li>
+                ))}
+              </ul>
+              {activeAlternatives.length > 0 && (
+                <p className="text-[11.5px] text-[#7cc4fa]/90 pt-1">
+                  Saran: {activeAlternatives[0]}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Expandable command & runtime log */}
+          <div className="pt-0.5">
+            <button
+              type="button"
+              onClick={() => setShowLogs((v) => !v)}
+              className="inline-flex items-center gap-1 text-[11.5px] text-white/60 hover:text-white/90 transition-colors"
+            >
+              {showLogs ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+              {showLogs ? 'Sembunyikan detail teknis & log' : 'Lihat detail teknis & log'}
+            </button>
+
+            {showLogs && (
+              <div className="mt-2 rounded-[6px] bg-[#141519] border border-white/10 p-2.5 max-h-40 overflow-y-auto nexora-scrollbar space-y-1 font-mono text-[10.5px] text-white/75">
+                {inspection.commandPreview.length > 0 && (
+                  <div className="text-[#7cc4fa] break-all">
+                    $ {inspection.commandPreview.join(' ')}
+                  </div>
+                )}
+                {session && session.logs.length > 0 ? (
+                  session.logs.map((line, i) => (
+                    <div key={i} className="break-words whitespace-pre-wrap">
+                      {line}
+                    </div>
+                  ))
+                ) : (
+                  <div className="text-white/45">
+                    Belum ada log proses Wine/Box64 yang dijalankan.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Separated darker footer bar */}
+        <div className="px-7 py-4 bg-[#191a1e] border-t border-white/[0.06] flex flex-wrap items-center justify-end gap-2.5">
+          {onDownloadCopy && (
+            <button
+              type="button"
+              onClick={() => onDownloadCopy(inspection)}
+              className="h-8 px-3.5 rounded-[5px] bg-[#2d2f35] hover:bg-[#383a42] border border-white/10 text-[12.5px] font-medium text-white inline-flex items-center gap-1.5 mr-auto transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Unduh
+            </button>
+          )}
+
+          {onOpenRuntimeManager &&
+            (inspection.compatibilityVerdict === 'NEEDS_RUNTIME' ||
+              inspection.compatibilityVerdict === 'WEB_PREVIEW' ||
+              status === 'blocked') && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenRuntimeManager();
+                }}
+                className="h-8 px-4 rounded-[5px] bg-[#2d2f35] hover:bg-[#383a42] border border-white/10 text-[12.5px] font-medium text-[#7cc4fa] inline-flex items-center gap-1.5 transition-colors"
+              >
+                <Settings className="w-3.5 h-3.5" />
+                Runtime Manager
+              </button>
+            )}
+
+          {status === 'succeeded' && (
+            <button
+              type="button"
+              onClick={() => handleStart('run')}
+              className="h-8 px-5 rounded-[5px] bg-[#0078d4] hover:bg-[#1a86d9] text-[12.5px] font-medium text-white inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Play className="w-3.5 h-3.5" />
+              Buka Aplikasi
+            </button>
+          )}
+
+          {(status === 'failed' || status === 'cancelled') && canRunDirectly && (
+            <button
+              type="button"
+              onClick={() => handleStart(defaultMode)}
+              className="h-8 px-5 rounded-[5px] bg-[#0078d4] hover:bg-[#1a86d9] text-[12.5px] font-medium text-white inline-flex items-center gap-1.5 transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Coba Lagi
+            </button>
+          )}
+
+          {!session && canRunDirectly && (
+            <button
+              type="button"
+              onClick={() => handleStart(defaultMode)}
+              disabled={isProcessing}
+              className="h-8 px-5 rounded-[5px] bg-[#0078d4] hover:bg-[#1a86d9] disabled:opacity-50 text-[12.5px] font-medium text-white inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Play className="w-3.5 h-3.5" />
+              {defaultMode === 'install' ? 'Install' : 'Run'}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleCancel}
+            className="h-8 min-w-[96px] px-5 rounded-[5px] bg-[#2d2f35] hover:bg-[#383a42] border border-white/10 text-[12.5px] font-medium text-white transition-colors"
+          >
+            {isProcessing || status === 'installing' || status === 'running'
+              ? 'Cancel'
+              : session
+                ? 'Close'
+                : 'Cancel'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,6 +1,6 @@
 import { DEFAULT_GITHUB_MANIFEST_REPO } from './githubReleaseManifest.ts';
 
-export type ExportFormat = 'apk' | 'exe';
+export type ExportFormat = 'apk';
 
 export type ExportBuildStatus =
   | 'idle'
@@ -27,7 +27,6 @@ export interface ExportCatalogResult {
   ok: boolean;
   repo: string;
   apkAsset: ExportReleaseAsset | null;
-  exeAsset: ExportReleaseAsset | null;
   errorCode?: 'NOT_FOUND' | 'REPO_PRIVATE' | 'NETWORK_ERROR' | 'INVALID_RESPONSE';
   errorMessage?: string;
 }
@@ -70,10 +69,7 @@ export function sanitizeDownloadFileName(rawName: string, fallback: string): str
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
-export function detectBinaryFormat(bytes: Uint8Array): 'exe' | 'apk_or_zip' | 'unknown' {
-  if (bytes.length >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a) {
-    return 'exe';
-  }
+export function detectBinaryFormat(bytes: Uint8Array): 'apk_or_zip' | 'unknown' {
   if (
     bytes.length >= 4 &&
     bytes[0] === 0x50 &&
@@ -110,20 +106,10 @@ function scoreApkAsset(name: string): number {
   return 50;
 }
 
-function scoreExeAsset(name: string): number {
-  const lower = name.toLowerCase();
-  if (!lower.endsWith('.exe')) return -1;
-  if (lower.includes('blockmap')) return -1;
-  if (lower.includes('setup') || lower.includes('installer')) return 100;
-  if (lower.includes('portable')) return 85;
-  return 70;
-}
-
 export function findReleaseAssetForFormat(
   releases: GitHubReleaseRaw[],
-  format: ExportFormat
+  format: ExportFormat = 'apk'
 ): ExportReleaseAsset | null {
-  const scorer = format === 'apk' ? scoreApkAsset : scoreExeAsset;
   let best: { score: number; asset: ExportReleaseAsset } | null = null;
 
   for (const release of releases) {
@@ -135,7 +121,7 @@ export function findReleaseAssetForFormat(
       const name = typeof raw.name === 'string' ? raw.name.trim() : '';
       const url = typeof raw.browser_download_url === 'string' ? raw.browser_download_url.trim() : '';
       const size = typeof raw.size === 'number' && Number.isFinite(raw.size) ? raw.size : 0;
-      const score = scorer(name);
+      const score = scoreApkAsset(name);
       if (score < 0 || size <= 0 || !isAllowedHttpsDownloadUrl(url)) continue;
 
       if (!best || score > best.score) {
@@ -143,7 +129,7 @@ export function findReleaseAssetForFormat(
           score,
           asset: {
             format,
-            fileName: sanitizeDownloadFileName(name, format === 'apk' ? 'NEXORA.apk' : 'NEXORA.exe'),
+            fileName: sanitizeDownloadFileName(name, 'NEXORA.apk'),
             sizeBytes: size,
             downloadUrl: url,
             releaseTag: tag,
@@ -174,7 +160,6 @@ export async function fetchLatestExportArtifacts(
         ok: true,
         repo,
         apkAsset: null,
-        exeAsset: null,
         errorCode: 'NOT_FOUND',
         errorMessage: 'Belum ada GitHub Release publik pada repositori ini.',
       };
@@ -184,7 +169,6 @@ export async function fetchLatestExportArtifacts(
         ok: false,
         repo,
         apkAsset: null,
-        exeAsset: null,
         errorCode: 'REPO_PRIVATE',
         errorMessage: 'API GitHub dibatasi atau repositori bersifat privat (HTTP ' + res.status + ').',
       };
@@ -194,7 +178,6 @@ export async function fetchLatestExportArtifacts(
         ok: false,
         repo,
         apkAsset: null,
-        exeAsset: null,
         errorCode: 'NETWORK_ERROR',
         errorMessage: `Gagal memuat daftar rilis GitHub (HTTP ${res.status}).`,
       };
@@ -205,7 +188,6 @@ export async function fetchLatestExportArtifacts(
         ok: false,
         repo,
         apkAsset: null,
-        exeAsset: null,
         errorCode: 'INVALID_RESPONSE',
         errorMessage: 'Format respons GitHub Releases tidak valid.',
       };
@@ -214,14 +196,12 @@ export async function fetchLatestExportArtifacts(
       ok: true,
       repo,
       apkAsset: findReleaseAssetForFormat(payload as GitHubReleaseRaw[], 'apk'),
-      exeAsset: findReleaseAssetForFormat(payload as GitHubReleaseRaw[], 'exe'),
     };
   } catch (err) {
     return {
       ok: false,
       repo,
       apkAsset: null,
-      exeAsset: null,
       errorCode: 'NETWORK_ERROR',
       errorMessage: err instanceof Error ? err.message : 'Gagal terhubung ke GitHub Releases.',
     };
@@ -339,15 +319,7 @@ export async function downloadVerifiedBinaryArtifact(
   }
 
   const detected = detectBinaryFormat(combined);
-  if (asset.format === 'exe' && detected !== 'exe') {
-    return {
-      ok: false,
-      fileName: asset.fileName,
-      sizeBytes: received,
-      error: 'Verifikasi gagal: file bukan Windows PE EXE yang valid (header MZ tidak ditemukan).',
-    };
-  }
-  if (asset.format === 'apk' && detected !== 'apk_or_zip') {
+  if (detected !== 'apk_or_zip') {
     return {
       ok: false,
       fileName: asset.fileName,
@@ -356,11 +328,7 @@ export async function downloadVerifiedBinaryArtifact(
     };
   }
 
-  const mimeType =
-    asset.format === 'apk'
-      ? 'application/vnd.android.package-archive'
-      : 'application/vnd.microsoft.portable-executable';
-  const blob = new Blob([combined], { type: mimeType });
+  const blob = new Blob([combined], { type: 'application/vnd.android.package-archive' });
   const triggerResult = triggerSafeBlobDownload(blob, asset.fileName);
   if (!triggerResult.ok) {
     return {
@@ -372,63 +340,4 @@ export async function downloadVerifiedBinaryArtifact(
   }
 
   return { ok: true, fileName: triggerResult.fileName, sizeBytes: triggerResult.sizeBytes };
-}
-
-export async function downloadWindowsElectronProjectZip(): Promise<{
-  fileName: string;
-  fileCount: number;
-  sizeBytes: number;
-}> {
-  const [
-    { default: JSZip },
-    electronPkg,
-    electronBuilderYml,
-    electronMain,
-    electronPreload,
-    electronReadme,
-    buildWinScript,
-    exportWorkflow,
-  ] = await Promise.all([
-    import('jszip'),
-    import('../../electron/package.json?raw').then((m) => m.default),
-    import('../../electron/electron-builder.yml?raw').then((m) => m.default),
-    import('../../electron/main.cjs?raw').then((m) => m.default),
-    import('../../electron/preload.cjs?raw').then((m) => m.default),
-    import('../../electron/README-WINDOWS.md?raw').then((m) => m.default),
-    import('../../scripts/build_windows_exe.mjs?raw').then((m) => m.default),
-    import('../../.github/workflows/nexora-export-builds.yml?raw').then((m) => m.default),
-  ]);
-
-  const files: Array<{ path: string; content: string }> = [
-    { path: 'electron/package.json', content: electronPkg },
-    { path: 'electron/electron-builder.yml', content: electronBuilderYml },
-    { path: 'electron/main.cjs', content: electronMain },
-    { path: 'electron/preload.cjs', content: electronPreload },
-    { path: 'electron/README-WINDOWS.md', content: electronReadme },
-    { path: 'scripts/build_windows_exe.mjs', content: buildWinScript },
-    { path: '.github/workflows/nexora-export-builds.yml', content: exportWorkflow },
-  ];
-
-  const zip = new JSZip();
-  const root = zip.folder('NEXORA-Windows-Electron-Source');
-  if (!root) {
-    throw new Error('Gagal membuat folder arsip Windows Electron.');
-  }
-  for (const f of files) {
-    root.file(f.path, f.content);
-  }
-
-  const blob = await zip.generateAsync({
-    type: 'blob',
-    compression: 'DEFLATE',
-    compressionOptions: { level: 6 },
-  });
-
-  const fileName = 'NEXORA-Windows-Electron-Source.zip';
-  const result = triggerSafeBlobDownload(blob, fileName);
-  if (!result.ok) {
-    throw new Error(result.error ?? 'Gagal mengunduh paket Windows Electron.');
-  }
-
-  return { fileName, fileCount: files.length, sizeBytes: result.sizeBytes };
 }

@@ -1206,6 +1206,7 @@ export default function App() {
               setPendingApkFile(file);
               launchApp('apk');
             }}
+            onOpenRuntimeManager={() => openSettings('runtime')}
           />
         );
       case 'thispc':

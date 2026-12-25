@@ -5,7 +5,6 @@ import {
   Download,
   ExternalLink,
   FileArchive,
-  Laptop,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -13,21 +12,18 @@ import {
 } from 'lucide-react';
 import {
   downloadVerifiedBinaryArtifact,
-  downloadWindowsElectronProjectZip,
   fetchLatestExportArtifacts,
   formatExportSize,
   getExportReleasesUrl,
   getExportWorkflowUrl,
   type ExportBuildStatus,
   type ExportCatalogResult,
-  type ExportFormat,
 } from '../../utils/launcherExport';
 import { downloadAndroidProjectZip } from '../../utils/projectZip';
 import type { WorkspaceFile } from '../../utils/appStorage';
 
 interface ExportLauncherPanelProps {
   onRecordDownload?: (file: WorkspaceFile) => void;
-  initialFormat?: ExportFormat;
 }
 
 interface ExportActionState {
@@ -48,11 +44,7 @@ const INITIAL_ACTION: ExportActionState = {
   corsFallbackUrl: null,
 };
 
-export function ExportLauncherPanel({
-  onRecordDownload,
-  initialFormat = 'apk',
-}: ExportLauncherPanelProps) {
-  const [format, setFormat] = useState<ExportFormat>(initialFormat);
+export function ExportLauncherPanel({ onRecordDownload }: ExportLauncherPanelProps) {
   const [catalog, setCatalog] = useState<ExportCatalogResult | null>(null);
   const [checking, setChecking] = useState(false);
   const [action, setAction] = useState<ExportActionState>(INITIAL_ACTION);
@@ -68,7 +60,7 @@ export function ExportLauncherPanel({
     void loadCatalog();
   }, [loadCatalog]);
 
-  const activeAsset = format === 'apk' ? catalog?.apkAsset ?? null : catalog?.exeAsset ?? null;
+  const activeAsset = catalog?.apkAsset ?? null;
   const workflowUrl = getExportWorkflowUrl();
   const releasesUrl = getExportReleasesUrl();
 
@@ -114,15 +106,15 @@ export function ExportLauncherPanel({
         fileName: result.fileName,
         sizeBytes: result.sizeBytes,
         progressPercent: 100,
-        message: `File valid berhasil disimpan (${formatExportSize(result.sizeBytes)}).`,
+        message: `File APK valid berhasil disimpan (${formatExportSize(result.sizeBytes)}).`,
         corsFallbackUrl: null,
       });
       recordInDownloads(
         result.fileName,
         result.sizeBytes,
         [
-          `NEXORA Export Download Receipt`,
-          `Format   : ${format.toUpperCase()}`,
+          `NEXORA Android APK Download Receipt`,
+          `Format   : APK (arm64-v8a)`,
           `File     : ${result.fileName}`,
           `Size     : ${formatExportSize(result.sizeBytes)} (${result.sizeBytes} bytes)`,
           `Release  : ${activeAsset.releaseTag}`,
@@ -146,50 +138,29 @@ export function ExportLauncherPanel({
   const handleDownloadSourceBundle = async () => {
     setAction({
       status: 'downloading',
-      fileName:
-        format === 'apk' ? 'NEXORA-Android-ARM64.zip' : 'NEXORA-Windows-Electron-Source.zip',
+      fileName: 'NEXORA-Android-ARM64.zip',
       sizeBytes: null,
       progressPercent: null,
-      message:
-        format === 'apk'
-          ? 'Membuat paket source Android ARM64 (.zip)...'
-          : 'Membuat paket packaging Electron Windows (.zip)...',
+      message: 'Membuat paket source Android ARM64 (.zip)...',
       corsFallbackUrl: null,
     });
 
     try {
-      if (format === 'apk') {
-        const res = await downloadAndroidProjectZip();
-        const fileName = 'NEXORA-Android-ARM64.zip';
-        setAction({
-          status: 'downloaded',
-          fileName,
-          sizeBytes: res.sizeBytes,
-          progressPercent: 100,
-          message: `Paket source Android (${res.fileCount} file, ${formatExportSize(res.sizeBytes)}) berhasil diunduh.`,
-          corsFallbackUrl: null,
-        });
-        recordInDownloads(
-          fileName,
-          res.sizeBytes,
-          `Paket source Android ARM64: ${fileName}\nJumlah file: ${res.fileCount}\nUkuran: ${formatExportSize(res.sizeBytes)}\nJalankan workflow NEXORA Export Builds (apk) untuk menghasilkan binary .apk valid.`
-        );
-      } else {
-        const res = await downloadWindowsElectronProjectZip();
-        setAction({
-          status: 'downloaded',
-          fileName: res.fileName,
-          sizeBytes: res.sizeBytes,
-          progressPercent: 100,
-          message: `Paket Electron Windows (${res.fileCount} file, ${formatExportSize(res.sizeBytes)}) berhasil diunduh.`,
-          corsFallbackUrl: null,
-        });
-        recordInDownloads(
-          res.fileName,
-          res.sizeBytes,
-          `Paket Electron Builder Windows x64: ${res.fileName}\nJumlah file: ${res.fileCount}\nUkuran: ${formatExportSize(res.sizeBytes)}\nJalankan npm run build:win di Windows atau workflow NEXORA Export Builds (exe) untuk menghasilkan binary .exe valid.`
-        );
-      }
+      const res = await downloadAndroidProjectZip();
+      const fileName = 'NEXORA-Android-ARM64.zip';
+      setAction({
+        status: 'downloaded',
+        fileName,
+        sizeBytes: res.sizeBytes,
+        progressPercent: 100,
+        message: `Paket source Android (${res.fileCount} file, ${formatExportSize(res.sizeBytes)}) berhasil diunduh.`,
+        corsFallbackUrl: null,
+      });
+      recordInDownloads(
+        fileName,
+        res.sizeBytes,
+        `Paket source Android ARM64: ${fileName}\nJumlah file: ${res.fileCount}\nUkuran: ${formatExportSize(res.sizeBytes)}\nJalankan workflow NEXORA Export Builds (Android APK) untuk menghasilkan binary .apk valid.`
+      );
     } catch (err) {
       setAction({
         status: 'error',
@@ -207,10 +178,10 @@ export function ExportLauncherPanel({
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h3 className="text-sm font-semibold">Export &amp; Download Launcher</h3>
+          <h3 className="text-sm font-semibold">Export &amp; Download Android APK</h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Pilih format export terpisah untuk Android ARM64 (`.apk`) atau Windows x64 (`.exe` via
-            Electron Builder). Tidak ada ekstensi palsu atau URL download palsu.
+            Build, validasi, dan unduh binary Android ARM64 (`.apk`) langsung dari GitHub Actions
+            &amp; GitHub Releases.
           </p>
         </div>
         <button
@@ -227,55 +198,17 @@ export function ExportLauncherPanel({
         </button>
       </div>
 
-      {/* Format Selector */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <button
-          type="button"
-          onClick={() => {
-            setFormat('apk');
-            setAction(INITIAL_ACTION);
-          }}
-          aria-pressed={format === 'apk'}
-          className={`p-3.5 rounded-xl border text-left transition-colors flex items-start gap-3 ${
-            format === 'apk'
-              ? 'border-blue-500 bg-blue-600/10 ring-1 ring-blue-500/40'
-              : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900/60'
-          }`}
-        >
-          <div className="w-9 h-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
-            <Smartphone className="w-4.5 h-4.5" />
+      {/* Android Target Summary */}
+      <div className="p-3.5 rounded-xl border border-blue-500 bg-blue-600/10 ring-1 ring-blue-500/30 flex items-start gap-3">
+        <div className="w-9 h-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+          <Smartphone className="w-4.5 h-4.5" />
+        </div>
+        <div className="min-w-0">
+          <div className="text-xs font-semibold">Android APK (.apk)</div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+            ARM64-v8a · minSdk 29 · Gradle 8.10.2 / NDK r27c · Ubuntu Runner
           </div>
-          <div className="min-w-0">
-            <div className="text-xs font-semibold">Android APK (.apk)</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              ARM64-v8a · minSdk 29 · Gradle 8.10.2 / NDK r27c
-            </div>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setFormat('exe');
-            setAction(INITIAL_ACTION);
-          }}
-          aria-pressed={format === 'exe'}
-          className={`p-3.5 rounded-xl border text-left transition-colors flex items-start gap-3 ${
-            format === 'exe'
-              ? 'border-blue-500 bg-blue-600/10 ring-1 ring-blue-500/40'
-              : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900/60'
-          }`}
-        >
-          <div className="w-9 h-9 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0">
-            <Laptop className="w-4.5 h-4.5" />
-          </div>
-          <div className="min-w-0">
-            <div className="text-xs font-semibold">Windows EXE (.exe)</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              Windows x64 · Electron Builder (NSIS Setup &amp; Portable)
-            </div>
-          </div>
-        </button>
+        </div>
       </div>
 
       {/* Build Artifact Status Card */}
@@ -293,8 +226,8 @@ export function ExportLauncherPanel({
               {checking
                 ? 'Memeriksa GitHub Releases...'
                 : activeAsset
-                  ? `Binary ${format.toUpperCase()} Siap Diunduh`
-                  : `Binary ${format.toUpperCase()} Belum Dipublikasikan di Releases`}
+                  ? 'Binary Android APK Siap Diunduh'
+                  : 'Binary Android APK Belum Dipublikasikan di Releases'}
             </span>
           </div>
           {activeAsset?.releaseTag && (
@@ -332,9 +265,7 @@ export function ExportLauncherPanel({
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
             {catalog?.errorMessage
               ? catalog.errorMessage
-              : format === 'exe'
-                ? 'Jalankan workflow GitHub Actions "NEXORA Export Builds (APK & EXE)" pada runner windows-latest (target: exe) untuk menghasilkan installer NSIS dan portable EXE Windows PE valid.'
-                : 'Jalankan workflow GitHub Actions "NEXORA Export Builds (APK & EXE)" pada runner ubuntu-latest (target: apk) untuk menghasilkan APK Android ARM64 valid.'}
+              : 'Jalankan workflow GitHub Actions "NEXORA Export Builds (Android APK)" pada runner ubuntu-latest untuk membangun, memvalidasi, dan mengunggah artifact APK Android ARM64.'}
           </p>
         )}
 
@@ -378,9 +309,7 @@ export function ExportLauncherPanel({
             }`}
           >
             <FileArchive className="w-3.5 h-3.5" />
-            {format === 'apk'
-              ? 'Download Project Android (.zip)'
-              : 'Download Project Electron Windows (.zip)'}
+            Download Project Android (.zip)
           </button>
 
           <a
@@ -445,26 +374,13 @@ export function ExportLauncherPanel({
 
       {/* Output Spec Summary */}
       <section className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/30 space-y-2 text-xs">
-        <h4 className="font-semibold">
-          {format === 'apk'
-            ? 'Spesifikasi Build Android APK'
-            : 'Spesifikasi Packaging Windows EXE (Electron Builder)'}
-        </h4>
-        {format === 'apk' ? (
-          <ul className="space-y-1 text-slate-600 dark:text-slate-300 list-disc list-inside">
-            <li>Runner GitHub Actions: <span className="font-mono">ubuntu-latest</span></li>
-            <li>Target ABI: <span className="font-mono">arm64-v8a</span> (Android 10+ / API 29)</li>
-            <li>Verifikasi otomatis: struktur APK, <span className="font-mono">PK\x03\x04</span>, ABI, SHA-256</li>
-            <li>Artifact output: <span className="font-mono">NEXORA-android-apk</span> (<span className="font-mono">NEXORA-debug.apk</span>)</li>
-          </ul>
-        ) : (
-          <ul className="space-y-1 text-slate-600 dark:text-slate-300 list-disc list-inside">
-            <li>Runner GitHub Actions: <span className="font-mono">windows-latest</span></li>
-            <li>Teknologi: Electron 35 + Electron Builder 26 (Windows x64)</li>
-            <li>Output folder: <span className="font-mono">release-windows/</span> (<span className="font-mono">NEXORA-Setup-*-x64.exe</span> &amp; <span className="font-mono">NEXORA-Portable-*-x64.exe</span>)</li>
-            <li>Verifikasi otomatis: header Windows PE <span className="font-mono">MZ</span> (<span className="font-mono">0x4D 0x5A</span>), ukuran &gt; 0 byte, SHA-256</li>
-          </ul>
-        )}
+        <h4 className="font-semibold">Spesifikasi Build Android APK</h4>
+        <ul className="space-y-1 text-slate-600 dark:text-slate-300 list-disc list-inside">
+          <li>Runner GitHub Actions: <span className="font-mono">ubuntu-latest</span></li>
+          <li>Target ABI: <span className="font-mono">arm64-v8a</span> (Android 10+ / API 29)</li>
+          <li>Verifikasi otomatis: struktur APK, <span className="font-mono">PK\x03\x04</span>, ABI, SHA-256</li>
+          <li>Artifact output: <span className="font-mono">NEXORA-android-apk</span> (<span className="font-mono">NEXORA-debug.apk</span>)</li>
+        </ul>
       </section>
     </div>
   );

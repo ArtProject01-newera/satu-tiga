@@ -46,6 +46,10 @@ export interface NexoraAndroidBridge {
   clearRuntimeCache?: () => boolean;
   getRuntimeLogsJson?: () => string;
   launchWindowsExe?: (exePath: string) => string;
+  inspectWindowsPackageJson?: (packagePath: string) => string;
+  installWindowsPackageJson?: (packagePath: string, installId: string, mode: string) => string;
+  cancelWindowsInstall?: (installId: string) => boolean;
+  getInstalledWindowsAppsJson?: () => string;
   getInstalledAndroidAppsJson?: () => string;
   getAndroidStorageSummaryJson?: () => string;
   openAndroidAppSettings?: (packageName: string) => boolean;

@@ -804,12 +804,13 @@ test('GitHub Actions workflows stay synced, hardened, and npm dependencies match
     assert.ok(entry, `package-lock.json must include cross-platform optional binding ${binding}`);
     assert.ok(entry.integrity?.startsWith('sha512-'), `${binding} must include a SHA-512 integrity hash`);
   }
-  assert.ok(fs.existsSync('electron/package-lock.json'), 'electron/package-lock.json must exist for deterministic Electron Builder ci');
+  assert.ok(!fs.existsSync('electron'), 'electron/ directory must be removed completely');
+  assert.ok(!fs.existsSync('scripts/build_windows_exe.mjs'), 'scripts/build_windows_exe.mjs must be removed completely');
   const exportWf = fs.readFileSync('.github/workflows/nexora-export-builds.yml', 'utf8');
-  assert.ok(exportWf.includes('build-android-apk:') && exportWf.includes('build-windows-exe:'));
+  assert.ok(exportWf.includes('build-android-apk:'), 'nexora-export-builds.yml must retain build-android-apk job');
+  assert.ok(!exportWf.includes('build-windows-exe:'), 'nexora-export-builds.yml must NOT contain build-windows-exe job');
+  assert.ok(!/electron-builder|windows-latest|release-windows/i.test(exportWf), 'nexora-export-builds.yml must NOT reference Electron Builder or Windows packaging');
   assert.ok(exportWf.includes('npm ci --include=optional --no-audit --no-fund'));
-  assert.ok(exportWf.includes('@rolldown/binding-win32-x64-msvc'));
-  assert.ok(!exportWf.includes('needs: build-android-apk'), 'Windows EXE job must remain independent from Android APK job');
 
   const workflows = [
     {
@@ -1267,11 +1268,21 @@ test('real browser engine isolates untrusted web content, enforces strict SSL, a
   assert.ok(engine.content.includes('DownloadManager'), 'Downloads must use Android DownloadManager');
   assert.ok(engine.content.includes('onShowCustomView'), 'Fullscreen video must be supported');
   assert.ok(engine.content.includes('onShowFileChooser'), 'SAF file upload must be supported');
+  assert.ok(engine.content.includes('onReceivedIcon'), 'WebView favicon callback must be supported');
+  assert.ok(engine.content.includes('onCreateWindow'), 'Popup and target=_blank handling must be supported');
+  assert.ok(engine.content.includes('onPermissionRequest'), 'Website permission approval dialog must be supported');
+  assert.ok(engine.content.includes('onGeolocationPermissionsShowPrompt'), 'Geolocation permission approval dialog must be supported');
+  assert.ok(engine.content.includes('doUpdateVisitedHistory'), 'SPA history/URL updates must sync to address bar');
+  assert.ok(engine.content.includes('hasLoadedInitialUrl'), 'syncViewport must guard against redirect reload loops');
   assert.ok(engine.content.includes('allowFileAccess = false'), 'Local file access must be disabled');
   assert.ok(engine.content.includes('setAcceptThirdPartyCookies(webView, false)'), 'Third-party cookies must be blocked');
   assert.ok(engine.content.includes('MIXED_CONTENT_NEVER_ALLOW'), 'Mixed HTTP/HTTPS content must be blocked');
 
   const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
+  assert.ok(
+    manifest.content.includes('android.permission.INTERNET'),
+    'AndroidManifest must declare INTERNET permission for WebView browsing'
+  );
   assert.ok(
     !manifest.content.includes('WRITE_EXTERNAL_STORAGE'),
     'Android 10+ DownloadManager must not request WRITE_EXTERNAL_STORAGE'
@@ -1313,8 +1324,23 @@ test('real browser engine isolates untrusted web content, enforces strict SSL, a
     !browserAppSrc.includes('nexora://portal/home'),
     'BrowserApp.tsx must no longer reference the old nexora://portal/home homepage'
   );
+  assert.ok(
+    !/<iframe\b/i.test(browserAppSrc),
+    'BrowserApp.tsx must NOT use <iframe> as a browsing engine'
+  );
+  assert.ok(
+    !browserAppSrc.includes('Mode Web Preview: situs dengan header X-Frame-Options'),
+    'BrowserApp.tsx must remove the old X-Frame-Options preview banner'
+  );
+  assert.ok(
+    !browserAppSrc.includes('Buka Langsung'),
+    'BrowserApp.tsx must remove the old Buka Langsung iframe workaround button'
+  );
   assert.ok(browserAppSrc.includes('BROWSER_NEWTAB_URL'));
   assert.ok(browserAppSrc.includes('BROWSER_DOCS_URL'));
+  assert.ok(browserAppSrc.includes('newTabRequested'));
+  assert.ok(browserAppSrc.includes('faviconChanged'));
+  assert.ok(browserAppSrc.includes('nexora:back-pressed'));
 });
 
 test('universal Android floating windows engine uses official PackageManager visibility without QUERY_ALL_PACKAGES or hardcoded games', () => {
@@ -1352,4 +1378,56 @@ test('universal Android floating windows engine uses official PackageManager vis
   assert.ok(!/free\s*fire|com\.dts\.freefireth/i.test(startMenuSrc), 'Start Menu must not add Free Fire');
 });
 
+test('Windows EXE/MSI/BAT/CMD installation system wires Wine/Box64 backend, bridge cancellation, and File Explorer modal', async () => {
+  const launcher = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/WindowsExeLauncher.kt')!;
+  assert.ok(launcher, 'WindowsExeLauncher.kt must exist');
+  for (const token of [
+    'enum class WindowsPackageKind',
+    'MSI_INSTALLER',
+    'EXE_INSTALLER',
+    'EXE_PORTABLE',
+    'BATCH_SCRIPT',
+    'CMD_SCRIPT',
+    'msiexec',
+    'installOrRunPackage',
+    'cancelInstall',
+    'cancelAllInstalls',
+    'WindowsInstallOutcome',
+  ]) {
+    assert.ok(launcher.content.includes(token), `WindowsExeLauncher.kt must include ${token}`);
+  }
+  assert.ok(launcher.content.includes('[\\s._-]'), 'Kotlin regex must contain literal \\s escape (not stripped)');
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const fn of [
+    'launchWindowsExe',
+    'inspectWindowsPackageJson',
+    'installWindowsPackageJson',
+    'cancelWindowsInstall',
+    'getInstalledWindowsAppsJson',
+  ]) {
+    assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge must expose ${fn}`);
+  }
+
+  const mainActivity = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  assert.ok(mainActivity.content.includes('resolveSafeWindowsPackageFile'));
+  assert.ok(mainActivity.content.includes('ext == "msi"'));
+  assert.ok(mainActivity.content.includes('ext == "bat"'));
+  assert.ok(mainActivity.content.includes('ext == "cmd"'));
+  assert.ok(mainActivity.content.includes('cancelAllInstalls()'));
+  assert.ok(!mainActivity.content.includes('\u0000'), 'MainActivity.kt must not contain raw NUL bytes');
+
+  const unitTest = findSourceFileByPath('runtime/builtin/src/test/java/com/nexora/runtime/builtin/BuiltInRuntimeEngineTest.kt')!;
+  assert.ok(unitTest.content.includes('windowsExeLauncherDetectsMsiScriptsPortableAndInstallerPackages'));
+
+  const fs = await import('node:fs');
+  const safSrc = fs.readFileSync('src/components/apps/SafExplorerTab.tsx', 'utf8');
+  const utilSrc = fs.readFileSync('src/components/apps/SystemUtilitiesApps.tsx', 'utf8');
+  const modalSrc = fs.readFileSync('src/components/apps/WindowsInstallerModal.tsx', 'utf8');
+  assert.ok(safSrc.includes('WindowsInstallerModal'));
+  assert.ok(safSrc.includes('isWindowsExecutableFileName'));
+  assert.ok(utilSrc.includes('WindowsInstallerModal'));
+  assert.ok(modalSrc.includes('cancelWindowsPackageExecution'));
+  assert.ok(!modalSrc.includes('dangerouslySetInnerHTML'));
+});
 

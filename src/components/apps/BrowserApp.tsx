@@ -7,8 +7,8 @@ import {
   CheckCircle2,
   Clock,
   Compass,
+  Copy,
   Download,
-  ExternalLink,
   FileText,
   FolderOpen,
   Globe,
@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Square,
@@ -73,12 +74,14 @@ interface BrowserTabError {
   code?: number;
   description: string;
   failingUrl: string;
+  isSslError?: boolean;
 }
 
 interface BrowserTab {
   id: string;
   url: string;
   title: string;
+  faviconDataUrl: string | null;
   history: string[];
   historyIndex: number;
   isLoading: boolean;
@@ -94,21 +97,32 @@ interface NativeBrowserEventDetail {
   type?:
     | 'urlChanged'
     | 'titleChanged'
+    | 'faviconChanged'
+    | 'newTabRequested'
     | 'progressChanged'
     | 'loadFinished'
     | 'loadError'
     | 'downloadsChanged'
     | 'fullscreenChanged';
   tabId?: string;
+  fromTabId?: string;
   url?: string;
   title?: string;
+  favicon?: string;
   progress?: number;
   canGoBack?: boolean;
   canGoForward?: boolean;
   errorCode?: number;
+  isSslError?: boolean;
   description?: string;
   failingUrl?: string;
   downloads?: BrowserDownloadEntry[];
+}
+
+const MAX_BROWSER_TABS = 8;
+
+function isSafeFaviconDataUrl(value: string | undefined | null): value is string {
+  return Boolean(value && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(value));
 }
 
 function makeId(prefix: string): string {
@@ -122,6 +136,7 @@ function createTab(rawUrl: string | undefined, prefs: BrowserPreferences): Brows
     id: makeId('tab'),
     url: startUrl,
     title: extractDomainLabel(startUrl),
+    faviconDataUrl: null,
     history: [startUrl],
     historyIndex: 0,
     isLoading: resolved.kind === 'web',
@@ -134,13 +149,23 @@ function createTab(rawUrl: string | undefined, prefs: BrowserPreferences): Brows
   };
 }
 
-function FaviconBadge({ url, isLoading }: { url: string; isLoading: boolean }) {
+function FaviconBadge({
+  url,
+  isLoading,
+  faviconDataUrl,
+}: {
+  url: string;
+  isLoading: boolean;
+  faviconDataUrl?: string | null;
+}) {
   const [failed, setFailed] = useState(false);
-  const favicon = useMemo(() => getFaviconUrl(url), [url]);
+  const safeNativeIcon = isSafeFaviconDataUrl(faviconDataUrl) ? faviconDataUrl : null;
+  const fallbackFavicon = useMemo(() => getFaviconUrl(url), [url]);
+  const activeSrc = safeNativeIcon || fallbackFavicon;
 
   useEffect(() => {
     setFailed(false);
-  }, [favicon]);
+  }, [activeSrc]);
 
   if (isLoading) {
     return <RefreshCw className="w-3 h-3 text-sky-400 animate-spin shrink-0" />;
@@ -148,10 +173,10 @@ function FaviconBadge({ url, isLoading }: { url: string; isLoading: boolean }) {
   if (isInternalBrowserUrl(url)) {
     return <Compass className="w-3 h-3 text-sky-400 shrink-0" />;
   }
-  if (favicon && !failed) {
+  if (activeSrc && !failed) {
     return (
       <img
-        src={favicon}
+        src={activeSrc}
         alt=""
         width={14}
         height={14}
@@ -191,7 +216,6 @@ export function BrowserApp({
   const [newTabSearch, setNewTabSearch] = useState('');
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [iframeBannerDismissed, setIframeBannerDismissed] = useState(false);
 
   // Manager filters & forms
   const [bookmarkFilter, setBookmarkFilter] = useState('');
@@ -307,6 +331,7 @@ export function BrowserApp({
             ...tab,
             url: nextUrl,
             title: extractDomainLabel(nextUrl),
+            faviconDataUrl: tab.url === nextUrl ? tab.faviconDataUrl : null,
             history: nextHistory,
             historyIndex: nextHistory.length - 1,
             isLoading: resolved.kind === 'web',
@@ -356,6 +381,23 @@ export function BrowserApp({
         return;
       }
 
+      if (detail.type === 'newTabRequested' && detail.url) {
+        const safeUrl = normalizeExternalUrl(detail.url);
+        if (!safeUrl) return;
+        const fresh = createTab(safeUrl, prefs);
+        setTabs((prev) => {
+          const next = prev.length >= MAX_BROWSER_TABS ? prev.slice(1) : prev;
+          return [...next, fresh];
+        });
+        setActiveTabId(fresh.id);
+        setAddressInput(safeUrl);
+        recordHistory(safeUrl);
+        if (isNativeSupported) {
+          window.NexoraAndroidBridge?.browserNavigate?.(fresh.id, safeUrl);
+        }
+        return;
+      }
+
       if (!detail.tabId) return;
 
       setTabs((prev) =>
@@ -388,6 +430,13 @@ export function BrowserApp({
                 title: nextTitle,
               };
             }
+            case 'faviconChanged': {
+              if (!isSafeFaviconDataUrl(detail.favicon)) return tab;
+              return {
+                ...tab,
+                faviconDataUrl: detail.favicon,
+              };
+            }
             case 'progressChanged': {
               const p = Math.max(0, Math.min(100, detail.progress ?? 0));
               return {
@@ -397,8 +446,13 @@ export function BrowserApp({
               };
             }
             case 'loadFinished': {
+              const nextUrl = detail.url || tab.url;
+              if (tab.id === activeTabRef.current?.id && !isInternalBrowserUrl(nextUrl)) {
+                setAddressInput(nextUrl);
+              }
               return {
                 ...tab,
+                url: nextUrl,
                 isLoading: false,
                 progress: 100,
                 canGoBackNative: detail.canGoBack ?? tab.canGoBackNative,
@@ -414,6 +468,7 @@ export function BrowserApp({
                   code: detail.errorCode,
                   description: detail.description || 'Halaman gagal dimuat.',
                   failingUrl: detail.failingUrl || tab.url,
+                  isSslError: Boolean(detail.isSslError),
                 },
               };
             }
@@ -428,7 +483,7 @@ export function BrowserApp({
     return () => {
       window.removeEventListener('nexora:browser-event', onBrowserEvent as EventListener);
     };
-  }, [recordHistory]);
+  }, [isNativeSupported, prefs, recordHistory]);
 
   // Poll native DownloadManager status on Android when viewing Downloads
   const refreshNativeDownloads = useCallback(() => {
@@ -513,6 +568,7 @@ export function BrowserApp({
 
     window.addEventListener('resize', onWindowChange);
     window.addEventListener('pointermove', onWindowChange, { passive: true });
+    window.addEventListener('pointerup', onWindowChange, { passive: true });
     window.addEventListener('scroll', onWindowChange, true);
 
     return () => {
@@ -520,6 +576,7 @@ export function BrowserApp({
       ro?.disconnect();
       window.removeEventListener('resize', onWindowChange);
       window.removeEventListener('pointermove', onWindowChange);
+      window.removeEventListener('pointerup', onWindowChange);
       window.removeEventListener('scroll', onWindowChange, true);
     };
   }, [
@@ -545,10 +602,16 @@ export function BrowserApp({
 
   const handleAddTab = (url = BROWSER_NEWTAB_URL) => {
     const tab = createTab(url, prefs);
-    setTabs((prev) => [...prev, tab]);
+    setTabs((prev) => {
+      const next = prev.length >= MAX_BROWSER_TABS ? prev.slice(1) : prev;
+      return [...next, tab];
+    });
     setActiveTabId(tab.id);
     setAddressInput(tab.url === BROWSER_NEWTAB_URL ? '' : tab.url);
     setMenuOpen(false);
+    if (isNativeSupported && !isInternalBrowserUrl(tab.url)) {
+      window.NexoraAndroidBridge?.browserNavigate?.(tab.id, tab.url);
+    }
   };
 
   const handleCloseTab = (tabId: string) => {
@@ -633,6 +696,45 @@ export function BrowserApp({
       window.NexoraAndroidBridge?.browserNavigate?.(activeTab.id, nextUrl);
     }
   };
+
+  // Handle Android hardware Back button inside the active Browser window
+  useEffect(() => {
+    if (!isActive || isObscured) return;
+    const onHardwareBack = (ev: Event) => {
+      if (menuOpen) {
+        ev.preventDefault();
+        setMenuOpen(false);
+        return;
+      }
+      if (!canGoBack || !activeTab) return;
+      ev.preventDefault();
+      if (isNativeSupported && !isInternalBrowserUrl(activeTab.url) && activeTab.canGoBackNative) {
+        window.NexoraAndroidBridge?.browserBack?.(activeTab.id);
+        return;
+      }
+      if (activeTab.historyIndex <= 0) return;
+      const nextIdx = activeTab.historyIndex - 1;
+      const nextUrl = activeTab.history[nextIdx];
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeTab.id
+            ? {
+                ...t,
+                historyIndex: nextIdx,
+                url: nextUrl,
+                title: extractDomainLabel(nextUrl),
+                loadError: null,
+              }
+            : t
+        )
+      );
+      if (isNativeSupported && !isInternalBrowserUrl(nextUrl)) {
+        window.NexoraAndroidBridge?.browserNavigate?.(activeTab.id, nextUrl);
+      }
+    };
+    window.addEventListener('nexora:back-pressed', onHardwareBack);
+    return () => window.removeEventListener('nexora:back-pressed', onHardwareBack);
+  }, [activeTab, canGoBack, isActive, isNativeSupported, isObscured, menuOpen]);
 
   const handleReloadOrStop = () => {
     if (!activeTab) return;
@@ -796,7 +898,7 @@ export function BrowserApp({
           bytesDownloaded: 0,
           bytesTotal: 0,
           startedAt: Date.now(),
-          error: 'Web Preview tidak memiliki Android DownloadManager. Jalankan di APK Android.',
+          error: 'Android DownloadManager hanya tersedia pada APK Android native.',
         },
         ...prev,
       ]);
@@ -1036,7 +1138,7 @@ export function BrowserApp({
                 <p className="text-[11px] text-slate-400">
                   {isNativeSupported
                     ? 'Terhubung ke Android DownloadManager (folder Downloads publik)'
-                    : 'Mode Web Preview — unduhan penuh aktif pada APK Android'}
+                    : 'Unduhan penuh melalui Android DownloadManager aktif pada APK Android'}
                 </p>
               </div>
             </div>
@@ -1535,15 +1637,30 @@ export function BrowserApp({
     if (!activeTab) return null;
 
     if (activeTab.loadError) {
+      const sslError = Boolean(activeTab.loadError.isSslError);
       return (
-        <div className="h-full flex items-center justify-center p-6 bg-slate-950/90">
-          <div className="max-w-md w-full rounded-2xl bg-slate-900/80 border border-white/15 p-6 text-center space-y-4">
-            <div className="w-12 h-12 rounded-2xl bg-rose-500/20 border border-rose-400/30 flex items-center justify-center mx-auto">
-              <WifiOff className="w-6 h-6 text-rose-300" />
+        <div className="h-full flex items-center justify-center p-6 bg-[radial-gradient(circle_at_top_left,rgba(225,29,72,0.14),transparent_48%),radial-gradient(circle_at_bottom_right,rgba(79,70,229,0.18),transparent_52%),#050a1c]">
+          <div className="max-w-md w-full rounded-2xl bg-[#0a122e]/90 backdrop-blur-xl border border-white/15 shadow-[0_20px_55px_rgba(2,6,23,0.6)] p-6 text-center space-y-4">
+            <div
+              className={`w-12 h-12 rounded-2xl border flex items-center justify-center mx-auto ${
+                sslError
+                  ? 'bg-amber-500/20 border-amber-400/35'
+                  : 'bg-rose-500/20 border-rose-400/35'
+              }`}
+            >
+              {sslError ? (
+                <ShieldAlert className="w-6 h-6 text-amber-300" />
+              ) : (
+                <WifiOff className="w-6 h-6 text-rose-300" />
+              )}
             </div>
             <div className="space-y-1">
-              <h2 className="text-base font-semibold text-white">Halaman Tidak Dapat Dimuat</h2>
-              <p className="text-xs text-slate-300">{activeTab.loadError.description}</p>
+              <h2 className="text-base font-semibold text-white">
+                {sslError ? 'Koneksi Tidak Aman Dibatalkan' : 'Halaman Tidak Dapat Dimuat'}
+              </h2>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                {activeTab.loadError.description}
+              </p>
               <p className="text-[11px] font-mono text-slate-400 break-all pt-1">
                 {activeTab.loadError.failingUrl}
               </p>
@@ -1576,77 +1693,83 @@ export function BrowserApp({
       return (
         <div
           ref={viewportRef}
-          className="relative w-full h-full bg-slate-950/60 flex items-center justify-center"
+          className="relative w-full h-full bg-[#050a1c]/75 flex items-center justify-center"
         >
           <div className="text-center space-y-2 px-4 pointer-events-none">
-            <Globe className="w-7 h-7 text-sky-400/60 mx-auto" />
+            <Globe className="w-7 h-7 text-sky-400/70 mx-auto" />
             <div className="text-xs text-slate-300">
               {isObscured || !isActive
-                ? 'Tampilan web dijeda sementara saat menu atau jendela lain aktif.'
-                : `Memuat ${extractDomainLabel(activeTab.url)} di Android Chromium WebView...`}
+                ? 'Halaman dijeda sementara saat menu atau jendela lain aktif.'
+                : `Memuat ${extractDomainLabel(activeTab.url)} secara langsung di Android WebView...`}
             </div>
           </div>
         </div>
       );
     }
 
-    // Web Preview fallback: real sandboxed iframe (NO fake HTML clones, NO auto-redirect)
+    // Native Android System WebView engine is required to render websites directly
+    // without iframe restrictions, proxies, screenshots, or HTML injection.
     return (
-      <div className="relative w-full h-full flex flex-col bg-white">
-        {!iframeBannerDismissed && (
-          <div className="shrink-0 px-3 py-1.5 bg-slate-900 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-200">
-            <div className="flex items-center gap-2 min-w-0">
-              <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-              <span className="truncate">
-                Mode Web Preview: situs dengan header X-Frame-Options (seperti Google/YouTube) dapat
-                diblokir iframe browser, namun berjalan penuh di APK Android Chromium WebView.
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <a
-                href={activeTab.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-2 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 text-sky-200 inline-flex items-center gap-1"
-              >
-                <ExternalLink className="w-3 h-3" /> Buka Langsung
-              </a>
-              <button
-                type="button"
-                onClick={() => setIframeBannerDismissed(true)}
-                className="p-0.5 rounded hover:bg-white/10 text-slate-400"
-                title="Tutup info"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
+      <div className="h-full flex items-center justify-center p-6 bg-[radial-gradient(circle_at_top_left,rgba(225,29,72,0.14),transparent_48%),radial-gradient(circle_at_bottom_right,rgba(79,70,229,0.2),transparent_55%),#050a1c]">
+        <div className="max-w-lg w-full rounded-2xl bg-[#0a122e]/88 backdrop-blur-xl border border-indigo-400/25 shadow-[0_24px_64px_rgba(2,6,23,0.65)] p-6 space-y-5 text-center">
+          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-sky-500/25 via-indigo-500/25 to-rose-500/25 border border-white/15 flex items-center justify-center mx-auto">
+            <FaviconBadge
+              url={activeTab.url}
+              isLoading={false}
+              faviconDataUrl={activeTab.faviconDataUrl}
+            />
           </div>
-        )}
-        <iframe
-          key={`${activeTab.id}-${activeTab.url}`}
-          src={activeTab.url}
-          title={activeTab.title}
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-presentation"
-          referrerPolicy="strict-origin-when-cross-origin"
-          allow="fullscreen; autoplay; picture-in-picture"
-          allowFullScreen
-          className="flex-1 w-full border-0 bg-white"
-          onLoad={() => {
-            setTabs((prev) =>
-              prev.map((t) =>
-                t.id === activeTab.id ? { ...t, isLoading: false, progress: 100 } : t
-              )
-            );
-          }}
-        />
+          <div className="space-y-1.5">
+            <h2 className="text-base font-semibold text-white">
+              Engine Android WebView Diperlukan
+            </h2>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              NEXORA Browser tidak lagi menggunakan iframe atau proxy untuk memuat situs. Situs
+              seperti Google, YouTube, Wikipedia, dan GitHub dibuka langsung melalui native Android
+              System WebView (<span className="font-mono text-sky-300">WebView.loadUrl()</span>) di
+              dalam APK Android NEXORA.
+            </p>
+          </div>
+          <div className="px-3.5 py-2 rounded-xl bg-slate-950/70 border border-white/10 text-[11px] font-mono text-sky-200 break-all">
+            {activeTab.url}
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard
+                  ?.writeText(activeTab.url)
+                  .then(() => showNotice('URL disalin ke clipboard.'))
+                  .catch(() => showNotice('Gagal menyalin URL.'));
+              }}
+              className="px-3.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-xs font-medium text-sky-100 inline-flex items-center gap-1.5 transition"
+            >
+              <Copy className="w-3.5 h-3.5" /> Salin URL
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTab(BROWSER_SETTINGS_URL)}
+              className="px-3.5 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/35 text-xs font-medium text-indigo-100 inline-flex items-center gap-1.5 transition"
+            >
+              <Settings className="w-3.5 h-3.5" /> Pengaturan
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTab(BROWSER_NEWTAB_URL)}
+              className="px-3.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-white/10 text-xs text-slate-200 transition"
+            >
+              Kembali ke New Tab
+            </button>
+          </div>
+        </div>
       </div>
     );
   };
 
   return (
-    <div className="flex flex-col h-full bg-slate-950/90 text-slate-100 select-none">
+    <div className="flex flex-col h-full bg-[#060c22]/94 text-slate-100 select-none">
       {/* Tab Bar */}
-      <div className="flex items-center gap-1 px-2 pt-1.5 bg-slate-900/95 border-b border-white/10 overflow-x-auto no-scrollbar">
+      <div className="flex items-center gap-1 px-2 pt-1.5 bg-[linear-gradient(90deg,rgba(225,29,72,0.12),rgba(10,18,46,0.96)_28%,rgba(10,18,46,0.96)_72%,rgba(79,70,229,0.18))] border-b border-white/10 overflow-x-auto no-scrollbar">
         {tabs.map((tab) => {
           const active = tab.id === activeTab?.id;
           return (
@@ -1655,11 +1778,15 @@ export function BrowserApp({
               onClick={() => setActiveTabId(tab.id)}
               className={`group flex items-center gap-2 px-2.5 py-1.5 rounded-t-lg text-[11px] max-w-[200px] min-w-[110px] cursor-pointer transition border border-b-0 ${
                 active
-                  ? 'bg-slate-800/95 text-white border-white/15 shadow-sm'
-                  : 'bg-slate-900/50 text-slate-400 border-transparent hover:bg-slate-800/40 hover:text-slate-200'
+                  ? 'bg-[#0e1a3d]/95 text-white border-sky-400/25 shadow-[0_-1px_12px_rgba(56,189,248,0.12)]'
+                  : 'bg-slate-900/45 text-slate-400 border-transparent hover:bg-[#0b1430]/70 hover:text-slate-200'
               }`}
             >
-              <FaviconBadge url={tab.url} isLoading={tab.isLoading} />
+              <FaviconBadge
+                url={tab.url}
+                isLoading={tab.isLoading}
+                faviconDataUrl={tab.faviconDataUrl}
+              />
               <span className="truncate flex-1">{tab.title}</span>
               <button
                 type="button"

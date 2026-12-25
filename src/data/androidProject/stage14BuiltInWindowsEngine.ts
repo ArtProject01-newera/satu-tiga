@@ -3344,7 +3344,81 @@ class WindowsContainerManager(
       'Peluncur EXE Windows berbasis Wine/Box64/Mesa yang memvalidasi header PE, kesehatan komponen terverifikasi, ABI arm64-v8a, dan tuning RAM rendah sebelum menjalankan ProcessBuilder.',
     content: `package com.nexora.runtime.builtin
 
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+enum class WindowsPackageKind {
+    EXE_PORTABLE,
+    EXE_INSTALLER,
+    MSI_INSTALLER,
+    BATCH_SCRIPT,
+    CMD_SCRIPT,
+    DLL_LIBRARY,
+    UNSUPPORTED,
+}
+
+data class WindowsPackageInfo(
+    val fileName: String,
+    val filePath: String,
+    val kind: WindowsPackageKind,
+    val installerFamily: String,
+    val guestArch: WindowsGuestArch?,
+    val isInstaller: Boolean,
+    val isExecutable: Boolean,
+    val reasons: List<String>,
+)
+
+sealed interface WindowsInstallOutcome {
+    data class Installed(
+        val installId: String,
+        val kind: WindowsPackageKind,
+        val guestArch: WindowsGuestArch?,
+        val exitCode: Int,
+        val installPath: String,
+        val containerId: String,
+        val logs: List<String>,
+        val message: String,
+    ) : WindowsInstallOutcome
+
+    data class Running(
+        val installId: String,
+        val pid: Long,
+        val kind: WindowsPackageKind,
+        val guestArch: WindowsGuestArch?,
+        val logs: List<String>,
+        val message: String,
+    ) : WindowsInstallOutcome
+
+    data class Cancelled(
+        val installId: String,
+        val kind: WindowsPackageKind,
+        val logs: List<String>,
+        val message: String,
+    ) : WindowsInstallOutcome
+
+    data class Failed(
+        val installId: String,
+        val kind: WindowsPackageKind,
+        val exitCode: Int,
+        val logs: List<String>,
+        val reasons: List<String>,
+        val alternatives: List<String>,
+    ) : WindowsInstallOutcome
+
+    data class Blocked(
+        val installId: String,
+        val kind: WindowsPackageKind,
+        val guestArch: WindowsGuestArch?,
+        val logs: List<String>,
+        val reasons: List<String>,
+        val alternatives: List<String>,
+    ) : WindowsInstallOutcome
+}
 
 sealed interface ExeLaunchResult {
     data class Prepared(
@@ -3377,6 +3451,181 @@ class WindowsExeLauncher(
     private val compatibilityManager: RuntimeCompatibilityManager,
     private val healthChecker: RuntimeHealthChecker,
 ) {
+    private val activeProcesses = ConcurrentHashMap<String, Process>()
+    private val cancelledIds = ConcurrentHashMap<String, AtomicBoolean>()
+
+    private val msiOleMagic = byteArrayOf(
+        0xD0.toByte(),
+        0xCF.toByte(),
+        0x11.toByte(),
+        0xE0.toByte(),
+        0xA1.toByte(),
+        0xB1.toByte(),
+        0x1A.toByte(),
+        0xE1.toByte(),
+    )
+
+    private val installerNameRegex = Regex(
+        """(?:^|[\\s._-])(setup|install|installer|update|updater|bootstrap|redist|vc_redist|dotnet|webinstall)(?:[\\s._-]|$|\\d)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun inspectPackage(file: File): WindowsPackageInfo {
+        if (!file.exists() || !file.isFile || !file.canRead()) {
+            return WindowsPackageInfo(
+                fileName = file.name,
+                filePath = file.absolutePath,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                installerFamily = "UNKNOWN",
+                guestArch = null,
+                isInstaller = false,
+                isExecutable = false,
+                reasons = listOf("Berkas tidak ditemukan atau tidak dapat dibaca."),
+            )
+        }
+        val bytes = runCatching {
+            file.inputStream().use { input ->
+                val maxLen = minOf(file.length(), 524288L).toInt()
+                val buf = ByteArray(maxLen)
+                var total = 0
+                while (total < maxLen) {
+                    val read = input.read(buf, total, maxLen - total)
+                    if (read <= 0) break
+                    total += read
+                }
+                buf.copyOf(total)
+            }
+        }.getOrElse { ByteArray(0) }
+        return inspectPackageBytes(file.name, file.absolutePath, bytes)
+    }
+
+    fun inspectPackageBytes(fileName: String, filePath: String, bytes: ByteArray): WindowsPackageInfo {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        return when (ext) {
+            "msi" -> {
+                val validMsi = bytes.size >= msiOleMagic.size &&
+                    msiOleMagic.indices.all { i -> bytes[i] == msiOleMagic[i] }
+                if (!validMsi) {
+                    WindowsPackageInfo(
+                        fileName = fileName,
+                        filePath = filePath,
+                        kind = WindowsPackageKind.UNSUPPORTED,
+                        installerFamily = "INVALID_MSI",
+                        guestArch = null,
+                        isInstaller = false,
+                        isExecutable = false,
+                        reasons = listOf("Signature OLE Compound File pada berkas .msi tidak valid."),
+                    )
+                } else {
+                    WindowsPackageInfo(
+                        fileName = fileName,
+                        filePath = filePath,
+                        kind = WindowsPackageKind.MSI_INSTALLER,
+                        installerFamily = "MSI_OLE",
+                        guestArch = WindowsGuestArch.X86_64,
+                        isInstaller = true,
+                        isExecutable = true,
+                        reasons = emptyList(),
+                    )
+                }
+            }
+            "bat" -> WindowsPackageInfo(
+                fileName = fileName,
+                filePath = filePath,
+                kind = WindowsPackageKind.BATCH_SCRIPT,
+                installerFamily = "SCRIPT",
+                guestArch = WindowsGuestArch.X86_64,
+                isInstaller = false,
+                isExecutable = true,
+                reasons = emptyList(),
+            )
+            "cmd" -> WindowsPackageInfo(
+                fileName = fileName,
+                filePath = filePath,
+                kind = WindowsPackageKind.CMD_SCRIPT,
+                installerFamily = "SCRIPT",
+                guestArch = WindowsGuestArch.X86_64,
+                isInstaller = false,
+                isExecutable = true,
+                reasons = emptyList(),
+            )
+            "exe" -> {
+                val arch = inspectPeGuestArchBytes(bytes)
+                if (arch == null) {
+                    WindowsPackageInfo(
+                        fileName = fileName,
+                        filePath = filePath,
+                        kind = WindowsPackageKind.UNSUPPORTED,
+                        installerFamily = "INVALID_PE",
+                        guestArch = null,
+                        isInstaller = false,
+                        isExecutable = false,
+                        reasons = listOf("File bukan executable Windows PE (MZ/PE) yang valid."),
+                    )
+                } else if (isPeDllBytes(bytes)) {
+                    WindowsPackageInfo(
+                        fileName = fileName,
+                        filePath = filePath,
+                        kind = WindowsPackageKind.DLL_LIBRARY,
+                        installerFamily = "DLL",
+                        guestArch = arch,
+                        isInstaller = false,
+                        isExecutable = false,
+                        reasons = listOf("Berkas adalah library DLL, bukan aplikasi mandiri."),
+                    )
+                } else {
+                    val family = detectExeInstallerFamily(fileName, bytes)
+                    val isInstaller = family != "PORTABLE"
+                    val unsupportedArch = if (arch == WindowsGuestArch.X86_32) {
+                        listOf("EXE x86 32-bit belum didukung tanpa WoW64/Box86.")
+                    } else {
+                        emptyList()
+                    }
+                    WindowsPackageInfo(
+                        fileName = fileName,
+                        filePath = filePath,
+                        kind = if (isInstaller) WindowsPackageKind.EXE_INSTALLER else WindowsPackageKind.EXE_PORTABLE,
+                        installerFamily = family,
+                        guestArch = arch,
+                        isInstaller = isInstaller,
+                        isExecutable = arch != WindowsGuestArch.X86_32,
+                        reasons = unsupportedArch,
+                    )
+                }
+            }
+            else -> WindowsPackageInfo(
+                fileName = fileName,
+                filePath = filePath,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                installerFamily = "UNKNOWN",
+                guestArch = null,
+                isInstaller = false,
+                isExecutable = false,
+                reasons = listOf("Ekstensi '.$ext' tidak didukung oleh Windows Compatibility Layer."),
+            )
+        }
+    }
+
+    private fun isPeDllBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 0x40) return false
+        val peOffset = readUInt32LE(bytes, 0x3C)
+        if (peOffset < 0 || peOffset + 24 > bytes.size) return false
+        val characteristics = readUInt16LE(bytes, peOffset + 22)
+        return (characteristics and 0x2000) != 0
+    }
+
+    private fun detectExeInstallerFamily(fileName: String, bytes: ByteArray): String {
+        val text = String(bytes, Charsets.ISO_8859_1)
+        return when {
+            text.contains("NullsoftInst", ignoreCase = true) || text.contains("Nullsoft.NSIS", ignoreCase = true) -> "NSIS"
+            text.contains("Inno Setup", ignoreCase = true) -> "INNO_SETUP"
+            text.contains("WixBurn", ignoreCase = true) || text.contains("Windows Installer XML", ignoreCase = true) -> "WIX"
+            text.contains("InstallShield", ignoreCase = true) -> "INSTALLSHIELD"
+            installerNameRegex.containsMatchIn(fileName) -> "UNKNOWN_INSTALLER"
+            else -> "PORTABLE"
+        }
+    }
+
     fun inspectPeGuestArch(file: File): WindowsGuestArch? {
         if (!file.exists() || !file.isFile || file.length() < 64L) return null
         val bytes = file.inputStream().use { input ->
@@ -3555,6 +3804,238 @@ class WindowsExeLauncher(
         val prepared = prepareLaunchInContainer(exeFile, containerSpec, profile, containerManager)
         if (prepared !is ExeLaunchResult.Prepared) return prepared
         return executePrepared(exeFile, prepared)
+    }
+
+    fun buildPackageCommand(
+        info: WindowsPackageInfo,
+        wineBin: File,
+        box64Bin: File,
+        targetFile: File,
+    ): List<String>? = when (info.kind) {
+        WindowsPackageKind.MSI_INSTALLER -> {
+            if (info.guestArch == WindowsGuestArch.ARM64) {
+                listOf(wineBin.absolutePath, "msiexec", "/i", targetFile.absolutePath)
+            } else {
+                listOf(box64Bin.absolutePath, wineBin.absolutePath, "msiexec", "/i", targetFile.absolutePath)
+            }
+        }
+        WindowsPackageKind.BATCH_SCRIPT, WindowsPackageKind.CMD_SCRIPT -> {
+            listOf(box64Bin.absolutePath, wineBin.absolutePath, "cmd", "/c", targetFile.absolutePath)
+        }
+        WindowsPackageKind.EXE_INSTALLER, WindowsPackageKind.EXE_PORTABLE -> when (info.guestArch) {
+            WindowsGuestArch.ARM64 -> listOf(wineBin.absolutePath, targetFile.absolutePath)
+            WindowsGuestArch.X86_64 -> listOf(box64Bin.absolutePath, wineBin.absolutePath, targetFile.absolutePath)
+            else -> null
+        }
+        else -> null
+    }
+
+    fun cancelInstall(installId: String): Boolean {
+        val flag = cancelledIds[installId] ?: AtomicBoolean(true).also { cancelledIds[installId] = it }
+        flag.set(true)
+        val process = activeProcesses.remove(installId) ?: return false
+        runCatching {
+            process.destroy()
+            if (!process.waitFor(1500L, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly()
+            }
+        }
+        return true
+    }
+
+    fun cancelAllInstalls() {
+        val ids = activeProcesses.keys.toList()
+        ids.forEach { cancelInstall(it) }
+        activeProcesses.clear()
+        cancelledIds.clear()
+    }
+
+    fun installOrRunPackage(
+        packageFile: File,
+        profile: DeviceRuntimeProfile,
+        installId: String,
+        mode: String = "install",
+    ): WindowsInstallOutcome {
+        val logs = mutableListOf<String>()
+        val info = inspectPackage(packageFile)
+        logs.add("Paket terdeteksi: \${info.kind.name} (\${info.installerFamily})")
+
+        if (!info.isExecutable || info.kind == WindowsPackageKind.UNSUPPORTED || info.kind == WindowsPackageKind.DLL_LIBRARY) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = info.kind,
+                guestArch = info.guestArch,
+                logs = logs,
+                reasons = info.reasons.ifEmpty { listOf("Berkas tidak didukung untuk dieksekusi.") },
+                alternatives = listOf("Pilih file .exe (x86_64/ARM64), .msi, .bat, atau .cmd yang valid."),
+            )
+        }
+
+        val decision = compatibilityManager.evaluateDevice(profile)
+        if (!decision.supported) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = info.kind,
+                guestArch = info.guestArch,
+                logs = logs,
+                reasons = decision.reasons,
+                alternatives = decision.alternatives,
+            )
+        }
+
+        val catalog = repository.loadBuiltInCatalog()
+        val required = catalog.components.filter { it.required }
+        val health = healthChecker.runChecks(required)
+        if (!health.healthy) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = info.kind,
+                guestArch = info.guestArch,
+                logs = logs,
+                reasons = health.failures,
+                alternatives = listOf("Pasang dan verifikasi seluruh komponen inti (Wine, Box64, Mesa/Vulkan) terlebih dahulu."),
+            )
+        }
+
+        val wineBin = File(repository.componentDir("wine-arm64"), "bin/wine")
+        val box64Bin = File(repository.componentDir("box64-dynarec"), "bin/box64")
+        if (!wineBin.exists() || !wineBin.canExecute()) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = info.kind,
+                guestArch = info.guestArch,
+                logs = logs,
+                reasons = listOf("Binary Wine (bin/wine) tidak ditemukan atau tidak executable."),
+                alternatives = listOf("Jalankan Repair Runtime di Settings → Runtime & Components."),
+            )
+        }
+
+        val needsBox64 = info.guestArch != WindowsGuestArch.ARM64
+        if (needsBox64 && (!box64Bin.exists() || !box64Bin.canExecute())) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = info.kind,
+                guestArch = info.guestArch,
+                logs = logs,
+                reasons = listOf("Binary Box64 (bin/box64) diperlukan namun belum tersedia."),
+                alternatives = listOf("Jalankan Repair Runtime atau gunakan build ARM64."),
+            )
+        }
+
+        val command = buildPackageCommand(info, wineBin, box64Bin, packageFile)
+            ?: return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = info.kind,
+                guestArch = info.guestArch,
+                logs = logs,
+                reasons = listOf("Perintah runtime tidak dapat dibentuk untuk arsitektur/format ini."),
+                alternatives = listOf("Gunakan paket Windows x86_64 atau ARM64 yang valid."),
+            )
+
+        val cancelFlag = AtomicBoolean(false)
+        cancelledIds[installId] = cancelFlag
+
+        val prefixRoot = repository.prefixDir().parentFile ?: repository.runtimeRootDir()
+        val tuning = compatibilityManager.computeLowMemoryTuning(profile.totalRamBytes)
+        val env = linkedMapOf(
+            "WINEPREFIX" to prefixRoot.absolutePath,
+            "WINEARCH" to "win64",
+            "NEXORA_GRAPHICS_BACKEND" to decision.selectedGraphics.name,
+        )
+        if (!decision.dxvkAllowed) {
+            env["WINEDLLOVERRIDES"] = "dxgi,d3d9,d3d10core,d3d11=b"
+        }
+        env.putAll(tuning.envOverrides)
+
+        return runCatching {
+            val pb = ProcessBuilder(command)
+            pb.environment().putAll(env)
+            pb.directory(packageFile.parentFile ?: repository.runtimeRootDir())
+            pb.redirectErrorStream(true)
+            logs.add("Menjalankan: \${command.joinToString(" ")}")
+            val process = pb.start()
+            activeProcesses[installId] = process
+
+            val pid = runCatching {
+                process.javaClass.getMethod("pid").invoke(process) as? Long ?: -1L
+            }.getOrDefault(-1L)
+
+            val shouldWait = mode.equals("install", ignoreCase = true) ||
+                info.kind == WindowsPackageKind.MSI_INSTALLER ||
+                info.kind == WindowsPackageKind.EXE_INSTALLER ||
+                info.kind == WindowsPackageKind.BATCH_SCRIPT ||
+                info.kind == WindowsPackageKind.CMD_SCRIPT
+
+            if (!shouldWait) {
+                return@runCatching WindowsInstallOutcome.Running(
+                    installId = installId,
+                    pid = pid,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    logs = logs,
+                    message = "Aplikasi Windows berjalan melalui Wine runtime.",
+                )
+            }
+
+            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                var line = reader.readLine()
+                while (line != null) {
+                    if (logs.size >= 80) {
+                        logs.removeAt(0)
+                    }
+                    logs.add(line.take(400))
+                    if (cancelFlag.get()) {
+                        process.destroy()
+                        break
+                    }
+                    line = reader.readLine()
+                }
+            }
+
+            val exitCode = process.waitFor()
+            activeProcesses.remove(installId)
+            val wasCancelled = cancelledIds.remove(installId)?.get() == true
+
+            if (wasCancelled) {
+                WindowsInstallOutcome.Cancelled(
+                    installId = installId,
+                    kind = info.kind,
+                    logs = logs,
+                    message = "Proses dibatalkan oleh pengguna.",
+                )
+            } else if (exitCode == 0) {
+                WindowsInstallOutcome.Installed(
+                    installId = installId,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    exitCode = 0,
+                    installPath = packageFile.absolutePath,
+                    containerId = "default",
+                    logs = logs,
+                    message = "Proses Wine selesai dengan exit code 0.",
+                )
+            } else {
+                WindowsInstallOutcome.Failed(
+                    installId = installId,
+                    kind = info.kind,
+                    exitCode = exitCode,
+                    logs = logs,
+                    reasons = listOf("Proses Wine berhenti dengan exit code \${exitCode}."),
+                    alternatives = listOf("Periksa baris log Wine/Box64 dan dependensi DLL di Runtime Manager."),
+                )
+            }
+        }.getOrElse { err ->
+            activeProcesses.remove(installId)
+            cancelledIds.remove(installId)
+            WindowsInstallOutcome.Failed(
+                installId = installId,
+                kind = info.kind,
+                exitCode = -1,
+                logs = logs,
+                reasons = listOf("Gagal menjalankan proses Wine/Box64: \${err.message ?: "kesalahan tidak diketahui"}"),
+                alternatives = listOf("Periksa izin eksekusi Android (W^X/seccomp) dan log Runtime Manager."),
+            )
+        }
     }
 
     private fun executePrepared(exeFile: File, prepared: ExeLaunchResult.Prepared): ExeLaunchResult =
@@ -3951,6 +4432,92 @@ class BuiltInRuntimeEngineTest {
             assertEquals(WindowsGuestArch.X86_64, blocked.guestArch)
             assertTrue(blocked.reasons.isNotEmpty())
             assertTrue(blocked.alternatives.isNotEmpty())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun windowsExeLauncherDetectsMsiScriptsPortableAndInstallerPackages() {
+        val tempRoot = Files.createTempDirectory("nexora-win-pkg-test").toFile()
+        try {
+            val repo = BuiltInRuntimeRepository(tempRoot)
+            val integrity = RuntimeIntegrityManager()
+            val hc = RuntimeHealthChecker(repo, integrity)
+            val compat = RuntimeCompatibilityManager()
+            val launcher = WindowsExeLauncher(repo, compat, hc)
+
+            val msiBytes = byteArrayOf(
+                0xD0.toByte(), 0xCF.toByte(), 0x11.toByte(), 0xE0.toByte(),
+                0xA1.toByte(), 0xB1.toByte(), 0x1A.toByte(), 0xE1.toByte(),
+                0, 0, 0, 0,
+            )
+            val msiInfo = launcher.inspectPackageBytes("app.msi", "/tmp/app.msi", msiBytes)
+            assertEquals(WindowsPackageKind.MSI_INSTALLER, msiInfo.kind)
+            assertTrue(msiInfo.isInstaller)
+            assertTrue(msiInfo.isExecutable)
+
+            val badMsi = launcher.inspectPackageBytes("broken.msi", "/tmp/broken.msi", ByteArray(16))
+            assertEquals(WindowsPackageKind.UNSUPPORTED, badMsi.kind)
+            assertFalse(badMsi.isExecutable)
+
+            val batInfo = launcher.inspectPackageBytes("run.bat", "/tmp/run.bat", "@echo off".toByteArray())
+            assertEquals(WindowsPackageKind.BATCH_SCRIPT, batInfo.kind)
+            assertTrue(batInfo.isExecutable)
+
+            val cmdInfo = launcher.inspectPackageBytes("start.cmd", "/tmp/start.cmd", "dir".toByteArray())
+            assertEquals(WindowsPackageKind.CMD_SCRIPT, cmdInfo.kind)
+            assertTrue(cmdInfo.isExecutable)
+
+            val pe = ByteArray(256)
+            pe[0] = 'M'.code.toByte()
+            pe[1] = 'Z'.code.toByte()
+            pe[0x3C] = 0x40.toByte()
+            pe[0x40] = 'P'.code.toByte()
+            pe[0x41] = 'E'.code.toByte()
+            pe[0x44] = 0x64.toByte()
+            pe[0x45] = 0x86.toByte()
+            val portableInfo = launcher.inspectPackageBytes("notepad.exe", "/tmp/notepad.exe", pe)
+            assertEquals(WindowsPackageKind.EXE_PORTABLE, portableInfo.kind)
+            assertFalse(portableInfo.isInstaller)
+
+            val nsisPe = pe.copyOf(256)
+            val marker = "NullsoftInst".toByteArray(Charsets.ISO_8859_1)
+            marker.copyInto(nsisPe, destinationOffset = 128)
+            val installerInfo = launcher.inspectPackageBytes("app_setup.exe", "/tmp/app_setup.exe", nsisPe)
+            assertEquals(WindowsPackageKind.EXE_INSTALLER, installerInfo.kind)
+            assertEquals("NSIS", installerInfo.installerFamily)
+            assertTrue(installerInfo.isInstaller)
+
+            val wineBin = File(tempRoot, "wine")
+            val box64Bin = File(tempRoot, "box64")
+            val msiCmd = launcher.buildPackageCommand(msiInfo, wineBin, box64Bin, File("/tmp/app.msi"))
+            assertNotNull(msiCmd)
+            assertTrue(msiCmd!!.contains("msiexec"))
+            assertTrue(msiCmd.contains("/i"))
+
+            val batCmd = launcher.buildPackageCommand(batInfo, wineBin, box64Bin, File("/tmp/run.bat"))
+            assertNotNull(batCmd)
+            assertTrue(batCmd!!.contains("cmd"))
+            assertTrue(batCmd.contains("/c"))
+
+            val profile = DeviceRuntimeProfile(
+                sdkInt = 34,
+                primaryAbi = "arm64-v8a",
+                isArm64OnlyHost = true,
+                gpuVendor = "Qualcomm",
+                gpuRenderer = "Adreno 740",
+                vulkanVersion = RuntimeCompatibilityManager.VULKAN_1_3,
+                availableStorageBytes = 8L * 1024L * 1024L * 1024L,
+                supportedAbis = listOf("arm64-v8a"),
+                totalRamBytes = 8L * 1024L * 1024L * 1024L,
+                cpuCores = 8,
+            )
+            val msiFile = File(tempRoot, "app.msi")
+            msiFile.writeBytes(msiBytes)
+            val outcome = launcher.installOrRunPackage(msiFile, profile, "test-msi-1", "install")
+            assertTrue("Expected Blocked when runtime is missing", outcome is WindowsInstallOutcome.Blocked)
+            assertFalse(launcher.cancelInstall("non-existent-id"))
         } finally {
             tempRoot.deleteRecursively()
         }

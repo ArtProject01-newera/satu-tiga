@@ -269,10 +269,10 @@ export function ArchitectureApp({
       <div className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Tahapan Implementasi NEXORA (ARM64-v8a &amp; Windows x64)
+            Tahapan Implementasi NEXORA (Android ARM64-v8a)
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 max-w-2xl">
-            Build Android APK dijalankan via GitHub Actions (<span className="font-mono">ubuntu-latest</span>) dan Windows EXE via Electron Builder (<span className="font-mono">windows-latest</span>).
+            Build Android APK dijalankan otomatis via GitHub Actions (<span className="font-mono">ubuntu-latest</span>) dan diunggah sebagai artifact.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -283,7 +283,7 @@ export function ArchitectureApp({
             className="h-8 px-3 rounded-lg border border-blue-400/40 bg-blue-600/10 hover:bg-blue-600/20 text-blue-700 dark:text-blue-300 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
           >
             <Package className="w-3.5 h-3.5" />
-            Export APK / EXE
+            Export APK
           </button>
           <button
             type="button"

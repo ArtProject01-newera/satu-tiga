@@ -304,6 +304,14 @@ class NexoraWebViewBridge(
     private val onLaunchWindowsExe: (String) -> String = {
         """{"status":"blocked","reasons":["Native EXE launcher belum terhubung."],"alternatives":["Jalankan pada APK Android 10+ arm64-v8a."]}"""
     },
+    private val onInspectWindowsPackageJson: (String) -> String = {
+        """{"kind":"UNSUPPORTED","isExecutable":false,"reasons":["Native Windows package inspector belum terhubung."]}"""
+    },
+    private val onInstallWindowsPackageJson: (String, String, String) -> String = { _, _, _ ->
+        """{"status":"blocked","reasons":["Native Windows installer belum terhubung."],"alternatives":["Jalankan pada APK Android 10+ arm64-v8a."]}"""
+    },
+    private val onCancelWindowsInstall: (String) -> Boolean = { false },
+    private val onGetInstalledWindowsAppsJson: () -> String = { "[]" },
     private val isNativeBrowserAvailable: () -> Boolean = { false },
     private val onBrowserSyncViewport: (String, String, Float, Float, Float, Float, Boolean, Boolean, Int, Boolean) -> Boolean = { _, _, _, _, _, _, _, _, _, _ -> false },
     private val onBrowserNavigate: (String, String) -> Boolean = { _, _ -> false },
@@ -431,6 +439,22 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun launchWindowsExe(exePath: String): String =
         onLaunchWindowsExe(exePath)
+
+    @JavascriptInterface
+    fun inspectWindowsPackageJson(packagePath: String): String =
+        onInspectWindowsPackageJson(packagePath)
+
+    @JavascriptInterface
+    fun installWindowsPackageJson(packagePath: String, installId: String, mode: String): String =
+        onInstallWindowsPackageJson(packagePath, installId, mode)
+
+    @JavascriptInterface
+    fun cancelWindowsInstall(installId: String): Boolean =
+        onCancelWindowsInstall(installId)
+
+    @JavascriptInterface
+    fun getInstalledWindowsAppsJson(): String =
+        onGetInstalledWindowsAppsJson()
 
     @JavascriptInterface
     fun launchAndroidAppMode(packageName: String): String =

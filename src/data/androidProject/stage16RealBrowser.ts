@@ -6,23 +6,31 @@ export const stage16RealBrowserFiles: SourceFileEntry[] = [
     module: ':app',
     language: 'kotlin',
     description:
-      'Engine Chromium-based Android System WebView terisolasi untuk Browser desktop internal NEXORA (multi-tab, DownloadManager, SAF file upload, fullscreen video, zoom, desktop/mobile mode, SSL ketat, tanpa JavaScript bridge pada halaman web eksternal).',
+      'Engine Chromium-based Android System WebView terisolasi untuk Browser desktop internal NEXORA (multi-tab WebView terpisah, DownloadManager, SAF file upload, fullscreen video, popup/target=_blank, permission dialog, favicon, zoom, desktop/mobile mode, SSL ketat, tanpa JavaScript bridge pada halaman web eksternal).',
     content: `package com.nexora.desktop.browser
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.database.Cursor
+import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
+import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -35,21 +43,26 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.core.content.ContextCompat
 import com.nexora.system.logging.NexoraLogger
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
  * Isolated Chromium-based Android System WebView manager for NEXORA's internal desktop browser.
  *
  * Security invariants:
- * - ZERO addJavascriptInterface bridges are ever attached to guest web WebViews.
- * - SSL certificate errors ALWAYS call handler.cancel() (never handler.proceed()).
- * - Only http:// and https:// URLs are permitted; javascript:, data:, file:, content:, vbscript: are rejected.
+ * - ZERO JavaScript bridge interfaces are ever attached to guest web WebViews.
+ * - SSL certificate errors ALWAYS call handler.cancel() and never proceed on invalid certs.
+ * - Only http:// and https:// URLs are permitted; javascript:, data:, file:, content:, vbscript:, intent: are rejected.
  * - Local file access and cross-origin file access are strictly disabled.
  * - Third-party cookies are disabled; first-party cookie state respects user settings.
+ * - Popup / target=_blank links require a user gesture and open as a new tab inside NEXORA (never Chrome).
+ * - Website permissions (camera, microphone, DRM, MIDI, geolocation) require explicit user approval via dialog.
  * - Downloads use Android DownloadManager into public Downloads/ without WRITE_EXTERNAL_STORAGE (API 29+).
  */
 class NexoraBrowserEngine(
@@ -73,7 +86,9 @@ class NexoraBrowserEngine(
         val webView: WebView,
         var desktopMode: Boolean = true,
         var zoomPercent: Int = 100,
-        var lastUrl: String = "",
+        var requestedUrl: String = "",
+        var currentUrl: String = "",
+        var hasLoadedInitialUrl: Boolean = false,
     )
 
     private data class TrackedDownload(
@@ -84,9 +99,19 @@ class NexoraBrowserEngine(
         val startedAt: Long,
     )
 
-    private val defaultMobileUserAgent: String by lazy {
+    private val rawSystemUserAgent: String by lazy {
         runCatching { WebSettings.getDefaultUserAgent(activity) }
             .getOrDefault(FALLBACK_MOBILE_UA)
+    }
+
+    private val effectiveMobileUserAgent: String by lazy {
+        // Remove "; wv" token while keeping the real installed Chromium version.
+        rawSystemUserAgent.replace("; wv)", ")").replace("; wv;", ";")
+    }
+
+    private val effectiveDesktopUserAgent: String by lazy {
+        val chromeMatch = Regex("Chrome/[0-9.]+").find(rawSystemUserAgent)?.value ?: "Chrome/130.0.0.0"
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \${chromeMatch} Safari/537.36"
     }
 
     fun isFullscreenVideoActive(): Boolean = customVideoView != null
@@ -126,6 +151,7 @@ class NexoraBrowserEngine(
         mainHandler.post {
             cookiesEnabled = cookiesAllowed
             val session = getOrCreateTab(tabId, desktopMode, zoomPercent)
+            val uaChanged = session.desktopMode != desktopMode
             applyUserAgent(session, desktopMode)
             applyZoom(session, zoomPercent)
             applyCookiePolicy(session.webView, cookiesAllowed)
@@ -141,19 +167,28 @@ class NexoraBrowserEngine(
 
             val lp = (browserContainer.layoutParams as? FrameLayout.LayoutParams)
                 ?: FrameLayout.LayoutParams(targetW, targetH)
-            lp.width = targetW
-            lp.height = targetH
-            lp.leftMargin = leftPx
-            lp.topMargin = topPx
-            browserContainer.layoutParams = lp
+            if (lp.width != targetW || lp.height != targetH || lp.leftMargin != leftPx || lp.topMargin != topPx) {
+                lp.width = targetW
+                lp.height = targetH
+                lp.leftMargin = leftPx
+                lp.topMargin = topPx
+                browserContainer.layoutParams = lp
+            }
 
             showOnlyTab(session)
             browserContainer.visibility = View.VISIBLE
 
+            // Only trigger loadUrl from syncViewport when this tab has never loaded its initial URL.
+            // Subsequent navigations happen explicitly via navigate() to avoid redirect reload loops
+            // (e.g. google.com -> www.google.com or youtube.com -> m.youtube.com).
             val sanitized = sanitizeWebUrl(url)
-            if (sanitized != null && session.lastUrl != sanitized) {
-                session.lastUrl = sanitized
+            if (sanitized != null && !session.hasLoadedInitialUrl) {
+                session.hasLoadedInitialUrl = true
+                session.requestedUrl = sanitized
+                session.currentUrl = sanitized
                 session.webView.loadUrl(sanitized)
+            } else if (uaChanged && session.currentUrl.isNotEmpty()) {
+                session.webView.reload()
             }
         }
         return true
@@ -163,7 +198,9 @@ class NexoraBrowserEngine(
         val sanitized = sanitizeWebUrl(rawUrl) ?: return false
         mainHandler.post {
             val session = getOrCreateTab(tabId, desktopMode = true, zoomPercent = 100)
-            session.lastUrl = sanitized
+            session.hasLoadedInitialUrl = true
+            session.requestedUrl = sanitized
+            session.currentUrl = sanitized
             session.webView.loadUrl(sanitized)
         }
         return true
@@ -187,7 +224,13 @@ class NexoraBrowserEngine(
 
     fun reload(tabId: String): Boolean {
         mainHandler.post {
-            tabs[tabId]?.webView?.reload()
+            val session = tabs[tabId] ?: return@post
+            val current = session.webView.url
+            if (current.isNullOrBlank() && session.requestedUrl.isNotEmpty()) {
+                session.webView.loadUrl(session.requestedUrl)
+            } else {
+                session.webView.reload()
+            }
         }
         return true
     }
@@ -213,7 +256,7 @@ class NexoraBrowserEngine(
             val session = tabs[tabId] ?: return@post
             val changed = session.desktopMode != desktopMode
             applyUserAgent(session, desktopMode)
-            if (changed && session.lastUrl.isNotEmpty()) {
+            if (changed && session.hasLoadedInitialUrl) {
                 session.webView.reload()
             }
         }
@@ -345,6 +388,7 @@ class NexoraBrowserEngine(
 
     fun pauseAll() {
         mainHandler.post {
+            runCatching { CookieManager.getInstance().flush() }
             tabs.values.forEach { it.webView.onPause() }
         }
     }
@@ -367,6 +411,7 @@ class NexoraBrowserEngine(
 
     fun destroyAll() {
         exitFullscreenVideo()
+        runCatching { CookieManager.getInstance().flush() }
         tabs.values.forEach { session ->
             browserContainer.removeView(session.webView)
             session.webView.stopLoading()
@@ -448,9 +493,9 @@ class NexoraBrowserEngine(
     private fun applyUserAgent(session: TabSession, desktopMode: Boolean) {
         session.desktopMode = desktopMode
         session.webView.settings.userAgentString = if (desktopMode) {
-            DESKTOP_USER_AGENT
+            effectiveDesktopUserAgent
         } else {
-            defaultMobileUserAgent
+            effectiveMobileUserAgent
         }
     }
 
@@ -464,6 +509,203 @@ class NexoraBrowserEngine(
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(enabled)
         cm.setAcceptThirdPartyCookies(webView, false)
+    }
+
+    private fun hasAndroidPermission(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(activity, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun handleWebsitePermissionRequest(request: PermissionRequest) {
+        val originLabel = formatOriginLabel(request.origin?.toString().orEmpty())
+        val supported = mutableListOf<String>()
+        val labels = mutableListOf<String>()
+
+        for (res in request.resources.orEmpty()) {
+            when (res) {
+                PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                    if (hasAndroidPermission(Manifest.permission.CAMERA)) {
+                        supported.add(res)
+                        labels.add("Kamera")
+                    }
+                }
+                PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {
+                    if (hasAndroidPermission(Manifest.permission.RECORD_AUDIO)) {
+                        supported.add(res)
+                        labels.add("Mikrofon")
+                    }
+                }
+                PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> {
+                    supported.add(res)
+                    labels.add("Konten media terproteksi (DRM)")
+                }
+                PermissionRequest.RESOURCE_MIDI_SYSEX -> {
+                    supported.add(res)
+                    labels.add("Perangkat MIDI")
+                }
+            }
+        }
+
+        if (supported.isEmpty() || activity.isFinishing || activity.isDestroyed) {
+            request.deny()
+            return
+        }
+
+        val resolved = AtomicBoolean(false)
+        mainHandler.post {
+            if (activity.isFinishing || activity.isDestroyed) {
+                if (resolved.compareAndSet(false, true)) request.deny()
+                return@post
+            }
+            val summary = labels.distinct().joinToString(", ")
+            AlertDialog.Builder(activity)
+                .setTitle("Permintaan Izin Situs")
+                .setMessage("Situs $originLabel meminta akses ke: $summary.")
+                .setPositiveButton("Izinkan") { _, _ ->
+                    if (resolved.compareAndSet(false, true)) {
+                        request.grant(supported.distinct().toTypedArray())
+                    }
+                }
+                .setNegativeButton("Tolak") { _, _ ->
+                    if (resolved.compareAndSet(false, true)) {
+                        request.deny()
+                    }
+                }
+                .setOnCancelListener {
+                    if (resolved.compareAndSet(false, true)) {
+                        request.deny()
+                    }
+                }
+                .show()
+        }
+    }
+
+    private fun handleGeolocationPrompt(
+        origin: String?,
+        callback: GeolocationPermissions.Callback?,
+    ) {
+        if (callback == null) return
+        val hasFine = hasAndroidPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+        val hasCoarse = hasAndroidPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+        if ((!hasFine && !hasCoarse) || origin.isNullOrBlank() || activity.isFinishing || activity.isDestroyed) {
+            callback.invoke(origin, false, false)
+            return
+        }
+
+        val originLabel = formatOriginLabel(origin)
+        val resolved = AtomicBoolean(false)
+        mainHandler.post {
+            if (activity.isFinishing || activity.isDestroyed) {
+                if (resolved.compareAndSet(false, true)) callback.invoke(origin, false, false)
+                return@post
+            }
+            AlertDialog.Builder(activity)
+                .setTitle("Permintaan Lokasi")
+                .setMessage("Situs $originLabel meminta akses lokasi perangkat untuk sesi ini.")
+                .setPositiveButton("Izinkan") { _, _ ->
+                    if (resolved.compareAndSet(false, true)) {
+                        callback.invoke(origin, true, false)
+                    }
+                }
+                .setNegativeButton("Tolak") { _, _ ->
+                    if (resolved.compareAndSet(false, true)) {
+                        callback.invoke(origin, false, false)
+                    }
+                }
+                .setOnCancelListener {
+                    if (resolved.compareAndSet(false, true)) {
+                        callback.invoke(origin, false, false)
+                    }
+                }
+                .show()
+        }
+    }
+
+    private fun encodeFaviconDataUrl(icon: Bitmap?): String? {
+        if (icon == null || icon.isRecycled) return null
+        return runCatching {
+            val scaled = if (icon.width > 32 || icon.height > 32) {
+                Bitmap.createScaledBitmap(icon, 32, 32, true)
+            } else {
+                icon
+            }
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.PNG, 90, out)
+            val bytes = out.toByteArray()
+            if (scaled !== icon) scaled.recycle()
+            if (bytes.isEmpty() || bytes.size > MAX_FAVICON_BYTES) return null
+            "data:image/png;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+        }.getOrNull()
+    }
+
+    private fun mapSslErrorMessage(primaryError: Int): String {
+        return when (primaryError) {
+            SslError.SSL_EXPIRED -> "Sertifikat SSL situs sudah kedaluwarsa. Koneksi dibatalkan demi keamanan."
+            SslError.SSL_IDMISMATCH -> "Nama domain tidak cocok dengan sertifikat SSL situs. Koneksi dibatalkan demi keamanan."
+            SslError.SSL_NOTYETVALID -> "Sertifikat SSL situs belum berlaku. Koneksi dibatalkan demi keamanan."
+            SslError.SSL_UNTRUSTED -> "Otoritas sertifikat SSL situs tidak tepercaya. Koneksi dibatalkan demi keamanan."
+            SslError.SSL_DATE_INVALID -> "Tanggal sertifikat SSL tidak valid. Koneksi dibatalkan demi keamanan."
+            else -> "Sertifikat SSL situs tidak valid atau tidak tepercaya. Koneksi dibatalkan demi keamanan."
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun handlePopupWindow(
+        sourceTabId: String,
+        isUserGesture: Boolean,
+        resultMsg: Message?,
+    ): Boolean {
+        if (!isUserGesture || resultMsg == null) return false
+        val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+
+        val destroyed = AtomicBoolean(false)
+        val transientWebView = WebView(activity)
+        val cleanup = {
+            if (destroyed.compareAndSet(false, true)) {
+                transientWebView.stopLoading()
+                transientWebView.destroy()
+            }
+        }
+
+        transientWebView.settings.apply {
+            javaScriptEnabled = false
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        }
+        transientWebView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val targetUrl = sanitizeWebUrl(request.url?.toString().orEmpty())
+                if (targetUrl != null) {
+                    emitEvent(
+                        JSONObject()
+                            .put("type", "newTabRequested")
+                            .put("fromTabId", sourceTabId)
+                            .put("url", targetUrl)
+                    )
+                }
+                mainHandler.post { cleanup() }
+                return true
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                val targetUrl = sanitizeWebUrl(url.orEmpty())
+                if (targetUrl != null) {
+                    emitEvent(
+                        JSONObject()
+                            .put("type", "newTabRequested")
+                            .put("fromTabId", sourceTabId)
+                            .put("url", targetUrl)
+                    )
+                }
+                mainHandler.post { cleanup() }
+            }
+        }
+
+        transport.webView = transientWebView
+        resultMsg.sendToTarget()
+        // Guard against leaking transient popup WebView if the page never navigates.
+        mainHandler.postDelayed({ cleanup() }, 5000L)
+        return true
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -488,6 +730,10 @@ class NexoraBrowserEngine(
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             visibility = View.GONE
+            isFocusable = true
+            isFocusableInTouchMode = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -498,8 +744,8 @@ class NexoraBrowserEngine(
                 allowFileAccessFromFileURLs = false
                 @Suppress("DEPRECATION")
                 allowUniversalAccessFromFileURLs = false
-                javaScriptCanOpenWindowsAutomatically = false
-                setSupportMultipleWindows(false)
+                javaScriptCanOpenWindowsAutomatically = true
+                setSupportMultipleWindows(true)
                 mediaPlaybackRequiresUserGesture = false
                 loadWithOverviewMode = true
                 useWideViewPort = true
@@ -509,10 +755,10 @@ class NexoraBrowserEngine(
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 cacheMode = WebSettings.LOAD_DEFAULT
                 textZoom = zoomPercent.coerceIn(50, 200)
-                userAgentString = if (desktopMode) DESKTOP_USER_AGENT else defaultMobileUserAgent
+                userAgentString = if (desktopMode) effectiveDesktopUserAgent else effectiveMobileUserAgent
             }
 
-            // Strictly NO addJavascriptInterface on untrusted guest web pages!
+            // Strictly ZERO JS bridge interfaces on untrusted guest web pages!
             applyCookiePolicy(this, cookiesEnabled)
 
             setDownloadListener { downloadUrl, _, contentDisposition, mimeType, _ ->
@@ -541,6 +787,36 @@ class NexoraBrowserEngine(
                                 .put("title", title)
                         )
                     }
+                }
+
+                override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                    val dataUrl = encodeFaviconDataUrl(icon) ?: return
+                    emitEvent(
+                        JSONObject()
+                            .put("type", "faviconChanged")
+                            .put("tabId", tabId)
+                            .put("favicon", dataUrl)
+                    )
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?,
+                ): Boolean = handlePopupWindow(tabId, isUserGesture, resultMsg)
+
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    if (request != null) {
+                        handleWebsitePermissionRequest(request)
+                    }
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: GeolocationPermissions.Callback?,
+                ) {
+                    handleGeolocationPrompt(origin, callback)
                 }
 
                 override fun onShowFileChooser(
@@ -584,14 +860,33 @@ class NexoraBrowserEngine(
                     request: WebResourceRequest
                 ): Boolean {
                     val url = request.url?.toString().orEmpty()
-                    // Allow only http(s); block javascript:, data:, file:, content:, vbscript:, intent:
+                    // Keep all http(s) navigation & redirects inside NEXORA WebView (never launch Chrome).
+                    // Block javascript:, data:, file:, content:, vbscript:, intent:, and custom schemes.
                     return !isAllowedWebUrl(url)
                 }
 
-                override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     val safeUrl = url.orEmpty()
-                    tabs[tabId]?.lastUrl = safeUrl
+                    tabs[tabId]?.let { session ->
+                        session.currentUrl = safeUrl
+                        session.hasLoadedInitialUrl = true
+                    }
+                    emitEvent(
+                        JSONObject()
+                            .put("type", "urlChanged")
+                            .put("tabId", tabId)
+                            .put("url", safeUrl)
+                            .put("canGoBack", view.canGoBack())
+                            .put("canGoForward", view.canGoForward())
+                    )
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    val safeUrl = url.orEmpty()
+                    if (!isAllowedWebUrl(safeUrl)) return
+                    tabs[tabId]?.currentUrl = safeUrl
                     emitEvent(
                         JSONObject()
                             .put("type", "urlChanged")
@@ -604,11 +899,14 @@ class NexoraBrowserEngine(
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     super.onPageFinished(view, url)
+                    val safeUrl = url.orEmpty()
+                    tabs[tabId]?.currentUrl = safeUrl
+                    runCatching { CookieManager.getInstance().flush() }
                     emitEvent(
                         JSONObject()
                             .put("type", "loadFinished")
                             .put("tabId", tabId)
-                            .put("url", url.orEmpty())
+                            .put("url", safeUrl)
                             .put("canGoBack", view.canGoBack())
                             .put("canGoForward", view.canGoForward())
                     )
@@ -655,14 +953,14 @@ class NexoraBrowserEngine(
                     handler: SslErrorHandler,
                     error: SslError
                 ) {
-                    // Strictly reject invalid SSL certificates — NEVER call handler.proceed()
                     handler.cancel()
                     emitEvent(
                         JSONObject()
                             .put("type", "loadError")
                             .put("tabId", tabId)
                             .put("errorCode", error.primaryError)
-                            .put("description", "Sertifikat SSL situs tidak valid atau tidak tepercaya. Koneksi dibatalkan demi keamanan.")
+                            .put("isSslError", true)
+                            .put("description", mapSslErrorMessage(error.primaryError))
                             .put("failingUrl", error.url.orEmpty())
                     )
                 }
@@ -686,8 +984,7 @@ class NexoraBrowserEngine(
 
     companion object {
         private const val MAX_OPEN_TABS = 8
-        private const val DESKTOP_USER_AGENT =
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        private const val MAX_FAVICON_BYTES = 16_384
         private const val FALLBACK_MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
 
@@ -704,6 +1001,11 @@ class NexoraBrowserEngine(
             if (scheme != "https" && scheme != "http") return null
             if (parsed.host.isNullOrBlank()) return null
             return parsed.toString()
+        }
+
+        fun formatOriginLabel(raw: String): String {
+            val parsed = runCatching { Uri.parse(raw) }.getOrNull()
+            return parsed?.host?.takeIf { it.isNotBlank() } ?: raw.take(80)
         }
 
         fun sanitizeFileName(raw: String): String {

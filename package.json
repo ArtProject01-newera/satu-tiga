@@ -9,8 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/data/androidProject/stage1Audit.test.ts src/utils/*.test.ts",
-    "build:win": "node scripts/build_windows_exe.mjs"
+    "test": "tsx --test src/data/androidProject/stage1Audit.test.ts src/utils/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
