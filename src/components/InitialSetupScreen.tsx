@@ -53,7 +53,7 @@ import {
 } from '../utils/firstLaunchSetup';
 import { probeBrowserGpu } from '../utils/gpuProbe';
 import {
-  DEFAULT_GITHUB_RELEASES_API_URL,
+  DEFAULT_GITHUB_MANIFEST_URL,
   downloadAndVerifyArchiveWeb,
   fetchGitHubReleaseManifest,
   loadSavedManifestUrl,
@@ -390,7 +390,7 @@ export function InitialSetupScreen({
   }, []);
 
   const fetchAndApplyManifest = async (forceRefresh: boolean): Promise<GitHubReleaseManifest | null> => {
-    const targetUrl = manifestUrl.trim() || DEFAULT_GITHUB_RELEASES_API_URL;
+    const targetUrl = manifestUrl.trim() || DEFAULT_GITHUB_MANIFEST_URL;
     saveManifestUrl(targetUrl);
     if (!forceRefresh && remoteManifest && remoteManifest.sourceUrl === targetUrl) {
       return remoteManifest;
@@ -408,19 +408,29 @@ export function InitialSetupScreen({
           : res.errorCode === 'NOT_FOUND'
             ? 'RUNTIME_MISSING'
             : 'DOWNLOAD_FAILED';
-      const info: SetupErrorInfo = {
-        code,
-        title:
-          res.errorCode === 'NOT_FOUND'
-            ? 'Manifest rilis belum tersedia'
+      const title =
+        res.errorCode === 'REPO_PRIVATE'
+          ? 'Repositori GitHub masih Private / akses ditolak'
+          : res.errorCode === 'NOT_FOUND'
+            ? 'Manifest rilis belum terbit atau repo masih Private'
             : res.errorCode === 'CHECKSUM_INVALID'
               ? 'Checksum SHA-256 manifest tidak valid'
-              : 'Gagal memuat manifest.json',
+              : res.errorCode === 'NETWORK_ERROR'
+                ? 'Koneksi ke GitHub Releases gagal'
+                : 'Gagal memuat manifest.json';
+      const solution =
+        res.errorCode === 'REPO_PRIVATE'
+          ? 'Ubah visibility repositori ArtProject01-newera/satu-tiga menjadi Public di GitHub Settings agar aplikasi dapat mengunduh manifest.json dan arsip rilis tanpa token.'
+          : res.errorCode === 'NOT_FOUND'
+            ? 'Pastikan workflow build-runtime.yml sudah menerbitkan tag v0.1.0-runtime beserta asset manifest.json, dan pastikan repositori bersifat Public (bukan Private).'
+            : res.errorCode === 'NETWORK_ERROR'
+              ? 'Periksa koneksi internet Anda. Jika menguji lewat browser, pastikan GitHub Releases tidak terblokir CORS/firewall lalu tekan Repair untuk mencoba ulang.'
+              : 'Periksa URL HTTPS manifest.json atau tekan Repair untuk mencoba ulang.';
+      const info: SetupErrorInfo = {
+        code,
+        title,
         message: msg,
-        solution:
-          res.errorCode === 'NOT_FOUND'
-            ? 'Jalankan workflow .github/workflows/build-runtime.yml dan dorong tag v* untuk memublikasikan manifest.json ke GitHub Releases.'
-            : 'Periksa koneksi internet, URL HTTPS manifest.json, atau tekan Repair untuk mencoba ulang.',
+        solution,
       };
       setErrorInfo(info);
       appendLog(res.errorCode === 'NOT_FOUND' ? 'WARN' : 'ERROR', `[${res.errorCode}] ${msg}`);
@@ -436,6 +446,7 @@ export function InitialSetupScreen({
     setLocalActiveLabel(null);
     setErrorInfo(null);
     setFailedIds([]);
+    const fmtVer = (v: string) => (/^[vV]/.test(v) ? v : `v${v}`);
     const tagLabel = res.manifest.releaseTag ? ` (${res.manifest.releaseTag})` : '';
     appendLog(
       'INFO',
@@ -444,11 +455,19 @@ export function InitialSetupScreen({
 
     const wine = res.manifest.components.find((c) => c.id === 'wine-arm64');
     const box64 = res.manifest.components.find((c) => c.id === 'box64-dynarec');
+    const mesa = res.manifest.components.find((c) => c.id === 'mesa-turnip-adreno');
+    const dxvk = res.manifest.components.find((c) => c.id === 'dxvk-vulkan');
     if (wine) {
-      setStage(2, 'pending', `Siap unduh: v${wine.version} (${formatBytes(wine.fileSizeBytes)})`);
+      setStage(2, 'pending', `Siap unduh: ${fmtVer(wine.version)} (${formatBytes(wine.fileSizeBytes)})`);
     }
     if (box64) {
-      setStage(3, 'pending', `Siap unduh: v${box64.version} (${formatBytes(box64.fileSizeBytes)})`);
+      setStage(3, 'pending', `Siap unduh: ${fmtVer(box64.version)} (${formatBytes(box64.fileSizeBytes)})`);
+    }
+    if (mesa || dxvk) {
+      const parts: string[] = [];
+      if (mesa) parts.push(`Mesa ${fmtVer(mesa.version)} (${formatBytes(mesa.fileSizeBytes)})`);
+      if (dxvk) parts.push(`DXVK ${fmtVer(dxvk.version)} (${formatBytes(dxvk.fileSizeBytes)})`);
+      setStage(4, 'pending', `Siap unduh: ${parts.join(' · ')}`);
     }
     commitMemory({
       status: 'NOT_INSTALLED',
@@ -1248,7 +1267,7 @@ export function InitialSetupScreen({
                           type="url"
                           value={manifestUrl}
                           onChange={(e) => setManifestUrl(e.target.value)}
-                          placeholder={DEFAULT_GITHUB_RELEASES_API_URL}
+                          placeholder={DEFAULT_GITHUB_MANIFEST_URL}
                           className="flex-1 min-w-0 h-10 px-3 rounded-xl bg-[#04091c]/80 border border-indigo-300/25 text-white font-mono text-[11px] focus:outline-none focus:border-sky-400"
                         />
                         <button
@@ -1288,7 +1307,12 @@ export function InitialSetupScreen({
                               <div className="min-w-0">
                                 <span className="font-semibold text-white">{comp.displayName}</span>
                                 <span className="ml-2 text-[11px] font-mono text-slate-300/75 tabular-nums">
-                                  v{comp.version} · {comp.sizeBytes ? formatBytes(comp.sizeBytes) : 'Ukuran belum dirilis'}
+                                  {comp.version === 'Host Driver' || comp.version.toLowerCase().startsWith('belum')
+                                    ? comp.version
+                                    : /^[vV]/.test(comp.version)
+                                      ? comp.version
+                                      : `v${comp.version}`}{' '}
+                                  · {comp.sizeBytes ? formatBytes(comp.sizeBytes) : 'Ukuran belum dirilis'}
                                 </span>
                               </div>
                               <span

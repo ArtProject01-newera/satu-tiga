@@ -1,7 +1,10 @@
 import { isValidSha256Hex, normalizeSha256 } from './cryptoAndApk.ts';
 
-export const DEFAULT_GITHUB_MANIFEST_REPO = 'ArtProject01-newera/satu-dua';
+export const DEFAULT_GITHUB_MANIFEST_REPO = 'ArtProject01-newera/satu-tiga';
+export const DEFAULT_GITHUB_RELEASE_TAG = 'v0.1.0-runtime';
+export const DEFAULT_GITHUB_MANIFEST_URL = `https://github.com/${DEFAULT_GITHUB_MANIFEST_REPO}/releases/download/${DEFAULT_GITHUB_RELEASE_TAG}/manifest.json`;
 export const DEFAULT_GITHUB_RELEASES_API_URL = `https://api.github.com/repos/${DEFAULT_GITHUB_MANIFEST_REPO}/releases/latest`;
+const LEGACY_SATU_DUA_API_URL = 'https://api.github.com/repos/ArtProject01-newera/satu-dua/releases/latest';
 export const MANIFEST_URL_STORAGE_KEY = 'nexora.runtime.manifest.url.v1';
 
 const BLOCKED_HOSTS = new Set([
@@ -40,7 +43,13 @@ export interface GitHubReleaseManifest {
 export interface ManifestFetchResult {
   ok: boolean;
   manifest: GitHubReleaseManifest | null;
-  errorCode?: 'INVALID_URL' | 'NOT_FOUND' | 'NETWORK_ERROR' | 'INVALID_MANIFEST' | 'CHECKSUM_INVALID';
+  errorCode?:
+    | 'INVALID_URL'
+    | 'NOT_FOUND'
+    | 'REPO_PRIVATE'
+    | 'NETWORK_ERROR'
+    | 'INVALID_MANIFEST'
+    | 'CHECKSUM_INVALID';
   errorMessage?: string;
 }
 
@@ -62,12 +71,15 @@ export interface ArchiveDownloadResult {
 }
 
 export function loadSavedManifestUrl(): string {
-  if (typeof localStorage === 'undefined') return DEFAULT_GITHUB_RELEASES_API_URL;
+  if (typeof localStorage === 'undefined') return DEFAULT_GITHUB_MANIFEST_URL;
   try {
     const saved = localStorage.getItem(MANIFEST_URL_STORAGE_KEY)?.trim();
-    return saved || DEFAULT_GITHUB_RELEASES_API_URL;
+    if (!saved || saved === LEGACY_SATU_DUA_API_URL) {
+      return DEFAULT_GITHUB_MANIFEST_URL;
+    }
+    return saved;
   } catch {
-    return DEFAULT_GITHUB_RELEASES_API_URL;
+    return DEFAULT_GITHUB_MANIFEST_URL;
   }
 }
 
@@ -264,7 +276,7 @@ export function parseAndValidateReleaseManifest(
  * from the GitHub Releases Latest API endpoint.
  */
 export async function fetchGitHubReleaseManifest(
-  sourceUrl: string = DEFAULT_GITHUB_RELEASES_API_URL,
+  sourceUrl: string = DEFAULT_GITHUB_MANIFEST_URL,
   fetchImpl: typeof fetch = fetch
 ): Promise<ManifestFetchResult> {
   const urlCheck = validateManifestHttpsUrl(sourceUrl);
@@ -283,13 +295,20 @@ export async function fetchGitHubReleaseManifest(
       headers: { Accept: 'application/json' },
     });
 
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        manifest: null,
+        errorCode: 'REPO_PRIVATE',
+        errorMessage: `Akses ditolak (HTTP ${res.status}). Repositori ${DEFAULT_GITHUB_MANIFEST_REPO} kemungkinan masih Private atau batas permintaan GitHub tercapai.`,
+      };
+    }
     if (res.status === 404) {
       return {
         ok: false,
         manifest: null,
         errorCode: 'NOT_FOUND',
-        errorMessage:
-          'Rilis GitHub atau file manifest.json belum ditemukan (HTTP 404). Jalankan workflow build-runtime.yml terlebih dahulu untuk memublikasikan rilis.',
+        errorMessage: `File manifest.json belum ditemukan (HTTP 404). Pastikan rilis ${DEFAULT_GITHUB_RELEASE_TAG} sudah dipublikasikan oleh build-runtime.yml dan repositori ${DEFAULT_GITHUB_MANIFEST_REPO} bersifat Public (bukan Private).`,
       };
     }
     if (!res.ok) {
@@ -335,6 +354,14 @@ export async function fetchGitHubReleaseManifest(
         method: 'GET',
         headers: { Accept: 'application/json' },
       });
+      if (manifestRes.status === 401 || manifestRes.status === 403) {
+        return {
+          ok: false,
+          manifest: null,
+          errorCode: 'REPO_PRIVATE',
+          errorMessage: `Akses ke asset manifest.json ditolak (HTTP ${manifestRes.status}). Pastikan repositori bersifat Public.`,
+        };
+      }
       if (!manifestRes.ok) {
         return {
           ok: false,
@@ -354,7 +381,7 @@ export async function fetchGitHubReleaseManifest(
       ok: false,
       manifest: null,
       errorCode: 'NETWORK_ERROR',
-      errorMessage: `Gagal terhubung ke GitHub Releases (${detail}). Pastikan koneksi aktif dan URL manifest mendukung HTTPS/CORS.`,
+      errorMessage: `Gagal terhubung ke GitHub Releases (${detail}). Periksa koneksi internet, pastikan repositori bersifat Public, dan pada browser pastikan tidak terblokir kebijakan CORS.`,
     };
   }
 }

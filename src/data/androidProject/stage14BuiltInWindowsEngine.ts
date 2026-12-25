@@ -1571,13 +1571,16 @@ class RuntimePackageManager(
     }
 
     /**
-     * Resolves manifest.json from the official GitHub Releases Latest API endpoint and
-     * delegates strict HTTPS + SHA-256 validation to fetchOfficialManifest().
+     * Fetches manifest.json directly from GitHub Releases or resolves the manifest.json asset
+     * from a GitHub Releases API endpoint, then validates HTTPS + SHA-256 via fetchOfficialManifest().
      */
     fun fetchLatestGitHubReleaseManifest(
-        releasesApiUrl: String = "https://api.github.com/repos/ArtProject01-newera/satu-dua/releases/latest",
+        manifestOrReleasesUrl: String = "https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-runtime/manifest.json",
     ): Result<BuiltInRuntimeCatalogDocument> = runCatching {
-        val url = validateOfficialHttpsUrl(releasesApiUrl).getOrThrow()
+        val url = validateOfficialHttpsUrl(manifestOrReleasesUrl).getOrThrow()
+        if (url.path.endsWith("/manifest.json", ignoreCase = true)) {
+            return@runCatching fetchOfficialManifest(url.toString()).getOrThrow()
+        }
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15_000
@@ -1586,8 +1589,11 @@ class RuntimePackageManager(
             instanceFollowRedirects = true
         }
         val body = try {
+            if (conn.responseCode == 401 || conn.responseCode == 403) {
+                throw IllegalStateException("Akses ditolak (HTTP \${conn.responseCode}): repositori mungkin masih Private.")
+            }
             if (conn.responseCode == 404) {
-                throw IllegalStateException("Rilis GitHub belum dipublikasikan (HTTP 404).")
+                throw IllegalStateException("manifest.json belum terbit atau repositori masih Private (HTTP 404).")
             }
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("HTTP \${conn.responseCode} saat memeriksa GitHub Releases.")
@@ -1597,6 +1603,9 @@ class RuntimePackageManager(
             conn.disconnect()
         }
         val json = org.json.JSONObject(body)
+        if (json.has("components")) {
+            return@runCatching fetchOfficialManifest(url.toString()).getOrThrow()
+        }
         val assets = json.optJSONArray("assets")
             ?: throw IllegalStateException("Rilis GitHub tidak memiliki daftar asset.")
         var manifestDownloadUrl: String? = null
