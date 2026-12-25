@@ -2048,6 +2048,7 @@ class RuntimeBootstrapper(
     private val packageManager: RuntimePackageManager,
     private val healthChecker: RuntimeHealthChecker,
     private val onSnapshotChanged: ((BootstrapSnapshot) -> Unit)? = null,
+    private val manifestFetcher: ((String) -> Result<BuiltInRuntimeCatalogDocument>)? = null,
 ) {
     @Volatile
     private var snapshotListener: ((BootstrapSnapshot) -> Unit)? = onSnapshotChanged
@@ -2152,9 +2153,34 @@ class RuntimeBootstrapper(
         profile: DeviceRuntimeProfile,
         mode: BootstrapOperationMode = BootstrapOperationMode.INSTALL,
     ): BootstrapSnapshot {
+        emit(
+            state = BuiltInEngineState.INSTALLING,
+            step = 1,
+            progressPercent = 0,
+            msg = "Memeriksa perangkat, ABI (arm64-v8a / armeabi-v7a), GPU & penyimpanan...",
+            detectedAbis = profile.supportedAbis,
+        )
+
+        val decision = compatibilityManager.evaluateDevice(profile)
+        if (!decision.supported) {
+            return emit(
+                state = BuiltInEngineState.DEVICE_UNSUPPORTED,
+                step = 4,
+                progressPercent = 0,
+                msg = decision.reasons.joinToString(" "),
+                gfx = decision.selectedGraphics,
+                storageUsedBytes = packageManager.installedStorageBytes(),
+                lowMemoryMode = decision.lowMemoryMode,
+                detectedAbis = decision.detectedAbis,
+                alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
+            )
+        }
+
         val manifestUrl = "https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-runtime/manifest.json"
         recordLog("INFO", 1, "Mengambil manifest.json dari \$manifestUrl (mode=\$mode)...")
-        val fetchResult = packageManager.fetchLatestGitHubReleaseManifest(manifestUrl)
+        val fetchResult = manifestFetcher?.invoke(manifestUrl)
+            ?: packageManager.fetchLatestGitHubReleaseManifest(manifestUrl)
         var manifestFetchError: String? = null
         val catalog = fetchResult.getOrElse { err ->
             manifestFetchError = err.message ?: "Gagal mengambil manifest.json"
@@ -2171,31 +2197,20 @@ class RuntimeBootstrapper(
         val required = catalog.components.filter { it.required }
         val totalRequired = required.size
         val expectedTotalBytes = required.sumOf { (it.fileSizeBytes ?: 0L).coerceAtLeast(0L) }
-
-        emit(
-            state = BuiltInEngineState.INSTALLING,
-            step = 1,
-            progressPercent = 0,
-            msg = "Memeriksa perangkat, ABI (arm64-v8a / armeabi-v7a), GPU & penyimpanan...",
-            totalRequired = totalRequired,
-            totalBytes = expectedTotalBytes,
-            detectedAbis = profile.supportedAbis,
-        )
-
-        val decision = compatibilityManager.evaluateDevice(profile)
-        if (!decision.supported) {
+        if (required.isEmpty()) {
+            val fetchDetail = manifestFetchError?.let { " Detail manifest: \$it" } ?: ""
             return emit(
-                state = BuiltInEngineState.DEVICE_UNSUPPORTED,
-                step = 4,
+                state = BuiltInEngineState.RUNTIME_MISSING,
+                step = 6,
                 progressPercent = 0,
-                msg = decision.reasons.joinToString(" "),
+                msg = "Daftar komponen runtime wajib kosong atau belum tersedia.\$fetchDetail",
                 gfx = decision.selectedGraphics,
-                totalRequired = totalRequired,
+                totalRequired = 0,
                 storageUsedBytes = packageManager.installedStorageBytes(),
                 lowMemoryMode = decision.lowMemoryMode,
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
-                deviceStatus = DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
             )
         }
 
@@ -2384,13 +2399,20 @@ class RuntimeBootstrapper(
                 exeLauncherEnabled = true,
             )
         } else {
+            val missingIds = required.map { it.id }.filterNot { health.verifiedComponents.contains(it) }
             val realPct = if (totalRequired > 0) (health.verifiedComponents.size * 100) / totalRequired else 0
+            val failureState = if (missingIds.isNotEmpty()) {
+                BuiltInEngineState.RUNTIME_MISSING
+            } else {
+                BuiltInEngineState.ERROR
+            }
             emit(
-                state = BuiltInEngineState.ERROR,
-                step = 12,
+                state = failureState,
+                step = if (missingIds.isNotEmpty()) 6 else 12,
                 progressPercent = realPct,
                 msg = health.failures.joinToString(" "),
                 gfx = decision.selectedGraphics,
+                missing = missingIds,
                 verifiedIds = health.verifiedComponents,
                 totalRequired = totalRequired,
                 storageUsedBytes = usedBytes,
@@ -2401,6 +2423,7 @@ class RuntimeBootstrapper(
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
                 exeLauncherEnabled = false,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
             )
         }
     }
@@ -3024,7 +3047,15 @@ class BuiltInRuntimeEngineTest {
             val integrity = RuntimeIntegrityManager()
             val pm = RuntimePackageManager(repo, integrity)
             val hc = RuntimeHealthChecker(repo, integrity)
-            val bootstrapper = RuntimeBootstrapper(repo, RuntimeCompatibilityManager(), pm, hc)
+            val bootstrapper = RuntimeBootstrapper(
+                repository = repo,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = pm,
+                healthChecker = hc,
+                manifestFetcher = {
+                    Result.failure(IllegalStateException("Offline unit test: manifest remote tidak diakses."))
+                },
+            )
 
             val snap = bootstrapper.installOrRepairWithProfile(
                 DeviceRuntimeProfile(

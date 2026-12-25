@@ -1053,11 +1053,15 @@ test('runtime:builtin uses real org.json in JVM unit tests and writes marker bef
 
   const bootstrapperFile = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeBootstrapper.kt')!;
   assert.ok(bootstrapperFile.content.includes('isExtractionFailure -> BuiltInEngineState.INSTALLATION_FAILED'));
+  assert.ok(bootstrapperFile.content.includes('manifestFetcher: ((String) -> Result<BuiltInRuntimeCatalogDocument>)? = null'));
+  assert.ok(bootstrapperFile.content.includes('if (required.isEmpty())'));
+  assert.ok(bootstrapperFile.content.includes('if (missingIds.isNotEmpty())'));
 
   const repo = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/BuiltInRuntimeRepository.kt')!;
   assert.ok(repo.content.includes('fun writeInstalledMarkerToDir(targetDir: File, marker: InstalledComponentMarker)'));
 
   const unitTest = findSourceFileByPath('runtime/builtin/src/test/java/com/nexora/runtime/builtin/BuiltInRuntimeEngineTest.kt')!;
+  assert.ok(unitTest.content.includes('manifestFetcher = {'));
   assert.ok(unitTest.content.includes('atomicInstallerRejectsX86_32BitElfBinary'));
   assert.ok(unitTest.content.includes('badChecksumSpec'));
   assert.ok(unitTest.content.includes('wrongAbiSpec'));
