@@ -209,15 +209,24 @@ jobs:
           git clone --depth 1 --branch "$WINE_REF" "$WINE_REPO" "$RUNNER_TEMP/wine-src"
           echo "WINE_REF=$WINE_REF" >> "$GITHUB_ENV"
 
-      # Bangun wine-tools sisi host terlebih dahulu untuk kebutuhan cross-compile Wine.
+      # Bangun wine-tools sisi host terlebih dahulu (termasuk nls/locale.nls untuk wrc) untuk kebutuhan cross-compile Wine.
       - name: Build host Wine tools
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/wine-tools"
           cd "$RUNNER_TEMP/wine-tools"
-          "$RUNNER_TEMP/wine-src/configure" --enable-win64 --without-x --without-freetype --without-vulkan
+          "$RUNNER_TEMP/wine-src/configure" --prefix="$RUNNER_TEMP/wine-tools" --enable-win64 --without-x --without-freetype --without-vulkan
           make -j"$(nproc)" __tooldeps__
+          if [ -f "$RUNNER_TEMP/wine-src/nls/locale.nls" ]; then
+            mkdir -p "$RUNNER_TEMP/wine-tools/nls"
+            cp -f "$RUNNER_TEMP/wine-src/nls/locale.nls" "$RUNNER_TEMP/wine-tools/nls/locale.nls"
+          else
+            make -j"$(nproc)" nls/locale.nls
+          fi
+          test -s "$RUNNER_TEMP/wine-tools/nls/locale.nls"
+          mkdir -p "$RUNNER_TEMP/wine-tools/share/wine/nls"
+          cp -f "$RUNNER_TEMP/wine-tools/nls/locale.nls" "$RUNNER_TEMP/wine-tools/share/wine/nls/locale.nls"
 
       # Cross-compile Wine ARM64/ARM64EC menggunakan Android NDK Clang API 29.
       # Catatan: dukungan ARM64EC/Bionic penuh memerlukan LLVM/fork Wine yang kompatibel Android.
@@ -249,6 +258,8 @@ jobs:
             --without-sane \
             --without-gphoto \
             --without-freetype
+          mkdir -p "$RUNNER_TEMP/wine-android-build/nls"
+          cp -f "$RUNNER_TEMP/wine-tools/nls/locale.nls" "$RUNNER_TEMP/wine-android-build/nls/locale.nls"
           make -j"$(nproc)"
           make install
 
