@@ -469,53 +469,160 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 - "$RUNNER_TEMP/dxvk-src/src/d3d9/d3d9_include.h" "/usr/share/mingw-w64/include/d3d9types.h" <<'PY'
-          import pathlib, re, sys
+          python3 - "$RUNNER_TEMP/dxvk-src/src/d3d9/d3d9_include.h" <<'PY'
+          import pathlib, re, subprocess, sys
 
           inc_path = pathlib.Path(sys.argv[1])
-          sys_path = pathlib.Path(sys.argv[2])
-          if not inc_path.exists() or not sys_path.exists():
+          if not inc_path.exists():
+              print(f"SKIP: {inc_path} not found.")
               sys.exit(0)
 
-          sys_src = sys_path.read_text(encoding="utf-8", errors="ignore")
-          src = inc_path.read_text(encoding="utf-8")
+          candidate_headers = [
+              pathlib.Path("/usr/share/mingw-w64/include/d3d9types.h"),
+              pathlib.Path("/usr/x86_64-w64-mingw32/include/d3d9types.h"),
+              pathlib.Path("/usr/i686-w64-mingw32/include/d3d9types.h"),
+          ]
+          for compiler in ("x86_64-w64-mingw32-g++", "i686-w64-mingw32-g++"):
+              try:
+                  res = subprocess.run(
+                      [compiler, "-E", "-x", "c++", "-v", "/dev/null"],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.PIPE,
+                      text=True,
+                      check=False,
+                  )
+                  in_dirs = False
+                  for line in res.stderr.splitlines():
+                      if "#include <...> search starts here:" in line:
+                          in_dirs = True
+                          continue
+                      if "End of search list." in line:
+                          in_dirs = False
+                          continue
+                      if in_dirs:
+                          p = pathlib.Path(line.strip()) / "d3d9types.h"
+                          if p not in candidate_headers:
+                              candidate_headers.append(p)
+              except FileNotFoundError:
+                  pass
 
-          def disable_duplicate_typedef(text: str, struct_name: str) -> tuple[str, bool]:
-              m = re.search(rf"typedef\s+struct\s+{re.escape(struct_name)}\s*\{{", text)
-              if not m:
-                  return text, False
-              start = m.start()
-              brace = text.find("{", start)
-              depth = 0
-              i = brace
-              while i < len(text):
-                  if text[i] == "{":
-                      depth += 1
-                  elif text[i] == "}":
-                      depth -= 1
-                      if depth == 0:
-                          break
-                  i += 1
-              semi = text.find(";", i)
-              if depth != 0 or semi == -1:
-                  return text, False
-              end = semi + 1
-              block = text[start:end]
-              patched = f"#if 0 /* patched: already defined in mingw-w64 d3d9types.h */\n{block}\n#endif"
-              return text[:start] + patched + text[end:], True
+          existing_headers = [p for p in candidate_headers if p.exists()]
+          if not existing_headers:
+              print("SKIP: no mingw-w64 d3d9types.h found.")
+              sys.exit(0)
+
+          sys_src = "\n".join(
+              p.read_text(encoding="utf-8", errors="ignore") for p in existing_headers
+          )
+          print(f"Checked MinGW headers: {[str(p) for p in existing_headers]}")
+
+          raw_src = inc_path.read_text(encoding="utf-8")
+          newline = "\r\n" if "\r\n" in raw_src else "\n"
+          src = raw_src.replace("\r\n", "\n")
+
+          def inside_dxvk_namespace(text: str, pos: int) -> bool:
+              # Skip definitions already moved inside `namespace dxvk { ... }` (DXVK commit 62b99d7 / 2.6.1+).
+              ns_matches = list(re.finditer(r"\bnamespace\s+dxvk\s*\{", text[:pos]))
+              for m in reversed(ns_matches):
+                  depth = 0
+                  for ch in text[m.end() - 1 : pos]:
+                      if ch == "{":
+                          depth += 1
+                      elif ch == "}":
+                          depth -= 1
+                  if depth > 0:
+                      return True
+              return False
+
+          def inside_disabled_block(text: str, pos: int) -> bool:
+              prefix = text[:pos]
+              last_if0 = prefix.rfind("#if 0 /* patched:")
+              if last_if0 == -1:
+                  return False
+              last_endif = prefix.rfind("#endif")
+              return last_if0 > last_endif
+
+          def patch_duplicate_typedef(
+              text: str, struct_name: str, alias_name: str, ptr_alias: str | None
+          ) -> tuple[str, bool]:
+              pattern = re.compile(
+                  rf"typedef\s+struct\s+{re.escape(struct_name)}\b\s*(?://[^\n]*\n\s*|/\*.*?\*/\s*)*\{{",
+                  re.DOTALL,
+              )
+              offset = 0
+              changed_any = False
+              while True:
+                  m = pattern.search(text, offset)
+                  if not m:
+                      break
+                  start = m.start()
+                  if inside_dxvk_namespace(text, start) or inside_disabled_block(text, start):
+                      offset = m.end()
+                      continue
+                  brace = m.end() - 1
+                  depth = 0
+                  i = brace
+                  while i < len(text):
+                      if text[i] == "{":
+                          depth += 1
+                      elif text[i] == "}":
+                          depth -= 1
+                          if depth == 0:
+                              break
+                      i += 1
+                  semi = text.find(";", i)
+                  if depth != 0 or semi == -1:
+                      offset = m.end()
+                      continue
+                  end = semi + 1
+                  block = text[start:end]
+                  replacement_lines = [
+                      f"#if 0 /* patched: already defined in mingw-w64 d3d9types.h ({struct_name}) */",
+                      block,
+                      "#endif",
+                  ]
+                  # Keep pointer typedef if mingw-w64 omits LP* (e.g. LPD3DDEVINFO_RESOURCEMANAGER).
+                  if ptr_alias and ptr_alias in block and not re.search(rf"\b{re.escape(ptr_alias)}\b", sys_src):
+                      replacement_lines.append(f"typedef {alias_name}* {ptr_alias};")
+                  replacement = "\n".join(replacement_lines)
+                  text = text[:start] + replacement + text[end:]
+                  offset = start + len(replacement)
+                  changed_any = True
+              return text, changed_any
+
+          targets = [
+              ("_D3DRESOURCESTATS", "D3DRESOURCESTATS", "LPD3DRESOURCESTATS"),
+              ("_D3DDEVINFO_RESOURCEMANAGER", "D3DDEVINFO_RESOURCEMANAGER", "LPD3DDEVINFO_RESOURCEMANAGER"),
+              ("_D3DDEVINFO_D3D9INTERFACETIMINGS", "D3DDEVINFO_D3D9INTERFACETIMINGS", None),
+              ("_D3DDEVINFO_D3D9PIPELINETIMINGS", "D3DDEVINFO_D3D9PIPELINETIMINGS", None),
+              ("_D3DDEVINFO_D3D9STAGETIMINGS", "D3DDEVINFO_D3D9STAGETIMINGS", None),
+              ("_D3DDEVINFO_D3D9CACHEUTILIZATION", "D3DDEVINFO_D3D9CACHEUTILIZATION", None),
+              ("_D3DDEVINFO_D3D9BANDWIDTHTIMINGS", "D3DDEVINFO_D3D9BANDWIDTHTIMINGS", None),
+          ]
 
           changed = False
-          for name in ("_D3DRESOURCESTATS", "_D3DDEVINFO_RESOURCEMANAGER"):
-              if f"struct {name}" in sys_src:
-                  src, did = disable_duplicate_typedef(src, name)
+          for struct_name, alias_name, ptr_alias in targets:
+              if re.search(rf"\bstruct\s+{re.escape(struct_name)}\b", sys_src):
+                  src, did = patch_duplicate_typedef(src, struct_name, alias_name, ptr_alias)
                   if did:
-                      print(f"Patched duplicate typedef {name} in {inc_path}")
+                      print(f"Patched duplicate global typedef {struct_name} in {inc_path}")
                       changed = True
+                  else:
+                      # Fail loudly if a conflicting global definition somehow stayed unpatched.
+                      for m in re.finditer(rf"typedef\s+struct\s+{re.escape(struct_name)}\b", src):
+                          if not inside_dxvk_namespace(src, m.start()) and not inside_disabled_block(src, m.start()):
+                              raise SystemExit(
+                                  f"ERROR: Found unpatched duplicate global struct {struct_name} in {inc_path}"
+                              )
 
           if changed:
-              inc_path.write_text(src, encoding="utf-8")
+              inc_path.write_text(src.replace("\n", newline), encoding="utf-8")
+              print("--- Relevant section of patched d3d9_include.h ---")
+              for idx, line in enumerate(src.splitlines(), start=1):
+                  if any(k in line for k in ("D3DDEVINFO_RESOURCEMANAGER", "D3DRESOURCESTATS", "patched:")):
+                      print(f"{idx}: {line}")
           else:
-              print("No duplicate D3D9 struct patch needed.")
+              print("No duplicate global D3D9 struct patch needed.")
           PY
 
       # Kompilasi DLL x64 & x32 DXVK lalu kemas ke dalam satu arsip .tar.xz.
