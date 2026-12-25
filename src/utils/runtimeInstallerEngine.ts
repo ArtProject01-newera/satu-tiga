@@ -1,0 +1,513 @@
+import JSZip from 'jszip';
+import type { GpuProbeResult } from '../data/types';
+import { isValidSha256Hex, normalizeSha256 } from './cryptoAndApk';
+import {
+  probeBrowserMemoryGb,
+  probeBrowserStorage,
+  type BrowserStorageEstimate,
+} from './gpuManager';
+import { probeBrowserGpu } from './gpuProbe';
+
+export type RuntimeInstallState =
+  | 'NOT INSTALLED'
+  | 'DOWNLOADING'
+  | 'VERIFYING'
+  | 'INSTALLING'
+  | 'CONFIGURING'
+  | 'TESTING'
+  | 'VERIFIED'
+  | 'READY'
+  | 'ERROR'
+  | 'FAILED'
+  | 'UNSUPPORTED';
+
+export interface RuntimeManifestComponent {
+  componentId: string;
+  componentName: string;
+  version: string;
+  architecture: string;
+  officialDownloadUrl: string;
+  fileSizeBytes: number;
+  sha256Checksum: string;
+  license: string;
+  dependencies: string[];
+  minAndroidApi: number;
+  compatibilityRequirements: string[];
+  involvesBox64?: boolean;
+  box64Validated?: boolean;
+}
+
+export interface RuntimeManifest {
+  schemaVersion: number;
+  manifestId: string;
+  publishedAt: string | null;
+  trustedSourceNote: string;
+  signatureAlgorithm?: string;
+  signatureHex?: string;
+  components: RuntimeManifestComponent[];
+}
+
+export type StepStatus = 'pending' | 'running' | 'passed' | 'blocked' | 'failed';
+
+export interface InstallerStep {
+  id: number;
+  label: string;
+  status: StepStatus;
+  detail: string;
+}
+
+export interface DownloadQueueItem {
+  componentId: string;
+  componentName: string;
+  version: string;
+  url: string;
+  totalBytes: number;
+  downloadedBytes: number;
+  speedBytesPerSec: number;
+  status: 'queued' | 'downloading' | 'paused' | 'verifying' | 'verified' | 'failed' | 'cancelled';
+  errorMessage?: string;
+  computedSha256?: string;
+}
+
+export interface HostPreflightReport {
+  timestampIso: string;
+  userAgent: string;
+  platform: string;
+  isAndroid: boolean;
+  androidVersion: number | null;
+  abiDetected: string;
+  isArm64: boolean;
+  cpuCores: number;
+  memoryGb: number | null;
+  storage: BrowserStorageEstimate;
+  online: boolean;
+  gpu: GpuProbeResult;
+  minRamMet: boolean;
+  minStorageMet: boolean;
+  graphicsAvailable: boolean;
+}
+
+export interface PersistedRuntimeStatus {
+  state: RuntimeInstallState;
+  installedVersion: string | null;
+  manifestUrl: string;
+  lastCheckedIso: string | null;
+  storageUsedBytes: number;
+  lastError: string | null;
+  componentsInstalled: string[];
+}
+
+export interface ManifestValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  orderedComponents: RuntimeManifestComponent[];
+}
+
+export const RUNTIME_STATE_KEY = 'nexora.runtime.installer.v1';
+
+const BLOCKED_PLACEHOLDER_HOSTS = new Set([
+  'example.com',
+  'example.org',
+  'example.net',
+  'example.invalid',
+  'placeholder.invalid',
+  'localhost',
+  '127.0.0.1',
+  '0.0.0.0',
+]);
+
+export const INITIAL_INSTALLER_STEPS: InstallerStep[] = [
+  { id: 1, label: 'Deteksi perangkat Android', status: 'pending', detail: 'Menunggu pemeriksaan host' },
+  { id: 2, label: 'Periksa ABI ARM64-v8a', status: 'pending', detail: 'Hanya arm64-v8a yang diizinkan' },
+  { id: 3, label: 'Periksa RAM & kapasitas storage', status: 'pending', detail: 'Minimal 3 GB RAM / 2 GB ruang kosong direkomendasikan' },
+  { id: 4, label: 'Deteksi Vulkan & OpenGL ES', status: 'pending', detail: 'Probe API grafis host' },
+  { id: 5, label: 'Periksa kompatibilitas Android', status: 'pending', detail: 'Target Android 10+ (API 29) non-root' },
+  { id: 6, label: 'Ambil manifest runtime resmi', status: 'pending', detail: 'Wajib HTTPS tepercaya tanpa placeholder' },
+  { id: 7, label: 'Download komponen yang diperlukan', status: 'pending', detail: 'Antrean unduhan HTTPS dengan Resume/Cancel' },
+  { id: 8, label: 'Verifikasi integritas SHA-256', status: 'pending', detail: 'Web Crypto SHA-256 wajib cocok' },
+  { id: 9, label: 'Ekstrak paket dengan aman', status: 'pending', detail: 'Proteksi path traversal & symlink' },
+  { id: 10, label: 'Konfigurasi runtime modular', status: 'pending', detail: 'Adapter Wine, CPU translation, & GPU' },
+  { id: 11, label: 'Inisialisasi Wine Prefix', status: 'pending', detail: 'Direktori privat aplikasi terisolasi' },
+  { id: 12, label: 'Jalankan pemeriksaan kesehatan runtime', status: 'pending', detail: 'Verifikasi binary nyata & izin eksekusi' },
+  { id: 13, label: 'Simpan status instalasi', status: 'pending', detail: 'Persistensi DataStore / localStorage' },
+];
+
+export const EMPTY_OFFICIAL_MANIFEST: RuntimeManifest = {
+  schemaVersion: 1,
+  manifestId: 'nexora-official-empty',
+  publishedAt: null,
+  trustedSourceNote:
+    'Belum ada rilis binary Wine Android ARM64 resmi yang dibundel di repositori ini. Muat file RuntimeManifest.json terverifikasi atau URL HTTPS resmi untuk validasi.',
+  components: [],
+};
+
+export function loadPersistedRuntimeStatus(): PersistedRuntimeStatus {
+  const fallback: PersistedRuntimeStatus = {
+    state: 'NOT INSTALLED',
+    installedVersion: null,
+    manifestUrl: '',
+    lastCheckedIso: null,
+    storageUsedBytes: 0,
+    lastError: null,
+    componentsInstalled: [],
+  };
+  if (typeof localStorage === 'undefined') return fallback;
+  try {
+    const raw = localStorage.getItem(RUNTIME_STATE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedRuntimeStatus>;
+    const validStates: RuntimeInstallState[] = [
+      'NOT INSTALLED',
+      'DOWNLOADING',
+      'VERIFYING',
+      'INSTALLING',
+      'CONFIGURING',
+      'TESTING',
+      'VERIFIED',
+      'READY',
+      'ERROR',
+      'FAILED',
+      'UNSUPPORTED',
+    ];
+    return {
+      state:
+        parsed.state && validStates.includes(parsed.state)
+          ? parsed.state
+          : 'NOT INSTALLED',
+      installedVersion:
+        typeof parsed.installedVersion === 'string' ? parsed.installedVersion : null,
+      manifestUrl: typeof parsed.manifestUrl === 'string' ? parsed.manifestUrl : '',
+      lastCheckedIso:
+        typeof parsed.lastCheckedIso === 'string' ? parsed.lastCheckedIso : null,
+      storageUsedBytes:
+        typeof parsed.storageUsedBytes === 'number' && parsed.storageUsedBytes >= 0
+          ? parsed.storageUsedBytes
+          : 0,
+      lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null,
+      componentsInstalled: Array.isArray(parsed.componentsInstalled)
+        ? parsed.componentsInstalled.filter((x): x is string => typeof x === 'string')
+        : [],
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function savePersistedRuntimeStatus(status: PersistedRuntimeStatus): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(RUNTIME_STATE_KEY, JSON.stringify(status));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function validateOfficialRuntimeUrl(rawUrl: string): {
+  valid: boolean;
+  reason: string;
+} {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { valid: false, reason: 'URL belum dikonfigurasi.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, reason: 'Format URL tidak valid.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { valid: false, reason: 'Hanya protokol HTTPS yang diizinkan.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    BLOCKED_PLACEHOLDER_HOSTS.has(host) ||
+    host.endsWith('.invalid') ||
+    host.endsWith('.example') ||
+    host.endsWith('.local')
+  ) {
+    return {
+      valid: false,
+      reason: `Host "${host}" ditolak karena merupakan domain placeholder atau lokal tidak terverifikasi.`,
+    };
+  }
+  return { valid: true, reason: `HTTPS valid (${parsed.hostname})` };
+}
+
+export function validateRuntimeManifest(raw: unknown): ManifestValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  if (!raw || typeof raw !== 'object') {
+    return {
+      valid: false,
+      errors: ['Format RuntimeManifest.json bukan objek JSON yang valid.'],
+      warnings,
+      orderedComponents: [],
+    };
+  }
+
+  const m = raw as Partial<RuntimeManifest>;
+  if (m.schemaVersion !== 1) {
+    errors.push('schemaVersion wajib bernilai 1.');
+  }
+  if (!Array.isArray(m.components)) {
+    return {
+      valid: false,
+      errors: [...errors, 'Field components wajib berupa array.'],
+      warnings,
+      orderedComponents: [],
+    };
+  }
+  if (m.components.length === 0) {
+    return {
+      valid: false,
+      errors: [
+        'Manifest tidak berisi komponen runtime terverifikasi (components kosong). Tidak ada rilis resmi Wine Android ARM64 yang dikonfigurasi.',
+      ],
+      warnings,
+      orderedComponents: [],
+    };
+  }
+
+  const byId = new Map<string, RuntimeManifestComponent>();
+  for (let i = 0; i < m.components.length; i++) {
+    const c = m.components[i] as Partial<RuntimeManifestComponent>;
+    const label = c.componentId || `components[${i}]`;
+
+    if (!c.componentId || !/^[a-z0-9][a-z0-9._-]{0,47}$/.test(c.componentId)) {
+      errors.push(`${label}: componentId tidak valid.`);
+      continue;
+    }
+    if (byId.has(c.componentId)) {
+      errors.push(`${label}: componentId duplikat.`);
+      continue;
+    }
+    if (!c.componentName || typeof c.componentName !== 'string') {
+      errors.push(`${label}: componentName wajib diisi.`);
+    }
+    if (!c.version || typeof c.version !== 'string') {
+      errors.push(`${label}: version wajib diisi.`);
+    }
+    if (c.architecture !== 'arm64-v8a') {
+      errors.push(`${label}: architecture '${c.architecture}' ditolak (wajib arm64-v8a).`);
+    }
+    const urlRes = validateOfficialRuntimeUrl(c.officialDownloadUrl || '');
+    if (!urlRes.valid) {
+      errors.push(`${label}: URL tidak valid — ${urlRes.reason}`);
+    }
+    if (typeof c.fileSizeBytes !== 'number' || c.fileSizeBytes <= 0) {
+      errors.push(`${label}: fileSizeBytes wajib lebih dari 0.`);
+    }
+    if (!c.sha256Checksum || !isValidSha256Hex(c.sha256Checksum)) {
+      errors.push(`${label}: sha256Checksum wajib 64 karakter hex.`);
+    }
+    if (!c.license || typeof c.license !== 'string') {
+      errors.push(`${label}: license wajib dicantumkan.`);
+    }
+    if (typeof c.minAndroidApi !== 'number' || c.minAndroidApi < 29) {
+      warnings.push(`${label}: minAndroidApi di bawah 29; NEXORA mensyaratkan Android 10+ (API 29).`);
+    }
+    if (c.involvesBox64 && !c.box64Validated) {
+      errors.push(
+        `${label}: Komponen Box64 belum tervalidasi kompatibel dengan Wine Android (bionic/seccomp/W^X).`
+      );
+    }
+
+    byId.set(c.componentId, {
+      componentId: c.componentId,
+      componentName: c.componentName || c.componentId,
+      version: c.version || '',
+      architecture: c.architecture || '',
+      officialDownloadUrl: c.officialDownloadUrl || '',
+      fileSizeBytes: typeof c.fileSizeBytes === 'number' ? c.fileSizeBytes : 0,
+      sha256Checksum: normalizeSha256(c.sha256Checksum || ''),
+      license: c.license || '',
+      dependencies: Array.isArray(c.dependencies) ? c.dependencies : [],
+      minAndroidApi: typeof c.minAndroidApi === 'number' ? c.minAndroidApi : 29,
+      compatibilityRequirements: Array.isArray(c.compatibilityRequirements)
+        ? c.compatibilityRequirements
+        : [],
+      involvesBox64: Boolean(c.involvesBox64),
+      box64Validated: Boolean(c.box64Validated),
+    });
+  }
+
+  // Dependency validation + topological sort (cycle detection)
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const ordered: RuntimeManifestComponent[] = [];
+
+  const visit = (id: string) => {
+    if (visited.has(id)) return;
+    if (visiting.has(id)) {
+      errors.push(`Ketergantungan melingkar (dependency cycle) terdeteksi pada "${id}".`);
+      return;
+    }
+    const comp = byId.get(id);
+    if (!comp) return;
+    visiting.add(id);
+    for (const dep of comp.dependencies) {
+      if (!byId.has(dep)) {
+        errors.push(`Komponen "${id}" membutuhkan dependensi "${dep}" yang tidak ada di manifest.`);
+      } else {
+        visit(dep);
+      }
+    }
+    visiting.delete(id);
+    visited.add(id);
+    ordered.push(comp);
+  };
+
+  for (const id of byId.keys()) {
+    visit(id);
+  }
+
+  if (!m.signatureHex) {
+    warnings.push(
+      'Manifest tidak menyertakan signature kriptografis Ed25519; pastikan sumber HTTPS tepercaya.'
+    );
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    orderedComponents: ordered,
+  };
+}
+
+export function isArchivePathSafe(entryPath: string): boolean {
+  if (!entryPath) return false;
+  if (entryPath.includes('\0')) return false;
+  if (entryPath.startsWith('/') || entryPath.startsWith('\\')) return false;
+  if (/^[a-zA-Z]:/.test(entryPath)) return false;
+  const normalized = entryPath.replaceAll('\\', '/');
+  const segments = normalized.split('/');
+  return !segments.some((seg) => seg === '..');
+}
+
+function extractRawZipEntryNames(buffer: Uint8Array): string[] {
+  const names: string[] = [];
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const dv = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  for (let i = 0; i + 30 <= buffer.byteLength; i++) {
+    // Local file header signature: PK\x03\x04 (0x04034b50 LE)
+    if (dv.getUint32(i, true) === 0x04034b50) {
+      const nameLen = dv.getUint16(i + 26, true);
+      const start = i + 30;
+      if (nameLen > 0 && start + nameLen <= buffer.byteLength) {
+        names.push(decoder.decode(buffer.subarray(start, start + nameLen)));
+      }
+    }
+    // Central directory header signature: PK\x01\x02 (0x02014b50 LE)
+    if (i + 46 <= buffer.byteLength && dv.getUint32(i, true) === 0x02014b50) {
+      const nameLen = dv.getUint16(i + 28, true);
+      const start = i + 46;
+      if (nameLen > 0 && start + nameLen <= buffer.byteLength) {
+        names.push(decoder.decode(buffer.subarray(start, start + nameLen)));
+      }
+    }
+  }
+  return Array.from(new Set(names));
+}
+
+export async function inspectArchiveSafety(
+  bytes: ArrayBuffer | Uint8Array
+): Promise<{
+  isValidZip: boolean;
+  entryCount: number;
+  unsafeEntries: string[];
+  totalUncompressedHint: number;
+  error?: string;
+}> {
+  try {
+    const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const unsafeSet = new Set<string>();
+    for (const rawName of extractRawZipEntryNames(raw)) {
+      if (!isArchivePathSafe(rawName)) {
+        unsafeSet.add(rawName);
+      }
+    }
+
+    const zip = await JSZip.loadAsync(raw);
+    let entryCount = 0;
+    let totalUncompressedHint = 0;
+    zip.forEach((relativePath, file) => {
+      if (!isArchivePathSafe(relativePath)) {
+        unsafeSet.add(relativePath);
+      }
+      if (!file.dir) {
+        entryCount += 1;
+      }
+      const internal = file as unknown as { _data?: { uncompressedSize?: number } };
+      if (typeof internal._data?.uncompressedSize === 'number') {
+        totalUncompressedHint += internal._data.uncompressedSize;
+      }
+    });
+    return {
+      isValidZip: true,
+      entryCount,
+      unsafeEntries: Array.from(unsafeSet),
+      totalUncompressedHint,
+    };
+  } catch {
+    return {
+      isValidZip: false,
+      entryCount: 0,
+      unsafeEntries: [],
+      totalUncompressedHint: 0,
+      error: 'Berkas bukan arsip ZIP yang valid atau rusak.',
+    };
+  }
+}
+
+export async function runHostPreflight(): Promise<HostPreflightReport> {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const platform = typeof navigator !== 'undefined' ? navigator.platform : 'unknown';
+  const isAndroid = /android/i.test(ua);
+  const verMatch = ua.match(/Android\s+(\d+(?:\.\d+)?)/i);
+  const androidVersion = verMatch ? Number(verMatch[1]) : null;
+  const isArm64 = /aarch64|arm64|armv8/i.test(`${ua} ${platform}`);
+  const abiDetected = isArm64
+    ? 'arm64-v8a (hint)'
+    : isAndroid
+      ? 'Android (ABI perlu konfirmasi JNI)'
+      : `Non-Android host (${platform})`;
+  const cpuCores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 0 : 0;
+  const memoryGb = probeBrowserMemoryGb();
+  const storage = await probeBrowserStorage();
+  const gpu = probeBrowserGpu();
+  const online = typeof navigator !== 'undefined' ? navigator.onLine : false;
+
+  const freeBytes = storage.supported ? Math.max(0, storage.quotaBytes - storage.usageBytes) : 0;
+  const minRamMet = memoryGb === null ? true : memoryGb >= 3;
+  const minStorageMet = !storage.supported ? true : freeBytes >= 2 * 1024 * 1024 * 1024;
+  const graphicsAvailable = gpu.apiDetected !== 'Unavailable';
+
+  return {
+    timestampIso: new Date().toISOString(),
+    userAgent: ua,
+    platform,
+    isAndroid,
+    androidVersion,
+    abiDetected,
+    isArm64,
+    cpuCores,
+    memoryGb,
+    storage,
+    online,
+    gpu,
+    minRamMet,
+    minStorageMet,
+    graphicsAvailable,
+  };
+}
+
+export function formatSpeed(bytesPerSec: number): string {
+  if (bytesPerSec <= 0) return '0 B/s';
+  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`;
+  if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
+}

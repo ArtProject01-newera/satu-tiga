@@ -1,0 +1,1179 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ALL_ANDROID_SOURCE_FILES, findSourceFileByPath } from './index';
+
+test('no Android source file is empty or duplicate', () => {
+  const seen = new Set<string>();
+  for (const file of ALL_ANDROID_SOURCE_FILES) {
+    assert.ok(file.content.trim().length > 0, `File kosong terdeteksi: ${file.path}`);
+    assert.ok(!seen.has(file.path), `File duplikat terdeteksi: ${file.path}`);
+    seen.add(file.path);
+  }
+});
+
+test('every module declared in settings.gradle.kts has its own build.gradle.kts', () => {
+  const settings = findSourceFileByPath('settings.gradle.kts');
+  assert.ok(settings, 'settings.gradle.kts wajib ada');
+
+  const includes = Array.from(settings.content.matchAll(/include\("(:[^"]+)"\)/g)).map((m) => m[1]);
+  assert.equal(includes.length, 10);
+
+  for (const mod of includes) {
+    const gradlePath = `${mod.slice(1).replace(/:/g, '/')}/build.gradle.kts`;
+    const gradleFile = findSourceFileByPath(gradlePath);
+    assert.ok(gradleFile, `Modul ${mod} kehilangan ${gradlePath}`);
+    assert.match(gradleFile.content, /minSdk\s*=\s*29/, `${gradlePath} wajib minSdk = 29`);
+    assert.match(
+      gradleFile.content,
+      /abiFilters\s*\+=\s*"arm64-v8a"/,
+      `${gradlePath} wajib mengunci abiFilters arm64-v8a`
+    );
+  }
+});
+
+test('no forbidden ABIs appear in build scripts or CMakeLists.txt', () => {
+  const forbidden = ['"armeabi-v7a"', '"x86"', '"x86_64"'];
+  const buildFiles = ALL_ANDROID_SOURCE_FILES.filter(
+    (f) =>
+      f.path.endsWith('build.gradle.kts') || f.path.endsWith('CMakeLists.txt')
+  );
+  for (const file of buildFiles) {
+    if (file.path === 'build.gradle.kts') continue; // contains verification task list
+    for (const abi of forbidden) {
+      assert.ok(
+        !file.content.includes(abi),
+        `ABI terlarang ${abi} terdeteksi di ${file.path}`
+      );
+    }
+  }
+});
+
+test('Stage 1 DI, Manifest resources, API 29 guards, and C++20 JNI contract are consistent', () => {
+  const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml');
+  assert.ok(manifest);
+  const requiredFiles = [
+    'app/src/main/java/com/nexora/desktop/di/NexoraContainer.kt',
+    'app/src/main/java/com/nexora/desktop/NexoraApplication.kt',
+    'app/src/main/java/com/nexora/desktop/MainActivity.kt',
+    'app/src/main/res/values/strings.xml',
+    'app/src/main/res/values/colors.xml',
+    'app/src/main/res/values/themes.xml',
+    'app/src/main/res/drawable/ic_launcher_background.xml',
+    'app/src/main/res/drawable/ic_launcher_foreground.xml',
+    'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml',
+    'app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml',
+    'app/src/main/res/xml/network_security_config.xml',
+    'app/src/main/res/xml/data_extraction_rules.xml',
+    'core/native/src/main/cpp/nexora_native.h',
+    'core/native/consumer-rules.pro',
+    '.github/workflows/nexora-android-build.yml',
+    '.github/workflows/nexora-quality-check.yml',
+    '.github/workflows/nexora-release.yml',
+  ];
+  for (const p of requiredFiles) {
+    assert.ok(findSourceFileByPath(p), `File Stage 1 wajib hilang: ${p}`);
+  }
+
+  const shell = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/NexoraDesktopShell.kt');
+  assert.ok(shell);
+  assert.ok(!shell.content.includes('wineAdapter.status().name'), 'Bug .status().name tidak boleh ada');
+  assert.ok(shell.content.includes('container.wineBackend.status().state.name'));
+
+  const apkMgr = findSourceFileByPath(
+    'core/system/src/main/java/com/nexora/system/apk/ApkPackageInstallerManager.kt'
+  );
+  assert.ok(apkMgr);
+  assert.ok(
+    apkMgr.content.includes('Build.VERSION.SDK_INT >= Build.VERSION_CODES.S'),
+    'PendingIntent.FLAG_MUTABLE wajib di-guard untuk Android 10/11'
+  );
+
+  const cmake = findSourceFileByPath('core/native/src/main/cpp/CMakeLists.txt');
+  assert.ok(cmake);
+  assert.ok(cmake.content.includes('CMAKE_CXX_STANDARD 20'));
+  assert.ok(cmake.content.includes('NOT ANDROID_ABI STREQUAL "arm64-v8a"'));
+});
+
+test('Stage 2 Jetpack Compose desktop shell components are wired and complete', () => {
+  const stage2Files = [
+    'app/src/main/java/com/nexora/desktop/ui/DesktopModels.kt',
+    'app/src/main/java/com/nexora/desktop/ui/DesktopWallpaperLayer.kt',
+    'app/src/main/java/com/nexora/desktop/ui/DesktopShortcutsGrid.kt',
+    'app/src/main/java/com/nexora/desktop/ui/StartMenuAndAppDrawer.kt',
+    'app/src/main/java/com/nexora/desktop/ui/ClockCalendarPopover.kt',
+    'app/src/main/java/com/nexora/desktop/ui/NotificationCenterPanel.kt',
+  ];
+  for (const p of stage2Files) {
+    const f = findSourceFileByPath(p);
+    assert.ok(f, `File Stage 2 wajib ada: ${p}`);
+    assert.ok(f.content.trim().length > 100, `File Stage 2 terlalu pendek: ${p}`);
+  }
+
+  const shell = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/NexoraDesktopShell.kt');
+  assert.ok(shell);
+  for (const symbol of [
+    'DesktopWallpaperLayer',
+    'DesktopShortcutsGrid',
+    'StartMenuAndAppDrawer',
+    'ClockCalendarPopover',
+    'NotificationCenterPanel',
+    'setTaskbarCentered',
+    'container.wineBackend.status().state.name',
+  ]) {
+    assert.ok(shell.content.includes(symbol), `NexoraDesktopShell.kt wajib memanggil ${symbol}`);
+  }
+
+  const prefs = findSourceFileByPath('core/data/src/main/java/com/nexora/data/NexoraPreferences.kt');
+  assert.ok(prefs);
+  assert.ok(prefs.content.includes('suspend fun updateTaskbarCentered('));
+});
+
+test('Stage 3 internal window manager, lifecycle, keyboard, and Room v2 persistence are wired', () => {
+  const stage3Files = [
+    'core/windowmanager/src/main/java/com/nexora/windowmanager/WindowLifecycleController.kt',
+    'app/src/main/java/com/nexora/desktop/ui/DesktopWindowFrame.kt',
+    'app/src/main/java/com/nexora/desktop/ui/WindowSnapPreviewOverlay.kt',
+    'app/src/main/java/com/nexora/desktop/ui/WindowKeyboardHandler.kt',
+  ];
+  for (const p of stage3Files) {
+    const f = findSourceFileByPath(p);
+    assert.ok(f, `File Stage 3 wajib ada: ${p}`);
+    assert.ok(f.content.trim().length > 100, `File Stage 3 terlalu pendek: ${p}`);
+  }
+
+  const db = findSourceFileByPath('core/data/src/main/java/com/nexora/data/NexoraDatabase.kt');
+  assert.ok(db);
+  assert.ok(db.content.includes('WindowStateEntity'));
+  assert.ok(db.content.includes('MIGRATION_1_2'));
+  const verMatch = db.content.match(/version\s*=\s*(\d+)/);
+  assert.ok(verMatch && Number(verMatch[1]) >= 2, 'Room DB version wajib >= 2 untuk window_states');
+
+  const engine = findSourceFileByPath('core/windowmanager/src/main/java/com/nexora/windowmanager/WindowManagerEngine.kt');
+  assert.ok(engine);
+  for (const sym of [
+    'ResizeEdge',
+    'WindowLifecycleState',
+    'resizeFromEdge',
+    'cycleFocus',
+    'detectSnapPreviewZone',
+    'onViewportChanged',
+    'restoreState',
+    'onHostPause',
+    'onHostResume',
+  ]) {
+    assert.ok(engine.content.includes(sym), `WindowManagerEngine.kt wajib memiliki ${sym}`);
+  }
+
+  const shell = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/NexoraDesktopShell.kt');
+  assert.ok(shell);
+  for (const sym of [
+    'DesktopWindowFrame',
+    'WindowSnapPreviewOverlay',
+    'handleDesktopKeyEvent',
+    'WindowLifecycleController',
+    'saveWindowStates',
+    'deleteWindowState',
+    'toggleTaskbarWindow',
+    'container.wineBackend.status().state.name',
+  ]) {
+    assert.ok(shell.content.includes(sym), `NexoraDesktopShell.kt wajib memanggil ${sym}`);
+  }
+});
+
+test('Stage 4 SAF File Explorer, APK ARM64 Inspector, PackageInstaller consent flow, and Room v3 are wired', () => {
+  const stage4Files = [
+    'core/system/src/main/java/com/nexora/system/apk/ApkArm64Inspector.kt',
+    'app/src/main/java/com/nexora/desktop/ui/SafFileExplorerPane.kt',
+    'app/src/main/java/com/nexora/desktop/ui/ApkManagerPane.kt',
+    'core/system/src/test/java/com/nexora/system/apk/ApkArm64InspectorTest.kt',
+    'core/system/src/test/java/com/nexora/system/files/SafFileSortingAndSearchTest.kt',
+  ];
+  for (const p of stage4Files) {
+    const f = findSourceFileByPath(p);
+    assert.ok(f, `File Stage 4 wajib ada: ${p}`);
+    assert.ok(f.content.trim().length > 100, `File Stage 4 terlalu pendek: ${p}`);
+  }
+
+  const db = findSourceFileByPath('core/data/src/main/java/com/nexora/data/NexoraDatabase.kt');
+  assert.ok(db);
+  assert.ok(db.content.includes('ApkInstallHistoryEntity'));
+  assert.ok(db.content.includes('MIGRATION_2_3'));
+  assert.ok(db.content.includes('MIGRATION_3_4'));
+  assert.ok(db.content.includes('version = 4'));
+
+  const saf = findSourceFileByPath('core/system/src/main/java/com/nexora/system/files/SafFileManager.kt');
+  assert.ok(saf);
+  for (const sym of ['takePersistableReadPermission', 'searchRecursive', 'readMetadata', 'SafSortField', 'SafResult']) {
+    assert.ok(saf.content.includes(sym), `SafFileManager.kt wajib memiliki ${sym}`);
+  }
+
+  const apk = findSourceFileByPath('core/system/src/main/java/com/nexora/system/apk/ApkPackageInstallerManager.kt');
+  assert.ok(apk);
+  for (const sym of [
+    'STATUS_PENDING_USER_ACTION',
+    'canRequestPackageInstalls',
+    'abandonSession',
+    'mapStatusToRecoveryHint',
+    'ApkInstallStateBus',
+    'Build.VERSION.SDK_INT >= Build.VERSION_CODES.S',
+  ]) {
+    assert.ok(apk.content.includes(sym), `ApkPackageInstallerManager.kt wajib memiliki ${sym}`);
+  }
+
+  const shell = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/NexoraDesktopShell.kt');
+  assert.ok(shell);
+  assert.ok(shell.content.includes('SafFileExplorerPane'));
+  assert.ok(shell.content.includes('ApkManagerPane'));
+  assert.ok(shell.content.includes('container.wineBackend.status().state.name'));
+});
+
+test('Stage 5 GPU Manager, System Info, C++20 JNI JSON probes, DataStore preference, and JUnit tests are wired', () => {
+  const stage5Files = [
+    'app/src/main/java/com/nexora/desktop/ui/GpuManagerPane.kt',
+    'app/src/main/java/com/nexora/desktop/ui/SystemInfoPane.kt',
+    'core/system/src/test/java/com/nexora/system/gpu/GpuSelectorTest.kt',
+    'core/system/src/test/java/com/nexora/system/info/CompatibilityEvaluatorTest.kt',
+  ];
+  for (const p of stage5Files) {
+    const f = findSourceFileByPath(p);
+    assert.ok(f, `File Stage 5 wajib ada: ${p}`);
+    assert.ok(f.content.trim().length > 100, `File Stage 5 terlalu pendek: ${p}`);
+  }
+
+  const gpuCpp = findSourceFileByPath('core/native/src/main/cpp/gpu_probe.cpp');
+  assert.ok(gpuCpp);
+  for (const sym of ['probeGpuDetailsJson', 'vkCreateInstance', 'vkEnumeratePhysicalDevices', 'eglCreatePbufferSurface', 'glGetString']) {
+    assert.ok(gpuCpp.content.includes(sym), `gpu_probe.cpp wajib memiliki ${sym}`);
+  }
+
+  const cpuCpp = findSourceFileByPath('core/native/src/main/cpp/cpu_features.cpp');
+  assert.ok(cpuCpp);
+  assert.ok(cpuCpp.content.includes('probeCpuDetailsJson'));
+  assert.ok(cpuCpp.content.includes('getauxval'));
+
+  const prefs = findSourceFileByPath('core/data/src/main/java/com/nexora/data/NexoraPreferences.kt');
+  assert.ok(prefs);
+  assert.ok(prefs.content.includes('updateGraphicsPreference'));
+
+  const sysInfo = findSourceFileByPath('core/system/src/main/java/com/nexora/system/info/SystemInfoProvider.kt');
+  assert.ok(sysInfo);
+  for (const sym of ['StatFs', 'CompatibilityEvaluator', 'formatDiagnosticReport']) {
+    assert.ok(sysInfo.content.includes(sym), `SystemInfoProvider.kt wajib memiliki ${sym}`);
+  }
+
+  const shell = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/NexoraDesktopShell.kt');
+  assert.ok(shell);
+  assert.ok(shell.content.includes('GpuManagerPane'));
+  assert.ok(shell.content.includes('SystemInfoPane'));
+  assert.ok(shell.content.includes('setGraphicsPreference'));
+  assert.ok(shell.content.includes('container.wineBackend.status().state.name'));
+});
+
+test('Stage 6 modular Windows Runtime Manager, PE inspector, prefix manager, installer, and Box64 validator are wired', () => {
+  const stage6Files = [
+    'runtime/api/src/main/java/com/nexora/runtime/api/PeExecutableInspector.kt',
+    'runtime/wine-adapter/src/main/java/com/nexora/runtime/wine/WinePrefixManager.kt',
+    'runtime/wine-adapter/src/main/java/com/nexora/runtime/wine/RuntimeInstaller.kt',
+    'app/src/main/java/com/nexora/desktop/ui/RuntimeManagerPane.kt',
+    'runtime/api/src/test/java/com/nexora/runtime/api/PeExecutableInspectorTest.kt',
+    'runtime/wine-adapter/src/test/java/com/nexora/runtime/wine/WineRuntimePolicyTest.kt',
+  ];
+  for (const p of stage6Files) {
+    const f = findSourceFileByPath(p);
+    assert.ok(f, `File Stage 6 wajib ada: ${p}`);
+    assert.ok(f.content.trim().length > 100, `File Stage 6 terlalu pendek: ${p}`);
+  }
+
+  const api = findSourceFileByPath('runtime/api/src/main/java/com/nexora/runtime/api/RuntimeBackend.kt');
+  assert.ok(api);
+  for (const sym of ['UNSUPPORTED', 'RuntimeExecutionPlan', 'RuntimePrefixConfig', 'PrefixManagerContract', 'planExecution']) {
+    assert.ok(api.content.includes(sym), `RuntimeBackend.kt wajib memiliki ${sym}`);
+  }
+
+  const box64 = findSourceFileByPath('runtime/box64-validator/src/main/java/com/nexora/runtime/box64/Box64CompatibilityValidator.kt');
+  assert.ok(box64);
+  assert.ok(box64.content.includes('evaluateChecks'));
+  assert.ok(box64.content.includes('VALIDATION_REQUIRED'));
+
+  const container = findSourceFileByPath('app/src/main/java/com/nexora/desktop/di/NexoraContainer.kt');
+  assert.ok(container);
+  assert.ok(container.content.includes('prefixManager'));
+  assert.ok(container.content.includes('runtimeInstaller'));
+
+  const shell = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/NexoraDesktopShell.kt');
+  assert.ok(shell);
+  assert.ok(shell.content.includes('RuntimeManagerPane'));
+  assert.ok(shell.content.includes('container.wineBackend.status().state.name'));
+});
+
+test('Stage 7 audit fixes, perf/memory guards, APK verification, and GitHub Actions signed release are hardened', () => {
+  const stage7Files = [
+    '.gitignore',
+    'core/system/src/main/java/com/nexora/system/perf/NexoraStartupTracker.kt',
+    'core/system/src/main/java/com/nexora/system/perf/NexoraMemoryGuard.kt',
+    'core/system/src/test/java/com/nexora/system/perf/NexoraPerfAndMemoryTest.kt',
+    'scripts/verify_apk_arm64.sh',
+    'docs/STAGE7_AUDIT_AND_RELEASE.md',
+  ];
+  for (const p of stage7Files) {
+    const f = findSourceFileByPath(p);
+    assert.ok(f, `File Stage 7 wajib ada: ${p}`);
+    assert.ok(f.content.trim().length > 80, `File Stage 7 terlalu pendek: ${p}`);
+  }
+
+  // .gitignore blocks signing keys
+  const gitignore = findSourceFileByPath('.gitignore')!;
+  assert.ok(gitignore.content.includes('*.jks'));
+  assert.ok(gitignore.content.includes('*.keystore'));
+  assert.ok(gitignore.content.includes('keystore.properties'));
+
+  // JNI symbol match across .h / cpu_features.cpp / nexora_native.cpp
+  const nativeHeader = findSourceFileByPath('core/native/src/main/cpp/nexora_native.h')!;
+  const cpuCpp = findSourceFileByPath('core/native/src/main/cpp/cpu_features.cpp')!;
+  const nativeCpp = findSourceFileByPath('core/native/src/main/cpp/nexora_native.cpp')!;
+  assert.ok(nativeHeader.content.includes('probeCpuDetailsJson'));
+  assert.ok(cpuCpp.content.includes('probeCpuDetailsJson'));
+  assert.ok(nativeCpp.content.includes('probeCpuDetailsJson'));
+  assert.ok(!cpuCpp.content.includes('detectCpuDetailsJson'));
+
+  // wine-adapter unit test dependency
+  const wineGradle = findSourceFileByPath('runtime/wine-adapter/build.gradle.kts')!;
+  assert.ok(wineGradle.content.includes('kotlinx.coroutines.test'));
+
+  // Expanded Room integration test
+  const dbTest = findSourceFileByPath('core/data/src/androidTest/java/com/nexora/data/NexoraDatabaseIntegrationTest.kt')!;
+  assert.ok(dbTest.content.includes('persistsAndReadsAllFourTables'));
+
+  // Safe PackageInstallResultReceiver & bounded logger
+  const apkMgr = findSourceFileByPath('core/system/src/main/java/com/nexora/system/apk/ApkPackageInstallerManager.kt')!;
+  assert.ok(apkMgr.content.includes('runCatching'));
+  const logger = findSourceFileByPath('core/system/src/main/java/com/nexora/system/logging/NexoraLogger.kt')!;
+  assert.ok(logger.content.includes('trimBuffer'));
+  assert.ok(logger.content.includes('recentEntries'));
+
+  // WindowManagerEngine updates _activeWindowId outside CAS lambda
+  const wmEngine = findSourceFileByPath('core/windowmanager/src/main/java/com/nexora/windowmanager/WindowManagerEngine.kt')!;
+  const updateIdx = wmEngine.content.indexOf('_windows.update');
+  const activeAssignIdx = wmEngine.content.indexOf('_activeWindowId.value = topVisible');
+  assert.ok(updateIdx !== -1 && activeAssignIdx > updateIdx);
+
+  // NexoraApplication & MainActivity lifecycle hooks
+  const appKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/NexoraApplication.kt')!;
+  assert.ok(appKt.content.includes('NexoraStartupTracker.markAppCreate'));
+  assert.ok(appKt.content.includes('onTrimMemory'));
+  assert.ok(appKt.content.includes('NexoraMemoryGuard'));
+
+  const mainKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  assert.ok(mainKt.content.includes('NexoraStartupTracker.markActivityCreate'));
+  assert.ok(mainKt.content.includes('reportFullyDrawn'));
+
+  // UI thread I/O moved to Dispatchers.IO
+  for (const panePath of [
+    'app/src/main/java/com/nexora/desktop/ui/GpuManagerPane.kt',
+    'app/src/main/java/com/nexora/desktop/ui/SystemInfoPane.kt',
+    'app/src/main/java/com/nexora/desktop/ui/RuntimeManagerPane.kt',
+  ]) {
+    const pane = findSourceFileByPath(panePath)!;
+    assert.ok(pane.content.includes('Dispatchers.IO'), `${panePath} wajib memakai Dispatchers.IO`);
+  }
+
+  // GitHub Actions 3-workflow suite: build, quality check, and hardened signed release
+  const buildCi = findSourceFileByPath('.github/workflows/nexora-android-build.yml')!;
+  const qualityCi = findSourceFileByPath('.github/workflows/nexora-quality-check.yml')!;
+  const releaseCi = findSourceFileByPath('.github/workflows/nexora-release.yml')!;
+  assert.ok(buildCi.content.includes('name: NEXORA Android Build'));
+  assert.ok(buildCi.content.includes('NEXORA-debug.apk'));
+  assert.ok(buildCi.content.includes('NEXORA-release-unsigned.apk'));
+  assert.ok(buildCi.content.includes('scripts/verify_apk_arm64.sh'));
+  assert.ok(qualityCi.content.includes('name: NEXORA Quality Check'));
+  assert.ok(qualityCi.content.includes('lintDebug'));
+  assert.ok(qualityCi.content.includes('testDebugUnitTest'));
+  assert.ok(qualityCi.content.includes('THIRD_PARTY_NOTICES.md'));
+  assert.ok(releaseCi.content.includes('name: NEXORA Release'));
+  assert.ok(releaseCi.content.includes('NEXORA_KEYSTORE_BASE64'));
+  assert.ok(releaseCi.content.includes('scripts/verify_apk_arm64.sh'));
+  assert.ok(releaseCi.content.includes('if: always()'));
+  assert.ok(releaseCi.content.includes('rm -f "$RUNNER_TEMP/nexora-release.jks"'));
+  assert.ok(releaseCi.content.includes('workflow_dispatch'));
+});
+
+test('Stage 8 Premium Desktop UI Redesign modules and safe Android control contracts exist', () => {
+  const stage8Files = [
+    'core/ui/src/main/java/com/nexora/ui/theme/NexoraGlassTheme.kt',
+    'core/data/src/main/java/com/nexora/data/NexoraPremiumPrefs.kt',
+    'core/system/src/main/java/com/nexora/system/control/AndroidSystemControlBridge.kt',
+    'app/src/main/java/com/nexora/desktop/ui/DynamicIslandBar.kt',
+    'app/src/main/java/com/nexora/desktop/ui/DesktopWidgetsLayer.kt',
+    'app/src/main/java/com/nexora/desktop/ui/ControlCenterPanel.kt',
+    'app/src/main/java/com/nexora/desktop/ui/NexoraLockscreenOverlay.kt',
+    'app/src/main/java/com/nexora/desktop/ui/DesktopContextMenu.kt',
+    'core/system/src/test/java/com/nexora/system/control/SystemControlPolicyTest.kt',
+    'docs/STAGE8_PREMIUM_UI.md',
+  ];
+  for (const p of stage8Files) {
+    const f = findSourceFileByPath(p);
+    assert.ok(f, `File Stage 8 wajib ada: ${p}`);
+    assert.ok(f.content.trim().length > 80, `File Stage 8 terlalu pendek: ${p}`);
+  }
+
+  const bridge = findSourceFileByPath(
+    'core/system/src/main/java/com/nexora/system/control/AndroidSystemControlBridge.kt'
+  )!;
+  assert.ok(bridge.content.includes('Settings.Panel.ACTION_INTERNET_CONNECTIVITY'));
+  assert.ok(bridge.content.includes('shouldReduceVisualEffects'));
+
+  const lockscreen = findSourceFileByPath(
+    'app/src/main/java/com/nexora/desktop/ui/NexoraLockscreenOverlay.kt'
+  )!;
+  assert.ok(lockscreen.content.includes('BiometricPrompt'));
+  assert.ok(lockscreen.content.includes('TIDAK menggantikan keamanan lockscreen'));
+});
+
+test('Gradle Kotlin DSL, dependencies, Kotlin declarations, and escaping have zero build-blocking regressions', () => {
+  const rootGradle = findSourceFileByPath('build.gradle.kts')!;
+  assert.ok(rootGradle.content.includes('sources.files.filter'));
+  assert.ok(!rootGradle.content.includes('sources.filter {'));
+  assert.ok(rootGradle.content.includes('exclude("build.gradle.kts")'));
+
+  const coreUiGradle = findSourceFileByPath('core/ui/build.gradle.kts')!;
+  assert.ok(coreUiGradle.content.includes('libs.androidx.core.ktx'));
+
+  const wineGradle = findSourceFileByPath('runtime/wine-adapter/build.gradle.kts')!;
+  assert.ok(wineGradle.content.includes('libs.androidx.datastore.preferences'));
+
+  const runtimeInstaller = findSourceFileByPath(
+    'runtime/wine-adapter/src/main/java/com/nexora/runtime/wine/RuntimeInstaller.kt'
+  )!;
+  const oneClickInstaller = findSourceFileByPath(
+    'runtime/wine-adapter/src/main/java/com/nexora/runtime/wine/OneClickRuntimeInstaller.kt'
+  )!;
+  assert.ok(runtimeInstaller.content.includes('class RuntimeInstaller'));
+  assert.ok(oneClickInstaller.content.includes('class OneClickRuntimeInstaller'));
+
+  for (const file of ALL_ANDROID_SOURCE_FILES) {
+    assert.ok(!file.content.includes('\u0000'), `Literal NUL byte terdeteksi di ${file.path}`);
+  }
+
+  const extractor = findSourceFileByPath(
+    'runtime/wine-adapter/src/main/java/com/nexora/runtime/wine/RuntimeExtractor.kt'
+  )!;
+  assert.ok(extractor.content.includes("'\\u0000'"));
+  assert.ok(extractor.content.includes('startsWith("\\\\")'));
+
+  const resizeMgr = findSourceFileByPath(
+    'core/windowmanager/src/main/java/com/nexora/windowmanager/WindowResizeManager.kt'
+  )!;
+  assert.ok(!resizeMgr.content.includes('enum class ResizeEdge'));
+
+  // WorkManager KTX 2.9.1 & RuntimeChecksumVerifier / RuntimeDownloadManager integrity
+  const catalog = findSourceFileByPath('gradle/libs.versions.toml')!;
+  assert.ok(catalog.content.includes('workRuntime = "2.9.1"'));
+  assert.ok(catalog.content.includes('androidx-work-runtime-ktx'));
+  assert.ok(wineGradle.content.includes('libs.androidx.work.runtime.ktx'));
+
+  const checksum = findSourceFileByPath(
+    'runtime/wine-adapter/src/main/java/com/nexora/runtime/wine/RuntimeChecksumVerifier.kt'
+  )!;
+  assert.ok(checksum.content.includes('replace("\\\\s+".toRegex(), "")'));
+
+  const downloader = findSourceFileByPath(
+    'runtime/wine-adapter/src/main/java/com/nexora/runtime/wine/RuntimeDownloadManager.kt'
+  )!;
+  for (const sym of [
+    'import androidx.work.CoroutineWorker',
+    'import androidx.work.WorkerParameters',
+    'import androidx.work.WorkManager',
+    'import androidx.work.Data',
+    'import androidx.work.Constraints',
+    'import androidx.work.NetworkType',
+    'import androidx.work.OneTimeWorkRequestBuilder',
+    'import androidx.work.ListenableWorker',
+    'override suspend fun doWork(): ListenableWorker.Result',
+    'ListenableWorker.Result.success()',
+    'ListenableWorker.Result.retry()',
+    'ListenableWorker.Result.failure()',
+    'setProgress(',
+  ]) {
+    assert.ok(downloader.content.includes(sym), `RuntimeDownloadManager.kt wajib memiliki ${sym}`);
+  }
+});
+
+test('NexoraDesktopShell constraints scope, Room API exposure, and ProGuard rules are valid', () => {
+  const shell = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/NexoraDesktopShell.kt')!;
+  const boxWithConstraintsStart = shell.content.indexOf('BoxWithConstraints(');
+  const boxWithConstraintsBody = shell.content.indexOf(') {', boxWithConstraintsStart);
+  assert.ok(boxWithConstraintsStart !== -1 && boxWithConstraintsBody > boxWithConstraintsStart);
+  const boxWithConstraintsHeader = shell.content.slice(boxWithConstraintsStart, boxWithConstraintsBody);
+  assert.ok(
+    !boxWithConstraintsHeader.includes('constraints.'),
+    'constraints tidak boleh diakses di dalam modifier BoxWithConstraints'
+  );
+  assert.ok(
+    shell.content.includes('val maxWidthDp: Dp = this@BoxWithConstraints.maxWidth'),
+    'maxWidth wajib disimpan ke variabel lokal maxWidthDp: Dp dengan receiver eksplisit BoxWithConstraints'
+  );
+  assert.ok(
+    !shell.content.includes('maxWidth = maxWidth,'),
+    'maxWidth tidak boleh dipanggil melalui implicit receiver di dalam scope Box bersarang'
+  );
+  assert.ok(
+    shell.content.includes('import androidx.lifecycle.compose.LocalLifecycleOwner'),
+    'NexoraDesktopShell.kt wajib memakai androidx.lifecycle.compose.LocalLifecycleOwner'
+  );
+  assert.ok(
+    shell.content.includes('container.database.openHelper.databaseName'),
+    'NexoraDesktopShell.kt tetap harus mengakses databaseName via Room openHelper API'
+  );
+
+  const dataGradle = findSourceFileByPath('core/data/build.gradle.kts')!;
+  assert.ok(
+    dataGradle.content.includes('api(libs.androidx.room.runtime)'),
+    ':core:data wajib mengekspor androidx.room.runtime dengan api()'
+  );
+  assert.ok(
+    dataGradle.content.includes('api(libs.androidx.room.ktx)'),
+    ':core:data wajib mengekspor androidx.room.ktx dengan api()'
+  );
+
+  const appGradle = findSourceFileByPath('app/build.gradle.kts')!;
+  assert.ok(
+    appGradle.content.includes('implementation(libs.androidx.room.runtime)'),
+    ':app wajib mendeklarasikan androidx.room.runtime'
+  );
+  assert.ok(
+    appGradle.content.includes('implementation(libs.androidx.room.ktx)'),
+    ':app wajib mendeklarasikan androidx.room.ktx'
+  );
+
+  const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
+  assert.ok(proguard.content.includes('com.nexora.data.*Entity'));
+  assert.ok(proguard.content.includes('com.nexora.data.NexoraDatabase'));
+  assert.ok(!proguard.content.includes('com.nexora.data.entity.**'));
+
+  // JUnit 4 @Test methods must return Unit (void) — never infer Boolean from tmp.deleteRecursively()
+  const wineTest = findSourceFileByPath(
+    'runtime/wine-adapter/src/test/java/com/nexora/runtime/wine/WineRuntimePolicyTest.kt'
+  )!;
+  assert.ok(
+    !wineTest.content.includes('fun launchExecutableAlwaysFailsWhileNotIntegrated() = runBlocking'),
+    'JUnit 4 @Test tidak boleh menggunakan expression body = runBlocking yang dapat mengembalikan non-Unit'
+  );
+  assert.ok(wineTest.content.includes('fun launchExecutableAlwaysFailsWhileNotIntegrated() {'));
+
+  // verify_apk_arm64.sh must keep strict minSdkVersion == 29 check without SIGPIPE or sdkVersion-only fragility
+  const verifyScript = findSourceFileByPath('scripts/verify_apk_arm64.sh')!;
+  assert.ok(verifyScript.content.includes('(minSdkVersion|sdkVersion)'));
+  assert.ok(verifyScript.content.includes('aapt2 dump xmltree'));
+  assert.ok(verifyScript.content.includes('if [ "$MIN_SDK" != "29" ]; then'));
+  assert.ok(!verifyScript.content.includes('echo "$BADGING" | grep -q'));
+});
+
+test('Android APK & Web Preview enforce full-screen edge-to-edge display without letterboxing or raw-pixel grid collapse', () => {
+  const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
+  assert.ok(manifest.content.includes('<supports-screens'), 'AndroidManifest.xml wajib mendeklarasikan <supports-screens>');
+  assert.ok(manifest.content.includes('android:resizeableActivity="true"'));
+  assert.ok(manifest.content.includes('android:screenOrientation="landscape"'));
+  assert.ok(!manifest.content.includes('android:screenOrientation="portrait"'));
+  assert.ok(!manifest.content.includes('android:maxAspectRatio'));
+  assert.ok(!manifest.content.includes('android:minAspectRatio'));
+  assert.ok(manifest.content.includes('android.max_aspect'));
+  assert.ok(manifest.content.includes('android:value="3.0"'));
+
+  const themes = findSourceFileByPath('app/src/main/res/values/themes.xml')!;
+  assert.ok(themes.content.includes('shortEdges'), 'themes.xml wajib memakai cutout mode shortEdges');
+  assert.ok(themes.content.includes('enforceStatusBarContrast'));
+  assert.ok(themes.content.includes('enforceNavigationBarContrast'));
+  assert.ok(!themes.content.includes('navigationBarColor">@color/'));
+
+  const mainActivity = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  assert.ok(mainActivity.content.includes('enableEdgeToEdge('));
+  assert.ok(mainActivity.content.includes('WindowCompat.setDecorFitsSystemWindows(window, false)'));
+  assert.ok(mainActivity.content.includes('LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES'));
+  assert.ok(mainActivity.content.includes('LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS'));
+  assert.ok(mainActivity.content.includes('window.isStatusBarContrastEnforced = false'));
+  assert.ok(mainActivity.content.includes('window.isNavigationBarContrastEnforced = false'));
+  assert.ok(mainActivity.content.includes('WebViewAssetLoader.Builder()'));
+  assert.ok(mainActivity.content.includes('NexoraWebViewBridge'));
+  assert.ok(mainActivity.content.includes('"NexoraAndroidBridge"'));
+  assert.ok(mainActivity.content.includes('assets.open("index.html")'));
+  assert.ok(mainActivity.content.includes('clearCacheOnAppUpdate'));
+  assert.ok(mainActivity.content.includes('--nexora-safe-top'));
+  assert.ok(!mainActivity.content.includes('NexoraDesktopShell('), 'MainActivity tidak boleh lagi merender utility Compose shell sebagai halaman utama');
+  assert.ok(mainActivity.content.includes('ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE'));
+  assert.ok(mainActivity.content.includes('DEFAULT_DISPLAY_SCALE = 0.75f'));
+  assert.ok(mainActivity.content.includes('PREFS_DISPLAY = "nexora_display_prefs"'));
+
+  assert.ok(manifest.content.includes('android.permission.INTERNET'));
+  assert.ok(manifest.content.includes('<queries>'));
+  assert.ok(manifest.content.includes('com.android.chrome'));
+
+  const appGradle = findSourceFileByPath('app/build.gradle.kts')!;
+  assert.ok(appGradle.content.includes('implementation(libs.androidx.webkit)'));
+  assert.ok(appGradle.content.includes('versionCode = 2'));
+
+  const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
+  assert.ok(proguard.content.includes('-keepattributes JavascriptInterface'));
+  assert.ok(proguard.content.includes('com.nexora.desktop.bridge.NexoraWebViewBridge'));
+
+  const catalog = findSourceFileByPath('gradle/libs.versions.toml')!;
+  assert.ok(catalog.content.includes('androidx-webkit'));
+
+  const verifyScript = findSourceFileByPath('scripts/verify_apk_arm64.sh')!;
+  assert.ok(verifyScript.content.includes('assets/index.html'));
+  assert.ok(verifyScript.content.includes('nexora_wallpaper_'));
+
+  const buildWorkflow = findSourceFileByPath('.github/workflows/nexora-android-build.yml')!;
+  assert.ok(buildWorkflow.content.includes('rm -rf "$PROJECT_DIR"'));
+  assert.ok(buildWorkflow.content.includes('npm run build'));
+  assert.ok(buildWorkflow.content.includes('cp -R dist/. "$PROJECT_DIR/app/src/main/assets/"'));
+
+  const releaseWorkflow = findSourceFileByPath('.github/workflows/nexora-release.yml')!;
+  assert.ok(releaseWorkflow.content.includes('rm -rf "$PROJECT_DIR"'));
+  assert.ok(releaseWorkflow.content.includes('npm run build'));
+  assert.ok(releaseWorkflow.content.includes('cp -R dist/. "$PROJECT_DIR/app/src/main/assets/"'));
+
+  const grid = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/DesktopShortcutsGrid.kt')!;
+  assert.ok(grid.content.includes('LocalDensity.current'), 'DesktopShortcutsGrid wajib memakai konversi dp->px');
+  assert.ok(!grid.content.includes('val cellW = 92f'));
+  assert.ok(!grid.content.includes('val cellH = 100f'));
+  assert.ok(grid.content.includes('taskbarReserveDp: Dp = 52.dp'));
+  assert.ok(!grid.content.includes('56.dp.toPx()'));
+
+  const wallpaper = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/DesktopWallpaperLayer.kt')!;
+  assert.ok(wallpaper.content.includes('Canvas(modifier = Modifier.fillMaxSize())'));
+  assert.ok(!wallpaper.content.includes('Offset(1400f, 2200f)'));
+
+  const shell = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/NexoraDesktopShell.kt')!;
+  assert.ok(shell.content.includes('WindowInsets.systemBars.union(WindowInsets.displayCutout).asPaddingValues()'));
+  assert.ok(shell.content.includes('windowEngine.updateViewportMetrics('));
+  assert.ok(shell.content.includes('taskbarReserveDp = taskbarHeightDp'));
+  assert.ok(shell.content.includes('.coerceAtLeast(0.dp)'));
+  assert.ok(!shell.content.includes('usableWidthDp = (maxWidthDp - safeStartDp - safeEndDp).coerceAtLeast(240.dp)'));
+  assert.ok(!shell.content.includes('usableHeightDp = (maxHeightDp - safeTopDp - safeBottomDp - taskbarHeightDp).coerceAtLeast(180.dp)'));
+  assert.ok(shell.content.includes('maxAvailableWidth ='));
+  assert.ok(shell.content.includes('maxAvailableHeight ='));
+  assert.ok(
+    shell.content.indexOf('windowEngine.updateViewportMetrics(', shell.content.indexOf('LaunchedEffect(Unit)')) <
+      shell.content.indexOf('windowEngine.restoreState('),
+    'windowEngine.updateViewportMetrics harus dipanggil sebelum restoreState'
+  );
+  assert.ok(
+    shell.content.indexOf('windowEngine.updateViewportMetrics(', shell.content.indexOf('LaunchedEffect(desktopViewportW')) <
+      shell.content.indexOf('windowEngine.onViewportChanged('),
+    'windowEngine.updateViewportMetrics harus dipanggil sebelum onViewportChanged'
+  );
+
+  const windowFrame = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/DesktopWindowFrame.kt')!;
+  assert.ok(windowFrame.content.includes('minOf(300.dp, maxWidth)'));
+  assert.ok(windowFrame.content.includes('minOf(220.dp, usableHeight)'));
+
+  const startMenu = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/StartMenuAndAppDrawer.kt')!;
+  assert.ok(startMenu.content.includes('maxAvailableWidth: Dp'));
+  assert.ok(startMenu.content.includes('maxAvailableHeight: Dp'));
+  assert.ok(startMenu.content.includes('horizontalScroll'));
+
+  const calendar = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/ClockCalendarPopover.kt')!;
+  assert.ok(calendar.content.includes('maxAvailableWidth: Dp'));
+  assert.ok(calendar.content.includes('verticalScroll'));
+
+  const notif = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/NotificationCenterPanel.kt')!;
+  assert.ok(notif.content.includes('maxAvailableWidth: Dp'));
+  assert.ok(notif.content.includes('maxAvailableHeight: Dp'));
+
+  const wmEngine = findSourceFileByPath('core/windowmanager/src/main/java/com/nexora/windowmanager/WindowManagerEngine.kt')!;
+  assert.ok(wmEngine.content.includes('fun updateViewportMetrics('));
+  assert.ok(wmEngine.content.includes('val safeMinW = min(minWidthPx, viewportW)'));
+  assert.ok(!wmEngine.content.includes('max(minHeightPx, viewportH - taskbarHeightPx)'));
+});
+
+test('Android Desktop shortcuts use BuiltInAppRegistry as single source of truth with non-destructive Room migration', () => {
+  // BUG 2: BuiltInAppRegistry defines canonical 4 desktop shortcuts and versioned migration metadata
+  const registry = findSourceFileByPath('app/src/main/java/com/nexora/desktop/apps/BuiltInAppRegistry.kt')!;
+  assert.ok(registry.content.includes('const val DESKTOP_SHORTCUTS_VERSION: Int = 2'));
+  assert.ok(registry.content.includes('BuiltInAppDescriptor("thispc", "This PC"'));
+  assert.ok(registry.content.includes('BuiltInAppDescriptor("uninstaller", "Uninstaller"'));
+  assert.ok(registry.content.includes('startMenuApps.first { it.id == "chrome" }'));
+  assert.ok(registry.content.includes('BuiltInAppDescriptor("recycle", "Recycle Bin"'));
+  assert.ok(registry.content.includes('val legacyDeveloperDesktopIds: Set<String>'));
+  for (const devId of ['"runtime"', '"apk"', '"gpu"', '"sysinfo"', '"roadmap"']) {
+    assert.ok(registry.content.includes(devId), `hidden/legacy ID wajib mencakup ${devId}`);
+  }
+
+  // BUG 1: DesktopCatalog derives strictly from BuiltInAppRegistry.desktopShortcuts (no old developer list)
+  const models = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/DesktopModels.kt')!;
+  assert.ok(models.content.includes('BuiltInAppRegistry.desktopShortcuts'));
+  assert.ok(models.content.includes('object DesktopIconMigration'));
+  assert.ok(!models.content.includes('DesktopAppShortcut("runtime"'));
+  assert.ok(!models.content.includes('DesktopAppShortcut("apk"'));
+  assert.ok(!models.content.includes('DesktopAppShortcut("gpu"'));
+  assert.ok(!models.content.includes('DesktopAppShortcut("sysinfo"'));
+  assert.ok(!models.content.includes('DesktopAppShortcut("roadmap"'));
+
+  // Start Menu derives from BuiltInAppRegistry.startMenuApps with no Runtime/Pengembangan developer categories
+  const startMenu = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/StartMenuAndAppDrawer.kt')!;
+  assert.ok(startMenu.content.includes('BuiltInAppRegistry.startMenuApps'));
+  assert.ok(!startMenu.content.includes('DesktopCatalog.apps'));
+  assert.ok(!startMenu.content.includes('"Runtime"'));
+  assert.ok(!startMenu.content.includes('"Pengembangan"'));
+
+  // BUG 3: Non-destructive Room MIGRATION_3_4 & DataStore desktop_shortcuts_version (no fallbackToDestructiveMigration)
+  const db = findSourceFileByPath('core/data/src/main/java/com/nexora/data/NexoraDatabase.kt')!;
+  assert.ok(db.content.includes('suspend fun deleteByIds(appIds: List<String>)'));
+  assert.ok(db.content.includes('val MIGRATION_3_4'));
+  assert.ok(db.content.includes('INSERT OR IGNORE INTO desktop_icons'));
+  assert.ok(db.content.includes("DELETE FROM desktop_icons WHERE appId IN ('files', 'runtime', 'apk', 'gpu', 'sysinfo', 'settings', 'roadmap')"));
+  assert.ok(db.content.includes('.addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)'));
+  assert.ok(!db.content.includes('fallbackToDestructiveMigration'));
+  assert.ok(!db.content.includes('DROP TABLE'));
+
+  const prefs = findSourceFileByPath('core/data/src/main/java/com/nexora/data/NexoraPreferences.kt')!;
+  assert.ok(prefs.content.includes('val desktopShortcutsVersion: Int = 1'));
+  assert.ok(prefs.content.includes('desktop_shortcuts_version'));
+  assert.ok(prefs.content.includes('suspend fun updateDesktopShortcutsVersion('));
+
+  const repo = findSourceFileByPath('core/data/src/main/java/com/nexora/data/repository/DesktopRepository.kt')!;
+  assert.ok(repo.content.includes('suspend fun removeIcons(appIds: List<String>)'));
+  assert.ok(repo.content.includes('suspend fun setDesktopShortcutsVersion(version: Int)'));
+
+  // BUG 4 & 5: NexoraDesktopShell uses BuiltInAppRegistry, DesktopIconMigration, routes thispc/uninstaller/recycle/roadmap, and keeps dev tools under Advanced Tools
+  const shell = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/NexoraDesktopShell.kt')!;
+  assert.ok(shell.content.includes('BuiltInAppRegistry.desktopShortcuts'));
+  assert.ok(shell.content.includes('DesktopIconMigration.planMigration('));
+  assert.ok(shell.content.includes('container.desktopRepository.removeIcons(plan.idsToRemove)'));
+  assert.ok(shell.content.includes('container.desktopRepository.setDesktopShortcutsVersion('));
+  assert.ok(shell.content.includes('container.desktopRepository.desktopIcons.first()'));
+  assert.ok(!shell.content.includes('DesktopCatalog.apps'));
+  for (const route of ['"thispc" ->', '"uninstaller" ->', '"recycle" ->', '"roadmap" ->', 'Advanced Tools (Developer)']) {
+    assert.ok(shell.content.includes(route), `NexoraDesktopShell.kt wajib menangani ${route}`);
+  }
+
+  // Distinct icon mapping for all 4 desktop shortcuts
+  const grid = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/DesktopShortcutsGrid.kt')!;
+  for (const id of ['"thispc" ->', '"uninstaller" ->', '"chrome" ->', '"recycle" ->']) {
+    assert.ok(grid.content.includes(id), `DesktopShortcutsGrid.kt wajib memetakan ikon untuk ${id}`);
+  }
+
+  const contextMenu = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/DesktopContextMenu.kt')!;
+  assert.ok(contextMenu.content.includes('onOpenThisPc'));
+  assert.ok(contextMenu.content.includes('onOpenUninstaller'));
+  assert.ok(contextMenu.content.includes('onOpenRecycleBin'));
+
+  // Icon registries & launcher cover all 4 IDs
+  const winIcons = findSourceFileByPath('core/ui/src/main/java/com/nexora/ui/icons/WindowsIconRegistry.kt')!;
+  assert.ok(winIcons.content.includes('"thispc" to'));
+  assert.ok(winIcons.content.includes('"recycle" to'));
+  const builtInIcons = findSourceFileByPath('core/ui/src/main/java/com/nexora/ui/icons/BuiltInIconRegistry.kt')!;
+  assert.ok(builtInIcons.content.includes('"uninstaller" to'));
+  const launcher = findSourceFileByPath('core/system/src/main/java/com/nexora/system/launcher/ApplicationLaunchManager.kt')!;
+  assert.ok(launcher.content.includes('"chrome" to "com.android.chrome"'));
+
+  // JUnit migration test exists
+  const migrationTest = findSourceFileByPath('app/src/test/java/com/nexora/desktop/ui/DesktopIconMigrationTest.kt')!;
+  assert.ok(migrationTest.content.includes('legacyDeveloperIconsAreRemovedAndNewShortcutsAdded'));
+  assert.ok(migrationTest.content.includes('preservesUserArrangedPositionsWithoutSlotCollision'));
+});
+
+test('GitHub Actions workflows stay synced, hardened, and npm dependencies match Vite 8', async () => {
+  const fs = await import('node:fs');
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')) as {
+    devDependencies: Record<string, string>;
+  };
+  assert.match(
+    pkg.devDependencies.esbuild ?? '',
+    /^\^?0\.(27|28)\.\d+$/,
+    'esbuild devDependency must satisfy Vite 8 peer dependency (^0.27.0 || ^0.28.0)'
+  );
+  assert.ok(fs.existsSync('package-lock.json'), 'package-lock.json must exist for deterministic npm ci');
+  const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8')) as {
+    packages: Record<string, { version?: string }>;
+  };
+  assert.equal(lock.packages['node_modules/esbuild']?.version, '0.28.2', 'package-lock.json must resolve esbuild 0.28.2');
+
+  const workflows = [
+    {
+      path: '.github/workflows/nexora-android-build.yml',
+      reportMkdir: 'mkdir -p "$GITHUB_WORKSPACE/ci-artifacts/reports"',
+      requiresKeystoreHardening: true,
+    },
+    {
+      path: '.github/workflows/nexora-quality-check.yml',
+      reportMkdir: 'mkdir -p "$GITHUB_WORKSPACE/ci-reports" "$GITHUB_WORKSPACE/ci-reports/lint" "$GITHUB_WORKSPACE/ci-reports/tests"',
+      requiresKeystoreHardening: false,
+    },
+    {
+      path: '.github/workflows/nexora-release.yml',
+      reportMkdir: 'mkdir -p "$GITHUB_WORKSPACE/release-artifacts/reports"',
+      requiresKeystoreHardening: true,
+    },
+  ];
+
+  for (const wf of workflows) {
+    const diskContent = fs.readFileSync(wf.path, 'utf8');
+    const embedded = findSourceFileByPath(wf.path);
+    assert.ok(embedded, `Embedded workflow missing: ${wf.path}`);
+    assert.equal(embedded.content, diskContent, `${wf.path} must stay byte-for-byte synced with buildAndCiFiles.ts`);
+
+    const npmCiIdx = diskContent.indexOf('npm ci');
+    const tsxIdx = diskContent.indexOf('npx tsx -e');
+    assert.ok(npmCiIdx !== -1 && tsxIdx !== -1 && npmCiIdx < tsxIdx, `${wf.path} must run npm ci before npx tsx`);
+    assert.ok(!diskContent.includes('npx --yes tsx'), `${wf.path} must not use unpinned npx --yes tsx`);
+
+    const resolveIdx = diskContent.indexOf('id: project');
+    const firstMkdirIdx = diskContent.indexOf(wf.reportMkdir);
+    assert.ok(firstMkdirIdx !== -1 && firstMkdirIdx < resolveIdx, `${wf.path} must create report directories before resolving project`);
+
+    const alwaysIdx = diskContent.lastIndexOf('if: always()\n        shell: bash\n        run: |\n          set -euo pipefail\n          ' + wf.reportMkdir);
+    assert.ok(alwaysIdx !== -1, `${wf.path} must ensure report directory exists inside if: always() summary step`);
+    assert.ok(diskContent.includes("steps.project.outputs.layout || 'unknown'"), `${wf.path} must guard layout output fallback`);
+
+    assert.ok(diskContent.includes('actions/checkout@v6'), `${wf.path} must use Node 24 actions/checkout@v6`);
+    assert.ok(diskContent.includes('actions/setup-node@v6'), `${wf.path} must use Node 24 actions/setup-node@v6`);
+    assert.ok(diskContent.includes('actions/setup-java@v5'), `${wf.path} must use Node 24 actions/setup-java@v5`);
+    assert.ok(diskContent.includes('android-actions/setup-android@v4'), `${wf.path} must use Node 24 android-actions/setup-android@v4`);
+    assert.ok(diskContent.includes('gradle/actions/setup-gradle@v5'), `${wf.path} must use Node 24 gradle/actions/setup-gradle@v5`);
+    assert.ok(diskContent.includes('actions/upload-artifact@v6'), `${wf.path} must use Node 24 actions/upload-artifact@v6`);
+
+    if (wf.requiresKeystoreHardening) {
+      assert.ok(
+        diskContent.includes("tr -d '[:space:]' | base64 --decode > \"$RUNNER_TEMP/nexora-release.jks\""),
+        `${wf.path} must strip whitespace before base64 keystore decode`
+      );
+      assert.ok(
+        diskContent.includes('if [ ! -s "$RUNNER_TEMP/nexora-release.jks" ]; then'),
+        `${wf.path} must verify decoded keystore is non-empty`
+      );
+    }
+  }
+
+  const qualityContent = fs.readFileSync('.github/workflows/nexora-quality-check.yml', 'utf8');
+  assert.ok(qualityContent.includes('npm run lint'));
+  assert.ok(qualityContent.includes('npx tsx --test src/data/androidProject/stage1Audit.test.ts src/utils/*.test.ts'));
+  const releaseContent = fs.readFileSync('.github/workflows/nexora-release.yml', 'utf8');
+  assert.ok(releaseContent.includes('softprops/action-gh-release@v3'));
+});
+
+test('Runtime Manager ARM64 engine wiring, JNI bridges, atomic installer, and CI workflow stay consistent', async () => {
+  const fs = await import('node:fs');
+
+  const builtinGradle = findSourceFileByPath('runtime/builtin/build.gradle.kts');
+  assert.ok(builtinGradle, 'runtime/builtin/build.gradle.kts wajib ada');
+  assert.ok(builtinGradle.content.includes('minSdk = 29'));
+  assert.ok(builtinGradle.content.includes('abiFilters += "arm64-v8a"'));
+  assert.ok(!builtinGradle.content.includes('kotlinx.serialization'));
+
+  const catalogKt = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeCatalog.kt')!;
+  assert.ok(!catalogKt.content.includes('import kotlinx.serialization'));
+  assert.ok(!catalogKt.content.includes('@Serializable'));
+  assert.ok(catalogKt.content.includes('org.json.JSONObject'));
+
+  const cmake = findSourceFileByPath('core/native/src/main/cpp/CMakeLists.txt')!;
+  assert.ok(cmake.content.includes('runtime_installer_jni.cpp'));
+  assert.ok(cmake.content.includes('runtime_engine_probe_jni.cpp'));
+  assert.ok(cmake.content.includes('max-page-size=16384'));
+
+  const nativeRuntimeProbe = findSourceFileByPath('runtime/wine-adapter/src/main/java/com/nexora/runtime/wine/NativeRuntimeProbe.kt')!;
+  assert.ok(nativeRuntimeProbe.content.includes('getPageSizeBytes'));
+  assert.ok(nativeRuntimeProbe.content.includes('getAvailableStorageBytes'));
+  assert.ok(nativeRuntimeProbe.content.includes('isArm64Compiled'));
+
+  const nativeEngineProbe = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/NativeEngineProbe.kt')!;
+  assert.ok(nativeEngineProbe.content.includes('isArm64Abi'));
+  assert.ok(nativeEngineProbe.content.includes('hasVulkanLoader'));
+
+  const appGradle = findSourceFileByPath('app/build.gradle.kts')!;
+  assert.ok(appGradle.content.includes('implementation(project(":runtime:builtin"))'));
+
+  const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
+  assert.ok(proguard.content.includes('com.nexora.runtime.wine.NativeRuntimeProbe'));
+  assert.ok(proguard.content.includes('com.nexora.runtime.builtin.NativeEngineProbe'));
+
+  const container = findSourceFileByPath('app/src/main/java/com/nexora/desktop/di/NexoraContainer.kt')!;
+  assert.ok(container.content.includes('runtimeBootstrapper'));
+  assert.ok(container.content.includes('RuntimeHealthChecker(builtInRuntimeRepository, runtimeIntegrityManager)'));
+
+  const packageManager = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimePackageManager.kt')!;
+  assert.ok(packageManager.content.includes('commitAtomically'));
+  assert.ok(packageManager.content.includes('isElfArm64'));
+  assert.ok(packageManager.content.includes('repairComponent'));
+  assert.ok(packageManager.content.includes('updateComponent'));
+
+  const db = findSourceFileByPath('core/data/src/main/java/com/nexora/data/NexoraDatabase.kt')!;
+  assert.ok(db.content.includes('suspend fun getById(runtimeId: String)'));
+  assert.ok(db.content.includes('suspend fun deleteById(runtimeId: String)'));
+  assert.ok(db.content.includes('suspend fun deleteAll()'));
+
+  const verifyScript = findSourceFileByPath('scripts/verify_apk_arm64.sh')!;
+  assert.ok(verifyScript.content.includes('ELF64'));
+  assert.ok(verifyScript.content.includes('AArch64'));
+
+  const runtimeWfPath = '.github/workflows/nexora-runtime-build.yml';
+  const diskWf = fs.readFileSync(runtimeWfPath, 'utf8');
+  const embeddedWf = findSourceFileByPath(runtimeWfPath);
+  assert.ok(embeddedWf, `${runtimeWfPath} wajib terdaftar di buildAndCiFiles.ts`);
+  assert.equal(embeddedWf.content, diskWf, `${runtimeWfPath} harus sinkron byte-for-byte dengan buildAndCiFiles.ts`);
+  assert.ok(diskWf.includes('llvm-readelf'));
+  assert.ok(diskWf.includes('llvm-nm'));
+  assert.ok(diskWf.includes('runtime-verification-report.json'));
+});
+
+test('Real Floating Windows fix wires Android Multi-Window, explicit SYSTEM_ALERT_WINDOW overlay service, MIUI compatibility, and non-forced floating defaults', () => {
+  const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
+  assert.ok(manifest.content.includes('android.permission.SYSTEM_ALERT_WINDOW'));
+  assert.ok(manifest.content.includes('android:name=".overlay.FloatingDesktopOverlayService"'));
+  assert.ok(manifest.content.includes('android:resizeableActivity="true"'));
+  assert.ok(manifest.content.includes('android:screenOrientation="landscape"'));
+
+  const overlayService = findSourceFileByPath('app/src/main/java/com/nexora/desktop/overlay/FloatingDesktopOverlayService.kt')!;
+  assert.ok(overlayService.content.includes('TYPE_APPLICATION_OVERLAY'));
+  assert.ok(overlayService.content.includes('Settings.canDrawOverlays(this)'));
+  assert.ok(overlayService.content.includes('FLAG_NOT_FOCUSABLE'));
+  assert.ok(overlayService.content.includes('windowManager?.removeView(view)'));
+
+  const compat = findSourceFileByPath('core/system/src/main/java/com/nexora/system/apps/AndroidWindowCompatibility.kt')!;
+  assert.ok(compat.content.includes('isMiuiOrHyperOs()'));
+  assert.ok(compat.content.includes('FEATURE_FREEFORM_WINDOW_MANAGEMENT'));
+  assert.ok(compat.content.includes('Settings.ACTION_MANAGE_OVERLAY_PERMISSION'));
+  assert.ok(compat.content.includes('freeformReliable = freeformDeclared && !miui'));
+
+  const launcher = findSourceFileByPath('core/system/src/main/java/com/nexora/system/apps/AndroidAppLauncher.kt')!;
+  assert.ok(!launcher.content.includes('FLAG_ACTIVITY_LAUNCH_ADJACENT'), 'AndroidAppLauncher tidak boleh memaksa split-screen via FLAG_ACTIVITY_LAUNCH_ADJACENT');
+  assert.ok(launcher.content.includes('compat.isMiuiOrHyperOs()'));
+
+  const mainActivity = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  assert.ok(mainActivity.content.includes('onMultiWindowModeChanged'));
+  assert.ok(mainActivity.content.includes('onConfigurationChanged'));
+  assert.ok(mainActivity.content.includes('nexora:android-window-state'));
+  assert.ok(mainActivity.content.includes('nexora:back-pressed'));
+  assert.ok(mainActivity.content.includes('FloatingDesktopOverlayService'));
+  assert.ok(mainActivity.content.includes('AndroidWindowCompatibility'));
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const method of [
+    'canDrawOverlays()',
+    'openOverlayPermissionSettings()',
+    'startFloatingOverlay()',
+    'stopFloatingOverlay()',
+    'isFloatingOverlayRunning()',
+    'isInMultiWindowMode()',
+    'getDisplayScale()',
+    'setDisplayScale(scale: Float)',
+    'getWindowCapabilitiesJson()',
+  ]) {
+    assert.ok(bridge.content.includes(method), `NexoraWebViewBridge wajib memiliki ${method}`);
+  }
+
+  const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
+  assert.ok(proguard.content.includes('com.nexora.desktop.overlay.FloatingDesktopOverlayService'));
+  assert.ok(proguard.content.includes('com.nexora.system.apps.AndroidWindowCompatibility'));
+
+  const wmEngine = findSourceFileByPath('core/windowmanager/src/main/java/com/nexora/windowmanager/WindowManagerEngine.kt')!;
+  assert.ok(!wmEngine.content.includes('snapZone = if (isPortrait) SnapZone.MAXIMIZED else SnapZone.NONE'));
+  assert.ok(wmEngine.content.includes('snapZone = SnapZone.NONE'));
+});
+
+test('BuiltInRuntimeRepository secondary constructor uses only top-level helpers and never touches <this>, runCatching, or companion members', () => {
+  const repo = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/BuiltInRuntimeRepository.kt')!;
+  const ctorMatch = repo.content.match(/constructor\(context:\s*Context\)\s*:\s*this\([\s\S]*?\n {4}\)/);
+  assert.ok(ctorMatch, 'BuiltInRuntimeRepository.kt must keep constructor(context: Context) : this(...)');
+  assert.ok(!ctorMatch[0].includes('runCatching'), 'constructor delegation must not call runCatching');
+  assert.ok(!ctorMatch[0].includes('{'), 'constructor delegation must not contain lambdas');
+  assert.ok(!ctorMatch[0].includes('this.'), 'constructor delegation must not reference this');
+  assert.ok(!ctorMatch[0].includes('RUNTIME_DIR_NAME'), 'constructor delegation must not reference companion constants');
+  assert.ok(ctorMatch[0].includes('resolveBuiltInRuntimeRootDir(context)'));
+  assert.ok(ctorMatch[0].includes('createBuiltInAssetOpener(context)'));
+  assert.ok(repo.content.includes('private fun resolveBuiltInRuntimeRootDir(context: Context): File'));
+  assert.ok(repo.content.includes('private fun createBuiltInAssetOpener(context: Context): (String) -> InputStream?'));
+  assert.ok(repo.content.includes('catch (ignored: Exception)'), 'Use named catch parameter for broad Kotlin compatibility');
+  for (const symbol of [
+    'CATALOG_ASSET_NAME',
+    'INSTALLED_MARKER_NAME',
+    'loadBuiltInCatalog',
+    'openBundledAsset',
+    'isBundledInAssets',
+    'writeInstalledMarker',
+    'readInstalledMarker',
+    'storageUsedBytes',
+    'org.json.JSONObject',
+  ]) {
+    assert.ok(repo.content.includes(symbol), `BuiltInRuntimeRepository.kt must preserve ${symbol}`);
+  }
+});
+
+test('GitHub Actions workflows isolate Gradle cache keys to prevent ReserveCacheError collisions', async () => {
+  const fs = await import('node:fs');
+  const expectedContexts = new Set<string>();
+  const workflows = [
+    { path: '.github/workflows/nexora-android-build.yml', context: 'nexora-android-build', readOnly: "${{ github.ref != 'refs/heads/main' }}" },
+    { path: '.github/workflows/nexora-quality-check.yml', context: 'nexora-quality-check', readOnly: 'true' },
+    { path: '.github/workflows/nexora-release.yml', context: 'nexora-release', readOnly: 'true' },
+    { path: '.github/workflows/nexora-runtime-build.yml', context: 'nexora-runtime-build', readOnly: 'true' },
+  ];
+  for (const wf of workflows) {
+    const content = fs.readFileSync(wf.path, 'utf8');
+    const embedded = findSourceFileByPath(wf.path)!;
+    assert.equal(embedded.content, content, `${wf.path} must stay byte-for-byte synced with buildAndCiFiles.ts`);
+    assert.ok(content.includes(`workflow-job-context: "${wf.context}"`), `${wf.path} must set unique workflow-job-context`);
+    assert.ok(content.includes(`cache-read-only: ${wf.readOnly}`), `${wf.path} must configure cache-read-only`);
+    assert.ok(!expectedContexts.has(wf.context), `Duplicate workflow-job-context: ${wf.context}`);
+    expectedContexts.add(wf.context);
+  }
+  const runtimeWf = fs.readFileSync('.github/workflows/nexora-runtime-build.yml', 'utf8');
+  assert.ok(runtimeWf.includes(':runtime:builtin:compileDebugKotlin'));
+  assert.ok(runtimeWf.includes(':runtime:builtin:compileReleaseKotlin'));
+  assert.ok(runtimeWf.includes(':runtime:builtin:testDebugUnitTest'));
+  assert.ok(runtimeWf.includes(':runtime:builtin:testReleaseUnitTest'));
+});
+
+test('runtime:builtin uses real org.json in JVM unit tests and writes marker before atomic swap', () => {
+  const catalog = findSourceFileByPath('gradle/libs.versions.toml')!;
+  assert.ok(catalog.content.includes('org-json = { group = "org.json", name = "json"'));
+
+  const builtinGradle = findSourceFileByPath('runtime/builtin/build.gradle.kts')!;
+  assert.ok(builtinGradle.content.includes('testImplementation(libs.org.json)'));
+  assert.ok(!builtinGradle.content.includes('implementation(libs.org.json)'), 'Must not duplicate org.json in Android runtime APK classpath');
+
+  const pm = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimePackageManager.kt')!;
+  assert.ok(pm.content.includes('if (spec.androidAbi != "arm64-v8a")'), 'RuntimePackageManager must reject non-arm64-v8a ABI metadata before staging');
+  const markerIdx = pm.content.search(/repository\.writeInstalledMarkerToDir\(\s+stagingExtractDir,/);
+  const swapIdx = pm.content.indexOf('commitAtomically(stagingExtractDir, targetDir, backupDir)');
+  assert.ok(markerIdx !== -1 && swapIdx !== -1 && markerIdx < swapIdx, 'Integrity marker must be written to stagingExtractDir BEFORE commitAtomically');
+
+  const repo = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/BuiltInRuntimeRepository.kt')!;
+  assert.ok(repo.content.includes('fun writeInstalledMarkerToDir(targetDir: File, marker: InstalledComponentMarker)'));
+
+  const unitTest = findSourceFileByPath('runtime/builtin/src/test/java/com/nexora/runtime/builtin/BuiltInRuntimeEngineTest.kt')!;
+  assert.ok(unitTest.content.includes('atomicInstallerRejectsX86_32BitElfBinary'));
+  assert.ok(unitTest.content.includes('badChecksumSpec'));
+  assert.ok(unitTest.content.includes('wrongAbiSpec'));
+});
+
+test('Built-in Windows Engine wires WindowsExeLauncher, armeabi-v7a alternatives, low-RAM tuning, real progress, and native WebView bridge', async () => {
+  const launcher = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/WindowsExeLauncher.kt')!;
+  assert.ok(launcher, 'WindowsExeLauncher.kt must exist');
+  assert.ok(launcher.content.includes('inspectPeGuestArchBytes'));
+  assert.ok(launcher.content.includes('healthChecker.runChecks'));
+  assert.ok(launcher.content.includes('ProcessBuilder'));
+  assert.ok(launcher.content.includes('ExeLaunchResult.Blocked'));
+
+  const compat = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeCompatibilityManager.kt')!;
+  assert.ok(compat.content.includes('armeabi-v7a'));
+  assert.ok(compat.content.includes('computeLowMemoryTuning'));
+  assert.ok(compat.content.includes('DXVK_NUM_COMPILER_THREADS'));
+  assert.ok(compat.content.includes('alternatives'));
+  assert.ok(
+    compat.content.includes('const val VULKAN_1_1 = (1 shl 22) or (1 shl 12)'),
+    'RuntimeCompatibilityManager must declare VULKAN_1_1 using VK_MAKE_API_VERSION(0, 1, 1, 0) bit encoding'
+  );
+  assert.ok(
+    compat.content.includes('const val VULKAN_1_3 = (1 shl 22) or (3 shl 12)'),
+    'RuntimeCompatibilityManager must declare VULKAN_1_3 using VK_MAKE_API_VERSION(0, 1, 3, 0) bit encoding'
+  );
+
+  const bootstrapper = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeBootstrapper.kt')!;
+  assert.ok(!bootstrapper.content.includes('progressPercent = 50'), 'RuntimeBootstrapper must never report hardcoded 50% progress');
+  assert.ok(bootstrapper.content.includes('fun setSnapshotListener('));
+  assert.ok(bootstrapper.content.includes('fun validateInstalled('));
+  assert.ok(bootstrapper.content.includes('fun toJsonString()'));
+
+  const container = findSourceFileByPath('app/src/main/java/com/nexora/desktop/di/NexoraContainer.kt')!;
+  assert.ok(container.content.includes('val windowsExeLauncher: WindowsExeLauncher'));
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const method of [
+    'getRuntimeDeviceReportJson',
+    'getRuntimeSnapshotJson',
+    'installBuiltInRuntime',
+    'repairBuiltInRuntime',
+    'updateBuiltInRuntime',
+    'uninstallBuiltInRuntime',
+    'validateBuiltInRuntime',
+    'launchWindowsExe',
+  ]) {
+    assert.ok(bridge.content.includes(`fun ${method}(`), `NexoraWebViewBridge must expose ${method}`);
+  }
+
+  const mainActivity = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  assert.ok(mainActivity.content.includes('nexora:runtime-state'));
+  assert.ok(mainActivity.content.includes('JSONObject.quote(snapshotJson)'));
+  assert.ok(mainActivity.content.includes('setSnapshotListener(null)'));
+  assert.ok(mainActivity.content.includes('runtimeExecutor.shutdownNow()'));
+  assert.ok(!mainActivity.content.includes('\u0000'), 'MainActivity.kt must not contain raw NUL bytes');
+  assert.ok(mainActivity.content.includes("'\\u0000'"));
+
+  const unitTest = findSourceFileByPath('runtime/builtin/src/test/java/com/nexora/runtime/builtin/BuiltInRuntimeEngineTest.kt')!;
+  assert.ok(unitTest.content.includes('armeabiV7aDeviceIsRejectedWithAlternatives'));
+  assert.ok(unitTest.content.includes('lowMemoryDeviceEnablesConservativeRuntimeTuning'));
+  assert.ok(unitTest.content.includes('windowsExeLauncherInspectsPeAndBlocksWhenRuntimeMissing'));
+  for (const match of unitTest.content.matchAll(/RuntimeCompatibilityManager\.([A-Z][A-Z0-9_]+)/g)) {
+    const constName = match[1];
+    assert.ok(
+      new RegExp(`const\\s+val\\s+${constName}\\b`).test(compat.content),
+      `BuiltInRuntimeEngineTest references RuntimeCompatibilityManager.${constName} which is not declared`
+    );
+  }
+
+  const fs = await import('node:fs');
+  const runtimeUi = fs.readFileSync('src/components/apps/RuntimeManagerApp.tsx', 'utf8');
+  assert.ok(!runtimeUi.includes('setProgressPercent(50)'), 'RuntimeManagerApp must never hardcode 50% progress');
+  assert.ok(runtimeUi.includes('nexora:runtime-state'));
+  assert.ok(runtimeUi.includes('installBuiltInRuntime'));
+  assert.ok(runtimeUi.includes('validateBuiltInRuntime'));
+});
+
+test('Real runtime component verification enforces ELF dynamic checks, manifest validation, 6 separated tests, and hardened CI gate', async () => {
+  const fs = await import('node:fs');
+
+  const integrity = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeIntegrityManager.kt')!;
+  assert.ok(integrity.content.includes('fun isPlausibleSha256('));
+  assert.ok(integrity.content.includes('fun inspectElf64Dynamic('));
+  assert.ok(integrity.content.includes('DT_NEEDED'));
+  assert.ok(integrity.content.includes('PT_INTERP'));
+
+  const pm = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimePackageManager.kt')!;
+  assert.ok(pm.content.includes('fun fetchOfficialManifest('));
+  assert.ok(
+    pm.content.includes('val expectedHash: String = spec.verifiedSha256') &&
+      pm.content.includes('takeIf { integrityManager.isPlausibleSha256(it) }'),
+    'RuntimePackageManager must declare expectedHash as explicit non-null String via takeIf + Elvis early return'
+  );
+  assert.ok(!pm.content.includes('!!'), 'RuntimePackageManager must not use non-null assertion (!!)');
+  assert.ok(!integrity.content.includes('!!'), 'RuntimeIntegrityManager must not use non-null assertion (!!)');
+  assert.ok(pm.content.includes('} finally {\n            stagingArchive.delete()'), 'RuntimePackageManager must clean staging in finally block');
+
+  const unitTest = findSourceFileByPath('runtime/builtin/src/test/java/com/nexora/runtime/builtin/BuiltInRuntimeEngineTest.kt')!;
+  for (const fn of [
+    'atomicInstallerRejectsInvalidElfHeaderAndCleansStaging',
+    'atomicInstallerRejectsCorruptArchiveAndCleansStaging',
+    'runtimeCatalogRejectsMissingOrMalformedManifestJson',
+    'atomicInstallerCleansPartialExtractionAndPreservesPreviousRuntime',
+  ]) {
+    assert.ok(unitTest.content.includes(`fun ${fn}(`), `BuiltInRuntimeEngineTest must include ${fn}`);
+  }
+  assert.ok(unitTest.content.includes('placeholderChecksumSpec'));
+
+  const bootstrapper = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeBootstrapper.kt')!;
+  assert.ok(bootstrapper.content.includes('DOWNLOADING'));
+  assert.ok(bootstrapper.content.includes('VERIFIED'));
+  assert.ok(bootstrapper.content.includes('failedComponentIds'));
+
+  const tester = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeComponentTester.kt')!;
+  for (const id of [
+    'wine_executable',
+    'box64_execution',
+    'mesa_driver_init',
+    'vulkan_capability',
+    'opengles_capability',
+    'runtime_integration',
+  ]) {
+    assert.ok(tester.content.includes(`"${id}"`), `RuntimeComponentTester must run ${id}`);
+  }
+
+  const wf = fs.readFileSync('.github/workflows/nexora-runtime-build.yml', 'utf8');
+  assert.equal(findSourceFileByPath('.github/workflows/nexora-runtime-build.yml')!.content, wf);
+  assert.ok(wf.includes('"$READELF" -d "$SO_COPY"'));
+  assert.ok(wf.includes('"$READELF" -l "$SO_COPY"'));
+  assert.ok(wf.includes('runtime-manifest-arm64.json'));
+  assert.ok(wf.includes('nexora-runtime-native-arm64.tar.gz'));
+  assert.ok(wf.includes('sha256sum -c'));
+});
+

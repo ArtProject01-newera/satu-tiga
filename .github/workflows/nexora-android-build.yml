@@ -1,0 +1,301 @@
+name: NEXORA Android Build
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexora-android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-arm64:
+    name: Build Debug & Release APKs (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Prepare report and artifact directories
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/ci-artifacts/reports"
+          mkdir -p "$GITHUB_WORKSPACE/ci-artifacts/apks"
+
+      - name: Verify no signing keys are committed in repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          if find . -maxdepth 5 -not -path './.git/*' \( -name "*.jks" -o -name "*.keystore" -o -name "*.p12" -o -name "*.pepk" -o -name "keystore.properties" -o -name "signing.properties" \) | grep -q .; then
+            echo "ERROR: Signing keystore or keystore.properties detected inside repository."
+            exit 1
+          fi
+          echo "OK: No committed signing keystores detected."
+
+      - name: Set up Node.js 22 (for source extraction when repo root is web host)
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Resolve Android Gradle project directory
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "settings.gradle.kts" ] && [ -f "app/build.gradle.kts" ]; then
+            PROJECT_DIR="$PWD"
+            LAYOUT="standalone-android"
+          elif [ -f "src/data/androidProject/index.ts" ]; then
+            PROJECT_DIR="$RUNNER_TEMP/nexora-android"
+            LAYOUT="hybrid-web-source"
+
+            echo "==> Installing Node dependencies before extracting Android sources..."
+            if [ -f "package-lock.json" ]; then
+              npm ci
+            else
+              npm install --no-audit --no-fund
+            fi
+
+            rm -rf "$PROJECT_DIR"
+            mkdir -p "$PROJECT_DIR"
+            OUT_DIR="$PROJECT_DIR" npx tsx -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              import { ALL_ANDROID_SOURCE_FILES } from "./src/data/androidProject/index.ts";
+              const root = process.env.OUT_DIR!;
+              for (const file of ALL_ANDROID_SOURCE_FILES) {
+                const target = path.join(root, file.path);
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, file.content, "utf8");
+              }
+              console.log("Materialized " + ALL_ANDROID_SOURCE_FILES.length + " Android project files into " + root);
+            '
+
+            echo "==> Building NEXORA Desktop web UI bundle (single source of truth with Preview)..."
+            rm -rf dist
+            npm run build
+            test -f dist/index.html
+            ls dist/assets/*.js >/dev/null
+            ls dist/assets/*.css >/dev/null
+            rm -rf "$PROJECT_DIR/app/src/main/assets"
+            mkdir -p "$PROJECT_DIR/app/src/main/assets"
+            cp -R dist/. "$PROJECT_DIR/app/src/main/assets/"
+            echo "Copied Vite dist/ bundle into $PROJECT_DIR/app/src/main/assets/"
+            ls -lh "$PROJECT_DIR/app/src/main/assets/" "$PROJECT_DIR/app/src/main/assets/assets/"
+          else
+            echo "ERROR: Neither settings.gradle.kts nor src/data/androidProject/index.ts found."
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml" ]; then
+            echo "ERROR: Missing app/src/main/AndroidManifest.xml in $PROJECT_DIR"
+            exit 1
+          fi
+          if [ ! -f "$PROJECT_DIR/core/native/src/main/cpp/CMakeLists.txt" ]; then
+            echo "ERROR: Missing core/native/src/main/cpp/CMakeLists.txt in $PROJECT_DIR"
+            exit 1
+          fi
+          if [ -f "$PROJECT_DIR/scripts/verify_apk_arm64.sh" ]; then
+            chmod +x "$PROJECT_DIR/scripts/verify_apk_arm64.sh"
+          fi
+
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "layout=$LAYOUT" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Resolved layout=$LAYOUT dir=$PROJECT_DIR"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK, NDK r27c, and CMake 3.22.1
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1"
+
+      - name: Add Android build-tools to PATH
+        shell: bash
+        run: echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.10.2"
+          cache-disabled: false
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          workflow-job-context: "nexora-android-build"
+
+      - name: Select Gradle command (wrapper if present, otherwise setup-gradle 8.10.2)
+        id: gradle_cmd
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "$PROJECT_DIR/gradlew" ]; then
+            chmod +x "$PROJECT_DIR/gradlew"
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+          else
+            echo "INFO: gradlew wrapper script not present; using Gradle 8.10.2 from setup-gradle."
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+          fi
+
+      - name: Verify ARM64-v8a policy, non-empty sources, and clean stale build outputs
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          $GRADLE_CMD clean verifyArm64OnlyPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-policy.log"
+
+      - name: Compile C++20 NDK native library (arm64-v8a)
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          $GRADLE_CMD :core:native:externalNativeBuildDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-cmake-ndk.log"
+
+      - name: Build Debug APK (arm64-v8a)
+        id: build_debug
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          $GRADLE_CMD :app:assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-debug-build.log"
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$DEBUG_APK" ]; then
+            echo "ERROR: Expected Debug APK not found: $DEBUG_APK"
+            ls -la app/build/outputs/apk/debug/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
+            exit 1
+          fi
+          cp "$DEBUG_APK" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-debug.apk"
+          bash scripts/verify_apk_arm64.sh "$DEBUG_APK" false 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-report.txt"
+
+      - name: Decode Release Keystore from GitHub Secrets (if configured)
+        id: keystore
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.NEXORA_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.NEXORA_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NEXORA_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.NEXORA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/nexora-release.jks"
+            if [ ! -s "$RUNNER_TEMP/nexora-release.jks" ]; then
+              echo "ERROR: Decoded release keystore is empty. Verify NEXORA_KEYSTORE_BASE64 secret."
+              exit 1
+            fi
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "NEXORA_KEYSTORE_PATH=$RUNNER_TEMP/nexora-release.jks" >> "$GITHUB_ENV"
+            echo "INFO: Release signing secrets detected; building signed release APK."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "INFO: Release signing secrets incomplete or absent; building unsigned release APK."
+          fi
+
+      - name: Build Release APK (arm64-v8a)
+        id: build_release
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          NEXORA_KEYSTORE_PASSWORD: ${{ secrets.NEXORA_KEYSTORE_PASSWORD }}
+          NEXORA_KEY_ALIAS: ${{ secrets.NEXORA_KEY_ALIAS }}
+          NEXORA_KEY_PASSWORD: ${{ secrets.NEXORA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          $GRADLE_CMD :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-release-build.log"
+          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+            RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+            if [ ! -f "$RELEASE_APK" ]; then
+              echo "ERROR: Expected signed Release APK not found: $RELEASE_APK"
+              ls -la app/build/outputs/apk/release/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
+              exit 1
+            fi
+            cp "$RELEASE_APK" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-release.apk"
+            bash scripts/verify_apk_arm64.sh "$RELEASE_APK" true 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-report.txt"
+          else
+            RELEASE_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+            if [ ! -f "$RELEASE_APK" ]; then
+              echo "ERROR: Expected unsigned Release APK not found: $RELEASE_APK"
+              ls -la app/build/outputs/apk/release/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
+              exit 1
+            fi
+            cp "$RELEASE_APK" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-release-unsigned.apk"
+            bash scripts/verify_apk_arm64.sh "$RELEASE_APK" false 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-report.txt"
+          fi
+
+      - name: Securely delete temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/nexora-release.jks"
+
+      - name: Generate build status summary and SHA-256 checksums
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/ci-artifacts/reports"
+          mkdir -p "$GITHUB_WORKSPACE/ci-artifacts/apks"
+          {
+            echo "NEXORA Android Build Report"
+            echo "==========================="
+            echo "Workflow: $GITHUB_WORKFLOW"
+            echo "Run ID: $GITHUB_RUN_ID"
+            echo "Ref: $GITHUB_REF"
+            echo "Commit: $GITHUB_SHA"
+            echo "Project layout: ${{ steps.project.outputs.layout || 'unknown' }}"
+            echo "Gradle command: ${{ steps.gradle_cmd.outputs.cmd || 'unknown' }}"
+            echo "Target ABI: arm64-v8a only"
+            echo "minSdk: 29 (Android 10+)"
+            echo "Debug build outcome: ${{ steps.build_debug.outcome }}"
+            echo "Release build outcome: ${{ steps.build_release.outcome }}"
+            echo "Release signed: ${{ steps.keystore.outputs.signed || 'unknown' }}"
+            echo ""
+            echo "Generated APKs:"
+            ls -lh "$GITHUB_WORKSPACE/ci-artifacts/apks/" 2>/dev/null || echo "None"
+          } > "$GITHUB_WORKSPACE/ci-artifacts/reports/build-status.txt"
+
+          if ls "$GITHUB_WORKSPACE/ci-artifacts/apks/"*.apk >/dev/null 2>&1; then
+            (cd "$GITHUB_WORKSPACE/ci-artifacts/apks" && sha256sum *.apk > "$GITHUB_WORKSPACE/ci-artifacts/reports/SHA256SUMS.txt")
+          fi
+          cat "$GITHUB_WORKSPACE/ci-artifacts/reports/build-status.txt"
+
+      - name: Upload Debug APK artifact (NEXORA-debug.apk)
+        if: steps.build_debug.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-debug-apk
+          path: ci-artifacts/apks/NEXORA-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Release APK artifact
+        if: steps.build_release.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-release-apk
+          path: ci-artifacts/apks/NEXORA-release*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Build Reports, Gradle Logs, and ABI Info
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-build-reports
+          path: ci-artifacts/reports/
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,0 +1,6 @@
+{
+  "name": "NEXORA",
+  "description": "Hybrid Android ARM64 desktop environment preview and complete Kotlin, Jetpack Compose, C++20 NDK, Gradle, and GitHub Actions source workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

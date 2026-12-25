@@ -1,0 +1,2594 @@
+import type { SourceFileEntry } from '../types';
+
+export const appAndUiFiles: SourceFileEntry[] = [
+  {
+    path: 'app/build.gradle.kts',
+    module: ':app',
+    language: 'gradle',
+    description: 'Konfigurasi build aplikasi NEXORA dengan minSdk 29 dan abiFilters arm64-v8a only.',
+    content: `plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+}
+
+android {
+    namespace = "com.nexora.desktop"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.nexora.desktop"
+        minSdk = 29
+        targetSdk = 35
+        versionCode = 2
+        versionName = "0.2.0-desktop"
+
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters.clear()
+            abiFilters += "arm64-v8a"
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = false
+        }
+    }
+
+    signingConfigs {
+        val ksPath = System.getenv("NEXORA_KEYSTORE_PATH")
+        if (!ksPath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("NEXORA_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("NEXORA_KEY_ALIAS")
+                keyPassword = System.getenv("NEXORA_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            isDebuggable = true
+            ndk {
+                abiFilters.clear()
+                abiFilters += "arm64-v8a"
+            }
+        }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            signingConfig = signingConfigs.findByName("release")
+            ndk {
+                abiFilters.clear()
+                abiFilters += "arm64-v8a"
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+}
+
+dependencies {
+    implementation(project(":core:ui"))
+    implementation(project(":core:windowmanager"))
+    implementation(project(":core:data"))
+    implementation(project(":core:system"))
+    implementation(project(":core:native"))
+    implementation(project(":runtime:api"))
+    implementation(project(":runtime:wine-adapter"))
+    implementation(project(":runtime:box64-validator"))
+    implementation(project(":runtime:builtin"))
+
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.activity.compose)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons)
+    implementation(libs.androidx.room.runtime)
+    implementation(libs.androidx.room.ktx)
+    implementation(libs.androidx.webkit)
+    implementation(libs.kotlinx.coroutines.android)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.espresso.core)
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+
+    debugImplementation(libs.androidx.compose.ui.tooling)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
+}
+`,
+  },
+  {
+    path: 'app/proguard-rules.pro',
+    module: ':app',
+    language: 'properties',
+    description: 'Aturan R8/ProGuard agar JNI bridge dan kontrak Room tetap aman saat minify.',
+    content: `# Keep JNI bridge methods for arm64-v8a native library
+-keep class com.nexora.nativecore.NexoraNativeBridge { *; }
+-keep class com.nexora.runtime.wine.NativeRuntimeProbe { *; }
+-keep class com.nexora.runtime.builtin.NativeEngineProbe { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+
+# Keep Room database, entities & runtime manifest DTOs
+-keep class com.nexora.data.*Entity { *; }
+-keep class com.nexora.data.NexoraDatabase { *; }
+-keep class com.nexora.data.NexoraDatabase_Impl { *; }
+-keep class com.nexora.runtime.api.** { *; }
+-keep class com.nexora.runtime.builtin.** { *; }
+
+# Keep WebView JavaScript bridge methods intact under R8 minify in Release APKs
+-keepattributes JavascriptInterface
+-keep class com.nexora.desktop.bridge.NexoraWebViewBridge { *; }
+-keepclassmembers class com.nexora.desktop.bridge.NexoraWebViewBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.nexora.desktop.overlay.FloatingDesktopOverlayService { *; }
+-keep class com.nexora.system.apps.AndroidWindowCompatibility { *; }
+-keep class androidx.webkit.** { *; }
+`,
+  },
+  {
+    path: 'app/src/main/AndroidManifest.xml',
+    module: ':app',
+    language: 'xml',
+    description: 'Manifest dengan permission minimal tanpa root dan dukungan PackageInstaller.',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Dukungan penuh seluruh ukuran layar & density tanpa letterboxing -->
+    <supports-screens
+        android:anyDensity="true"
+        android:largeScreens="true"
+        android:normalScreens="true"
+        android:resizeable="true"
+        android:smallScreens="true"
+        android:xlargeScreens="true" />
+
+    <!-- Minimal permissions: INTERNET (HTTPS only), REQUEST_INSTALL_PACKAGES via PackageInstaller, and optional SYSTEM_ALERT_WINDOW ONLY for explicit floating mini-dock overlay (never requested silently) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Package visibility Android 11+ (API 30+) agar NexoraWebViewBridge dapat mendeteksi & membuka app eksternal -->
+    <queries>
+        <package android:name="com.android.chrome" />
+        <package android:name="com.google.android.youtube" />
+        <package android:name="com.google.android.gm" />
+        <package android:name="com.android.vending" />
+        <package android:name="com.microsoft.office.outlook" />
+        <package android:name="com.spotify.music" />
+        <package android:name="com.discord" />
+        <package android:name="org.mozilla.firefox" />
+        <package android:name="com.microsoft.emmx" />
+    </queries>
+
+    <uses-feature
+        android:name="android.hardware.vulkan.level"
+        android:required="false"
+        android:version="0" />
+    <uses-feature
+        android:glEsVersion="0x00030000"
+        android:required="true" />
+
+    <application
+        android:name=".NexoraApplication"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:resizeableActivity="true"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.NEXORA"
+        android:usesCleartextTraffic="false">
+
+        <!-- Mencegah letterboxing rasio lama (16:9 / 18.5:9) pada ROM Android 10+ OEM (MIUI/OneUI/dll) -->
+        <meta-data
+            android:name="android.max_aspect"
+            android:value="3.0" />
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|fontScale|keyboard|keyboardHidden|uiMode"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:screenOrientation="landscape"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name="com.nexora.system.apk.PackageInstallResultReceiver"
+            android:exported="false" />
+
+        <!-- Optional TYPE_APPLICATION_OVERLAY mini-dock service (only started after explicit user consent & Settings.canDrawOverlays) -->
+        <service
+            android:name=".overlay.FloatingDesktopOverlayService"
+            android:exported="false"
+            android:stopWithTask="false" />
+    </application>
+</manifest>
+`,
+  },
+  {
+    path: 'app/src/main/java/com/nexora/desktop/overlay/FloatingDesktopOverlayService.kt',
+    module: ':app',
+    language: 'kotlin',
+    description: 'Service WindowManager TYPE_APPLICATION_OVERLAY opsional untuk mini-dock desktop mengambang dengan drag, buka ulang desktop, dan tutup. Hanya aktif setelah izin eksplisit pengguna.',
+    content: `package com.nexora.desktop.overlay
+
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.IBinder
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.nexora.desktop.MainActivity
+import com.nexora.system.logging.NexoraLogger
+
+/**
+ * Optional floating mini-dock overlay using Android WindowManager TYPE_APPLICATION_OVERLAY.
+ *
+ * Strictly enforces:
+ * - Never starts unless Settings.canDrawOverlays(this) is explicitly granted by the user.
+ * - Uses FLAG_NOT_FOCUSABLE so underlying apps keep keyboard/input focus.
+ * - Supports drag repositioning, reopen NEXORA Desktop, and clean self-dismissal.
+ */
+class FloatingDesktopOverlayService : Service() {
+
+    private var windowManager: WindowManager? = null
+    private var overlayView: View? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!Settings.canDrawOverlays(this)) {
+            NexoraLogger.warn("Overlay", "Izin SYSTEM_ALERT_WINDOW belum diberikan; layanan overlay dihentikan.")
+            isRunning = false
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (overlayView == null) {
+            attachOverlay()
+        }
+        return START_STICKY
+    }
+
+    private fun attachOverlay() {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: run {
+            stopSelf()
+            return
+        }
+        windowManager = wm
+
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(16)
+            y = dp(120)
+        }
+        layoutParams = params
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(7), dp(8), dp(7))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.parseColor("#E6081333"))
+                setStroke(dp(1), Color.parseColor("#8038BDF8"))
+            }
+            elevation = dp(10).toFloat()
+        }
+
+        val titleBtn = TextView(this).apply {
+            text = "NEXORA"
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(4), dp(2), dp(8), dp(2))
+            setOnClickListener {
+                val reopen = Intent(this@FloatingDesktopOverlayService, MainActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    )
+                }
+                runCatching { startActivity(reopen) }
+            }
+        }
+
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(6), dp(2), dp(4), dp(2))
+            setOnClickListener { stopSelf() }
+        }
+
+        container.addView(titleBtn)
+        container.addView(closeBtn)
+
+        var startX = 0
+        var startY = 0
+        var touchX = 0f
+        var touchY = 0f
+        var moved = false
+
+        container.setOnTouchListener { _, event ->
+            val lp = layoutParams ?: return@setOnTouchListener false
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = lp.x
+                    startY = lp.y
+                    touchX = event.rawX
+                    touchY = event.rawY
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - touchX).toInt()
+                    val dy = (event.rawY - touchY).toInt()
+                    if (kotlin.math.abs(dx) > 6 || kotlin.math.abs(dy) > 6) {
+                        moved = true
+                    }
+                    if (moved) {
+                        val metrics = resources.displayMetrics
+                        lp.x = (startX + dx).coerceIn(0, (metrics.widthPixels - container.width).coerceAtLeast(0))
+                        lp.y = (startY + dy).coerceIn(0, (metrics.heightPixels - container.height).coerceAtLeast(0))
+                        runCatching { wm.updateViewLayout(container, lp) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        titleBtn.performClick()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        val added = runCatching {
+            wm.addView(container, params)
+            overlayView = container
+            isRunning = true
+            NexoraLogger.info("Overlay", "Mini-dock overlay aktif.")
+            true
+        }.getOrElse { err ->
+            NexoraLogger.error("Overlay", "Gagal memasang TYPE_APPLICATION_OVERLAY", err)
+            isRunning = false
+            stopSelf()
+            false
+        }
+        if (!added) return
+    }
+
+    override fun onDestroy() {
+        overlayView?.let { view ->
+            runCatching { windowManager?.removeView(view) }
+        }
+        overlayView = null
+        windowManager = null
+        layoutParams = null
+        isRunning = false
+        super.onDestroy()
+    }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+
+    companion object {
+        const val ACTION_START = "com.nexora.desktop.overlay.ACTION_START"
+        const val ACTION_STOP = "com.nexora.desktop.overlay.ACTION_STOP"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        fun start(context: Context): Boolean {
+            if (!Settings.canDrawOverlays(context)) return false
+            val intent = Intent(context, FloatingDesktopOverlayService::class.java).apply {
+                action = ACTION_START
+            }
+            return runCatching {
+                context.startService(intent)
+                true
+            }.getOrDefault(false)
+        }
+
+        fun stop(context: Context): Boolean {
+            val intent = Intent(context, FloatingDesktopOverlayService::class.java).apply {
+                action = ACTION_STOP
+            }
+            return runCatching {
+                context.stopService(intent)
+                isRunning = false
+                true
+            }.getOrDefault(false)
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/nexora/desktop/NexoraApplication.kt',
+    module: ':app',
+    language: 'kotlin',
+    description: 'Inisialisasi dependensi singleton aman tanpa root dan crash logging.',
+    content: `package com.nexora.desktop
+
+import android.app.Application
+import android.content.ComponentCallbacks2
+import android.os.SystemClock
+import com.nexora.desktop.di.DefaultNexoraContainer
+import com.nexora.desktop.di.NexoraContainer
+import com.nexora.system.logging.NexoraLogger
+import com.nexora.system.perf.NexoraMemoryGuard
+import com.nexora.system.perf.NexoraStartupTracker
+
+class NexoraApplication : Application() {
+    lateinit var container: NexoraContainer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        NexoraStartupTracker.markAppCreate(SystemClock.elapsedRealtime())
+        NexoraLogger.info("App", "Memulai NEXORA Desktop Environment (arm64-v8a target)")
+        container = DefaultNexoraContainer(this)
+
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            NexoraLogger.error("Crash", "Unhandled exception di \${thread.name}", throwable)
+            previousHandler?.uncaughtException(thread, throwable)
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val decision = NexoraMemoryGuard.recordTrim(level)
+        if (decision.clearCaches) {
+            NexoraLogger.trimBuffer()
+            NexoraLogger.warn("Memory", decision.summary)
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        val decision = NexoraMemoryGuard.recordTrim(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        NexoraLogger.trimBuffer()
+        NexoraLogger.error("Memory", "onLowMemory dipanggil: \${decision.summary}")
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/nexora/desktop/MainActivity.kt',
+    module: ':app',
+    language: 'kotlin',
+    description: 'Entry point Activity edge-to-edge yang memuat UI utama NEXORA Windows 11 Desktop (bundle Vite dist/ via WebViewAssetLoader) dan bridge native Android.',
+    content: `package com.nexora.desktop
+
+import android.annotation.SuppressLint
+import android.app.ActivityManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.Color as AndroidColor
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.StatFs
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.ConsoleMessage
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.WebViewAssetLoader
+import com.nexora.desktop.bridge.NexoraWebViewBridge
+import com.nexora.desktop.overlay.FloatingDesktopOverlayService
+import com.nexora.runtime.builtin.BootstrapOperationMode
+import com.nexora.runtime.builtin.DeviceRuntimeProfile
+import com.nexora.runtime.builtin.ExeLaunchResult
+import com.nexora.runtime.builtin.NativeEngineProbe
+import com.nexora.system.apps.AndroidAppLauncher
+import com.nexora.system.apps.AndroidWindowCompatibility
+import com.nexora.system.launcher.ApplicationLaunchManager
+import com.nexora.system.logging.NexoraLogger
+import com.nexora.system.perf.NexoraStartupTracker
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.Executors
+
+class MainActivity : ComponentActivity() {
+
+    private var webView: WebView? = null
+    private var errorOverlay: LinearLayout? = null
+    private var errorMessageView: TextView? = null
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var hasReportedFirstFrame = false
+    private val runtimeExecutor = Executors.newSingleThreadExecutor()
+
+    private var lastInsetTopPx = 0
+    private var lastInsetRightPx = 0
+    private var lastInsetBottomPx = 0
+    private var lastInsetLeftPx = 0
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        fileChooserCallback?.onReceiveValue(uris)
+        fileChooserCallback = null
+    }
+
+    private val assetLoader: WebViewAssetLoader by lazy {
+        WebViewAssetLoader.Builder()
+            .setDomain(ASSET_HOST)
+            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        NexoraStartupTracker.markActivityCreate(SystemClock.elapsedRealtime())
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        )
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        configureDisplayCutoutAndBars()
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(BACKGROUND_COLOR)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val desktopWebView = createDesktopWebView()
+        webView = desktopWebView
+        root.addView(
+            desktopWebView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val overlay = buildErrorOverlay()
+        errorOverlay = overlay
+        root.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            lastInsetTopPx = bars.top
+            lastInsetRightPx = bars.right
+            lastInsetBottomPx = bars.bottom
+            lastInsetLeftPx = bars.left
+            injectSafeAreaInsets()
+            insets
+        }
+
+        setContentView(root)
+        clearCacheOnAppUpdate(desktopWebView)
+        loadDesktopUi()
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val activeWeb = webView
+                if (activeWeb != null) {
+                    activeWeb.evaluateJavascript(
+                        "(function(){var ev=new CustomEvent('nexora:back-pressed',{cancelable:true});return !window.dispatchEvent(ev);})();"
+                    ) { handled ->
+                        if (handled != "true") {
+                            if (activeWeb.canGoBack()) {
+                                activeWeb.goBack()
+                            } else {
+                                moveTaskToBack(true)
+                            }
+                        }
+                    }
+                } else {
+                    moveTaskToBack(true)
+                }
+            }
+        })
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createDesktopWebView(): WebView {
+        if (BuildConfig.DEBUG) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
+
+        return WebView(this).apply {
+            setBackgroundColor(BACKGROUND_COLOR)
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isHorizontalScrollBarEnabled = false
+            isVerticalScrollBarEnabled = false
+
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                allowFileAccess = false
+                allowContentAccess = true
+                javaScriptCanOpenWindowsAutomatically = false
+                mediaPlaybackRequiresUserGesture = false
+                loadWithOverviewMode = true
+                useWideViewPort = true
+                setSupportZoom(false)
+                builtInZoomControls = false
+                displayZoomControls = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                cacheMode = WebSettings.LOAD_DEFAULT
+                textZoom = 100
+            }
+
+            val launchManager = ApplicationLaunchManager(
+                context = this@MainActivity,
+                onOpenInternalRoute = { _ -> },
+                onNotifyUser = { title, message ->
+                    NexoraLogger.warn("Launcher", "$title: $message")
+                }
+            )
+            val androidAppLauncher = AndroidAppLauncher(this@MainActivity)
+            val windowCompat = AndroidWindowCompatibility(this@MainActivity)
+            val appContainer = (application as? NexoraApplication)?.container
+            appContainer?.runtimeBootstrapper?.setSnapshotListener { snap ->
+                dispatchRuntimeSnapshot(snap.toJsonString())
+            }
+            addJavascriptInterface(
+                NexoraWebViewBridge(
+                    launchManager = launchManager,
+                    androidAppLauncher = androidAppLauncher,
+                    windowCompat = windowCompat,
+                    isInMultiWindow = { isInMultiWindowMode },
+                    onStartOverlay = { FloatingDesktopOverlayService.start(this@MainActivity) },
+                    onStopOverlay = { FloatingDesktopOverlayService.stop(this@MainActivity) },
+                    isOverlayRunning = { FloatingDesktopOverlayService.isRunning },
+                    getSavedDisplayScale = { loadSavedDisplayScale() },
+                    onSaveDisplayScale = { scale -> saveDisplayScale(scale) },
+                    getRuntimeDeviceReportProvider = { buildRuntimeDeviceReportJson() },
+                    getRuntimeSnapshotProvider = {
+                        appContainer?.runtimeBootstrapper?.snapshot?.value?.toJsonString() ?: "{}"
+                    },
+                    onInstallBuiltInRuntime = { scheduleRuntimeOperation("install") },
+                    onRepairBuiltInRuntime = { scheduleRuntimeOperation("repair") },
+                    onUpdateBuiltInRuntime = { scheduleRuntimeOperation("update") },
+                    onUninstallBuiltInRuntime = { scheduleRuntimeOperation("uninstall") },
+                    onValidateBuiltInRuntime = { scheduleRuntimeOperation("validate") },
+                    onLaunchWindowsExe = { path -> executeWindowsExe(path) },
+                ),
+                "NexoraAndroidBridge"
+            )
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+                    val text = "\${consoleMessage.message()} (\${consoleMessage.sourceId()}:\${consoleMessage.lineNumber()})"
+                    when (consoleMessage.messageLevel()) {
+                        ConsoleMessage.MessageLevel.ERROR -> NexoraLogger.error("WebViewJS", text)
+                        ConsoleMessage.MessageLevel.WARNING -> NexoraLogger.warn("WebViewJS", text)
+                        else -> NexoraLogger.info("WebViewJS", text)
+                    }
+                    return super.onConsoleMessage(consoleMessage)
+                }
+
+                override fun onShowFileChooser(
+                    view: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    fileChooserCallback?.onReceiveValue(null)
+                    fileChooserCallback = filePathCallback
+                    val intent = runCatching { fileChooserParams?.createIntent() }.getOrNull()
+                    if (intent == null) {
+                        fileChooserCallback?.onReceiveValue(null)
+                        fileChooserCallback = null
+                        return false
+                    }
+                    return runCatching {
+                        fileChooserLauncher.launch(intent)
+                        true
+                    }.getOrElse { err ->
+                        NexoraLogger.error("WebView", "Gagal membuka file chooser", err)
+                        fileChooserCallback?.onReceiveValue(null)
+                        fileChooserCallback = null
+                        false
+                    }
+                }
+
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    request.deny()
+                }
+            }
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): WebResourceResponse? {
+                    val url = request.url
+                    if (url.host == ASSET_HOST) {
+                        val direct = assetLoader.shouldInterceptRequest(url)
+                        if (direct != null) return direct
+
+                        val path = url.path.orEmpty()
+                        if (path.isEmpty() || path == "/" || !path.substringAfterLast('/').contains('.')) {
+                            return assetLoader.shouldInterceptRequest(Uri.parse(DESKTOP_ENTRY_URL))
+                        }
+                    }
+                    return null
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): Boolean {
+                    val uri = request.url
+                    if (uri.host == ASSET_HOST) {
+                        return false
+                    }
+                    if (uri.scheme == "https") {
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            })
+                        }.onFailure { err ->
+                            NexoraLogger.warn("WebView", "Gagal membuka tautan eksternal: \${err.message}")
+                        }
+                    }
+                    return true
+                }
+
+                override fun onPageFinished(view: WebView, url: String) {
+                    super.onPageFinished(view, url)
+                    errorOverlay?.visibility = View.GONE
+                    injectSafeAreaInsets()
+                    if (!hasReportedFirstFrame) {
+                        hasReportedFirstFrame = true
+                        val coldMs = NexoraStartupTracker.markFirstFrame(SystemClock.elapsedRealtime())
+                        NexoraLogger.info("Startup", "NEXORA Desktop WebView siap (\${coldMs}ms) dari $url")
+                        runCatching { reportFullyDrawn() }
+                    }
+                }
+
+                override fun onReceivedError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    error: WebResourceError
+                ) {
+                    super.onReceivedError(view, request, error)
+                    val desc = error.description?.toString().orEmpty()
+                    NexoraLogger.error("WebView", "Load error (\${error.errorCode}) pada \${request.url}: $desc")
+                    if (request.isForMainFrame) {
+                        showErrorOverlay("Asset desktop NEXORA gagal dimuat: $desc (\${request.url})")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildErrorOverlay(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(BACKGROUND_COLOR)
+            setPadding(48, 48, 48, 48)
+            visibility = View.GONE
+        }
+        val title = TextView(this).apply {
+            text = "NEXORA Desktop Gagal Dimuat"
+            setTextColor(AndroidColor.WHITE)
+            textSize = 18f
+            gravity = Gravity.CENTER
+        }
+        val message = TextView(this).apply {
+            text = "Pastikan APK dibangun dengan asset web dist/ terbaru."
+            setTextColor(AndroidColor.parseColor("#CBD5E1"))
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, 16, 0, 32)
+        }
+        val retry = Button(this).apply {
+            text = "Muat Ulang Desktop"
+            setOnClickListener {
+                errorOverlay?.visibility = View.GONE
+                webView?.clearCache(true)
+                loadDesktopUi()
+            }
+        }
+        errorMessageView = message
+        container.addView(title)
+        container.addView(message)
+        container.addView(retry)
+        return container
+    }
+
+    private fun showErrorOverlay(message: String) {
+        errorMessageView?.text = message
+        errorOverlay?.visibility = View.VISIBLE
+    }
+
+    private fun clearCacheOnAppUpdate(target: WebView) {
+        val prefs = getSharedPreferences("nexora_webview_state", MODE_PRIVATE)
+        val lastVersion = prefs.getInt(KEY_LAST_VERSION_CODE, -1)
+        if (lastVersion != BuildConfig.VERSION_CODE) {
+            target.clearCache(true)
+            prefs.edit().putInt(KEY_LAST_VERSION_CODE, BuildConfig.VERSION_CODE).apply()
+            NexoraLogger.info("WebView", "Cache WebView dibersihkan untuk versionCode=\${BuildConfig.VERSION_CODE}")
+        }
+    }
+
+    private fun loadDesktopUi() {
+        val target = webView ?: return
+        val hasIndex = runCatching { assets.open("index.html").use { true } }.getOrDefault(false)
+        if (!hasIndex) {
+            showErrorOverlay(
+                "Asset index.html tidak ditemukan di APK. Jalankan npm run build dan salin dist/ ke app/src/main/assets/ sebelum assembling APK."
+            )
+            return
+        }
+        target.loadUrl(DESKTOP_ENTRY_URL)
+    }
+
+    private fun injectSafeAreaInsets() {
+        val view = webView ?: return
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val topCss = String.format(Locale.US, "%.2f", lastInsetTopPx / density)
+        val rightCss = String.format(Locale.US, "%.2f", lastInsetRightPx / density)
+        val bottomCss = String.format(Locale.US, "%.2f", lastInsetBottomPx / density)
+        val leftCss = String.format(Locale.US, "%.2f", lastInsetLeftPx / density)
+        val script = "(function(){var s=document.documentElement&&document.documentElement.style;if(!s)return;" +
+            "s.setProperty('--nexora-safe-top','\${topCss}px');" +
+            "s.setProperty('--nexora-safe-right','\${rightCss}px');" +
+            "s.setProperty('--nexora-safe-bottom','\${bottomCss}px');" +
+            "s.setProperty('--nexora-safe-left','\${leftCss}px');" +
+            "})();"
+        view.evaluateJavascript(script, null)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webView?.onResume()
+        notifyWindowStateChanged()
+    }
+
+    override fun onPause() {
+        webView?.onPause()
+        super.onPause()
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        injectSafeAreaInsets()
+        notifyWindowStateChanged(isInMultiWindowMode)
+        NexoraLogger.info("Window", "Multi-window mode berubah: isInMultiWindowMode=$isInMultiWindowMode")
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
+        configureDisplayCutoutAndBars()
+        injectSafeAreaInsets()
+        notifyWindowStateChanged(isInMultiWindowMode)
+    }
+
+    private fun loadSavedDisplayScale(): Float {
+        val prefs = getSharedPreferences(PREFS_DISPLAY, MODE_PRIVATE)
+        val raw = prefs.getFloat(KEY_DISPLAY_SCALE, DEFAULT_DISPLAY_SCALE)
+        return if (raw.isFinite()) raw.coerceIn(0.5f, 1.25f) else DEFAULT_DISPLAY_SCALE
+    }
+
+    private fun saveDisplayScale(scale: Float): Boolean {
+        if (!scale.isFinite()) return false
+        val clamped = scale.coerceIn(0.5f, 1.25f)
+        getSharedPreferences(PREFS_DISPLAY, MODE_PRIVATE)
+            .edit()
+            .putFloat(KEY_DISPLAY_SCALE, clamped)
+            .apply()
+        return true
+    }
+
+    private fun notifyWindowStateChanged(multiWindow: Boolean = isInMultiWindowMode) {
+        val view = webView ?: return
+        val canOverlay = android.provider.Settings.canDrawOverlays(this)
+        val overlayActive = FloatingDesktopOverlayService.isRunning
+        val savedScale = loadSavedDisplayScale()
+        val script = "(function(){window.dispatchEvent(new CustomEvent('nexora:android-window-state',{detail:{" +
+            "multiWindow:$multiWindow,canDrawOverlays:$canOverlay,overlayRunning:$overlayActive,orientation:'landscape',displayScale:$savedScale" +
+            "}}));})();"
+        view.evaluateJavascript(script, null)
+    }
+
+    private fun buildDeviceRuntimeProfile(): DeviceRuntimeProfile {
+        val abis = Build.SUPPORTED_ABIS.toList()
+        val appContainer = (application as? NexoraApplication)?.container
+        val gpuCaps = runCatching { appContainer?.gpuDetector?.detect() }.getOrNull()
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val availBytes = runCatching { StatFs(filesDir.absolutePath).availableBytes }.getOrDefault(0L)
+        val vkVersion = if (gpuCaps?.vulkanAvailable == true && gpuCaps.vulkanVersionRaw > 0) {
+            gpuCaps.vulkanVersionRaw
+        } else {
+            0
+        }
+        val gpuVendor = gpuCaps?.vulkanInfo?.vendor?.ifBlank { gpuCaps.glesInfo.vendor }.orEmpty()
+        val gpuRenderer = gpuCaps?.vulkanInfo?.renderer?.ifBlank { gpuCaps.glesInfo.renderer }.orEmpty()
+        return DeviceRuntimeProfile(
+            sdkInt = Build.VERSION.SDK_INT,
+            primaryAbi = abis.firstOrNull().orEmpty(),
+            isArm64OnlyHost = abis.contains("arm64-v8a"),
+            gpuVendor = gpuVendor,
+            gpuRenderer = gpuRenderer,
+            vulkanVersion = vkVersion,
+            availableStorageBytes = availBytes,
+            supportedAbis = abis,
+            totalRamBytes = memInfo.totalMem.coerceAtLeast(0L),
+            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+        )
+    }
+
+    private fun buildRuntimeDeviceReportJson(): String {
+        val profile = buildDeviceRuntimeProfile()
+        val appContainer = (application as? NexoraApplication)?.container
+        val decision = appContainer?.runtimeCompatibilityManager?.evaluateDevice(profile)
+        val hasVulkanLoader = runCatching { NativeEngineProbe.checkHasVulkanLoader() }.getOrDefault(false)
+        val nativeArm64 = runCatching { NativeEngineProbe.checkIsArm64Abi() }.getOrDefault(false)
+        return JSONObject().apply {
+            put("sdkInt", profile.sdkInt)
+            put("primaryAbi", profile.primaryAbi)
+            put("supportedAbis", JSONArray(profile.supportedAbis))
+            put("nativeArm64Probe", nativeArm64)
+            put("hasVulkanLoader", hasVulkanLoader)
+            put("gpuVendor", profile.gpuVendor)
+            put("gpuRenderer", profile.gpuRenderer)
+            put("vulkanVersionRaw", profile.vulkanVersion)
+            put("availableStorageBytes", profile.availableStorageBytes)
+            put("totalRamBytes", profile.totalRamBytes)
+            put("cpuCores", profile.cpuCores)
+            if (decision != null) {
+                put("supported", decision.supported)
+                put("selectedGraphics", decision.selectedGraphics.name)
+                put("turnipAllowed", decision.turnipAllowed)
+                put("dxvkAllowed", decision.dxvkAllowed)
+                put("lowMemoryMode", decision.lowMemoryMode)
+                put("reasons", JSONArray(decision.reasons))
+                put("warnings", JSONArray(decision.warnings))
+                put("alternatives", JSONArray(decision.alternatives))
+            }
+        }.toString()
+    }
+
+    private fun dispatchRuntimeSnapshot(snapshotJson: String) {
+        runOnUiThread {
+            val view = webView ?: return@runOnUiThread
+            val quoted = JSONObject.quote(snapshotJson)
+            val script = "(function(){try{window.dispatchEvent(new CustomEvent('nexora:runtime-state',{detail:JSON.parse($quoted)}));}catch(e){}})();"
+            view.evaluateJavascript(script, null)
+        }
+    }
+
+    private fun scheduleRuntimeOperation(op: String): Boolean {
+        val appContainer = (application as? NexoraApplication)?.container ?: return false
+        if (runtimeExecutor.isShutdown) return false
+        runtimeExecutor.execute {
+            runCatching {
+                val bootstrapper = appContainer.runtimeBootstrapper
+                val snap = when (op) {
+                    "install" -> bootstrapper.installOrRepairWithProfile(buildDeviceRuntimeProfile(), BootstrapOperationMode.INSTALL)
+                    "repair" -> bootstrapper.installOrRepairWithProfile(buildDeviceRuntimeProfile(), BootstrapOperationMode.REPAIR)
+                    "update" -> bootstrapper.installOrRepairWithProfile(buildDeviceRuntimeProfile(), BootstrapOperationMode.UPDATE)
+                    "validate" -> bootstrapper.validateInstalled(buildDeviceRuntimeProfile())
+                    "uninstall" -> bootstrapper.uninstall()
+                    else -> bootstrapper.validateInstalled(buildDeviceRuntimeProfile())
+                }
+                dispatchRuntimeSnapshot(snap.toJsonString())
+            }.onFailure { err ->
+                NexoraLogger.error("Runtime", "Operasi runtime '$op' gagal", err)
+            }
+        }
+        return true
+    }
+
+    private fun executeWindowsExe(rawPath: String): String {
+        val obj = JSONObject()
+        val appContainer = (application as? NexoraApplication)?.container
+        if (appContainer == null) {
+            return obj.put("status", "blocked")
+                .put("reasons", JSONArray(listOf("Container runtime belum siap.")))
+                .put("alternatives", JSONArray(listOf("Muat ulang aplikasi NEXORA.")))
+                .toString()
+        }
+        val cleaned = rawPath.trim()
+        if (cleaned.isEmpty() || cleaned.contains('\\u0000')) {
+            return obj.put("status", "blocked")
+                .put("reasons", JSONArray(listOf("Path executable tidak valid atau kosong.")))
+                .put("alternatives", JSONArray(listOf("Pilih berkas .EXE yang valid melalui penyimpanan lokal.")))
+                .toString()
+        }
+        val exeFile = runCatching { File(cleaned).canonicalFile }.getOrNull()
+        if (exeFile == null || !exeFile.exists() || !exeFile.isFile || !exeFile.canRead()) {
+            return obj.put("status", "blocked")
+                .put("reasons", JSONArray(listOf("Berkas EXE tidak ditemukan atau tidak dapat dibaca.")))
+                .put("alternatives", JSONArray(listOf("Pastikan berkas berada pada penyimpanan yang dapat diakses aplikasi.")))
+                .toString()
+        }
+        return when (val res = appContainer.windowsExeLauncher.launch(exeFile, buildDeviceRuntimeProfile())) {
+            is ExeLaunchResult.Launched -> obj
+                .put("status", "launched")
+                .put("pid", res.pid)
+                .put("guestArch", res.guestArch.name)
+                .toString()
+            is ExeLaunchResult.Prepared -> obj
+                .put("status", "prepared")
+                .put("guestArch", res.guestArch.name)
+                .put("graphicsBackend", res.graphicsBackend.name)
+                .put("lowMemoryMode", res.lowMemoryMode)
+                .toString()
+            is ExeLaunchResult.Blocked -> obj
+                .put("status", "blocked")
+                .put("guestArch", res.guestArch?.name ?: "UNKNOWN")
+                .put("reasons", JSONArray(res.reasons))
+                .put("alternatives", JSONArray(res.alternatives))
+                .toString()
+        }
+    }
+
+    override fun onDestroy() {
+        (application as? NexoraApplication)?.container?.runtimeBootstrapper?.setSnapshotListener(null)
+        runtimeExecutor.shutdownNow()
+        fileChooserCallback?.onReceiveValue(null)
+        fileChooserCallback = null
+        webView?.apply {
+            stopLoading()
+            removeJavascriptInterface("NexoraAndroidBridge")
+            destroy()
+        }
+        webView = null
+        super.onDestroy()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            configureDisplayCutoutAndBars()
+        }
+    }
+
+    private fun configureDisplayCutoutAndBars() {
+        val lp = window.attributes
+        lp.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        } else {
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        window.attributes = lp
+
+        window.isStatusBarContrastEnforced = false
+        window.isNavigationBarContrastEnforced = false
+
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.statusBars())
+    }
+
+    companion object {
+        private const val ASSET_HOST = "appassets.androidplatform.net"
+        private const val DESKTOP_ENTRY_URL = "https://\$ASSET_HOST/index.html"
+        private const val KEY_LAST_VERSION_CODE = "last_loaded_version_code"
+        private const val PREFS_DISPLAY = "nexora_display_prefs"
+        private const val KEY_DISPLAY_SCALE = "display_scale"
+        private const val DEFAULT_DISPLAY_SCALE = 0.75f
+        private val BACKGROUND_COLOR = AndroidColor.parseColor("#050A1F")
+    }
+}
+`,
+  },
+  {
+    path: 'core/windowmanager/build.gradle.kts',
+    module: ':core:windowmanager',
+    language: 'gradle',
+    description: 'Build script modul mesin window manager internal.',
+    content: `plugins {
+    alias(libs.plugins.android.library)
+    alias(libs.plugins.kotlin.android)
+}
+
+android {
+    namespace = "com.nexora.windowmanager"
+    compileSdk = 35
+
+    defaultConfig {
+        minSdk = 29
+        ndk {
+            abiFilters.clear()
+            abiFilters += "arm64-v8a"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation(libs.kotlinx.coroutines.android)
+    testImplementation(libs.junit)
+}
+`,
+  },
+  {
+    path: 'core/windowmanager/src/main/java/com/nexora/windowmanager/WindowManagerEngine.kt',
+    module: ':core:windowmanager',
+    language: 'kotlin',
+    description: 'Mesin window manager internal Stage 3 (drag, 8-edge resize, snap left/right/max, restore, focus, z-order, Alt+Tab, lifecycle, persistence).',
+    content: `package com.nexora.windowmanager
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlin.math.max
+import kotlin.math.min
+
+enum class SnapZone { NONE, LEFT, RIGHT, MAXIMIZED }
+
+enum class ResizeEdge {
+    NORTH, SOUTH, EAST, WEST,
+    NORTH_EAST, NORTH_WEST, SOUTH_EAST, SOUTH_WEST
+}
+
+enum class WindowLifecycleState { CREATED, RESUMED, PAUSED, MINIMIZED, CLOSED }
+
+data class WindowRect(
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float
+)
+
+data class DesktopWindowState(
+    val id: String,
+    val appId: String,
+    val title: String,
+    val rect: WindowRect,
+    val restoreRect: WindowRect,
+    val isMinimized: Boolean = false,
+    val snapZone: SnapZone = SnapZone.NONE,
+    val zIndex: Int = 1,
+    val lifecycleState: WindowLifecycleState = WindowLifecycleState.RESUMED
+)
+
+class WindowManagerEngine(
+    private var taskbarHeightPx: Float = 56f,
+    private var minWidthPx: Float = 320f,
+    private var minHeightPx: Float = 220f
+) {
+    private val _windows = MutableStateFlow<List<DesktopWindowState>>(emptyList())
+    val windows: StateFlow<List<DesktopWindowState>> = _windows.asStateFlow()
+
+    private val _activeWindowId = MutableStateFlow<String?>(null)
+    val activeWindowId: StateFlow<String?> = _activeWindowId.asStateFlow()
+
+    private var hostResumed: Boolean = true
+    private var compactPortraitOverride: Boolean? = null
+
+    fun updateViewportMetrics(
+        taskbarHeightPx: Float,
+        minWidthPx: Float = this.minWidthPx,
+        minHeightPx: Float = this.minHeightPx,
+        compactPortrait: Boolean? = null
+    ) {
+        this.taskbarHeightPx = max(0f, taskbarHeightPx)
+        this.minWidthPx = max(120f, minWidthPx)
+        this.minHeightPx = max(120f, minHeightPx)
+        this.compactPortraitOverride = compactPortrait
+    }
+
+    private fun isCompactPortrait(viewportW: Float, viewportH: Float): Boolean =
+        compactPortraitOverride ?: (viewportW < viewportH && viewportW < 720f)
+
+    fun openOrFocus(
+        id: String,
+        appId: String,
+        title: String,
+        viewportW: Float,
+        viewportH: Float,
+        preferredW: Float = 720f,
+        preferredH: Float = 460f
+    ) {
+        updateWindows { current ->
+            val nextZ = (current.maxOfOrNull { it.zIndex } ?: 0) + 1
+            val existing = current.find { it.id == id }
+            if (existing != null) {
+                current.map {
+                    if (it.id == id) it.copy(isMinimized = false, zIndex = nextZ) else it
+                }
+            } else {
+                val usableH = max(min(minHeightPx, viewportH), viewportH - taskbarHeightPx)
+                val offset = (current.size % 6) * 28f
+                val isPortrait = isCompactPortrait(viewportW, viewportH)
+                val defaultW = if (isPortrait) min(preferredW, viewportW * 0.92f) else preferredW
+                val defaultH = if (isPortrait) min(preferredH, usableH * 0.70f) else preferredH
+                val targetRect = clampRect(
+                    WindowRect(
+                        x = ((viewportW - defaultW) / 2f) + offset - 24f,
+                        y = ((usableH - defaultH) / 2f) + offset - 18f,
+                        width = defaultW,
+                        height = defaultH
+                    ),
+                    viewportW,
+                    viewportH
+                )
+                current + DesktopWindowState(
+                    id = id,
+                    appId = appId,
+                    title = title,
+                    rect = targetRect,
+                    restoreRect = targetRect,
+                    snapZone = SnapZone.NONE,
+                    zIndex = nextZ
+                )
+            }
+        }
+    }
+
+    fun restoreState(persisted: List<DesktopWindowState>, viewportW: Float, viewportH: Float) {
+        updateWindows {
+            persisted
+                .distinctBy { it.id }
+                .map { w ->
+                    val safeRestore = clampRect(w.restoreRect, viewportW, viewportH)
+                    val usableH = max(min(minHeightPx, viewportH), viewportH - taskbarHeightPx)
+                    val safeRect = when (w.snapZone) {
+                        SnapZone.NONE -> clampRect(w.rect, viewportW, viewportH)
+                        SnapZone.MAXIMIZED -> WindowRect(0f, 0f, viewportW, usableH)
+                        SnapZone.LEFT -> WindowRect(0f, 0f, viewportW / 2f, usableH)
+                        SnapZone.RIGHT -> WindowRect(viewportW / 2f, 0f, viewportW / 2f, usableH)
+                    }
+                    w.copy(rect = safeRect, restoreRect = safeRestore)
+                }
+        }
+    }
+
+    fun focus(id: String) {
+        updateWindows { current ->
+            val nextZ = (current.maxOfOrNull { it.zIndex } ?: 0) + 1
+            current.map { if (it.id == id) it.copy(isMinimized = false, zIndex = nextZ) else it }
+        }
+    }
+
+    fun toggleTaskbarWindow(id: String) {
+        val currentActive = _activeWindowId.value
+        val target = _windows.value.find { it.id == id } ?: return
+        when {
+            target.isMinimized -> focus(id)
+            currentActive == id -> minimize(id)
+            else -> focus(id)
+        }
+    }
+
+    fun minimize(id: String) {
+        updateWindows { current ->
+            current.map { if (it.id == id) it.copy(isMinimized = true) else it }
+        }
+    }
+
+    fun minimizeAll() {
+        updateWindows { current -> current.map { it.copy(isMinimized = true) } }
+    }
+
+    fun restoreAll() {
+        updateWindows { current -> current.map { it.copy(isMinimized = false) } }
+    }
+
+    fun restore(id: String, viewportW: Float, viewportH: Float) {
+        updateWindows { current ->
+            val nextZ = (current.maxOfOrNull { it.zIndex } ?: 0) + 1
+            current.map { w ->
+                if (w.id != id) w
+                else if (w.isMinimized) {
+                    w.copy(isMinimized = false, zIndex = nextZ)
+                } else {
+                    w.copy(
+                        snapZone = SnapZone.NONE,
+                        rect = clampRect(w.restoreRect, viewportW, viewportH),
+                        zIndex = nextZ
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleMaximize(id: String, viewportW: Float, viewportH: Float) {
+        val win = _windows.value.find { it.id == id } ?: return
+        val nextZone = if (win.snapZone == SnapZone.MAXIMIZED) SnapZone.NONE else SnapZone.MAXIMIZED
+        snap(id, nextZone, viewportW, viewportH)
+    }
+
+    fun close(id: String) {
+        updateWindows { current -> current.filterNot { it.id == id } }
+    }
+
+    fun closeActive() {
+        val id = _activeWindowId.value ?: return
+        close(id)
+    }
+
+    fun cycleFocus(reverse: Boolean = false): String? {
+        var focused: String? = null
+        updateWindows { current ->
+            if (current.isEmpty()) return@updateWindows current
+            val ordered = current.sortedByDescending { it.zIndex }
+            val currentIdx = ordered.indexOfFirst { it.id == _activeWindowId.value }
+            val targetIdx = when {
+                currentIdx == -1 -> 0
+                reverse -> (currentIdx - 1 + ordered.size) % ordered.size
+                else -> (currentIdx + 1) % ordered.size
+            }
+            val target = ordered[targetIdx]
+            focused = target.id
+            val nextZ = (current.maxOfOrNull { it.zIndex } ?: 0) + 1
+            current.map {
+                if (it.id == target.id) it.copy(isMinimized = false, zIndex = nextZ) else it
+            }
+        }
+        return focused
+    }
+
+    fun moveBy(id: String, dx: Float, dy: Float, viewportW: Float, viewportH: Float) {
+        updateWindows { current ->
+            val usableH = max(min(minHeightPx, viewportH), viewportH - taskbarHeightPx)
+            current.map { w ->
+                if (w.id != id) w
+                else {
+                    val base = if (w.snapZone != SnapZone.NONE) w.restoreRect else w.rect
+                    val next = base.copy(
+                        x = (base.x + dx).coerceIn(-base.width + 120f, max(0f, viewportW - 120f)),
+                        y = (base.y + dy).coerceIn(0f, max(0f, usableH - 40f))
+                    )
+                    w.copy(rect = next, restoreRect = next, snapZone = SnapZone.NONE)
+                }
+            }
+        }
+    }
+
+    fun resizeTo(id: String, nextWidth: Float, nextHeight: Float, viewportW: Float, viewportH: Float) {
+        updateWindows { current ->
+            current.map { w ->
+                if (w.id != id) w
+                else {
+                    val clamped = clampRect(
+                        w.rect.copy(width = nextWidth, height = nextHeight),
+                        viewportW,
+                        viewportH
+                    )
+                    w.copy(rect = clamped, restoreRect = clamped, snapZone = SnapZone.NONE)
+                }
+            }
+        }
+    }
+
+    fun resizeFromEdge(
+        id: String,
+        edge: ResizeEdge,
+        dx: Float,
+        dy: Float,
+        viewportW: Float,
+        viewportH: Float
+    ) {
+        updateWindows { current ->
+            val usableH = max(min(minHeightPx, viewportH), viewportH - taskbarHeightPx)
+            val safeMinW = min(minWidthPx, viewportW)
+            val safeMinH = min(minHeightPx, usableH)
+            current.map { w ->
+                if (w.id != id) w
+                else {
+                    var left = w.rect.x
+                    var right = w.rect.x + w.rect.width
+                    var top = w.rect.y
+                    var bottom = w.rect.y + w.rect.height
+
+                    when (edge) {
+                        ResizeEdge.WEST, ResizeEdge.NORTH_WEST, ResizeEdge.SOUTH_WEST ->
+                            left = (left + dx).coerceIn(0f, right - safeMinW)
+                        ResizeEdge.EAST, ResizeEdge.NORTH_EAST, ResizeEdge.SOUTH_EAST ->
+                            right = (right + dx).coerceIn(left + safeMinW, viewportW)
+                        else -> Unit
+                    }
+                    when (edge) {
+                        ResizeEdge.NORTH, ResizeEdge.NORTH_WEST, ResizeEdge.NORTH_EAST ->
+                            top = (top + dy).coerceIn(0f, bottom - safeMinH)
+                        ResizeEdge.SOUTH, ResizeEdge.SOUTH_WEST, ResizeEdge.SOUTH_EAST ->
+                            bottom = (bottom + dy).coerceIn(top + safeMinH, usableH)
+                        else -> Unit
+                    }
+
+                    val next = WindowRect(left, top, right - left, bottom - top)
+                    w.copy(rect = next, restoreRect = next, snapZone = SnapZone.NONE)
+                }
+            }
+        }
+    }
+
+    fun snap(id: String, zone: SnapZone, viewportW: Float, viewportH: Float) {
+        updateWindows { current ->
+            val nextZ = (current.maxOfOrNull { it.zIndex } ?: 0) + 1
+            val usableH = max(min(minHeightPx, viewportH), viewportH - taskbarHeightPx)
+            current.map { w ->
+                if (w.id != id) w
+                else {
+                    val saved = if (w.snapZone == SnapZone.NONE) w.rect else w.restoreRect
+                    val target = when (zone) {
+                        SnapZone.MAXIMIZED -> WindowRect(0f, 0f, viewportW, usableH)
+                        SnapZone.LEFT -> WindowRect(0f, 0f, viewportW / 2f, usableH)
+                        SnapZone.RIGHT -> WindowRect(viewportW / 2f, 0f, viewportW / 2f, usableH)
+                        SnapZone.NONE -> clampRect(saved, viewportW, viewportH)
+                    }
+                    w.copy(rect = target, restoreRect = saved, snapZone = zone, zIndex = nextZ, isMinimized = false)
+                }
+            }
+        }
+    }
+
+    fun detectSnapPreviewZone(pointerX: Float, pointerY: Float, viewportW: Float): SnapZone? {
+        if (compactPortraitOverride == true || (compactPortraitOverride == null && viewportW < 720f)) return null
+        return when {
+            pointerX <= 20f -> SnapZone.LEFT
+            pointerX >= viewportW - 20f -> SnapZone.RIGHT
+            pointerY <= 14f -> SnapZone.MAXIMIZED
+            else -> null
+        }
+    }
+
+    fun onViewportChanged(viewportW: Float, viewportH: Float) {
+        updateWindows { current ->
+            val usableH = max(min(minHeightPx, viewportH), viewportH - taskbarHeightPx)
+            val isPortrait = isCompactPortrait(viewportW, viewportH)
+            current.map { w ->
+                when (w.snapZone) {
+                    SnapZone.MAXIMIZED -> w.copy(rect = WindowRect(0f, 0f, viewportW, usableH))
+                    SnapZone.LEFT, SnapZone.RIGHT -> {
+                        if (isPortrait) {
+                            val clamped = clampRect(w.restoreRect, viewportW, viewportH)
+                            w.copy(snapZone = SnapZone.NONE, rect = clamped, restoreRect = clamped)
+                        } else if (w.snapZone == SnapZone.LEFT) {
+                            w.copy(rect = WindowRect(0f, 0f, viewportW / 2f, usableH))
+                        } else {
+                            w.copy(rect = WindowRect(viewportW / 2f, 0f, viewportW / 2f, usableH))
+                        }
+                    }
+                    SnapZone.NONE -> {
+                        val clamped = clampRect(w.rect, viewportW, viewportH)
+                        w.copy(rect = clamped, restoreRect = clamped)
+                    }
+                }
+            }
+        }
+    }
+
+    fun onHostPause() {
+        hostResumed = false
+        updateWindows { it }
+    }
+
+    fun onHostResume() {
+        hostResumed = true
+        updateWindows { it }
+    }
+
+    private fun updateWindows(transform: (List<DesktopWindowState>) -> List<DesktopWindowState>) {
+        var topVisible: String? = null
+        _windows.update { current ->
+            val next = transform(current)
+            val resolvedTop = next.filterNot { it.isMinimized }.maxByOrNull { it.zIndex }?.id
+            topVisible = resolvedTop
+            next.map { win ->
+                val lc = when {
+                    win.isMinimized -> WindowLifecycleState.MINIMIZED
+                    !hostResumed -> WindowLifecycleState.PAUSED
+                    win.id == resolvedTop -> WindowLifecycleState.RESUMED
+                    else -> WindowLifecycleState.PAUSED
+                }
+                win.copy(lifecycleState = lc)
+            }
+        }
+        _activeWindowId.value = topVisible
+    }
+
+    private fun clampRect(rect: WindowRect, viewportW: Float, viewportH: Float): WindowRect {
+        val usableH = max(min(minHeightPx, viewportH), viewportH - taskbarHeightPx)
+        val safeMinW = min(minWidthPx, viewportW)
+        val safeMinH = min(minHeightPx, usableH)
+        val w = min(viewportW, max(safeMinW, rect.width))
+        val h = min(usableH, max(safeMinH, rect.height))
+        val x = rect.x.coerceIn(0f, max(0f, viewportW - w))
+        val y = rect.y.coerceIn(0f, max(0f, usableH - h))
+        return WindowRect(x, y, w, h)
+    }
+}
+`,
+  },
+  {
+    path: 'core/ui/build.gradle.kts',
+    module: ':core:ui',
+    language: 'gradle',
+    description: 'Modul design system Compose bersama untuk shell desktop NEXORA.',
+    content: `plugins {
+    alias(libs.plugins.android.library)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+}
+
+android {
+    namespace = "com.nexora.ui"
+    compileSdk = 35
+
+    defaultConfig {
+        minSdk = 29
+        ndk {
+            abiFilters.clear()
+            abiFilters += "arm64-v8a"
+        }
+    }
+    buildFeatures { compose = true }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    implementation(libs.androidx.core.ktx)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.material3)
+}
+`,
+  },
+  {
+    path: 'core/ui/src/main/java/com/nexora/ui/theme/NexoraTheme.kt',
+    module: ':core:ui',
+    language: 'kotlin',
+    description: 'Tema Compose Material 3 dengan palet cool slate & cobalt untuk desktop shell.',
+    content: `package com.nexora.ui.theme
+
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+
+private val DarkColors = darkColorScheme(
+    primary = Color(0xFF3B82F6),
+    onPrimary = Color(0xFFFFFFFF),
+    background = Color(0xFF0F172A),
+    surface = Color(0xFF1E293B),
+    onSurface = Color(0xFFF1F5F9),
+    outline = Color(0xFF334155)
+)
+
+private val LightColors = lightColorScheme(
+    primary = Color(0xFF2563EB),
+    onPrimary = Color(0xFFFFFFFF),
+    background = Color(0xFFF8FAFC),
+    surface = Color(0xFFFFFFFF),
+    onSurface = Color(0xFF0F172A),
+    outline = Color(0xFFE2E8F0)
+)
+
+@Composable
+fun NexoraTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    content: @Composable () -> Unit
+) {
+    MaterialTheme(
+        colorScheme = if (darkTheme) DarkColors else LightColors,
+        content = content
+    )
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/nexora/desktop/ui/NexoraDesktopShell.kt',
+    module: ':app',
+    language: 'kotlin',
+    description: 'Jetpack Compose desktop shell Stage 3: wallpaper, ikon drag/drop Room, multi-window manager (drag, 8-edge resize, snap, restore, focus, z-order), keyboard, lifecycle, dan Room window_states.',
+    content: `package com.nexora.desktop.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import com.nexora.data.DesktopIconEntity
+import com.nexora.data.DesktopPreferencesModel
+import com.nexora.data.WindowStateEntity
+import com.nexora.desktop.apps.BuiltInAppRegistry
+import com.nexora.desktop.di.NexoraContainer
+import com.nexora.system.info.SystemSnapshot
+import com.nexora.ui.theme.NexoraTheme
+import com.nexora.windowmanager.DesktopWindowState
+import com.nexora.windowmanager.SnapZone
+import com.nexora.windowmanager.WindowLifecycleController
+import com.nexora.windowmanager.WindowLifecycleState
+import com.nexora.windowmanager.WindowRect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import android.os.SystemClock
+import com.nexora.system.logging.NexoraLogger
+import com.nexora.system.perf.NexoraStartupTracker
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+
+@Composable
+fun NexoraDesktopShell(
+    container: NexoraContainer,
+    onFirstFrameReady: () -> Unit = {}
+) {
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val focusRequester = remember { FocusRequester() }
+
+    val windowEngine = container.windowManager
+    val windows by windowEngine.windows.collectAsState()
+    val activeWindowId by windowEngine.activeWindowId.collectAsState()
+    val prefs by container.desktopRepository.preferences.collectAsState(
+        initial = DesktopPreferencesModel()
+    )
+    val storedIcons by container.desktopRepository.desktopIcons.collectAsState(
+        initial = emptyList()
+    )
+    val apkHistory by container.desktopRepository.apkInstallHistory.collectAsState(
+        initial = emptyList()
+    )
+
+    var startMenuOpen by remember { mutableStateOf(false) }
+    var calendarOpen by remember { mutableStateOf(false) }
+    var notificationsOpen by remember { mutableStateOf(false) }
+    var pendingApkUri by remember { mutableStateOf<Pair<Uri, String>?>(null) }
+    var snapPreviewZone by remember { mutableStateOf<SnapZone?>(null) }
+    var windowsHydrated by remember { mutableStateOf(false) }
+    var currentTime by remember { mutableStateOf(LocalTime.now()) }
+    var currentDate by remember { mutableStateOf(LocalDate.now()) }
+
+    val timeFormatter = remember { DateTimeFormatter.ofPattern("HH:mm") }
+    val dateFormatter = remember { DateTimeFormatter.ofPattern("dd/MM/yy") }
+
+    var notifications by remember {
+        mutableStateOf(
+            listOf(
+                DesktopNotificationItem(
+                    id = "welcome-stage3",
+                    title = "NEXORA Window Manager Stage 3",
+                    message = "Multi-window, 8-edge resize, snap kiri/kanan, keyboard, lifecycle, dan Room v2 aktif.",
+                    timestampLabel = "Baru saja"
+                ),
+                DesktopNotificationItem(
+                    id = "runtime-policy",
+                    title = "Status Runtime Windows",
+                    message = "Belum ada runtime Wine Android resmi terpasang. Tidak ada klaim eksekusi EXE.",
+                    timestampLabel = "Kebijakan"
+                )
+            )
+        )
+    }
+
+    fun toEntities(list: List<DesktopWindowState>): List<WindowStateEntity> {
+        val nowMs = System.currentTimeMillis()
+        return list.map { w ->
+            WindowStateEntity(
+                id = w.id,
+                appId = w.appId,
+                title = w.title,
+                x = w.rect.x,
+                y = w.rect.y,
+                width = w.rect.width,
+                height = w.rect.height,
+                restoreX = w.restoreRect.x,
+                restoreY = w.restoreRect.y,
+                restoreWidth = w.restoreRect.width,
+                restoreHeight = w.restoreRect.height,
+                isMinimized = w.isMinimized,
+                snapZone = w.snapZone.name,
+                zIndex = w.zIndex,
+                lifecycleState = w.lifecycleState.name,
+                updatedAtEpochMs = nowMs
+            )
+        }
+    }
+
+    val lifecycleController = remember(windowEngine) {
+        WindowLifecycleController(
+            engine = windowEngine,
+            onPersistRequested = {
+                scope.launch {
+                    container.desktopRepository.saveWindowStates(toEntities(windowEngine.windows.value))
+                }
+            }
+        )
+    }
+
+    // Integrasi Android Lifecycle host ke WindowManagerEngine
+    DisposableEffect(lifecycleOwner, lifecycleController) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> lifecycleController.onHostStarted()
+                Lifecycle.Event.ON_RESUME -> lifecycleController.onHostResumed()
+                Lifecycle.Event.ON_PAUSE -> lifecycleController.onHostPaused()
+                Lifecycle.Event.ON_STOP -> lifecycleController.onHostStopped()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(Unit) {
+        val coldMs = NexoraStartupTracker.markFirstFrame(SystemClock.elapsedRealtime())
+        NexoraLogger.info("Startup", "Frame Compose pertama siap (\${coldMs}ms)")
+        onFirstFrameReady()
+        focusRequester.requestFocus()
+        while (true) {
+            currentTime = LocalTime.now()
+            currentDate = LocalDate.now()
+            delay(15_000L)
+        }
+    }
+
+    // Sinkronisasi & migrasi non-destruktif shortcut desktop dari BuiltInAppRegistry.desktopShortcuts.
+    // Membaca nilai aktual Room & DataStore melalui .first() agar tidak menimpa posisi user saat frame awal.
+    var iconsMigrated by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (!iconsMigrated) {
+            val existingIcons = container.desktopRepository.desktopIcons.first()
+            val storedPrefs = container.desktopRepository.preferences.first()
+            val plan = DesktopIconMigration.planMigration(
+                existing = existingIcons,
+                currentVersion = storedPrefs.desktopShortcutsVersion,
+                targetVersion = BuiltInAppRegistry.DESKTOP_SHORTCUTS_VERSION
+            )
+            if (plan.requiresUpdate) {
+                if (plan.idsToRemove.isNotEmpty()) {
+                    container.desktopRepository.removeIcons(plan.idsToRemove)
+                }
+                if (plan.iconsToUpsert.isNotEmpty()) {
+                    container.desktopRepository.saveIcons(plan.iconsToUpsert)
+                }
+                container.desktopRepository.setDesktopShortcutsVersion(
+                    BuiltInAppRegistry.DESKTOP_SHORTCUTS_VERSION
+                )
+            }
+            iconsMigrated = true
+        }
+    }
+
+    val defaultDesktopIcons = remember {
+        BuiltInAppRegistry.desktopShortcuts.mapIndexed { index, app ->
+            DesktopIconEntity(
+                appId = app.id,
+                label = app.title,
+                gridCol = 0,
+                gridRow = index
+            )
+        }
+    }
+
+    val activeIcons = remember(storedIcons, defaultDesktopIcons) {
+        val allowedIds = BuiltInAppRegistry.desktopIconIds
+        val filtered = storedIcons.filter { it.appId in allowedIds }
+        if (filtered.isNotEmpty()) filtered else defaultDesktopIcons
+    }
+
+    val activeWallpaper = DesktopWallpaper.fromId(prefs.wallpaperId)
+    val isLightWallpaper = !activeWallpaper.preferDark
+
+    fun pushNotification(title: String, message: String) {
+        val id = "ntf-\${System.currentTimeMillis()}"
+        notifications = listOf(
+            DesktopNotificationItem(
+                id = id,
+                title = title,
+                message = message,
+                timestampLabel = currentTime.format(timeFormatter)
+            )
+        ) + notifications.take(19)
+    }
+
+    fun closeOverlays() {
+        startMenuOpen = false
+        calendarOpen = false
+        notificationsOpen = false
+    }
+
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val systemInsetsPadding = WindowInsets.systemBars.union(WindowInsets.displayCutout).asPaddingValues()
+    val safeStartDp = systemInsetsPadding.calculateStartPadding(layoutDirection)
+    val safeEndDp = systemInsetsPadding.calculateEndPadding(layoutDirection)
+    val safeTopDp = systemInsetsPadding.calculateTopPadding()
+    val safeBottomDp = systemInsetsPadding.calculateBottomPadding()
+    val taskbarHeightDp = 52.dp
+
+    NexoraTheme(darkTheme = prefs.darkTheme) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(if (isLightWallpaper) Color(0xFFF1F5F9) else Color(0xFF050A1F))
+        ) {
+            val maxWidthDp: Dp = this@BoxWithConstraints.maxWidth
+            val maxHeightDp: Dp = this@BoxWithConstraints.maxHeight
+            val usableWidthDp = (maxWidthDp - safeStartDp - safeEndDp).coerceAtLeast(0.dp)
+            val usableHeightDp = (maxHeightDp - safeTopDp - safeBottomDp - taskbarHeightDp).coerceAtLeast(0.dp)
+            val desktopViewportW = with(density) { usableWidthDp.toPx() }
+            val desktopViewportH = with(density) { (usableHeightDp + taskbarHeightDp).toPx() }
+            val isPortrait = maxWidthDp < maxHeightDp
+            val taskbarHeightPx = with(density) { taskbarHeightDp.toPx() }
+            val minWinWidthPx = with(density) { minOf(300.dp, usableWidthDp).toPx() }
+            val minWinHeightPx = with(density) { minOf(220.dp, usableHeightDp).toPx() }
+
+            SideEffect {
+                windowEngine.updateViewportMetrics(
+                    taskbarHeightPx = taskbarHeightPx,
+                    minWidthPx = minWinWidthPx,
+                    minHeightPx = minWinHeightPx,
+                    compactPortrait = isPortrait
+                )
+            }
+
+            // Hydrate state multi-window dari Room pada start awal
+            LaunchedEffect(Unit) {
+                if (!windowsHydrated) {
+                    windowEngine.updateViewportMetrics(
+                        taskbarHeightPx = taskbarHeightPx,
+                        minWidthPx = minWinWidthPx,
+                        minHeightPx = minWinHeightPx,
+                        compactPortrait = isPortrait
+                    )
+                    val saved = container.desktopRepository.windowStates.first()
+                    if (saved.isNotEmpty()) {
+                        val restored = saved.map { e ->
+                            val snap = runCatching { SnapZone.valueOf(e.snapZone) }
+                                .getOrDefault(SnapZone.NONE)
+                            val lc = runCatching { WindowLifecycleState.valueOf(e.lifecycleState) }
+                                .getOrDefault(WindowLifecycleState.PAUSED)
+                            DesktopWindowState(
+                                id = e.id,
+                                appId = e.appId,
+                                title = e.title,
+                                rect = WindowRect(e.x, e.y, e.width, e.height),
+                                restoreRect = WindowRect(e.restoreX, e.restoreY, e.restoreWidth, e.restoreHeight),
+                                isMinimized = e.isMinimized,
+                                snapZone = snap,
+                                zIndex = e.zIndex,
+                                lifecycleState = lc
+                            )
+                        }
+                        windowEngine.restoreState(restored, desktopViewportW, desktopViewportH)
+                    }
+                    windowsHydrated = true
+                }
+            }
+
+            // Reflow saat rotasi / ukuran jendela host berubah
+            LaunchedEffect(desktopViewportW, desktopViewportH, isPortrait) {
+                windowEngine.updateViewportMetrics(
+                    taskbarHeightPx = taskbarHeightPx,
+                    minWidthPx = minWinWidthPx,
+                    minHeightPx = minWinHeightPx,
+                    compactPortrait = isPortrait
+                )
+                windowEngine.onViewportChanged(desktopViewportW, desktopViewportH)
+            }
+
+            // Auto-persist perubahan state jendela (debounced 250ms)
+            LaunchedEffect(windows, windowsHydrated) {
+                if (windowsHydrated) {
+                    delay(250L)
+                    container.desktopRepository.saveWindowStates(toEntities(windows))
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .focusRequester(focusRequester)
+                    .focusable()
+                    .onPreviewKeyEvent { keyEvent ->
+                        handleDesktopKeyEvent(
+                            event = keyEvent,
+                            engine = windowEngine,
+                            viewportW = desktopViewportW,
+                            viewportH = desktopViewportH,
+                            onCloseOverlays = { closeOverlays() },
+                            onToggleStartMenu = {
+                                val next = !startMenuOpen
+                                closeOverlays()
+                                startMenuOpen = next
+                            }
+                        )
+                    }
+            ) {
+            // Layer 1: Wallpaper edge-to-edge memenuhi seluruh layar fisik (termasuk cutout & bar sistem)
+            DesktopWallpaperLayer(wallpaper = activeWallpaper)
+
+            // Kontainer area desktop aman dari cutout/status bar/nav bar
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = safeStartDp, top = safeTopDp, end = safeEndDp, bottom = safeBottomDp)
+            ) {
+            // Layer 2: Tap backdrop untuk menutup popover
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { closeOverlays() }
+            )
+
+            // Layer 3: Desktop Shortcuts Drag & Drop (persisten via Room, density-aware)
+            DesktopShortcutsGrid(
+                icons = activeIcons,
+                isLightWallpaper = isLightWallpaper,
+                viewportWidthPx = desktopViewportW,
+                viewportHeightPx = desktopViewportH,
+                taskbarReserveDp = taskbarHeightDp,
+                onLaunchApp = { appId, label ->
+                    closeOverlays()
+                    val launchManager = com.nexora.system.launcher.ApplicationLaunchManager(
+                        context = context,
+                        onOpenInternalRoute = { internalId ->
+                            windowEngine.openOrFocus("win-$internalId", internalId, label, desktopViewportW, desktopViewportH)
+                        },
+                        onNotifyUser = { title, message -> pushNotification(title, message) },
+                    )
+                    launchManager.launch(appId)
+                },
+                onMoveIcon = { appId, newCol, newRow ->
+                    val updated = activeIcons.map { item ->
+                        if (item.appId == appId) item.copy(gridCol = newCol, gridRow = newRow)
+                        else item
+                    }
+                    scope.launch {
+                        container.desktopRepository.saveIcons(updated)
+                    }
+                }
+            )
+
+            // Layer 4: Snap Preview Guide Overlay
+            WindowSnapPreviewOverlay(
+                snapZone = snapPreviewZone,
+                maxWidth = usableWidthDp,
+                usableHeight = usableHeightDp
+            )
+
+            // Layer 5: Multi-Window Internal Layer (diurutkan berdasarkan zIndex)
+            windows.filterNot { it.isMinimized }.sortedBy { it.zIndex }.forEach { win ->
+                key(win.id) {
+                    DesktopWindowFrame(
+                        window = win,
+                        isActive = win.id == activeWindowId,
+                        isPortrait = isPortrait,
+                        maxWidth = usableWidthDp,
+                        usableHeight = usableHeightDp,
+                        viewportWidthPx = desktopViewportW,
+                        viewportHeightPx = desktopViewportH,
+                        onFocus = { windowEngine.focus(win.id) },
+                        onMoveBy = { dx, dy ->
+                            windowEngine.moveBy(win.id, dx, dy, desktopViewportW, desktopViewportH)
+                        },
+                        onResizeFromEdge = { edge, dx, dy ->
+                            windowEngine.resizeFromEdge(win.id, edge, dx, dy, desktopViewportW, desktopViewportH)
+                        },
+                        onSnapPreview = { zone -> snapPreviewZone = zone },
+                        onSnap = { zone -> windowEngine.snap(win.id, zone, desktopViewportW, desktopViewportH) },
+                        onRestore = { windowEngine.restore(win.id, desktopViewportW, desktopViewportH) },
+                        onMinimize = { windowEngine.minimize(win.id) },
+                        onToggleMaximize = { windowEngine.toggleMaximize(win.id, desktopViewportW, desktopViewportH) },
+                        onClose = {
+                            windowEngine.close(win.id)
+                            scope.launch { container.desktopRepository.deleteWindowState(win.id) }
+                        },
+                        detectSnapPreviewZone = { px, py ->
+                            windowEngine.detectSnapPreviewZone(px, py, desktopViewportW)
+                        }
+                    ) {
+                        when (win.appId) {
+                            "thispc" -> {
+                                var snapshot by remember { mutableStateOf<SystemSnapshot?>(null) }
+                                LaunchedEffect(Unit) {
+                                    snapshot = withContext(Dispatchers.IO) {
+                                        container.systemInfoProvider.snapshot()
+                                    }
+                                }
+                                Column(
+                                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text("This PC", style = MaterialTheme.typography.titleMedium)
+                                    val info = snapshot
+                                    if (info == null) {
+                                        Text("Memuat informasi perangkat...", style = MaterialTheme.typography.bodySmall)
+                                    } else {
+                                        Text(
+                                            "Perangkat: \${info.manufacturer} \${info.model}",
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                        Text(
+                                            "Android \${info.androidVersion} (API \${info.sdkInt}) · \${info.primaryAbi}",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Text(
+                                            "Penyimpanan: \${info.availableStorageMb} MB bebas / \${info.totalStorageMb} MB total",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Text(
+                                            "RAM: \${info.availableRamMb} MB bebas / \${info.totalRamMb} MB total",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        FilledTonalButton(onClick = {
+                                            windowEngine.openOrFocus("win-files", "files", "File Manager", desktopViewportW, desktopViewportH)
+                                        }) { Text("Buka File Manager") }
+                                        OutlinedButton(onClick = {
+                                            windowEngine.openOrFocus("win-settings", "settings", "Settings", desktopViewportW, desktopViewportH)
+                                        }) { Text("Settings & Advanced") }
+                                    }
+                                }
+                            }
+                            "uninstaller" -> {
+                                var userApps by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+                                LaunchedEffect(Unit) {
+                                    userApps = withContext(Dispatchers.IO) {
+                                        val pm = context.packageManager
+                                        runCatching {
+                                            pm.getInstalledApplications(0)
+                                                .filter { (it.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0 && it.packageName != context.packageName }
+                                                .map { pm.getApplicationLabel(it).toString() to it.packageName }
+                                                .sortedBy { it.first.lowercase() }
+                                                .take(40)
+                                        }.getOrDefault(emptyList())
+                                    }
+                                }
+                                Column(
+                                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text("Uninstaller & App Manager", style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        "Penghapusan aplikasi selalu melewati dialog konfirmasi resmi sistem Android.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    OutlinedButton(onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS)
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }.onFailure {
+                                            pushNotification("Uninstaller", "Tidak dapat membuka Pengaturan Aplikasi Android.")
+                                        }
+                                    }) { Text("Buka Pengaturan Aplikasi Android") }
+                                    if (userApps.isEmpty()) {
+                                        Text(
+                                            "Tidak ada aplikasi pengguna tambahan yang terlihat melalui izin Package Visibility.",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    } else {
+                                        userApps.forEach { (appLabel, pkgName) ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(appLabel, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text(pkgName, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                TextButton(onClick = {
+                                                    val delIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkgName"))
+                                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    runCatching { context.startActivity(delIntent) }.onFailure {
+                                                        pushNotification("Uninstaller", "Gagal meminta hapus paket $pkgName.")
+                                                    }
+                                                }) { Text("Uninstall") }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "recycle" -> Column(
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text("Recycle Bin", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "Recycle Bin kosong. Penghapusan file perangkat selalu dilakukan aman melalui konfirmasi Storage Access Framework (SAF).",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                FilledTonalButton(onClick = {
+                                    windowEngine.openOrFocus("win-files", "files", "File Manager", desktopViewportW, desktopViewportH)
+                                }) { Text("Buka File Manager") }
+                            }
+                            "files" -> SafFileExplorerPane(
+                                safFileManager = container.safFileManager,
+                                onInspectApk = { uri, name ->
+                                    pendingApkUri = uri to name
+                                    windowEngine.openOrFocus("win-apk", "apk", "APK Manager", desktopViewportW, desktopViewportH)
+                                }
+                            )
+                            "apk" -> ApkManagerPane(
+                                apkManager = container.apkInstallerManager,
+                                apkInspector = container.apkInspector,
+                                history = apkHistory,
+                                pendingApkUri = pendingApkUri,
+                                onClearPendingApk = { pendingApkUri = null },
+                                onRecordHistory = { entry ->
+                                    scope.launch { container.desktopRepository.recordApkInstall(entry) }
+                                }
+                            )
+                            "gpu" -> GpuManagerPane(
+                                gpuDetector = container.gpuDetector,
+                                selectedPreferenceKey = prefs.graphicsPreference,
+                                onPreferenceChanged = { mode ->
+                                    scope.launch {
+                                        container.desktopRepository.setGraphicsPreference(mode)
+                                    }
+                                    pushNotification("Preferensi GPU Diubah", "Mode grafis aktif: $mode")
+                                }
+                            )
+                            "sysinfo" -> SystemInfoPane(
+                                systemInfoProvider = container.systemInfoProvider,
+                                gpuDetector = container.gpuDetector,
+                                graphicsPreferenceKey = prefs.graphicsPreference
+                            )
+                            "runtime" -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "Backend aktif: \${container.wineBackend.status().state.name}",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                RuntimeManagerPane(
+                                    wineBackend = container.wineBackend,
+                                    box64Validator = container.box64Validator,
+                                    prefixManager = container.prefixManager
+                                )
+                            }
+                            "roadmap" -> Column(
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("Build & CI (Advanced Tool)", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "Target build: arm64-v8a · minSdk 29 (Android 10+) · Database: \${container.database.openHelper.databaseName ?: "nexora.db"}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Text(
+                                    "Shortcut desktop versi \${BuiltInAppRegistry.DESKTOP_SHORTCUTS_VERSION}: \${BuiltInAppRegistry.desktopShortcuts.joinToString { it.title }}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            "settings" -> Column(
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text("Pengaturan Tema & Wallpaper", style = MaterialTheme.typography.titleSmall)
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    DesktopWallpaper.entries.forEach { wp ->
+                                        FilterChip(
+                                            selected = activeWallpaper == wp,
+                                            onClick = {
+                                                scope.launch {
+                                                    container.desktopRepository.setWallpaper(wp.id)
+                                                    container.desktopRepository.setDarkTheme(wp.preferDark)
+                                                }
+                                                pushNotification("Wallpaper Diganti", "Wallpaper aktif: \${wp.displayName}")
+                                            },
+                                            label = { Text(wp.displayName) }
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    FilledTonalButton(onClick = {
+                                        val next = !prefs.darkTheme
+                                        scope.launch { container.desktopRepository.setDarkTheme(next) }
+                                        pushNotification("Tema Diubah", if (next) "Mode Gelap aktif" else "Mode Terang aktif")
+                                    }) {
+                                        Text(if (prefs.darkTheme) "Ganti ke Terang" else "Ganti ke Gelap")
+                                    }
+                                    FilledTonalButton(onClick = {
+                                        val next = !prefs.taskbarCentered
+                                        scope.launch { container.desktopRepository.setTaskbarCentered(next) }
+                                    }) {
+                                        Text(if (prefs.taskbarCentered) "Taskbar: Tengah" else "Taskbar: Kiri")
+                                    }
+                                }
+                                HorizontalDivider()
+                                Text("Advanced Tools (Developer)", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Alat teknis dipisahkan dari desktop utama dan tetap tersedia di sini.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(onClick = {
+                                        windowEngine.openOrFocus("win-runtime", "runtime", "Runtime Manager", desktopViewportW, desktopViewportH)
+                                    }) { Text("Runtime Manager") }
+                                    OutlinedButton(onClick = {
+                                        windowEngine.openOrFocus("win-apk", "apk", "APK Manager", desktopViewportW, desktopViewportH)
+                                    }) { Text("APK Manager") }
+                                    OutlinedButton(onClick = {
+                                        windowEngine.openOrFocus("win-gpu", "gpu", "GPU Inspector", desktopViewportW, desktopViewportH)
+                                    }) { Text("GPU Inspector") }
+                                    OutlinedButton(onClick = {
+                                        windowEngine.openOrFocus("win-sysinfo", "sysinfo", "System Info", desktopViewportW, desktopViewportH)
+                                    }) { Text("System Info") }
+                                    OutlinedButton(onClick = {
+                                        windowEngine.openOrFocus("win-roadmap", "roadmap", "Build & CI", desktopViewportW, desktopViewportH)
+                                    }) { Text("Build & CI") }
+                                }
+                            }
+                            else -> Text("Modul \${win.title} aktif (database: \${container.database.openHelper.databaseName ?: "nexora.db"})")
+                        }
+                    }
+                }
+            }
+
+            // Layer 6: Start Menu & App Drawer
+            if (startMenuOpen) {
+                Box(
+                    modifier = Modifier
+                        .align(if (prefs.taskbarCentered) Alignment.BottomCenter else Alignment.BottomStart)
+                        .padding(start = if (prefs.taskbarCentered) 0.dp else 12.dp, bottom = taskbarHeightDp + 8.dp)
+                ) {
+                    StartMenuAndAppDrawer(
+                        darkTheme = prefs.darkTheme,
+                        isPortrait = isPortrait,
+                        maxAvailableWidth = (usableWidthDp - 24.dp).coerceAtLeast(220.dp),
+                        maxAvailableHeight = (usableHeightDp - 16.dp).coerceAtLeast(180.dp),
+                        onLaunchApp = { appId, label ->
+                            startMenuOpen = false
+                            val launchManager = com.nexora.system.launcher.ApplicationLaunchManager(
+                                context = context,
+                                onOpenInternalRoute = { internalId ->
+                                    windowEngine.openOrFocus("win-$internalId", internalId, label, desktopViewportW, desktopViewportH)
+                                },
+                                onNotifyUser = { title, message -> pushNotification(title, message) },
+                            )
+                            launchManager.launch(appId)
+                        },
+                        onToggleTheme = {
+                            val next = !prefs.darkTheme
+                            scope.launch { container.desktopRepository.setDarkTheme(next) }
+                            pushNotification("Tema Diubah", if (next) "Mode Gelap aktif" else "Mode Terang aktif")
+                        },
+                        onDismiss = { startMenuOpen = false }
+                    )
+                }
+            }
+
+            // Layer 7: Clock & Calendar Popover
+            if (calendarOpen) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 12.dp, bottom = taskbarHeightDp + 8.dp)
+                ) {
+                    ClockCalendarPopover(
+                        maxAvailableWidth = (usableWidthDp - 24.dp).coerceAtLeast(220.dp),
+                        maxAvailableHeight = (usableHeightDp - 16.dp).coerceAtLeast(180.dp)
+                    )
+                }
+            }
+
+            // Layer 8: Notification Center & Quick Settings
+            if (notificationsOpen) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 12.dp, bottom = taskbarHeightDp + 8.dp)
+                ) {
+                    NotificationCenterPanel(
+                        notifications = notifications,
+                        darkTheme = prefs.darkTheme,
+                        taskbarCentered = prefs.taskbarCentered,
+                        maxAvailableWidth = (usableWidthDp - 24.dp).coerceAtLeast(220.dp),
+                        maxAvailableHeight = (usableHeightDp - 16.dp).coerceAtLeast(180.dp),
+                        onToggleTheme = {
+                            val next = !prefs.darkTheme
+                            scope.launch { container.desktopRepository.setDarkTheme(next) }
+                            pushNotification("Tema Diubah", if (next) "Mode Gelap aktif" else "Mode Terang aktif")
+                        },
+                        onToggleTaskbarAlignment = {
+                            val next = !prefs.taskbarCentered
+                            scope.launch { container.desktopRepository.setTaskbarCentered(next) }
+                        },
+                        onDismissItem = { id ->
+                            notifications = notifications.filterNot { it.id == id }
+                        },
+                        onClearAll = { notifications = emptyList() }
+                    )
+                }
+            }
+            }
+
+            // Layer 9: Taskbar Windows-inspired (latar belakang membentang hingga tepi bawah nav bar)
+            val taskbarBg = if (prefs.darkTheme) Color(0xEB0F172A) else Color(0xEBFFFFFF)
+            val taskbarFg = if (prefs.darkTheme) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+            val unreadCount = notifications.count { !it.isRead }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter),
+                color = taskbarBg,
+                tonalElevation = 8.dp
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = safeStartDp, end = safeEndDp, bottom = safeBottomDp)
+                        .height(taskbarHeightDp)
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = if (prefs.taskbarCentered && !isPortrait) Arrangement.Center else Arrangement.Start,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                val next = !startMenuOpen
+                                closeOverlays()
+                                startMenuOpen = next
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text("NEXORA", maxLines = 1)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        windows.take(if (isPortrait) 2 else 5).forEach { win ->
+                            val isFocused = win.id == activeWindowId && !win.isMinimized
+                            TextButton(
+                                onClick = {
+                                    closeOverlays()
+                                    windowEngine.toggleTaskbarWindow(win.id)
+                                }
+                            ) {
+                                Text(
+                                    text = win.title,
+                                    color = if (isFocused) MaterialTheme.colorScheme.primary else taskbarFg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        TextButton(
+                            onClick = {
+                                val next = !notificationsOpen
+                                closeOverlays()
+                                notificationsOpen = next
+                                if (next) {
+                                    notifications = notifications.map { it.copy(isRead = true) }
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (unreadCount > 0) "Notif ($unreadCount)" else "Notif",
+                                color = taskbarFg,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                val next = !calendarOpen
+                                closeOverlays()
+                                calendarOpen = next
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = currentTime.format(timeFormatter),
+                                    color = taskbarFg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1
+                                )
+                                if (!isPortrait) {
+                                    Text(
+                                        text = currentDate.format(dateFormatter),
+                                        color = taskbarFg.copy(alpha = 0.7f),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
+    }
+}
+`,
+  },
+];

@@ -1,0 +1,445 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    height: 100dvh;
+    min-height: 100dvh;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #050a1f;
+    font-family: var(--font-sans);
+    user-select: none;
+  }
+
+  .selectable-code,
+  pre,
+  code,
+  input,
+  textarea {
+    user-select: text;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.nexora-scrollbar::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.nexora-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.nexora-scrollbar::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.35);
+  border-radius: 9999px;
+}
+
+.nexora-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(96, 165, 250, 0.55);
+}
+
+/* NEXORA Glassmorphism 2.0 Design Tokens */
+.nexora-glass {
+  background: rgba(255, 255, 255, 0.84);
+  backdrop-filter: blur(22px) saturate(145%);
+  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  border: 1px solid rgba(59, 130, 246, 0.22);
+  box-shadow:
+    0 20px 50px rgba(15, 23, 42, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+.dark .nexora-glass {
+  background: linear-gradient(
+    145deg,
+    rgba(12, 23, 56, 0.78),
+    rgba(7, 13, 35, 0.84)
+  );
+  backdrop-filter: blur(26px) saturate(160%);
+  -webkit-backdrop-filter: blur(26px) saturate(160%);
+  border: 1px solid rgba(96, 165, 250, 0.26);
+  box-shadow:
+    0 24px 64px rgba(2, 6, 23, 0.65),
+    0 0 28px rgba(59, 130, 246, 0.14),
+    inset 0 1px 0 rgba(165, 180, 252, 0.2);
+}
+
+.nexora-glass-soft {
+  background: rgba(255, 255, 255, 0.68);
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+}
+
+.dark .nexora-glass-soft {
+  background: rgba(11, 21, 52, 0.62);
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  border: 1px solid rgba(129, 140, 248, 0.24);
+  box-shadow:
+    0 12px 32px rgba(2, 6, 23, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.nexora-neon-focus {
+  border-color: rgba(56, 189, 248, 0.52) !important;
+  box-shadow:
+    0 24px 60px rgba(2, 6, 23, 0.68),
+    0 0 24px rgba(59, 130, 246, 0.28),
+    0 0 42px rgba(139, 92, 246, 0.14),
+    inset 0 1px 0 rgba(191, 219, 254, 0.3) !important;
+}
+
+.nexora-brand-glow {
+  background: radial-gradient(
+      120% 90% at 15% 10%,
+      rgba(56, 189, 248, 0.42),
+      transparent 55%
+    ),
+    radial-gradient(
+      110% 90% at 88% 85%,
+      rgba(139, 92, 246, 0.48),
+      transparent 60%
+    ),
+    linear-gradient(155deg, rgba(16, 27, 74, 0.94), rgba(10, 14, 42, 0.96));
+}
+
+/* Smooth Shell Animations */
+@keyframes nexora-pop-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes nexora-slide-right-in {
+  from {
+    opacity: 0;
+    transform: translateX(18px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes nexora-window-open {
+  from {
+    opacity: 0;
+    transform: scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes nexora-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-nexora-pop {
+  animation: nexora-pop-in 190ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.animate-nexora-slide-right {
+  animation: nexora-slide-right-in 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.animate-nexora-window {
+  animation: nexora-window-open 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.animate-nexora-fade {
+  animation: nexora-fade-in 240ms ease-out;
+}
+
+/* Low-RAM Power Saver UI Mode */
+.nexora-power-saver .nexora-glass,
+.nexora-power-saver .nexora-glass-soft,
+.nexora-power-saver .nexora-settings-shell,
+.nexora-power-saver .nexora-settings-card,
+.nexora-no-transparency .nexora-glass,
+.nexora-no-transparency .nexora-glass-soft,
+.nexora-no-transparency .nexora-settings-shell,
+.nexora-no-transparency .nexora-settings-card {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.nexora-power-saver .nexora-glass,
+.nexora-power-saver .nexora-glass-soft {
+  box-shadow: 0 8px 20px rgba(2, 6, 23, 0.38) !important;
+}
+
+.nexora-power-saver *,
+.nexora-power-saver *::before,
+.nexora-power-saver *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+}
+
+/* NEXORA Settings Center Accent Variables & Glassmorphism Surfaces */
+:root {
+  --nexora-accent: #3b82f6;
+  --nexora-accent-2: #7c3aed;
+  --nexora-accent-glow: rgba(59, 130, 246, 0.4);
+  --nexora-safe-top: env(safe-area-inset-top, 0px);
+  --nexora-safe-right: env(safe-area-inset-right, 0px);
+  --nexora-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --nexora-safe-left: env(safe-area-inset-left, 0px);
+}
+
+.nexora-settings-shell {
+  background: linear-gradient(145deg, rgba(241, 245, 249, 0.96), rgba(226, 232, 240, 0.94));
+}
+
+.dark .nexora-settings-shell {
+  background:
+    radial-gradient(60% 45% at 15% 0%, rgba(59, 130, 246, 0.14), transparent 65%),
+    radial-gradient(50% 40% at 95% 15%, rgba(139, 92, 246, 0.16), transparent 65%),
+    linear-gradient(155deg, rgba(6, 13, 38, 0.96), rgba(9, 16, 46, 0.98));
+}
+
+.nexora-settings-sidebar {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(148, 163, 184, 0.32);
+}
+
+.dark .nexora-settings-sidebar {
+  background: linear-gradient(180deg, rgba(8, 17, 48, 0.84), rgba(6, 12, 34, 0.9));
+  border-color: rgba(96, 165, 250, 0.22);
+}
+
+.nexora-settings-card {
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+}
+
+.dark .nexora-settings-card {
+  background: linear-gradient(155deg, rgba(16, 28, 70, 0.56), rgba(10, 18, 48, 0.68));
+  border: 1px solid rgba(96, 165, 250, 0.26);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  box-shadow:
+    0 14px 36px rgba(2, 6, 23, 0.38),
+    inset 0 1px 0 rgba(191, 219, 254, 0.14);
+}
+
+.dark .nexora-settings-card:hover {
+  border-color: rgba(96, 165, 250, 0.38);
+}
+
+.nexora-settings-hero {
+  background:
+    radial-gradient(65% 140% at 82% 20%, rgba(168, 85, 247, 0.55), transparent 60%),
+    radial-gradient(70% 140% at 45% 95%, rgba(14, 165, 233, 0.52), transparent 65%),
+    linear-gradient(120deg, #071130 0%, #0d215c 46%, #2a1868 100%);
+  border: 1px solid rgba(125, 211, 252, 0.32);
+  box-shadow:
+    0 18px 40px rgba(2, 6, 23, 0.45),
+    inset 0 1px 0 rgba(224, 242, 254, 0.24);
+}
+
+.nexora-settings-active-nav {
+  background: linear-gradient(125deg, var(--nexora-accent), var(--nexora-accent-2));
+  box-shadow:
+    0 10px 26px var(--nexora-accent-glow),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  border: 1px solid rgba(191, 219, 254, 0.38);
+}
+
+.nexora-accent-btn {
+  background: linear-gradient(125deg, var(--nexora-accent), var(--nexora-accent-2));
+  box-shadow: 0 8px 20px var(--nexora-accent-glow);
+}
+
+.nexora-no-transparency .nexora-settings-card {
+  background: rgba(255, 255, 255, 0.98);
+}
+
+.dark.nexora-no-transparency .nexora-settings-card {
+  background: #0c1638;
+}
+
+.dark.nexora-no-transparency .nexora-glass {
+  background: #091230;
+}
+
+.nexora-no-transparency .nexora-glass {
+  background: #f8fafc;
+}
+
+/* ArtDesk Premium Glassmorphism Surface System (Runtime Manager & Assistant) */
+.artdesk-shell {
+  background: linear-gradient(155deg, rgba(241, 245, 249, 0.96), rgba(226, 232, 240, 0.92));
+}
+
+.dark .artdesk-shell {
+  background:
+    radial-gradient(58% 48% at 10% 0%, rgba(59, 130, 246, 0.16), transparent 62%),
+    radial-gradient(52% 46% at 96% 10%, rgba(139, 92, 246, 0.2), transparent 60%),
+    radial-gradient(60% 50% at 50% 100%, rgba(56, 189, 248, 0.08), transparent 65%),
+    linear-gradient(155deg, #070d25 0%, #091130 52%, #0c1338 100%);
+}
+
+.artdesk-hero {
+  background:
+    radial-gradient(62% 130% at 86% 15%, rgba(139, 92, 246, 0.38), transparent 62%),
+    radial-gradient(56% 120% at 24% 0%, rgba(56, 189, 248, 0.28), transparent 58%),
+    linear-gradient(125deg, #0a1438 0%, #11225e 48%, #261964 100%);
+  border: 1px solid rgba(125, 211, 252, 0.3);
+  box-shadow:
+    0 16px 36px rgba(2, 6, 23, 0.42),
+    inset 0 1px 0 rgba(224, 242, 254, 0.22);
+}
+
+.artdesk-card {
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.06);
+}
+
+.dark .artdesk-card {
+  background: linear-gradient(155deg, rgba(16, 27, 68, 0.62), rgba(10, 17, 46, 0.76));
+  border: 1px solid rgba(129, 140, 248, 0.24);
+  backdrop-filter: blur(18px) saturate(145%);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  box-shadow:
+    0 12px 30px rgba(2, 6, 23, 0.34),
+    inset 0 1px 0 rgba(191, 219, 254, 0.12);
+}
+
+.artdesk-subcard {
+  background: rgba(241, 245, 249, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.dark .artdesk-subcard {
+  background: rgba(11, 20, 52, 0.74);
+  border: 1px solid rgba(96, 165, 250, 0.2);
+}
+
+.dark .artdesk-subcard:hover {
+  border-color: rgba(125, 211, 252, 0.36);
+  background: rgba(15, 27, 68, 0.82);
+}
+
+.artdesk-assistant {
+  background: rgba(248, 250, 252, 0.94);
+  border-left: 1px solid rgba(148, 163, 184, 0.34);
+}
+
+.dark .artdesk-assistant {
+  background:
+    radial-gradient(90% 42% at 50% 0%, rgba(139, 92, 246, 0.22), transparent 65%),
+    radial-gradient(85% 36% at 50% 100%, rgba(56, 189, 248, 0.12), transparent 70%),
+    linear-gradient(180deg, rgba(16, 22, 62, 0.88), rgba(10, 15, 42, 0.94));
+  border-left: 1px solid rgba(129, 140, 248, 0.28);
+  backdrop-filter: blur(22px) saturate(150%);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+}
+
+.artdesk-btn-primary {
+  background: linear-gradient(115deg, #3b82f6 0%, #6366f1 55%, #8b5cf6 100%);
+  border: 1px solid rgba(196, 181, 253, 0.42);
+  box-shadow:
+    0 6px 18px rgba(79, 70, 229, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  transition: filter 150ms ease, transform 150ms ease;
+}
+
+.artdesk-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.09);
+}
+
+.artdesk-btn-secondary {
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.artdesk-btn-secondary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(125, 211, 252, 0.45);
+}
+
+.artdesk-btn-open {
+  background: linear-gradient(115deg, #0284c7 0%, #2563eb 100%);
+  border: 1px solid rgba(125, 211, 252, 0.45);
+  box-shadow:
+    0 6px 16px rgba(14, 165, 233, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  transition: filter 150ms ease;
+}
+
+.artdesk-btn-open:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.artdesk-premium-card {
+  background: linear-gradient(155deg, rgba(254, 243, 199, 0.55), rgba(237, 233, 254, 0.72));
+  border: 1px solid rgba(217, 119, 6, 0.28);
+}
+
+.dark .artdesk-premium-card {
+  background:
+    radial-gradient(90% 100% at 15% 15%, rgba(251, 191, 36, 0.16), transparent 60%),
+    linear-gradient(155deg, rgba(36, 26, 86, 0.8), rgba(18, 22, 62, 0.88));
+  border: 1px solid rgba(167, 139, 250, 0.36);
+  box-shadow:
+    0 10px 26px rgba(2, 6, 23, 0.32),
+    inset 0 1px 0 rgba(254, 243, 199, 0.16);
+}
+
+.nexora-power-saver .artdesk-card,
+.nexora-power-saver .artdesk-assistant,
+.nexora-no-transparency .artdesk-card,
+.nexora-no-transparency .artdesk-assistant {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.dark.nexora-no-transparency .artdesk-card {
+  background: #0d163a;
+}
+
+.dark.nexora-no-transparency .artdesk-assistant {
+  background: #0b1332;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

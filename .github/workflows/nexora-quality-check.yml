@@ -1,0 +1,253 @@
+name: NEXORA Quality Check
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexora-quality-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-check:
+    name: Lint, Manifest, C++20 Compile, Dependencies & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Prepare report directories
+        shell: bash
+        run: mkdir -p "$GITHUB_WORKSPACE/ci-reports" "$GITHUB_WORKSPACE/ci-reports/lint" "$GITHUB_WORKSPACE/ci-reports/tests"
+
+      - name: Set up Node.js 22 (for source extraction and TypeScript audit tests)
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Resolve Android Gradle project directory
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "settings.gradle.kts" ] && [ -f "app/build.gradle.kts" ]; then
+            PROJECT_DIR="$PWD"
+            LAYOUT="standalone-android"
+          elif [ -f "src/data/androidProject/index.ts" ]; then
+            PROJECT_DIR="$RUNNER_TEMP/nexora-android"
+            LAYOUT="hybrid-web-source"
+
+            echo "==> Installing Node dependencies before extracting Android sources..."
+            if [ -f "package-lock.json" ]; then
+              npm ci
+            else
+              npm install --no-audit --no-fund
+            fi
+
+            rm -rf "$PROJECT_DIR"
+            mkdir -p "$PROJECT_DIR"
+            OUT_DIR="$PROJECT_DIR" npx tsx -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              import { ALL_ANDROID_SOURCE_FILES } from "./src/data/androidProject/index.ts";
+              const root = process.env.OUT_DIR!;
+              for (const file of ALL_ANDROID_SOURCE_FILES) {
+                const target = path.join(root, file.path);
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, file.content, "utf8");
+              }
+              console.log("Materialized " + ALL_ANDROID_SOURCE_FILES.length + " Android project files into " + root);
+            '
+
+            rm -rf dist
+            npm run build
+            test -f dist/index.html
+            ls dist/assets/*.js >/dev/null
+            ls dist/assets/*.css >/dev/null
+            rm -rf "$PROJECT_DIR/app/src/main/assets"
+            mkdir -p "$PROJECT_DIR/app/src/main/assets"
+            cp -R dist/. "$PROJECT_DIR/app/src/main/assets/"
+          else
+            echo "ERROR: Neither settings.gradle.kts nor src/data/androidProject/index.ts found."
+            exit 1
+          fi
+
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "layout=$LAYOUT" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Run TypeScript typecheck & NEXORA source audit tests
+        id: ts_audit
+        if: steps.project.outputs.layout == 'hybrid-web-source'
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "==> npm run lint (tsc --noEmit)"
+            npm run lint
+            echo "==> npx tsx --test src/data/androidProject/stage1Audit.test.ts src/utils/*.test.ts"
+            npx tsx --test src/data/androidProject/stage1Audit.test.ts src/utils/*.test.ts
+          } 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/ts-lint-and-audit.log"
+
+      - name: Validate AndroidManifest.xml and license notices
+        id: manifest_check
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/manifest-validation.txt"
+          import xml.etree.ElementTree as ET
+          manifest = "app/src/main/AndroidManifest.xml"
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+          ns = "{http://schemas.android.com/apk/res/android}"
+          perms = [p.attrib.get(ns + "name", "") for p in root.findall("uses-permission")]
+          print("Permissions:", perms)
+          forbidden = {"android.permission.ACCESS_SUPERUSER", "android.permission.WRITE_EXTERNAL_STORAGE"}
+          bad = [p for p in perms if p in forbidden]
+          if bad:
+              raise SystemExit(f"ERROR: Forbidden permissions detected: {bad}")
+          feats = {f.attrib.get(ns + "glEsVersion", f.attrib.get(ns + "name", "")): f.attrib.get(ns + "required", "") for f in root.findall("uses-feature")}
+          print("Features:", feats)
+          if "0x00030000" not in feats:
+              raise SystemExit("ERROR: OpenGL ES 3.0 uses-feature missing from AndroidManifest.xml")
+          app = root.find("application")
+          if app is None:
+              raise SystemExit("ERROR: <application> element missing")
+          if app.attrib.get(ns + "usesCleartextTraffic") != "false":
+              raise SystemExit("ERROR: usesCleartextTraffic must be false")
+          print("PASS: AndroidManifest.xml XML structure, permissions, and security flags validated.")
+          PY
+
+          test -f THIRD_PARTY_NOTICES.md
+          grep -q "LGPL-2.1" THIRD_PARTY_NOTICES.md
+          grep -q "https://github.com/brunodev85/winlator" THIRD_PARTY_NOTICES.md
+          grep -q "https://gitlab.winehq.org/wine/wine" THIRD_PARTY_NOTICES.md
+          grep -q "https://github.com/ptitSeb/box64" THIRD_PARTY_NOTICES.md
+          grep -q "https://github.com/doitsujin/dxvk" THIRD_PARTY_NOTICES.md
+          echo "PASS: THIRD_PARTY_NOTICES.md verified." | tee -a "$GITHUB_WORKSPACE/ci-reports/manifest-validation.txt"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK, NDK r27c, and CMake 3.22.1
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.10.2"
+          cache-disabled: false
+          cache-read-only: true
+          workflow-job-context: "nexora-quality-check"
+
+      - name: Select Gradle command
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "$PROJECT_DIR/gradlew" ]; then
+            chmod +x "$PROJECT_DIR/gradlew"
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+          else
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+          fi
+
+      - name: Gradle validation & ARM64-only ABI gate
+        id: gradle_validate
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          $GRADLE_CMD projects verifyArm64OnlyPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/gradle-validation.log"
+
+      - name: Dependency verification report
+        id: deps_check
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          $GRADLE_CMD :app:dependencies --configuration debugRuntimeClasspath --stacktrace > "$GITHUB_WORKSPACE/ci-reports/dependencies-debug.txt" 2>&1
+          echo "PASS: Dependency graph generated for :app (debugRuntimeClasspath)."
+
+      - name: C++20 native compile validation (NDK r27c + CMake 3.22.1, arm64-v8a)
+        id: cpp_check
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          $GRADLE_CMD :core:native:externalNativeBuildDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/cpp-compile.log"
+
+      - name: Kotlin compilation & Android Lint across all modules
+        id: lint_check
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          set +e
+          $GRADLE_CMD compileDebugKotlin lintDebug --continue --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/gradle-lint.log"
+          LINT_RC=${PIPESTATUS[0]}
+          set -e
+          find . -path "*/build/reports/lint-results-*" -type f -exec cp {} "$GITHUB_WORKSPACE/ci-reports/lint/" \; 2>/dev/null || true
+          echo "lint_exit_code=$LINT_RC" >> "$GITHUB_OUTPUT"
+          exit "$LINT_RC"
+
+      - name: Run Android module JUnit unit tests
+        id: unit_tests
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          set +e
+          $GRADLE_CMD testDebugUnitTest --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/gradle-unit-tests.log"
+          TEST_RC=${PIPESTATUS[0]}
+          set -e
+          find . -path "*/build/reports/tests/*" -type f -name "*.xml" -exec cp {} "$GITHUB_WORKSPACE/ci-reports/tests/" \; 2>/dev/null || true
+          echo "test_exit_code=$TEST_RC" >> "$GITHUB_OUTPUT"
+          exit "$TEST_RC"
+
+      - name: Generate Quality Check summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/ci-reports" "$GITHUB_WORKSPACE/ci-reports/lint" "$GITHUB_WORKSPACE/ci-reports/tests"
+          {
+            echo "NEXORA Quality Check Report"
+            echo "==========================="
+            echo "Workflow: $GITHUB_WORKFLOW"
+            echo "Ref: $GITHUB_REF"
+            echo "Commit: $GITHUB_SHA"
+            echo "Project layout: ${{ steps.project.outputs.layout || 'unknown' }}"
+            echo "TypeScript lint & source audit: ${{ steps.ts_audit.outcome }}"
+            echo "Manifest & license validation: ${{ steps.manifest_check.outcome }}"
+            echo "Gradle & ARM64 policy validation: ${{ steps.gradle_validate.outcome }}"
+            echo "Dependency verification: ${{ steps.deps_check.outcome }}"
+            echo "C++20 NDK compile validation: ${{ steps.cpp_check.outcome }}"
+            echo "Kotlin compile & Android lint: ${{ steps.lint_check.outcome }}"
+            echo "JUnit unit tests: ${{ steps.unit_tests.outcome }}"
+          } > "$GITHUB_WORKSPACE/ci-reports/quality-status.txt"
+          cat "$GITHUB_WORKSPACE/ci-reports/quality-status.txt"
+
+      - name: Upload Quality Check reports (Lint, Logs, Tests, Dependencies)
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-quality-reports
+          path: ci-reports/
+          if-no-files-found: warn
+          retention-days: 30

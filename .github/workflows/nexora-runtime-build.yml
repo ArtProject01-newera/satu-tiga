@@ -1,0 +1,296 @@
+name: NEXORA Runtime Native ARM64 Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/data/androidProject/stage14BuiltInWindowsEngine.ts"
+      - "src/data/androidProject/stage11OneClickInstaller.ts"
+      - "src/data/androidProject/nativeAndRuntimeFiles.ts"
+      - "src/utils/builtInRuntimeCatalog.ts"
+      - "src/utils/elfInspector.ts"
+      - "src/utils/runtimeSelfTest.ts"
+      - ".github/workflows/nexora-runtime-build.yml"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexora-runtime-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-runtime-native:
+    name: Build & Verify ARM64-v8a Native Runtime Bridge
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Prepare runtime CI output directories
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/runtime-artifacts/native"
+          mkdir -p "$GITHUB_WORKSPACE/runtime-artifacts/reports"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Resolve Android Gradle project directory
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "settings.gradle.kts" ] && [ -f "runtime/builtin/build.gradle.kts" ]; then
+            PROJECT_DIR="$PWD"
+            LAYOUT="standalone-android"
+          elif [ -f "src/data/androidProject/index.ts" ]; then
+            PROJECT_DIR="$RUNNER_TEMP/nexora-runtime-android"
+            LAYOUT="hybrid-web-source"
+
+            if [ -f "package-lock.json" ]; then
+              npm ci
+            else
+              npm install --no-audit --no-fund
+            fi
+
+            rm -rf "$PROJECT_DIR"
+            mkdir -p "$PROJECT_DIR"
+            OUT_DIR="$PROJECT_DIR" npx tsx -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              import { ALL_ANDROID_SOURCE_FILES } from "./src/data/androidProject/index.ts";
+              const root = process.env.OUT_DIR!;
+              for (const file of ALL_ANDROID_SOURCE_FILES) {
+                const target = path.join(root, file.path);
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, file.content, "utf8");
+              }
+              console.log("Materialized " + ALL_ANDROID_SOURCE_FILES.length + " Android files into " + root);
+            '
+          else
+            echo "ERROR: Android project source not found."
+            exit 1
+          fi
+
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "layout=$LAYOUT" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK, NDK r27c, and CMake 3.22.1
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.10.2"
+          cache-disabled: false
+          cache-read-only: true
+          workflow-job-context: "nexora-runtime-build"
+
+      - name: Select Gradle command
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "$PROJECT_DIR/gradlew" ]; then
+            chmod +x "$PROJECT_DIR/gradlew"
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+          else
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build :core:native & :runtime:builtin (arm64-v8a) and run JUnit tests
+        id: build_native
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          $GRADLE_CMD verifyArm64OnlyPolicy :core:native:assembleRelease :runtime:builtin:compileDebugKotlin :runtime:builtin:compileReleaseKotlin :runtime:builtin:testDebugUnitTest :runtime:builtin:testReleaseUnitTest :runtime:builtin:assembleDebug :runtime:builtin:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/runtime-artifacts/reports/gradle-runtime.log"
+
+      - name: Inspect ELF64 AArch64 headers, dynamic deps, 16KB alignment, JNI exports, and SHA-256 manifest
+        id: verify_elf
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          LLVM_BIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="$LLVM_BIN/llvm-readelf"
+          NM="$LLVM_BIN/llvm-nm"
+          test -x "$READELF"
+          test -x "$NM"
+
+          SO_FILE=$(find core/native/build -name "libnexora_native.so" -path "*arm64-v8a*" | head -n1 || true)
+          if [ -z "$SO_FILE" ] || [ ! -f "$SO_FILE" ]; then
+            echo "ERROR: libnexora_native.so for arm64-v8a was not produced."
+            exit 1
+          fi
+
+          cp "$SO_FILE" "$GITHUB_WORKSPACE/runtime-artifacts/native/libnexora_native.so"
+          SO_COPY="$GITHUB_WORKSPACE/runtime-artifacts/native/libnexora_native.so"
+
+          ELF_HEADER=$("$READELF" -h "$SO_COPY")
+          echo "$ELF_HEADER" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-header.txt"
+          grep -q "ELF64" <<< "$ELF_HEADER"
+          grep -q "AArch64" <<< "$ELF_HEADER"
+
+          ELF_DYNAMIC=$("$READELF" -d "$SO_COPY")
+          echo "$ELF_DYNAMIC" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-dynamic.txt"
+
+          ELF_SEGMENTS=$("$READELF" -l "$SO_COPY")
+          echo "$ELF_SEGMENTS" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-segments.txt"
+
+          JNI_EXPORTS=$("$NM" -D --defined-only "$SO_COPY")
+          echo "$JNI_EXPORTS" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/jni-exports.txt"
+          grep -q "Java_com_nexora_runtime_wine_NativeRuntimeProbe_getPageSizeBytes" <<< "$JNI_EXPORTS"
+          grep -q "Java_com_nexora_runtime_wine_NativeRuntimeProbe_getAvailableStorageBytes" <<< "$JNI_EXPORTS"
+          grep -q "Java_com_nexora_runtime_wine_NativeRuntimeProbe_isArm64Compiled" <<< "$JNI_EXPORTS"
+          grep -q "Java_com_nexora_runtime_builtin_NativeEngineProbe_isArm64Abi" <<< "$JNI_EXPORTS"
+          grep -q "Java_com_nexora_runtime_builtin_NativeEngineProbe_hasVulkanLoader" <<< "$JNI_EXPORTS"
+
+          SO_SIZE=$(stat -c%s "$SO_COPY")
+          SO_SHA256=$(sha256sum "$SO_COPY" | awk '{print $1}')
+          (cd "$GITHUB_WORKSPACE/runtime-artifacts/native" && sha256sum "libnexora_native.so" > "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt")
+          (cd "$GITHUB_WORKSPACE/runtime-artifacts/native" && sha256sum -c "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt")
+
+          CATALOG_PATH="runtime/builtin/src/main/assets/builtin-runtime-catalog.json"
+          DYNAMIC_PATH="$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-dynamic.txt"
+          SEGMENTS_PATH="$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-segments.txt"
+          REPORT_PATH="$GITHUB_WORKSPACE/runtime-artifacts/reports/runtime-verification-report.json"
+          MANIFEST_PATH="$GITHUB_WORKSPACE/runtime-artifacts/reports/runtime-manifest-arm64.json"
+
+          CATALOG_PATH="$CATALOG_PATH" \
+          DYNAMIC_PATH="$DYNAMIC_PATH" \
+          SEGMENTS_PATH="$SEGMENTS_PATH" \
+          REPORT_PATH="$REPORT_PATH" \
+          MANIFEST_PATH="$MANIFEST_PATH" \
+          SO_SIZE="$SO_SIZE" \
+          SO_SHA256="$SO_SHA256" \
+          python3 - <<'PY'
+          import json, os, re
+
+          with open(os.environ["CATALOG_PATH"], "r", encoding="utf-8") as f:
+              catalog = json.load(f)
+          with open(os.environ["DYNAMIC_PATH"], "r", encoding="utf-8") as f:
+              dyn_text = f.read()
+          with open(os.environ["SEGMENTS_PATH"], "r", encoding="utf-8") as f:
+              seg_text = f.read()
+
+          needed = re.findall(r"Shared library:\s*\[([^\]]+)\]", dyn_text)
+          load_aligns = []
+          for line in seg_text.splitlines():
+              if line.strip().startswith("LOAD"):
+                  parts = line.split()
+                  if parts and parts[-1].startswith("0x"):
+                      load_aligns.append(int(parts[-1], 16))
+          max_align = max(load_aligns) if load_aligns else None
+          aligned_16k = all(a >= 16384 for a in load_aligns) if load_aligns else None
+
+          components = catalog.get("components", [])
+          bundled = [
+              c["id"] for c in components
+              if (c.get("bundledAssetPath") or c.get("releaseArtifactUrl"))
+              and c.get("verifiedSha256")
+              and (c.get("fileSizeBytes") or 0) > 0
+          ]
+
+          so_size = int(os.environ["SO_SIZE"])
+          so_sha = os.environ["SO_SHA256"]
+
+          report = {
+              "targetAbi": "arm64-v8a",
+              "minAndroidApi": 29,
+              "nativeBridgeBuilt": True,
+              "nativeBridge": {
+                  "fileName": "libnexora_native.so",
+                  "elfClass": "ELF64",
+                  "machine": "AArch64",
+                  "sizeBytes": so_size,
+                  "sha256": so_sha,
+                  "neededLibraries": needed,
+                  "maxLoadAlignBytes": max_align,
+                  "pageSize16kAligned": aligned_16k,
+                  "jniSymbolsVerified": True
+              },
+              "upstreamCatalogTotal": len(components),
+              "upstreamComponentsBundled": len(bundled),
+              "upstreamComponentsReady": bundled,
+              "honestRuntimeStatus": "READY" if len(bundled) >= 3 else "UNSUPPORTED",
+              "note": "libnexora_native.so bridge verified. Upstream Wine/Box64/Mesa/DXVK/VKD3D binaries are NOT claimed ready until genuinely compiled, signed, and hashed."
+          }
+
+          manifest = {
+              "schemaVersion": 1,
+              "targetAbi": "arm64-v8a",
+              "minAndroidApi": 29,
+              "nativeBridge": {
+                  "id": "nexora-native-bridge",
+                  "fileName": "libnexora_native.so",
+                  "androidAbi": "arm64-v8a",
+                  "fileSizeBytes": so_size,
+                  "sha256": so_sha,
+                  "neededLibraries": needed,
+                  "pageSize16kAligned": aligned_16k
+              },
+              "components": components
+          }
+
+          with open(os.environ["REPORT_PATH"], "w", encoding="utf-8") as f:
+              json.dump(report, f, indent=2)
+          with open(os.environ["MANIFEST_PATH"], "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+
+          if so_size <= 0 or not re.fullmatch(r"[0-9a-f]{64}", so_sha):
+              raise SystemExit("Invalid native bridge size or SHA-256 checksum.")
+          if aligned_16k is False:
+              raise SystemExit(f"libnexora_native.so is NOT 16KB aligned (align={max_align}).")
+          PY
+
+          cat "$GITHUB_WORKSPACE/runtime-artifacts/reports/runtime-verification-report.json"
+
+          tar -czf "$GITHUB_WORKSPACE/runtime-artifacts/nexora-runtime-native-arm64.tar.gz" \
+            -C "$GITHUB_WORKSPACE/runtime-artifacts" \
+            native/libnexora_native.so \
+            reports/SHA256SUMS.txt \
+            reports/runtime-manifest-arm64.json
+
+      - name: Strict validation gate (fail build if any check or artifact is invalid)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/native/libnexora_native.so"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-header.txt"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-dynamic.txt"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/elf-segments.txt"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/jni-exports.txt"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/runtime-verification-report.json"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/reports/runtime-manifest-arm64.json"
+          test -s "$GITHUB_WORKSPACE/runtime-artifacts/nexora-runtime-native-arm64.tar.gz"
+          (cd "$GITHUB_WORKSPACE/runtime-artifacts/native" && sha256sum -c "$GITHUB_WORKSPACE/runtime-artifacts/reports/SHA256SUMS.txt")
+          echo "All native runtime bridge validation gates passed."
+
+      - name: Upload native runtime bridge & verification report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-runtime-native-arm64
+          path: runtime-artifacts/
+          if-no-files-found: warn
+          retention-days: 30

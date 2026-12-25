@@ -1,0 +1,1558 @@
+import type { SourceFileEntry } from '../types';
+
+export const dataAndSystemFiles: SourceFileEntry[] = [
+  {
+    path: 'core/data/build.gradle.kts',
+    module: ':core:data',
+    language: 'gradle',
+    description: 'Modul Room Database dan DataStore Preferences.',
+    content: `plugins {
+    alias(libs.plugins.android.library)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.ksp)
+}
+
+android {
+    namespace = "com.nexora.data"
+    compileSdk = 35
+    defaultConfig {
+        minSdk = 29
+        ndk {
+            abiFilters.clear()
+            abiFilters += "arm64-v8a"
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    api(libs.androidx.room.runtime)
+    api(libs.androidx.room.ktx)
+    ksp(libs.androidx.room.compiler)
+    implementation(libs.androidx.datastore.preferences)
+    implementation(libs.kotlinx.coroutines.android)
+
+    testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.room.testing)
+}
+`,
+  },
+  {
+    path: 'core/data/src/main/java/com/nexora/data/NexoraDatabase.kt',
+    module: ':core:data',
+    language: 'kotlin',
+    description: 'Room DB untuk layout ikon desktop, catatan manifest runtime, dan log APK.',
+    content: `package com.nexora.data
+
+import android.content.Context
+import androidx.room.*
+import kotlinx.coroutines.flow.Flow
+
+@Entity(tableName = "desktop_icons")
+data class DesktopIconEntity(
+    @PrimaryKey val appId: String,
+    val label: String,
+    val gridCol: Int,
+    val gridRow: Int
+)
+
+@Entity(tableName = "runtime_records")
+data class RuntimeRecordEntity(
+    @PrimaryKey val runtimeId: String,
+    val displayName: String,
+    val version: String,
+    val abi: String,
+    val expectedSha256: String,
+    val verifiedSha256: String?,
+    val officialSourceUrl: String,
+    val licenseAccepted: Boolean,
+    val userConsentGranted: Boolean,
+    val state: String,
+    val updatedAtEpochMs: Long
+)
+
+@Entity(tableName = "window_states")
+data class WindowStateEntity(
+    @PrimaryKey val id: String,
+    val appId: String,
+    val title: String,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+    val restoreX: Float,
+    val restoreY: Float,
+    val restoreWidth: Float,
+    val restoreHeight: Float,
+    val isMinimized: Boolean,
+    val snapZone: String,
+    val zIndex: Int,
+    val lifecycleState: String,
+    val updatedAtEpochMs: Long
+)
+
+@Entity(tableName = "apk_install_history")
+data class ApkInstallHistoryEntity(
+    @PrimaryKey val id: String,
+    val fileName: String,
+    val packageName: String,
+    val versionLabel: String,
+    val sha256: String,
+    val arm64Status: String,
+    val installStatus: String,
+    val statusMessage: String,
+    val updatedAtEpochMs: Long
+)
+
+@Dao
+interface DesktopIconDao {
+    @Query("SELECT * FROM desktop_icons ORDER BY gridRow, gridCol")
+    fun observeAll(): Flow<List<DesktopIconEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(icons: List<DesktopIconEntity>)
+
+    @Query("DELETE FROM desktop_icons WHERE appId IN (:appIds)")
+    suspend fun deleteByIds(appIds: List<String>)
+}
+
+@Dao
+interface RuntimeRecordDao {
+    @Query("SELECT * FROM runtime_records ORDER BY displayName")
+    fun observeAll(): Flow<List<RuntimeRecordEntity>>
+
+    @Query("SELECT * FROM runtime_records WHERE runtimeId = :runtimeId LIMIT 1")
+    suspend fun getById(runtimeId: String): RuntimeRecordEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(record: RuntimeRecordEntity)
+
+    @Query("DELETE FROM runtime_records WHERE runtimeId = :runtimeId")
+    suspend fun deleteById(runtimeId: String)
+
+    @Query("DELETE FROM runtime_records")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface WindowStateDao {
+    @Query("SELECT * FROM window_states ORDER BY zIndex ASC")
+    fun observeAll(): Flow<List<WindowStateEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(states: List<WindowStateEntity>)
+
+    @Query("DELETE FROM window_states WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM window_states")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface ApkInstallHistoryDao {
+    @Query("SELECT * FROM apk_install_history ORDER BY updatedAtEpochMs DESC LIMIT 50")
+    fun observeRecent(): Flow<List<ApkInstallHistoryEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: ApkInstallHistoryEntity)
+
+    @Query("DELETE FROM apk_install_history")
+    suspend fun clearAll()
+}
+
+@Database(
+    entities = [
+        DesktopIconEntity::class,
+        RuntimeRecordEntity::class,
+        WindowStateEntity::class,
+        ApkInstallHistoryEntity::class
+    ],
+    version = 4,
+    exportSchema = false
+)
+abstract class NexoraDatabase : RoomDatabase() {
+    abstract fun desktopIconDao(): DesktopIconDao
+    abstract fun runtimeRecordDao(): RuntimeRecordDao
+    abstract fun windowStateDao(): WindowStateDao
+    abstract fun apkInstallHistoryDao(): ApkInstallHistoryDao
+
+    companion object {
+        @Volatile private var instance: NexoraDatabase? = null
+
+        val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS window_states (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        appId TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        x REAL NOT NULL,
+                        y REAL NOT NULL,
+                        width REAL NOT NULL,
+                        height REAL NOT NULL,
+                        restoreX REAL NOT NULL,
+                        restoreY REAL NOT NULL,
+                        restoreWidth REAL NOT NULL,
+                        restoreHeight REAL NOT NULL,
+                        isMinimized INTEGER NOT NULL,
+                        snapZone TEXT NOT NULL,
+                        zIndex INTEGER NOT NULL,
+                        lifecycleState TEXT NOT NULL,
+                        updatedAtEpochMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS apk_install_history (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        fileName TEXT NOT NULL,
+                        packageName TEXT NOT NULL,
+                        versionLabel TEXT NOT NULL,
+                        sha256 TEXT NOT NULL,
+                        arm64Status TEXT NOT NULL,
+                        installStatus TEXT NOT NULL,
+                        statusMessage TEXT NOT NULL,
+                        updatedAtEpochMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_3_4 = object : androidx.room.migration.Migration(3, 4) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                // Non-destructive desktop shortcut migration: remove legacy developer icons only,
+                // keep all other tables untouched, and preserve positions of valid user icons.
+                db.execSQL(
+                    "DELETE FROM desktop_icons WHERE appId IN ('files', 'runtime', 'apk', 'gpu', 'sysinfo', 'settings', 'roadmap')"
+                )
+                db.execSQL("INSERT OR IGNORE INTO desktop_icons (appId, label, gridCol, gridRow) VALUES ('thispc', 'This PC', 0, 0)")
+                db.execSQL("INSERT OR IGNORE INTO desktop_icons (appId, label, gridCol, gridRow) VALUES ('uninstaller', 'Uninstaller', 0, 1)")
+                db.execSQL("INSERT OR IGNORE INTO desktop_icons (appId, label, gridCol, gridRow) VALUES ('chrome', 'Chrome', 0, 2)")
+                db.execSQL("INSERT OR IGNORE INTO desktop_icons (appId, label, gridCol, gridRow) VALUES ('recycle', 'Recycle Bin', 0, 3)")
+            }
+        }
+
+        fun getInstance(context: Context): NexoraDatabase =
+            instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    NexoraDatabase::class.java,
+                    "nexora.db"
+                )
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .build()
+                    .also { instance = it }
+            }
+    }
+}
+`,
+  },
+  {
+    path: 'core/data/src/main/java/com/nexora/data/NexoraPreferences.kt',
+    module: ':core:data',
+    language: 'kotlin',
+    description: 'DataStore Preferences untuk tema, wallpaper, alignment taskbar, dan preferensi backend grafis.',
+    content: `package com.nexora.data
+
+import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.nexoraDataStore by preferencesDataStore(name = "nexora_settings")
+
+data class DesktopPreferencesModel(
+    val darkTheme: Boolean = true,
+    val wallpaperId: String = "dusk",
+    val taskbarCentered: Boolean = true,
+    val graphicsPreference: String = "auto",
+    val desktopShortcutsVersion: Int = 1
+)
+
+class NexoraPreferences(private val context: Context) {
+    private object Keys {
+        val DARK_THEME = booleanPreferencesKey("dark_theme")
+        val WALLPAPER_ID = stringPreferencesKey("wallpaper_id")
+        val TASKBAR_CENTERED = booleanPreferencesKey("taskbar_centered")
+        val GRAPHICS_PREFERENCE = stringPreferencesKey("graphics_preference")
+        val DESKTOP_SHORTCUTS_VERSION = intPreferencesKey("desktop_shortcuts_version")
+    }
+
+    val preferences: Flow<DesktopPreferencesModel> = context.nexoraDataStore.data.map { p ->
+        DesktopPreferencesModel(
+            darkTheme = p[Keys.DARK_THEME] ?: true,
+            wallpaperId = p[Keys.WALLPAPER_ID] ?: "dusk",
+            taskbarCentered = p[Keys.TASKBAR_CENTERED] ?: true,
+            graphicsPreference = p[Keys.GRAPHICS_PREFERENCE] ?: "auto",
+            desktopShortcutsVersion = p[Keys.DESKTOP_SHORTCUTS_VERSION] ?: 1
+        )
+    }
+
+    suspend fun updateDarkTheme(enabled: Boolean) {
+        context.nexoraDataStore.edit { it[Keys.DARK_THEME] = enabled }
+    }
+
+    suspend fun updateWallpaper(wallpaperId: String) {
+        context.nexoraDataStore.edit { it[Keys.WALLPAPER_ID] = wallpaperId }
+    }
+
+    suspend fun updateTaskbarCentered(enabled: Boolean) {
+        context.nexoraDataStore.edit { it[Keys.TASKBAR_CENTERED] = enabled }
+    }
+
+    suspend fun updateGraphicsPreference(mode: String) {
+        val normalized = when (mode.lowercase()) {
+            "vulkan", "opengles" -> mode.lowercase()
+            else -> "auto"
+        }
+        context.nexoraDataStore.edit { it[Keys.GRAPHICS_PREFERENCE] = normalized }
+    }
+
+    suspend fun updateDesktopShortcutsVersion(version: Int) {
+        context.nexoraDataStore.edit { it[Keys.DESKTOP_SHORTCUTS_VERSION] = version }
+    }
+}
+`,
+  },
+  {
+    path: 'core/system/build.gradle.kts',
+    module: ':core:system',
+    language: 'gradle',
+    description: 'Modul layanan sistem Android: GPU, SAF, PackageInstaller, SHA-256, logger.',
+    content: `plugins {
+    alias(libs.plugins.android.library)
+    alias(libs.plugins.kotlin.android)
+}
+
+android {
+    namespace = "com.nexora.system"
+    compileSdk = 35
+    defaultConfig {
+        minSdk = 29
+        ndk {
+            abiFilters.clear()
+            abiFilters += "arm64-v8a"
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    implementation(project(":core:native"))
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.documentfile)
+    implementation(libs.kotlinx.coroutines.android)
+    testImplementation(libs.junit)
+}
+`,
+  },
+  {
+    path: 'core/system/src/main/java/com/nexora/system/security/ChecksumVerifier.kt',
+    module: ':core:system',
+    language: 'kotlin',
+    description: 'Verifikator SHA-256 streaming untuk arsip runtime dan file APK.',
+    content: `package com.nexora.system.security
+
+import java.io.InputStream
+import java.security.MessageDigest
+
+object ChecksumVerifier {
+    private val HEX_64 = Regex("^[a-f0-9]{64}$")
+
+    fun normalize(sha256: String): String =
+        sha256.trim().lowercase().removePrefix("sha256:").replace(" ", "")
+
+    fun isValidHex(sha256: String): Boolean = HEX_64.matches(normalize(sha256))
+
+    fun computeSha256(input: InputStream): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(16 * 1024)
+        var read = input.read(buffer)
+        while (read > 0) {
+            digest.update(buffer, 0, read)
+            read = input.read(buffer)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun matches(actualSha256: String, expectedSha256: String): Boolean {
+        val a = normalize(actualSha256)
+        val e = normalize(expectedSha256)
+        return isValidHex(a) && isValidHex(e) && MessageDigest.isEqual(a.toByteArray(), e.toByteArray())
+    }
+}
+`,
+  },
+  {
+    path: 'core/system/src/main/java/com/nexora/system/gpu/GpuDetector.kt',
+    module: ':core:system',
+    language: 'kotlin',
+    description: 'GPU Manager lengkap: Auto/Vulkan/OpenGL ES selection, fallback eksplisit, parsing JSON JNI, compatibility check, dan log diagnostik jujur.',
+    content: `package com.nexora.system.gpu
+
+import com.nexora.nativecore.NexoraNativeBridge
+import com.nexora.system.logging.NexoraLogger
+import org.json.JSONObject
+
+enum class GraphicsPreference(val storageKey: String, val displayLabel: String) {
+    AUTO("auto", "Auto (Vulkan → OpenGL ES)"),
+    VULKAN("vulkan", "Prefer Vulkan"),
+    OPENGL_ES("opengles", "OpenGL ES");
+
+    companion object {
+        fun fromKey(key: String?): GraphicsPreference = when (key?.lowercase()) {
+            "vulkan" -> VULKAN
+            "opengles" -> OPENGL_ES
+            else -> AUTO
+        }
+    }
+}
+
+enum class GraphicsApi { VULKAN, OPENGL_ES, UNKNOWN }
+
+enum class DiagnosticSeverity { INFO, WARN, ERROR }
+
+data class GpuDiagnosticEntry(
+    val severity: DiagnosticSeverity,
+    val message: String
+)
+
+data class VulkanProbeInfo(
+    val libLoaded: Boolean = false,
+    val instanceOk: Boolean = false,
+    val apiVersionRaw: Int = 0,
+    val driverVersionRaw: Int = 0,
+    val deviceCount: Int = 0,
+    val hasGraphicsQueue: Boolean = false,
+    val hasComputeQueue: Boolean = false,
+    val vendor: String = "",
+    val vendorHex: String = "",
+    val renderer: String = "",
+    val deviceType: String = "UNKNOWN",
+    val error: String = ""
+) {
+    val isUsable: Boolean
+        get() = libLoaded && instanceOk && deviceCount > 0 && hasGraphicsQueue
+}
+
+data class GlesProbeInfo(
+    val libLoaded: Boolean = false,
+    val contextOk: Boolean = false,
+    val major: Int = 0,
+    val minor: Int = 0,
+    val vendor: String = "",
+    val renderer: String = "",
+    val version: String = "",
+    val shadingLanguageVersion: String = "",
+    val error: String = ""
+) {
+    val isUsable: Boolean
+        get() = libLoaded && contextOk && major >= 2
+}
+
+data class GpuCompatibilityCheck(
+    val id: String,
+    val label: String,
+    val passed: Boolean,
+    val detail: String
+)
+
+data class GpuCapabilities(
+    val preference: GraphicsPreference,
+    val selectedApi: GraphicsApi,
+    val fallbackUsed: Boolean,
+    val selectionReason: String,
+    val vulkanAvailable: Boolean,
+    val vulkanVersionRaw: Int,
+    val vulkanInfo: VulkanProbeInfo,
+    val glesFallbackAvailable: Boolean,
+    val glesInfo: GlesProbeInfo,
+    val compatibilityChecks: List<GpuCompatibilityCheck>,
+    val logs: List<GpuDiagnosticEntry>,
+    val nativeNote: String
+) {
+    fun summary(): String = when (selectedApi) {
+        GraphicsApi.VULKAN -> {
+            val ver = GpuDetector.formatVulkanVersion(vulkanVersionRaw)
+            val gpuName = vulkanInfo.renderer.ifBlank { "Vulkan GPU" }
+            "Vulkan $ver ($gpuName)"
+        }
+        GraphicsApi.OPENGL_ES -> {
+            val prefix = if (fallbackUsed) "OpenGL ES fallback" else "OpenGL ES"
+            "$prefix \${glesInfo.major}.\${glesInfo.minor} (\${glesInfo.renderer.ifBlank { "EGL" }})"
+        }
+        GraphicsApi.UNKNOWN -> "Driver grafis belum terdeteksi — tidak ada backend aktif"
+    }
+}
+
+class GpuDetector {
+    fun detect(preference: GraphicsPreference = GraphicsPreference.AUTO): GpuCapabilities {
+        if (!NexoraNativeBridge.isLibraryLoaded()) {
+            val err = "libnexora_native.so belum dimuat pada proses ini"
+            NexoraLogger.warn("GpuDetector", err)
+            return selectBackend(
+                preference = preference,
+                vulkan = VulkanProbeInfo(error = err),
+                gles = GlesProbeInfo(error = err),
+                nativeLogs = listOf(GpuDiagnosticEntry(DiagnosticSeverity.ERROR, err))
+            )
+        }
+
+        val jsonText = runCatching { NexoraNativeBridge.probeGpuDetailsJson() }
+            .onFailure { NexoraLogger.error("GpuDetector", "JNI probeGpuDetailsJson gagal", it) }
+            .getOrNull()
+
+        if (jsonText.isNullOrBlank()) {
+            val msg = "Hasil probing native kosong atau tidak valid"
+            return selectBackend(
+                preference = preference,
+                vulkan = VulkanProbeInfo(error = msg),
+                gles = GlesProbeInfo(error = msg),
+                nativeLogs = listOf(GpuDiagnosticEntry(DiagnosticSeverity.WARN, msg))
+            )
+        }
+
+        return runCatching {
+            val root = JSONObject(jsonText)
+            val vkObj = root.optJSONObject("vulkan") ?: JSONObject()
+            val glObj = root.optJSONObject("gles") ?: JSONObject()
+            val logArr = root.optJSONArray("logs")
+
+            val vk = VulkanProbeInfo(
+                libLoaded = vkObj.optBoolean("libLoaded", false),
+                instanceOk = vkObj.optBoolean("instanceOk", false),
+                apiVersionRaw = vkObj.optInt("apiVersionRaw", 0),
+                driverVersionRaw = vkObj.optInt("driverVersionRaw", 0),
+                deviceCount = vkObj.optInt("deviceCount", 0),
+                hasGraphicsQueue = vkObj.optBoolean("hasGraphicsQueue", false),
+                hasComputeQueue = vkObj.optBoolean("hasComputeQueue", false),
+                vendor = vkObj.optString("vendor", ""),
+                vendorHex = vkObj.optString("vendorHex", ""),
+                renderer = vkObj.optString("renderer", ""),
+                deviceType = vkObj.optString("deviceType", "UNKNOWN"),
+                error = vkObj.optString("error", "")
+            )
+            val gl = GlesProbeInfo(
+                libLoaded = glObj.optBoolean("libLoaded", false),
+                contextOk = glObj.optBoolean("contextOk", false),
+                major = glObj.optInt("major", 0),
+                minor = glObj.optInt("minor", 0),
+                vendor = glObj.optString("vendor", ""),
+                renderer = glObj.optString("renderer", ""),
+                version = glObj.optString("version", ""),
+                shadingLanguageVersion = glObj.optString("shadingLanguageVersion", ""),
+                error = glObj.optString("error", "")
+            )
+            val parsedLogs = buildList {
+                if (logArr != null) {
+                    for (i in 0 until logArr.length()) {
+                        val line = logArr.optString(i)
+                        val severity = when {
+                            line.startsWith("ERROR:") -> DiagnosticSeverity.ERROR
+                            line.startsWith("WARN:") -> DiagnosticSeverity.WARN
+                            else -> DiagnosticSeverity.INFO
+                        }
+                        add(GpuDiagnosticEntry(severity, line.removePrefix("INFO: ").removePrefix("WARN: ").removePrefix("ERROR: ")))
+                    }
+                }
+            }
+            selectBackend(preference, vk, gl, parsedLogs)
+        }.getOrElse { ex ->
+            val msg = "Gagal mengurai JSON GPU probe: \${ex.message}"
+            NexoraLogger.error("GpuDetector", msg, ex)
+            selectBackend(
+                preference = preference,
+                vulkan = VulkanProbeInfo(error = msg),
+                gles = GlesProbeInfo(error = msg),
+                nativeLogs = listOf(GpuDiagnosticEntry(DiagnosticSeverity.ERROR, msg))
+            )
+        }
+    }
+
+    companion object {
+        fun formatVulkanVersion(raw: Int): String {
+            if (raw <= 0) return "Tidak terdeteksi"
+            val major = (raw ushr 22) and 0x7F
+            val minor = (raw ushr 12) and 0x3FF
+            val patch = raw and 0xFFF
+            return "$major.$minor.$patch"
+        }
+
+        fun selectBackend(
+            preference: GraphicsPreference,
+            vulkan: VulkanProbeInfo,
+            gles: GlesProbeInfo,
+            nativeLogs: List<GpuDiagnosticEntry> = emptyList()
+        ): GpuCapabilities {
+            val logs = nativeLogs.toMutableList()
+            val vkOk = vulkan.isUsable
+            val glOk = gles.isUsable
+
+            var selected = GraphicsApi.UNKNOWN
+            var fallback = false
+            var reason: String
+
+            when (preference) {
+                GraphicsPreference.AUTO -> when {
+                    vkOk -> {
+                        selected = GraphicsApi.VULKAN
+                        reason = "Auto memilih Vulkan \${formatVulkanVersion(vulkan.apiVersionRaw)} sebagai prioritas utama."
+                        logs += GpuDiagnosticEntry(DiagnosticSeverity.INFO, reason)
+                    }
+                    glOk -> {
+                        selected = GraphicsApi.OPENGL_ES
+                        fallback = true
+                        reason = "Vulkan tidak tersedia atau gagal inisialisasi; otomatis fallback ke OpenGL ES \${gles.major}.\${gles.minor}."
+                        logs += GpuDiagnosticEntry(DiagnosticSeverity.WARN, reason)
+                    }
+                    else -> {
+                        reason = "Tidak ada driver Vulkan maupun OpenGL ES yang terverifikasi pada perangkat."
+                        logs += GpuDiagnosticEntry(DiagnosticSeverity.ERROR, reason)
+                    }
+                }
+
+                GraphicsPreference.VULKAN -> when {
+                    vkOk -> {
+                        selected = GraphicsApi.VULKAN
+                        reason = "Preferensi Vulkan aktif dan physical device terverifikasi."
+                        logs += GpuDiagnosticEntry(DiagnosticSeverity.INFO, reason)
+                    }
+                    glOk -> {
+                        selected = GraphicsApi.OPENGL_ES
+                        fallback = true
+                        val errPart = vulkan.error.ifBlank { "driver Vulkan tidak memenuhi syarat" }
+                        reason = "Vulkan diminta namun gagal ($errPart); fallback aman ke OpenGL ES \${gles.major}.\${gles.minor}."
+                        logs += GpuDiagnosticEntry(DiagnosticSeverity.WARN, reason)
+                    }
+                    else -> {
+                        reason = "Vulkan dan OpenGL ES keduanya tidak terdeteksi."
+                        logs += GpuDiagnosticEntry(DiagnosticSeverity.ERROR, reason)
+                    }
+                }
+
+                GraphicsPreference.OPENGL_ES -> when {
+                    glOk -> {
+                        selected = GraphicsApi.OPENGL_ES
+                        reason = "Preferensi OpenGL ES aktif (\${gles.major}.\${gles.minor})."
+                        logs += GpuDiagnosticEntry(DiagnosticSeverity.INFO, reason)
+                    }
+                    else -> {
+                        reason = "OpenGL ES diminta namun konteks EGL/GLES gagal diinisialisasi."
+                        logs += GpuDiagnosticEntry(DiagnosticSeverity.ERROR, reason)
+                    }
+                }
+            }
+
+            val checks = listOf(
+                GpuCompatibilityCheck(
+                    id = "vk_lib",
+                    label = "Library Vulkan (libvulkan.so)",
+                    passed = vulkan.libLoaded,
+                    detail = if (vulkan.libLoaded) "Dimuat dinamis via dlopen" else vulkan.error.ifBlank { "Tidak ditemukan" }
+                ),
+                GpuCompatibilityCheck(
+                    id = "vk_device",
+                    label = "Vulkan Physical Device & Queue",
+                    passed = vkOk,
+                    detail = if (vkOk) "\${vulkan.renderer} · API \${formatVulkanVersion(vulkan.apiVersionRaw)}" else "Perangkat Vulkan belum terdeteksi"
+                ),
+                GpuCompatibilityCheck(
+                    id = "gles_ctx",
+                    label = "OpenGL ES Fallback (EGL pbuffer)",
+                    passed = glOk,
+                    detail = if (glOk) "ES \${gles.major}.\${gles.minor} · \${gles.renderer}" else gles.error.ifBlank { "Konteks GLES tidak tersedia" }
+                ),
+                GpuCompatibilityCheck(
+                    id = "backend_ready",
+                    label = "Backend Grafis Aktif Terkonfirmasi",
+                    passed = selected != GraphicsApi.UNKNOWN,
+                    detail = reason
+                )
+            )
+
+            return GpuCapabilities(
+                preference = preference,
+                selectedApi = selected,
+                fallbackUsed = fallback,
+                selectionReason = reason,
+                vulkanAvailable = vkOk,
+                vulkanVersionRaw = vulkan.apiVersionRaw,
+                vulkanInfo = vulkan,
+                glesFallbackAvailable = glOk,
+                glesInfo = gles,
+                compatibilityChecks = checks,
+                logs = logs,
+                nativeNote = if (vkOk) "Vulkan terverifikasi via dlopen + vkCreateInstance" else if (glOk) "OpenGL ES terverifikasi via EGL pbuffer" else "Tidak ada driver terdeteksi"
+            )
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'core/system/src/main/java/com/nexora/system/files/SafFileManager.kt',
+    module: ':core:system',
+    language: 'kotlin',
+    description: 'Akses direktori Storage Access Framework lengkap: persistable URI permission, sorting, recursive search, metadata, dan error recovery.',
+    content: `package com.nexora.system.files
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
+import com.nexora.system.logging.NexoraLogger
+
+enum class SafSortField(val displayLabel: String) {
+    NAME("Nama"),
+    SIZE("Ukuran"),
+    DATE("Tanggal"),
+    TYPE("Tipe")
+}
+
+data class SafSortableItem(
+    val name: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val lastModifiedEpochMs: Long,
+    val extension: String
+)
+
+data class SafEntry(
+    val name: String,
+    val uri: Uri,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val lastModifiedEpochMs: Long,
+    val mimeType: String?,
+    val extension: String,
+    val isApk: Boolean
+)
+
+data class SafFileMetadata(
+    val name: String,
+    val uri: Uri,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val lastModifiedEpochMs: Long,
+    val mimeType: String?,
+    val extension: String,
+    val canRead: Boolean,
+    val canWrite: Boolean,
+    val isApk: Boolean
+)
+
+sealed class SafResult<out T> {
+    data class Success<T>(val value: T) : SafResult<T>()
+    data class PermissionDenied(val reason: String) : SafResult<Nothing>()
+    data class NotFound(val reason: String) : SafResult<Nothing>()
+    data class IoError(val reason: String) : SafResult<Nothing>()
+}
+
+class SafFileManager(private val context: Context) {
+
+    fun takePersistableReadPermission(treeUri: Uri): Boolean = runCatching {
+        context.contentResolver.takePersistableUriPermission(
+            treeUri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
+        )
+        true
+    }.onFailure {
+        NexoraLogger.warn("SafFileManager", "Tidak dapat menyimpan izin baca SAF: \${it.message}")
+    }.getOrDefault(false)
+
+    fun releasePersistablePermission(treeUri: Uri) {
+        runCatching {
+            context.contentResolver.releasePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+    }
+
+    fun listPersistedReadUris(): List<Uri> =
+        context.contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission }
+            .map { it.uri }
+
+    fun listDirectory(
+        directoryUri: Uri,
+        sortBy: SafSortField = SafSortField.NAME,
+        ascending: Boolean = true
+    ): SafResult<List<SafEntry>> {
+        return try {
+            val doc = DocumentFile.fromTreeUri(context, directoryUri)
+                ?: DocumentFile.fromSingleUri(context, directoryUri)
+                ?: return SafResult.NotFound("URI SAF tidak valid atau folder telah dipindahkan.")
+
+            if (!doc.exists()) {
+                return SafResult.NotFound("Folder tidak ditemukan di penyimpanan perangkat.")
+            }
+            if (!doc.canRead()) {
+                return SafResult.PermissionDenied("Izin baca untuk folder ini telah dicabut.")
+            }
+
+            val raw = doc.listFiles().map { file ->
+                val name = file.name ?: "unnamed"
+                val ext = name.substringAfterLast('.', "").lowercase()
+                SafEntry(
+                    name = name,
+                    uri = file.uri,
+                    isDirectory = file.isDirectory,
+                    sizeBytes = file.length(),
+                    lastModifiedEpochMs = file.lastModified(),
+                    mimeType = file.type,
+                    extension = ext,
+                    isApk = !file.isDirectory && (
+                        ext == "apk" || file.type == "application/vnd.android.package-archive"
+                    )
+                )
+            }
+            SafResult.Success(sortEntries(raw, sortBy, ascending))
+        } catch (sec: SecurityException) {
+            NexoraLogger.error("SafFileManager", "SecurityException saat membaca folder SAF", sec)
+            SafResult.PermissionDenied(sec.message ?: "Akses ditolak sistem Android.")
+        } catch (ex: Exception) {
+            NexoraLogger.error("SafFileManager", "Kesalahan membaca folder SAF", ex)
+            SafResult.IoError(ex.message ?: "Gagal membaca isi direktori.")
+        }
+    }
+
+    fun searchRecursive(
+        rootUri: Uri,
+        query: String,
+        maxDepth: Int = 4,
+        maxResults: Int = 100
+    ): SafResult<List<SafEntry>> {
+        val needle = query.trim()
+        if (needle.isEmpty()) return listDirectory(rootUri)
+
+        return try {
+            val root = DocumentFile.fromTreeUri(context, rootUri)
+                ?: return SafResult.NotFound("Root folder SAF tidak ditemukan.")
+            if (!root.canRead()) {
+                return SafResult.PermissionDenied("Izin baca root folder SAF dicabut.")
+            }
+            val matches = mutableListOf<SafEntry>()
+
+            fun walk(dir: DocumentFile, depth: Int) {
+                if (depth > maxDepth || matches.size >= maxResults) return
+                val children = runCatching { dir.listFiles() }.getOrDefault(emptyArray())
+                for (child in children) {
+                    if (matches.size >= maxResults) break
+                    val name = child.name ?: continue
+                    val ext = name.substringAfterLast('.', "").lowercase()
+                    if (name.contains(needle, ignoreCase = true)) {
+                        matches += SafEntry(
+                            name = name,
+                            uri = child.uri,
+                            isDirectory = child.isDirectory,
+                            sizeBytes = child.length(),
+                            lastModifiedEpochMs = child.lastModified(),
+                            mimeType = child.type,
+                            extension = ext,
+                            isApk = !child.isDirectory && ext == "apk"
+                        )
+                    }
+                    if (child.isDirectory) {
+                        walk(child, depth + 1)
+                    }
+                }
+            }
+
+            walk(root, 0)
+            SafResult.Success(sortEntries(matches, SafSortField.NAME, true))
+        } catch (sec: SecurityException) {
+            SafResult.PermissionDenied(sec.message ?: "Akses pencarian rekursif ditolak.")
+        } catch (ex: Exception) {
+            SafResult.IoError(ex.message ?: "Gagal melakukan pencarian subfolder.")
+        }
+    }
+
+    fun readMetadata(fileUri: Uri): SafResult<SafFileMetadata> {
+        return try {
+            val doc = DocumentFile.fromSingleUri(context, fileUri)
+                ?: return SafResult.NotFound("Berkas SAF tidak ditemukan.")
+            if (!doc.exists()) {
+                return SafResult.NotFound("Berkas sudah dihapus atau dipindahkan.")
+            }
+            val name = doc.name ?: "unnamed"
+            val ext = name.substringAfterLast('.', "").lowercase()
+            SafResult.Success(
+                SafFileMetadata(
+                    name = name,
+                    uri = doc.uri,
+                    isDirectory = doc.isDirectory,
+                    sizeBytes = doc.length(),
+                    lastModifiedEpochMs = doc.lastModified(),
+                    mimeType = doc.type,
+                    extension = ext,
+                    canRead = doc.canRead(),
+                    canWrite = doc.canWrite(),
+                    isApk = !doc.isDirectory && (
+                        ext == "apk" || doc.type == "application/vnd.android.package-archive"
+                    )
+                )
+            )
+        } catch (sec: SecurityException) {
+            SafResult.PermissionDenied(sec.message ?: "Izin baca metadata ditolak.")
+        } catch (ex: Exception) {
+            SafResult.IoError(ex.message ?: "Gagal membaca metadata berkas.")
+        }
+    }
+
+    companion object {
+        fun sortEntries(
+            entries: List<SafEntry>,
+            sortBy: SafSortField,
+            ascending: Boolean
+        ): List<SafEntry> {
+            val comparator = compareBy<SafEntry> {
+                when (sortBy) {
+                    SafSortField.NAME -> it.name.lowercase()
+                    SafSortField.SIZE -> it.sizeBytes
+                    SafSortField.DATE -> it.lastModifiedEpochMs
+                    SafSortField.TYPE -> it.extension.lowercase()
+                }
+            }.thenBy { it.name.lowercase() }
+
+            val ordered = if (ascending) entries.sortedWith(comparator)
+            else entries.sortedWith(comparator.reversed())
+            return ordered.sortedByDescending { it.isDirectory }
+        }
+
+        fun sortItems(
+            items: List<SafSortableItem>,
+            sortBy: SafSortField,
+            ascending: Boolean
+        ): List<SafSortableItem> {
+            val comparator = compareBy<SafSortableItem> {
+                when (sortBy) {
+                    SafSortField.NAME -> it.name.lowercase()
+                    SafSortField.SIZE -> it.sizeBytes
+                    SafSortField.DATE -> it.lastModifiedEpochMs
+                    SafSortField.TYPE -> it.extension.lowercase()
+                }
+            }.thenBy { it.name.lowercase() }
+
+            val ordered = if (ascending) items.sortedWith(comparator)
+            else items.sortedWith(comparator.reversed())
+            return ordered.sortedByDescending { it.isDirectory }
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'core/system/src/main/java/com/nexora/system/apk/ApkPackageInstallerManager.kt',
+    module: ':core:system',
+    language: 'kotlin',
+    description: 'Instalasi APK resmi berbasis Android PackageInstaller Session API + pre-flight ARM64 + permission check + wajib persetujuan sistem.',
+    content: `package com.nexora.system.apk
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import com.nexora.system.logging.NexoraLogger
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+sealed class InstallSessionState {
+    data object Idle : InstallSessionState()
+    data object Inspecting : InstallSessionState()
+    data class Blocked(val reason: String) : InstallSessionState()
+    data object CreatingSession : InstallSessionState()
+    data class Streaming(val sessionId: Int, val bytesCopied: Long) : InstallSessionState()
+    data class AwaitingUserConsent(val sessionId: Int, val message: String) : InstallSessionState()
+    data class Installing(val sessionId: Int) : InstallSessionState()
+    data class Succeeded(val sessionId: Int, val packageName: String?) : InstallSessionState()
+    data class Failed(
+        val sessionId: Int,
+        val statusCode: Int,
+        val message: String,
+        val recoveryHint: String
+    ) : InstallSessionState()
+}
+
+object ApkInstallStateBus {
+    private val _state = MutableStateFlow<InstallSessionState>(InstallSessionState.Idle)
+    val state: StateFlow<InstallSessionState> = _state.asStateFlow()
+
+    fun update(next: InstallSessionState) {
+        _state.value = next
+    }
+
+    fun reset() {
+        _state.value = InstallSessionState.Idle
+    }
+}
+
+class ApkPackageInstallerManager(private val context: Context) {
+
+    fun canRequestPackageInstalls(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+
+    fun buildUnknownSourcesSettingsIntent(): Intent? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:\${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        } else {
+            null
+        }
+
+    fun abandonSession(sessionId: Int) {
+        runCatching {
+            context.packageManager.packageInstaller.abandonSession(sessionId)
+            NexoraLogger.info("ApkInstaller", "Sesi PackageInstaller #$sessionId dibatalkan.")
+        }.onFailure {
+            NexoraLogger.warn("ApkInstaller", "Gagal membatalkan sesi #$sessionId: \${it.message}")
+        }
+    }
+
+    fun getActiveSessions(): List<PackageInstaller.SessionInfo> =
+        runCatching { context.packageManager.packageInstaller.mySessions }.getOrDefault(emptyList())
+
+    fun startInstallSession(
+        apkUri: Uri,
+        displayName: String,
+        inspector: ApkArm64Inspector? = null
+    ): Result<Int> {
+        if (!canRequestPackageInstalls()) {
+            val msg = "Izin REQUEST_INSTALL_PACKAGES belum diberikan oleh pengguna."
+            ApkInstallStateBus.update(InstallSessionState.Blocked(msg))
+            return Result.failure(SecurityException(msg))
+        }
+
+        if (inspector != null) {
+            ApkInstallStateBus.update(InstallSessionState.Inspecting)
+            val preflight = inspector.inspectFromUri(apkUri, displayName)
+            val report = preflight.getOrElse { err ->
+                val msg = err.message ?: "Gagal memeriksa APK sebelum sesi instalasi."
+                ApkInstallStateBus.update(InstallSessionState.Blocked(msg))
+                return Result.failure(err)
+            }
+            if (!report.arm64Compliant) {
+                val reason = report.blockingErrors.firstOrNull()
+                    ?: "APK tidak memenuhi kebijakan ARM64-v8a NEXORA."
+                ApkInstallStateBus.update(InstallSessionState.Blocked(reason))
+                return Result.failure(IllegalArgumentException(reason))
+            }
+        }
+
+        var createdSessionId = -1
+        return runCatching {
+            ApkInstallStateBus.update(InstallSessionState.CreatingSession)
+            val installer = context.packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppLabel(displayName)
+            }
+            val sessionId = installer.createSession(params)
+            createdSessionId = sessionId
+
+            installer.openSession(sessionId).use { session ->
+                val input = context.contentResolver.openInputStream(apkUri)
+                    ?: error("Tidak dapat membuka stream APK melalui SAF.")
+                input.use { src ->
+                    session.openWrite(displayName, 0, -1).use { out ->
+                        val buffer = ByteArray(16 * 1024)
+                        var total = 0L
+                        var read = src.read(buffer)
+                        while (read > 0) {
+                            out.write(buffer, 0, read)
+                            total += read
+                            ApkInstallStateBus.update(InstallSessionState.Streaming(sessionId, total))
+                            read = src.read(buffer)
+                        }
+                        session.fsync(out)
+                    }
+                }
+
+                val intent = Intent(context, PackageInstallResultReceiver::class.java).apply {
+                    putExtra(PackageInstaller.EXTRA_SESSION_ID, sessionId)
+                }
+                val mutabilityFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_MUTABLE
+                } else {
+                    0
+                }
+                val pendingIntent = PendingIntent.getBroadcast(
+                    context,
+                    sessionId,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or mutabilityFlag
+                )
+                ApkInstallStateBus.update(InstallSessionState.Installing(sessionId))
+                session.commit(pendingIntent.intentSender)
+            }
+            sessionId
+        }.onFailure { err ->
+            if (createdSessionId >= 0) {
+                abandonSession(createdSessionId)
+            }
+            NexoraLogger.error("ApkInstaller", "Gagal memulai sesi PackageInstaller", err)
+            ApkInstallStateBus.update(
+                InstallSessionState.Failed(
+                    sessionId = createdSessionId,
+                    statusCode = PackageInstaller.STATUS_FAILURE,
+                    message = err.message ?: "Stream instalasi terputus.",
+                    recoveryHint = mapStatusToRecoveryHint(PackageInstaller.STATUS_FAILURE)
+                )
+            )
+        }
+    }
+
+    companion object {
+        fun mapStatusToRecoveryHint(statusCode: Int): String = when (statusCode) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION ->
+                "Lanjutkan konfirmasi instalasi pada dialog resmi sistem Android."
+            PackageInstaller.STATUS_FAILURE_ABORTED ->
+                "Instalasi dibatalkan. Anda dapat memulai ulang sesi PackageInstaller kapan saja."
+            PackageInstaller.STATUS_FAILURE_BLOCKED ->
+                "Periksa izin sumber tak dikenal (REQUEST_INSTALL_PACKAGES) atau kebijakan keamanan perangkat."
+            PackageInstaller.STATUS_FAILURE_CONFLICT ->
+                "Konflik tanda tangan (signature) dengan paket yang sudah terpasang. Copot versi lama bila aman."
+            PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
+                "APK tidak kompatibel dengan arm64-v8a atau versi Android perangkat (API 29+)."
+            PackageInstaller.STATUS_FAILURE_INVALID ->
+                "Arsip APK rusak atau tanda tangan V2/V3 tidak valid. Verifikasi ulang SHA-256."
+            PackageInstaller.STATUS_FAILURE_STORAGE ->
+                "Ruang penyimpanan perangkat tidak mencukupi. Kosongkan ruang lalu coba lagi."
+            else ->
+                "Periksa izin berkas SAF dan log NEXORA/ApkInstaller sebelum mencoba ulang."
+        }
+    }
+}
+
+class PackageInstallResultReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
+        val packageName = intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
+
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                // Wajib meneruskan dialog persetujuan Android — tidak pernah dilewati.
+                val confirmIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+                ApkInstallStateBus.update(
+                    InstallSessionState.AwaitingUserConsent(
+                        sessionId = sessionId,
+                        message = "Dialog konfirmasi sistem Android dibuka. Tinjau izin lalu setujui atau batalkan."
+                    )
+                )
+                if (confirmIntent != null) {
+                    confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(confirmIntent) }.onFailure { err ->
+                        NexoraLogger.error("ApkInstaller", "Gagal membuka dialog konfirmasi Android", err)
+                        ApkInstallStateBus.update(
+                            InstallSessionState.Failed(
+                                sessionId = sessionId,
+                                statusCode = PackageInstaller.STATUS_FAILURE,
+                                message = "Tidak dapat membuka dialog konfirmasi sistem: \${err.message}",
+                                recoveryHint = ApkPackageInstallerManager.mapStatusToRecoveryHint(PackageInstaller.STATUS_FAILURE)
+                            )
+                        )
+                    }
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> {
+                NexoraLogger.info("ApkInstaller", "Instalasi sukses: $packageName (sesi #$sessionId)")
+                ApkInstallStateBus.update(InstallSessionState.Succeeded(sessionId, packageName))
+            }
+            else -> {
+                val hint = ApkPackageInstallerManager.mapStatusToRecoveryHint(status)
+                NexoraLogger.warn("ApkInstaller", "Instalasi gagal ($status): $message")
+                ApkInstallStateBus.update(
+                    InstallSessionState.Failed(
+                        sessionId = sessionId,
+                        statusCode = status,
+                        message = message.ifBlank { "Instalasi ditolak oleh Android PackageInstaller." },
+                        recoveryHint = hint
+                    )
+                )
+            }
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'core/data/src/main/java/com/nexora/data/repository/DesktopRepository.kt',
+    module: ':core:data',
+    language: 'kotlin',
+    description: 'Repository sederhana untuk abstraksi Room & DataStore di DI container.',
+    content: `package com.nexora.data.repository
+
+import com.nexora.data.ApkInstallHistoryEntity
+import com.nexora.data.DesktopIconEntity
+import com.nexora.data.DesktopPreferencesModel
+import com.nexora.data.NexoraDatabase
+import com.nexora.data.NexoraPreferences
+import com.nexora.data.RuntimeRecordEntity
+import com.nexora.data.WindowStateEntity
+import kotlinx.coroutines.flow.Flow
+
+interface DesktopRepository {
+    val preferences: Flow<DesktopPreferencesModel>
+    val desktopIcons: Flow<List<DesktopIconEntity>>
+    val runtimeRecords: Flow<List<RuntimeRecordEntity>>
+    val windowStates: Flow<List<WindowStateEntity>>
+    val apkInstallHistory: Flow<List<ApkInstallHistoryEntity>>
+    suspend fun saveIcons(icons: List<DesktopIconEntity>)
+    suspend fun removeIcons(appIds: List<String>)
+    suspend fun saveRuntimeRecord(record: RuntimeRecordEntity)
+    suspend fun getRuntimeRecord(runtimeId: String): RuntimeRecordEntity?
+    suspend fun deleteRuntimeRecord(runtimeId: String)
+    suspend fun clearRuntimeRecords()
+    suspend fun saveWindowStates(states: List<WindowStateEntity>)
+    suspend fun deleteWindowState(id: String)
+    suspend fun recordApkInstall(entry: ApkInstallHistoryEntity)
+    suspend fun clearApkInstallHistory()
+    suspend fun setDarkTheme(enabled: Boolean)
+    suspend fun setWallpaper(wallpaperId: String)
+    suspend fun setTaskbarCentered(enabled: Boolean)
+    suspend fun setGraphicsPreference(mode: String)
+    suspend fun setDesktopShortcutsVersion(version: Int)
+}
+
+class DefaultDesktopRepository(
+    private val database: NexoraDatabase,
+    private val dataStore: NexoraPreferences
+) : DesktopRepository {
+    override val preferences: Flow<DesktopPreferencesModel> = dataStore.preferences
+    override val desktopIcons: Flow<List<DesktopIconEntity>> = database.desktopIconDao().observeAll()
+    override val runtimeRecords: Flow<List<RuntimeRecordEntity>> = database.runtimeRecordDao().observeAll()
+    override val windowStates: Flow<List<WindowStateEntity>> = database.windowStateDao().observeAll()
+    override val apkInstallHistory: Flow<List<ApkInstallHistoryEntity>> =
+        database.apkInstallHistoryDao().observeRecent()
+
+    override suspend fun saveIcons(icons: List<DesktopIconEntity>) {
+        database.desktopIconDao().upsertAll(icons)
+    }
+
+    override suspend fun removeIcons(appIds: List<String>) {
+        if (appIds.isNotEmpty()) {
+            database.desktopIconDao().deleteByIds(appIds)
+        }
+    }
+
+    override suspend fun saveRuntimeRecord(record: RuntimeRecordEntity) {
+        database.runtimeRecordDao().upsert(record)
+    }
+
+    override suspend fun getRuntimeRecord(runtimeId: String): RuntimeRecordEntity? =
+        database.runtimeRecordDao().getById(runtimeId)
+
+    override suspend fun deleteRuntimeRecord(runtimeId: String) {
+        database.runtimeRecordDao().deleteById(runtimeId)
+    }
+
+    override suspend fun clearRuntimeRecords() {
+        database.runtimeRecordDao().deleteAll()
+    }
+
+    override suspend fun saveWindowStates(states: List<WindowStateEntity>) {
+        database.windowStateDao().upsertAll(states)
+    }
+
+    override suspend fun deleteWindowState(id: String) {
+        database.windowStateDao().deleteById(id)
+    }
+
+    override suspend fun recordApkInstall(entry: ApkInstallHistoryEntity) {
+        database.apkInstallHistoryDao().upsert(entry)
+    }
+
+    override suspend fun clearApkInstallHistory() {
+        database.apkInstallHistoryDao().clearAll()
+    }
+
+    override suspend fun setDarkTheme(enabled: Boolean) {
+        dataStore.updateDarkTheme(enabled)
+    }
+
+    override suspend fun setWallpaper(wallpaperId: String) {
+        dataStore.updateWallpaper(wallpaperId)
+    }
+
+    override suspend fun setTaskbarCentered(enabled: Boolean) {
+        dataStore.updateTaskbarCentered(enabled)
+    }
+
+    override suspend fun setGraphicsPreference(mode: String) {
+        dataStore.updateGraphicsPreference(mode)
+    }
+
+    override suspend fun setDesktopShortcutsVersion(version: Int) {
+        dataStore.updateDesktopShortcutsVersion(version)
+    }
+}
+`,
+  },
+  {
+    path: 'core/system/src/main/java/com/nexora/system/info/SystemInfoProvider.kt',
+    module: ':core:system',
+    language: 'kotlin',
+    description: 'Penyedia informasi perangkat Android 10+ lengkap: CPU ABI & fitur JNI, RAM, storage (StatFs), evaluasi kompatibilitas, dan ekspor laporan diagnostik.',
+    content: `package com.nexora.system.info
+
+import android.app.ActivityManager
+import android.content.Context
+import android.os.Build
+import android.os.StatFs
+import com.nexora.nativecore.NexoraNativeBridge
+import com.nexora.system.gpu.GpuCapabilities
+
+enum class CheckStatus { PASS, WARN, FAIL }
+
+data class DeviceCompatibilityCheck(
+    val id: String,
+    val label: String,
+    val status: CheckStatus,
+    val detail: String
+)
+
+data class DeviceCompatibilityReport(
+    val allRequiredPassed: Boolean,
+    val checks: List<DeviceCompatibilityCheck>
+)
+
+data class SystemSnapshot(
+    val manufacturer: String,
+    val model: String,
+    val hardware: String,
+    val board: String,
+    val androidVersion: String,
+    val sdkInt: Int,
+    val primaryAbi: String,
+    val supportedAbis: List<String>,
+    val supported64BitAbis: List<String>,
+    val cpuCoreCount: Int,
+    val cpuFeaturesSummary: String,
+    val cpuNativeDetailsJson: String,
+    val totalRamMb: Long,
+    val availableRamMb: Long,
+    val lowMemory: Boolean,
+    val ramThresholdMb: Long,
+    val totalStorageMb: Long,
+    val availableStorageMb: Long,
+    val usedStorageMb: Long,
+    val isArm64OnlyCompliant: Boolean
+)
+
+object CompatibilityEvaluator {
+    const val MIN_SDK_REQUIRED = 29
+    const val RECOMMENDED_RAM_MB = 4096L
+    const val RECOMMENDED_FREE_STORAGE_MB = 2048L
+
+    fun evaluate(
+        sdkInt: Int,
+        supportedAbis: List<String>,
+        totalRamMb: Long,
+        availableStorageMb: Long,
+        gpuConfirmed: Boolean,
+        gpuSummary: String
+    ): DeviceCompatibilityReport {
+        val hasArm64 = supportedAbis.contains("arm64-v8a")
+        val checks = listOf(
+            DeviceCompatibilityCheck(
+                id = "sdk",
+                label = "Versi Android (minSdk 29)",
+                status = if (sdkInt >= MIN_SDK_REQUIRED) CheckStatus.PASS else CheckStatus.FAIL,
+                detail = if (sdkInt >= MIN_SDK_REQUIRED) "API $sdkInt memenuhi syarat Android 10+" else "API $sdkInt di bawah minimum API 29"
+            ),
+            DeviceCompatibilityCheck(
+                id = "abi",
+                label = "Arsitektur CPU arm64-v8a",
+                status = if (hasArm64) CheckStatus.PASS else CheckStatus.FAIL,
+                detail = if (hasArm64) "Mendukung arm64-v8a (\${supportedAbis.joinToString()})" else "ABI arm64-v8a tidak ditemukan"
+            ),
+            DeviceCompatibilityCheck(
+                id = "ram",
+                label = "Kapasitas RAM",
+                status = when {
+                    totalRamMb >= RECOMMENDED_RAM_MB -> CheckStatus.PASS
+                    totalRamMb >= 2048L -> CheckStatus.WARN
+                    else -> CheckStatus.FAIL
+                },
+                detail = "$totalRamMb MB terdeteksi (rekomendasi >= $RECOMMENDED_RAM_MB MB)"
+            ),
+            DeviceCompatibilityCheck(
+                id = "storage",
+                label = "Ruang Penyimpanan Kosong",
+                status = when {
+                    availableStorageMb >= RECOMMENDED_FREE_STORAGE_MB -> CheckStatus.PASS
+                    availableStorageMb >= 512L -> CheckStatus.WARN
+                    else -> CheckStatus.FAIL
+                },
+                detail = "$availableStorageMb MB tersedia (rekomendasi >= $RECOMMENDED_FREE_STORAGE_MB MB)"
+            ),
+            DeviceCompatibilityCheck(
+                id = "gpu",
+                label = "Driver GPU (Vulkan / OpenGL ES)",
+                status = if (gpuConfirmed) CheckStatus.PASS else CheckStatus.WARN,
+                detail = gpuSummary
+            )
+        )
+        val requiredOk = checks.none { (it.id == "sdk" || it.id == "abi") && it.status == CheckStatus.FAIL }
+        return DeviceCompatibilityReport(allRequiredPassed = requiredOk, checks = checks)
+    }
+}
+
+class SystemInfoProvider(private val context: Context) {
+    fun snapshot(): SystemSnapshot {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+
+        val (totalStorageMb, availStorageMb) = runCatching {
+            val stat = StatFs(context.filesDir.absolutePath)
+            val total = stat.totalBytes / (1024L * 1024L)
+            val avail = stat.availableBytes / (1024L * 1024L)
+            total to avail
+        }.getOrDefault(0L to 0L)
+
+        val abis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+        val abis64 = Build.SUPPORTED_64_BIT_ABIS?.toList().orEmpty()
+        val primary = abis.firstOrNull() ?: "unknown"
+        val cpuSummary = if (NexoraNativeBridge.isLibraryLoaded()) {
+            runCatching { NexoraNativeBridge.getCpuSummary() }.getOrDefault("native-probe-error")
+        } else {
+            "native-lib-not-loaded"
+        }
+        val cpuJson = if (NexoraNativeBridge.isLibraryLoaded()) {
+            runCatching { NexoraNativeBridge.probeCpuDetailsJson() }.getOrDefault("")
+        } else {
+            ""
+        }
+
+        return SystemSnapshot(
+            manufacturer = Build.MANUFACTURER.orEmpty(),
+            model = Build.MODEL.orEmpty(),
+            hardware = Build.HARDWARE.orEmpty(),
+            board = Build.BOARD.orEmpty(),
+            androidVersion = Build.VERSION.RELEASE.orEmpty(),
+            sdkInt = Build.VERSION.SDK_INT,
+            primaryAbi = primary,
+            supportedAbis = abis,
+            supported64BitAbis = abis64,
+            cpuCoreCount = Runtime.getRuntime().availableProcessors(),
+            cpuFeaturesSummary = cpuSummary,
+            cpuNativeDetailsJson = cpuJson,
+            totalRamMb = memInfo.totalMem / (1024L * 1024L),
+            availableRamMb = memInfo.availMem / (1024L * 1024L),
+            lowMemory = memInfo.lowMemory,
+            ramThresholdMb = memInfo.threshold / (1024L * 1024L),
+            totalStorageMb = totalStorageMb,
+            availableStorageMb = availStorageMb,
+            usedStorageMb = (totalStorageMb - availStorageMb).coerceAtLeast(0L),
+            isArm64OnlyCompliant = abis.contains("arm64-v8a")
+        )
+    }
+
+    fun formatDiagnosticReport(snapshot: SystemSnapshot, gpu: GpuCapabilities): String = buildString {
+        appendLine("=== NEXORA Device Diagnostic Report ===")
+        appendLine("Perangkat : \${snapshot.manufacturer} \${snapshot.model} (\${snapshot.hardware}/\${snapshot.board})")
+        appendLine("Android   : \${snapshot.androidVersion} (API \${snapshot.sdkInt})")
+        appendLine("CPU ABI   : \${snapshot.primaryAbi} | \${snapshot.supportedAbis.joinToString()}")
+        appendLine("CPU Cores : \${snapshot.cpuCoreCount} | \${snapshot.cpuFeaturesSummary}")
+        appendLine("RAM       : \${snapshot.availableRamMb} MB bebas / \${snapshot.totalRamMb} MB total (lowMemory=\${snapshot.lowMemory})")
+        appendLine("Storage   : \${snapshot.availableStorageMb} MB bebas / \${snapshot.totalStorageMb} MB total")
+        appendLine("GPU Pref  : \${gpu.preference.displayLabel}")
+        appendLine("GPU Aktif : \${gpu.selectedApi.name} (fallback=\${gpu.fallbackUsed}) - \${gpu.summary()}")
+        appendLine("Catatan   : \${gpu.selectionReason}")
+        appendLine("--- Log Diagnostik GPU ---")
+        gpu.logs.forEach { appendLine("[\${it.severity.name}] \${it.message}") }
+    }
+}
+`,
+  },
+  {
+    path: 'core/system/src/main/java/com/nexora/system/logging/NexoraLogger.kt',
+    module: ':core:system',
+    language: 'kotlin',
+    description: 'Wrapper logging terstruktur untuk diagnostik sistem dan runtime.',
+    content: `package com.nexora.system.logging
+
+import android.util.Log
+import java.util.ArrayDeque
+
+object NexoraLogger {
+    private const val PREFIX = "NEXORA"
+    private const val MAX_BUFFER_ENTRIES = 200
+    private val buffer = ArrayDeque<String>(MAX_BUFFER_ENTRIES)
+
+    @Synchronized
+    private fun record(level: String, tag: String, message: String) {
+        if (buffer.size >= MAX_BUFFER_ENTRIES) {
+            buffer.removeFirst()
+        }
+        buffer.addLast("[$level][$tag] $message")
+    }
+
+    @Synchronized
+    fun recentEntries(): List<String> = buffer.toList()
+
+    @Synchronized
+    fun trimBuffer() {
+        while (buffer.size > 50) {
+            buffer.removeFirst()
+        }
+    }
+
+    fun info(tag: String, message: String) {
+        record("I", tag, message)
+        Log.i("$PREFIX/$tag", message)
+    }
+
+    fun warn(tag: String, message: String) {
+        record("W", tag, message)
+        Log.w("$PREFIX/$tag", message)
+    }
+
+    fun error(tag: String, message: String, throwable: Throwable? = null) {
+        record("E", tag, message + (throwable?.message?.let { " ($it)" } ?: ""))
+        Log.e("$PREFIX/$tag", message, throwable)
+    }
+}
+`,
+  },
+];
