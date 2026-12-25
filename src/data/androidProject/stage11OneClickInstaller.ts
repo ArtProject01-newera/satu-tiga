@@ -477,7 +477,16 @@ class RuntimeDownloadManager(private val context: Context) {
         WorkManager.getInstance(context).cancelWorkById(workId)
     }
 
-    fun partFileFor(componentId: String): File = File(downloadsDir, "$componentId.part")
+    fun partFileFor(componentId: String): File {
+        val safeId = componentId.trim().lowercase().replace(Regex("[^a-z0-9._-]+"), "-").trim('-', '.')
+        require(safeId.isNotEmpty() && safeId.length <= 64) { "ID komponen tidak valid untuk unduhan." }
+        val target = File(downloadsDir, "$safeId.part").canonicalFile
+        val base = downloadsDir.canonicalPath + File.separator
+        if (!target.path.startsWith(base)) {
+            throw SecurityException("Path unduhan keluar dari direktori privat.")
+        }
+        return target
+    }
 
     companion object {
         const val KEY_ID = "component_id"
@@ -527,6 +536,9 @@ class RuntimeDownloadWorker(
 
         try {
             val code = conn.responseCode
+            if (code in 400..499 && code != 408 && code != 429) {
+                return@withContext ListenableWorker.Result.failure()
+            }
             if (code !in 200..299 && code != HttpURLConnection.HTTP_PARTIAL) {
                 return@withContext ListenableWorker.Result.retry()
             }

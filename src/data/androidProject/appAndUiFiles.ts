@@ -729,7 +729,7 @@ class MainActivity : ComponentActivity() {
                 domStorageEnabled = true
                 databaseEnabled = true
                 allowFileAccess = false
-                allowContentAccess = true
+                allowContentAccess = false
                 javaScriptCanOpenWindowsAutomatically = false
                 mediaPlaybackRequiresUserGesture = false
                 loadWithOverviewMode = true
@@ -846,11 +846,14 @@ class MainActivity : ComponentActivity() {
                     if (uri.host == ASSET_HOST) {
                         return false
                     }
-                    if (uri.scheme == "https") {
+                    if (uri.scheme.equals("https", ignoreCase = true)) {
                         runCatching {
-                            startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+                            val extIntent = Intent(Intent.ACTION_VIEW, uri).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            })
+                            }
+                            if (extIntent.resolveActivity(packageManager) != null) {
+                                startActivity(extIntent)
+                            }
                         }.onFailure { err ->
                             NexoraLogger.warn("WebView", "Gagal membuka tautan eksternal: \${err.message}")
                         }
@@ -1128,10 +1131,17 @@ class MainActivity : ComponentActivity() {
                 .toString()
         }
         val exeFile = runCatching { File(cleaned).canonicalFile }.getOrNull()
-        if (exeFile == null || !exeFile.exists() || !exeFile.isFile || !exeFile.canRead()) {
+        val dataRoot = runCatching { applicationInfo.dataDir?.let { File(it).canonicalPath } }.getOrNull()
+        val isSensitiveInternal = dataRoot != null && exeFile != null && (
+            exeFile.path.startsWith("$dataRoot/shared_prefs") ||
+                exeFile.path.startsWith("$dataRoot/databases") ||
+                exeFile.path.contains("/.staging/") ||
+                exeFile.path.contains("/.backup/")
+            )
+        if (exeFile == null || isSensitiveInternal || !exeFile.name.lowercase(Locale.US).endsWith(".exe") || !exeFile.exists() || !exeFile.isFile || !exeFile.canRead()) {
             return obj.put("status", "blocked")
-                .put("reasons", JSONArray(listOf("Berkas EXE tidak ditemukan atau tidak dapat dibaca.")))
-                .put("alternatives", JSONArray(listOf("Pastikan berkas berada pada penyimpanan yang dapat diakses aplikasi.")))
+                .put("reasons", JSONArray(listOf("Berkas EXE tidak valid, berada di direktori terlarang, atau tidak dapat dibaca.")))
+                .put("alternatives", JSONArray(listOf("Pilih berkas .EXE yang valid melalui penyimpanan lokal.")))
                 .toString()
         }
         return when (val res = appContainer.windowsExeLauncher.launch(exeFile, buildDeviceRuntimeProfile())) {

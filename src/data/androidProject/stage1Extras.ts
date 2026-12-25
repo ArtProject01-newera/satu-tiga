@@ -283,9 +283,11 @@ class DefaultNexoraContainer(context: Context) : NexoraContainer {
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="runtimes/" />
+        <exclude domain="file" path="nexora-runtime-engine/" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="runtimes/" />
+        <exclude domain="file" path="nexora-runtime-engine/" />
     </device-transfer>
 </data-extraction-rules>
 `,

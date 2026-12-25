@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  Download,
   ExternalLink,
   FileSearch,
   Layers,
@@ -51,6 +52,9 @@ export interface BuiltInComponentsPanelProps {
   verifiedIds?: readonly string[];
   failedIds?: readonly string[];
   activeState?: RuntimeInstallState;
+  busy?: boolean;
+  onDownloadComponent?: (componentId: string) => void;
+  onRepairRuntime?: () => void;
 }
 
 export function BuiltInComponentsPanel({
@@ -58,6 +62,9 @@ export function BuiltInComponentsPanel({
   verifiedIds = [],
   failedIds = [],
   activeState,
+  busy = false,
+  onDownloadComponent,
+  onRepairRuntime,
 }: BuiltInComponentsPanelProps) {
   const autoGpu = useMemo(() => selectAutoGraphicsBackend(gpu), [gpu]);
   const readiness = useMemo(() => evaluateBuiltInCatalogReadiness(), []);
@@ -220,6 +227,30 @@ export function BuiltInComponentsPanel({
                   </a>
                   <span>{comp.required ? 'Inti (Wajib)' : 'Opsional'}</span>
                   <span className="opacity-80">{comp.availabilityLabel}</span>
+                  {(comp.id === 'wine-arm64' || comp.id === 'box64-dynarec') && onDownloadComponent && (
+                    <span className="ml-auto inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onDownloadComponent(comp.id)}
+                        className="h-7 px-2.5 rounded-lg border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-800 dark:text-sky-200 text-[10.5px] font-medium inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" />
+                        {comp.id === 'wine-arm64' ? 'Download Wine' : 'Download Box64'}
+                      </button>
+                      {onRepairRuntime && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={onRepairRuntime}
+                          className="h-7 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/25 hover:bg-slate-500/10 text-slate-700 dark:text-slate-200 text-[10.5px] font-medium inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Wrench className="w-3 h-3" />
+                          Repair
+                        </button>
+                      )}
+                    </span>
+                  )}
                 </div>
               </div>
             );

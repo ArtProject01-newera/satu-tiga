@@ -158,6 +158,9 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
   const [failedComponentIds, setFailedComponentIds] = useState<string[]>([]);
   const [selfTestSuite, setSelfTestSuite] = useState<RuntimeSelfTestSuite | null>(null);
   const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
+  const [licenseAccepted, setLicenseAccepted] = useState(false);
+  const [userConsentGranted, setUserConsentGranted] = useState(false);
+  const [componentActionError, setComponentActionError] = useState<string | null>(null);
   const [operationLogs, setOperationLogs] = useState<
     Array<{ id: string; time: string; level: 'INFO' | 'WARN' | 'ERROR'; message: string }>
   >([]);
@@ -331,10 +334,70 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
     setSteps((prev) => prev.map((s) => (s.id === id ? { ...s, status, detail } : s)));
   };
 
-  const runBootstrap = async (mode: 'install' | 'repair' | 'update' | 'validate') => {
+  const consentReady = licenseAccepted && userConsentGranted;
+
+  const handleDownloadComponent = async (componentId: string) => {
+    setComponentActionError(null);
     setStatusMessage(null);
+    const comp = BUILT_IN_ENGINE_COMPONENTS.find((c) => c.id === componentId);
+    const label = comp?.name ?? componentId;
+    if (!consentReady) {
+      const msg = `Setujui lisensi (${comp?.license ?? 'LGPL-2.1 / MIT'}) dan berikan izin unduhan pengguna sebelum mengunduh ${label}.`;
+      setComponentActionError(msg);
+      appendLog('WARN', msg);
+      return;
+    }
+
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge?.downloadComponentRuntime?.(componentId)) {
+      setBusy(true);
+      appendLog('INFO', `Mengirim permintaan unduhan HTTPS terverifikasi untuk ${label}...`);
+      setStatusMessage(`Memulai verifikasi & unduhan resmi ${label} via native Android bridge...`);
+      return;
+    }
+
+    appendLog('INFO', `Memeriksa ketersediaan artefak resmi untuk ${label} (${componentId})...`);
+    const hasRealUrl = Boolean(comp?.releaseArtifactUrl && /^https:\/\//i.test(comp.releaseArtifactUrl));
+    const hasRealSha = Boolean(comp?.verifiedSha256 && /^[0-9a-f]{64}$/i.test(comp.verifiedSha256) && !/^(.)\1{63}$/.test(comp.verifiedSha256));
+    const hasRealSize = Boolean(comp?.fileSizeBytes && comp.fileSizeBytes > 0);
+    if (!hasRealUrl || !hasRealSha || !hasRealSize) {
+      const reasons: string[] = [];
+      if (!hasRealUrl) reasons.push('URL HTTPS resmi belum dirilis');
+      if (!hasRealSha) reasons.push('SHA-256 asli belum tersedia');
+      if (!hasRealSize) reasons.push('ukuran file belum terverifikasi');
+      if (componentId === 'box64-dynarec') {
+        reasons.push('Box64 Linux standar menarget glibc — kompatibilitas Android Bionic/seccomp/W^X belum terbukti');
+      }
+      const msg = `Unduhan ${label} diblokir secara aman: ${reasons.join('; ')}. Tidak ada placeholder atau binary palsu yang digunakan.`;
+      setComponentActionError(msg);
+      setStatusMessage(msg);
+      setProgressPercent(0);
+      persistState({
+        state: 'UNSUPPORTED',
+        lastError: msg,
+        lastCheckedIso: new Date().toISOString(),
+      });
+      appendLog('WARN', msg);
+      return;
+    }
+
+    const previewMsg = `${label} memiliki metadata resmi (${formatBytes(comp!.fileSizeBytes!)}), namun eksekusi & ekstraksi binary ARM64 hanya tersedia pada APK Android 10+ native.`;
+    setComponentActionError(previewMsg);
+    setStatusMessage(previewMsg);
+    appendLog('WARN', previewMsg);
+  };
+
+  const runBootstrap = async (mode: 'install' | 'repair' | 'update' | 'validate') => {
+    setComponentActionError(null);
+    setStatusMessage(null);
+    if (mode === 'install' && !consentReady) {
+      const msg = 'Setujui lisensi upstream (Wine LGPL-2.1, Box64 MIT) dan izin unduhan pengguna sebelum menekan Install.';
+      setComponentActionError(msg);
+      appendLog('WARN', msg);
+      return;
+    }
     setSteps(makeFreshSteps());
-    appendLog('INFO', `Memulai operasi ${mode.toUpperCase()}...`);
+    appendLog('INFO', `Memulai operasi ${mode === 'update' ? 'CHECK UPDATES' : mode.toUpperCase()}...`);
 
     // Prefer genuine Android Kotlin RuntimeBootstrapper when running inside APK WebView.
     const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
@@ -345,7 +408,7 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
           : mode === 'repair'
             ? bridge.repairBuiltInRuntime?.()
             : mode === 'update'
-              ? bridge.updateBuiltInRuntime?.()
+              ? (bridge.checkRuntimeUpdates?.() ?? bridge.updateBuiltInRuntime?.())
               : bridge.validateBuiltInRuntime?.();
       if (started) {
         setBusy(true);
@@ -777,56 +840,105 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
               </div>
             </div>
 
-            {/* One-Click Primary CTA + Essential Actions */}
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-0.5">
+            {/* Explicit License & User Consent Gate */}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5 text-[11px] text-blue-100/90">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={licenseAccepted}
+                  onChange={(e) => {
+                    setLicenseAccepted(e.target.checked);
+                    setComponentActionError(null);
+                  }}
+                  className="rounded border-white/40 accent-sky-400"
+                />
+                <span>Setujui lisensi upstream (Wine LGPL-2.1, Box64 MIT)</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={userConsentGranted}
+                  onChange={(e) => {
+                    setUserConsentGranted(e.target.checked);
+                    setComponentActionError(null);
+                  }}
+                  className="rounded border-white/40 accent-sky-400"
+                />
+                <span>Izinkan unduhan HTTPS resmi ke direktori privat aplikasi</span>
+              </label>
+            </div>
+
+            {/* One-Click Primary CTA + Dedicated Wine/Box64 & Lifecycle Actions */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={() => void handleDownloadComponent('wine-arm64')}
+                disabled={busy}
+                className="artdesk-btn-secondary h-10 px-2.5 rounded-xl text-white text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" />
+                Download Wine
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDownloadComponent('box64-dynarec')}
+                disabled={busy}
+                className="artdesk-btn-secondary h-10 px-2.5 rounded-xl text-white text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 shrink-0" />
+                Download Box64
+              </button>
               <button
                 type="button"
                 onClick={() => void runBootstrap('install')}
                 disabled={busy}
-                className="artdesk-btn-primary h-10.5 px-5 sm:min-w-[190px] rounded-xl text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                className="artdesk-btn-primary h-10 px-3 rounded-xl text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60 whitespace-nowrap cursor-pointer"
               >
                 {busy ? (
-                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                 ) : (
-                  <Download className="w-4 h-4 shrink-0" />
+                  <Download className="w-3.5 h-3.5 shrink-0" />
                 )}
                 {busy ? 'Memasang...' : 'Install'}
               </button>
-              <div className="grid grid-cols-3 gap-2 flex-1">
-                <button
-                  type="button"
-                  onClick={() => void runBootstrap('repair')}
-                  disabled={busy}
-                  className="artdesk-btn-secondary h-10.5 px-3 rounded-xl text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                >
-                  <Wrench className="w-3.5 h-3.5 shrink-0" />
-                  Repair
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void runBootstrap('update')}
-                  disabled={busy}
-                  className="artdesk-btn-secondary h-10.5 px-3 rounded-xl text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                  Update
-                </button>
-                <button
-                  type="button"
-                  disabled={!canOpenRuntime}
-                  onClick={() => setActiveTab('exe')}
-                  title={
-                    canOpenRuntime
-                      ? 'Buka Runtime EXE'
-                      : 'Open Runtime aktif otomatis setelah validasi berhasil.'
-                  }
-                  className="artdesk-btn-open h-10.5 px-3 rounded-xl text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:shadow-none whitespace-nowrap cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5 shrink-0" />
-                  Open Runtime
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => void runBootstrap('repair')}
+                disabled={busy}
+                className="artdesk-btn-secondary h-10 px-2.5 rounded-xl text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <Wrench className="w-3.5 h-3.5 shrink-0" />
+                Repair
+              </button>
+              <button
+                type="button"
+                onClick={() => void runBootstrap('update')}
+                disabled={busy}
+                className="artdesk-btn-secondary h-10 px-2.5 rounded-xl text-white text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                Check Updates
+              </button>
+              <button
+                type="button"
+                disabled={!canOpenRuntime}
+                onClick={() => setActiveTab('exe')}
+                title={
+                  canOpenRuntime
+                    ? 'Buka Runtime EXE'
+                    : 'Open Runtime aktif otomatis setelah validasi berhasil.'
+                }
+                className="artdesk-btn-open h-10 px-2.5 rounded-xl text-white text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-40 disabled:shadow-none whitespace-nowrap cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5 shrink-0" />
+                Open Runtime
+              </button>
             </div>
+            {componentActionError && (
+              <div className="p-2.5 rounded-xl bg-rose-500/20 border border-rose-300/40 text-[11px] text-rose-50 leading-relaxed">
+                {componentActionError}
+              </div>
+            )}
 
             {/* Quiet Utility Strip (Hidden clutter for everyday users) */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-sky-100/75">
@@ -1208,6 +1320,9 @@ export function RuntimeManagerApp({ onOpenSourceFile }: RuntimeManagerAppProps) 
               verifiedIds={nativeSnapshot?.verifiedComponentIds ?? persisted.componentsInstalled}
               failedIds={failedComponentIds}
               activeState={persisted.state}
+              busy={busy}
+              onDownloadComponent={(componentId) => void handleDownloadComponent(componentId)}
+              onRepairRuntime={() => void runBootstrap('repair')}
             />
           )}
 

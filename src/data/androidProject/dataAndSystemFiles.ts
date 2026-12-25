@@ -384,7 +384,10 @@ object ChecksumVerifier {
     fun normalize(sha256: String): String =
         sha256.trim().lowercase().removePrefix("sha256:").replace(" ", "")
 
-    fun isValidHex(sha256: String): Boolean = HEX_64.matches(normalize(sha256))
+    fun isValidHex(sha256: String): Boolean {
+        val normalized = normalize(sha256)
+        return HEX_64.matches(normalized) && normalized.toSet().size > 1
+    }
 
     fun computeSha256(input: InputStream): String {
         val digest = MessageDigest.getInstance("SHA-256")

@@ -39,6 +39,8 @@ export interface NexoraAndroidBridge {
   updateBuiltInRuntime?: () => boolean;
   uninstallBuiltInRuntime?: () => boolean;
   validateBuiltInRuntime?: () => boolean;
+  downloadComponentRuntime?: (componentId: string) => boolean;
+  checkRuntimeUpdates?: () => boolean;
   runComponentTestsJson?: () => string;
   launchWindowsExe?: (exePath: string) => string;
 }

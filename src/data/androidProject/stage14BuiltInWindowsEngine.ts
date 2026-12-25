@@ -1023,9 +1023,7 @@ class RuntimeIntegrityManager {
                             out.write(buffer, 0, read)
                         }
                     }
-                    if (name.startsWith("bin/") && !destFile.name.endsWith(".txt")) {
-                        destFile.setExecutable(true, true)
-                    }
+                    // Execute permission is granted ONLY after ELF64 EM_AARCH64 verification succeeds in RuntimePackageManager.
                     extractedFiles++
                 }
                 zis.closeEntry()
@@ -1148,12 +1146,21 @@ class RuntimePackageManager(
                             copyWithProgress(input, stagingArchive, expectedTotal, "Mengekstrak bundle", onProgress, append = false, existingBytes = 0L)
                         }
                     } else {
-                        val url = spec.releaseArtifactUrl
-                        if (url.isNullOrBlank() || !url.startsWith("https://")) {
+                        val validatedUrl = validateOfficialHttpsUrl(spec.releaseArtifactUrl).getOrElse {
                             return PackageAcquireResult.Unavailable(
                                 spec.id,
-                                "Artefak '\${spec.name}' belum dibundel atau dirilis melalui HTTPS resmi.",
+                                it.message ?: "Artefak '\${spec.name}' belum dibundel atau dirilis melalui HTTPS resmi.",
                             )
+                        }
+                        if (expectedTotal > 0L) {
+                            val headroom = 256L * 1024L * 1024L
+                            val available = stagingRoot.usableSpace
+                            if (available > 0L && available < expectedTotal + headroom) {
+                                return PackageAcquireResult.Failed(
+                                    spec.id,
+                                    "Ruang penyimpanan tidak mencukupi untuk mengunduh '\${spec.name}' (tersedia=$available B).",
+                                )
+                            }
                         }
                         val resumeOffset = if (stagingArchive.exists() && stagingArchive.length() > 0L && (expectedTotal <= 0L || stagingArchive.length() < expectedTotal)) {
                             stagingArchive.length()
@@ -1161,33 +1168,48 @@ class RuntimePackageManager(
                             stagingArchive.delete()
                             0L
                         }
-                        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                            requestMethod = "GET"
-                            connectTimeout = 15_000
-                            readTimeout = 60_000
-                            instanceFollowRedirects = true
-                            if (resumeOffset > 0L) {
-                                setRequestProperty("Range", "bytes=$resumeOffset-")
+                        var currentUrl = validatedUrl
+                        var redirects = 0
+                        while (true) {
+                            val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+                                requestMethod = "GET"
+                                connectTimeout = 15_000
+                                readTimeout = 60_000
+                                instanceFollowRedirects = false
+                                if (resumeOffset > 0L) {
+                                    setRequestProperty("Range", "bytes=$resumeOffset-")
+                                }
                             }
-                        }
-                        try {
-                            val code = conn.responseCode
-                            val resumed = code == HttpURLConnection.HTTP_PARTIAL && resumeOffset > 0L
-                            if (code !in 200..299) {
-                                throw IllegalStateException("HTTP $code saat mengunduh \${spec.id}")
+                            try {
+                                val code = conn.responseCode
+                                if (code in listOf(301, 302, 303, 307, 308)) {
+                                    if (redirects >= 3) {
+                                        throw SecurityException("Terlalu banyak redirect HTTPS untuk \${spec.id}")
+                                    }
+                                    val loc = conn.getHeaderField("Location")
+                                        ?: throw SecurityException("Redirect tanpa header Location untuk \${spec.id}")
+                                    currentUrl = validateOfficialHttpsUrl(URL(currentUrl, loc).toString()).getOrThrow()
+                                    redirects++
+                                    continue
+                                }
+                                val resumed = code == HttpURLConnection.HTTP_PARTIAL && resumeOffset > 0L
+                                if (code !in 200..299) {
+                                    throw IllegalStateException("HTTP $code saat mengunduh \${spec.id}")
+                                }
+                                if (!resumed && resumeOffset > 0L) {
+                                    stagingArchive.delete()
+                                }
+                                val startOffset = if (resumed) resumeOffset else 0L
+                                val contentLen = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
+                                val total = if (contentLen > 0L) startOffset + contentLen else expectedTotal
+                                conn.inputStream.buffered().use { input ->
+                                    val phaseLabel = if (resumed) "Melanjutkan unduhan" else if (attempt > 1) "Mengunduh ulang ($attempt/$totalAttempts)" else "Mengunduh \${spec.name}"
+                                    copyWithProgress(input, stagingArchive, total, phaseLabel, onProgress, append = resumed, existingBytes = startOffset)
+                                }
+                                break
+                            } finally {
+                                conn.disconnect()
                             }
-                            if (!resumed && resumeOffset > 0L) {
-                                stagingArchive.delete()
-                            }
-                            val startOffset = if (resumed) resumeOffset else 0L
-                            val contentLen = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
-                            val total = if (contentLen > 0L) startOffset + contentLen else expectedTotal
-                            conn.inputStream.buffered().use { input ->
-                                val phaseLabel = if (resumed) "Melanjutkan unduhan" else if (attempt > 1) "Mengunduh ulang ($attempt/$totalAttempts)" else "Mengunduh \${spec.name}"
-                                copyWithProgress(input, stagingArchive, total, phaseLabel, onProgress, append = resumed, existingBytes = startOffset)
-                            }
-                        } finally {
-                            conn.disconnect()
                         }
                     }
 
@@ -1250,7 +1272,8 @@ class RuntimePackageManager(
                 }
                 stagingExtractDir.deleteRecursively()
 
-                val isRetryable = !fromBundle && (err is java.io.IOException || (err is IllegalStateException && err.message?.contains("HTTP 5") == true) || err is SecurityException)
+                // Never retry on integrity/security failures (SHA-256 mismatch, Zip Slip, invalid ELF64).
+                val isRetryable = !fromBundle && (err is java.io.IOException || (err is IllegalStateException && err.message?.contains("HTTP 5") == true))
                 if (!isRetryable || attempt >= totalAttempts) {
                     acquired = attemptResult
                     break
@@ -1277,8 +1300,21 @@ class RuntimePackageManager(
         val targetDir = repository.componentDir(componentId)
         val backupDir = File(repository.backupRootDir(), "$componentId.bak")
         if (!backupDir.exists() || !backupDir.isDirectory) return false
-        targetDir.deleteRecursively()
-        return backupDir.renameTo(targetDir)
+        val failedDir = File(repository.backupRootDir(), "$componentId.failed")
+        failedDir.deleteRecursively()
+        val movedOld = if (targetDir.exists()) targetDir.renameTo(failedDir) else false
+        if (targetDir.exists() && !movedOld) {
+            return false
+        }
+        return if (backupDir.renameTo(targetDir)) {
+            failedDir.deleteRecursively()
+            true
+        } else {
+            if (movedOld && failedDir.exists()) {
+                failedDir.renameTo(targetDir)
+            }
+            false
+        }
     }
 
     private fun copyWithProgress(
@@ -1329,7 +1365,11 @@ class RuntimePackageManager(
                     val rel = file.relativeTo(dir).path.replace('\\\\', '/')
                     rel.startsWith("bin/") && !rel.endsWith(".txt") && !rel.endsWith(".md") && !file.canExecute()
                 }
-                .forEach { it.setExecutable(true, true) }
+                .forEach { file ->
+                    if (integrityManager.isElfArm64(file)) {
+                        file.setExecutable(true, true)
+                    }
+                }
 
             val existingCheck = verifyInstalledComponent(spec)
             if (existingCheck.isSuccess) {
@@ -1412,7 +1452,39 @@ class RuntimePackageManager(
     fun uninstallComponent(componentId: String): Boolean =
         repository.componentDir(componentId).deleteRecursively()
 
+    /**
+     * Removes only downloaded runtime binary component folders while preserving user
+     * Wine prefixes and container data under prefix/ and containers/.
+     */
+    fun uninstallRuntimeBinariesOnly(componentIds: List<String>): Boolean {
+        var allOk = true
+        for (id in componentIds) {
+            val dir = repository.componentDir(id)
+            if (dir.exists() && !dir.deleteRecursively()) {
+                allOk = false
+            }
+        }
+        return allOk
+    }
+
     fun uninstallAll(): Boolean = repository.runtimeRootDir().deleteRecursively()
+
+    fun validateOfficialHttpsUrl(rawUrl: String?): Result<URL> = runCatching {
+        val cleaned = rawUrl?.trim().orEmpty()
+        if (cleaned.isEmpty()) {
+            throw SecurityException("URL runtime resmi belum dikonfigurasi.")
+        }
+        val url = URL(cleaned)
+        if (!url.protocol.equals("https", ignoreCase = true)) {
+            throw SecurityException("Hanya protokol HTTPS yang diizinkan untuk distribusi runtime.")
+        }
+        val host = url.host.lowercase()
+        val blocked = setOf("example.com", "example.org", "example.net", "example.invalid", "localhost", "127.0.0.1", "0.0.0.0")
+        if (host.isEmpty() || host in blocked || host.endsWith(".invalid") || host.endsWith(".example") || host.endsWith(".local")) {
+            throw SecurityException("Host '$host' ditolak (domain placeholder/lokal).")
+        }
+        url
+    }
 
     /**
      * Fetches a trusted HTTPS runtime manifest JSON and validates every entry strictly
@@ -1420,15 +1492,7 @@ class RuntimePackageManager(
      * plausible 64-hex SHA-256 checksums. Never synthesizes hashes from downloaded files.
      */
     fun fetchOfficialManifest(manifestUrl: String): Result<BuiltInRuntimeCatalogDocument> = runCatching {
-        val url = URL(manifestUrl.trim())
-        if (!url.protocol.equals("https", ignoreCase = true)) {
-            throw SecurityException("Hanya protokol HTTPS yang diizinkan untuk manifest runtime.")
-        }
-        val host = url.host.lowercase()
-        val blocked = setOf("example.com", "example.org", "example.net", "example.invalid", "localhost", "127.0.0.1", "0.0.0.0")
-        if (host in blocked || host.endsWith(".invalid") || host.endsWith(".example") || host.endsWith(".local")) {
-            throw SecurityException("Host manifest '$host' ditolak (domain placeholder/lokal).")
-        }
+        val url = validateOfficialHttpsUrl(manifestUrl).getOrThrow()
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15_000
@@ -1476,6 +1540,10 @@ class RuntimePackageManager(
                 throw SecurityException(
                     "Binary '\${bin.name}' pada \${spec.id} bukan ELF64 little-endian EM_AARCH64 (183) yang valid."
                 )
+            }
+            val rel = bin.relativeTo(dir).path.replace('\\\\', '/')
+            if (rel.startsWith("bin/")) {
+                bin.setExecutable(true, true)
             }
         }
     }
@@ -2031,14 +2099,23 @@ class RuntimeBootstrapper(
         }
     }
 
-    fun uninstall(): BootstrapSnapshot {
-        packageManager.uninstallAll()
+    fun uninstall(preserveUserData: Boolean = true): BootstrapSnapshot {
+        val catalog = repository.loadBuiltInCatalog()
+        if (preserveUserData) {
+            packageManager.uninstallRuntimeBinariesOnly(catalog.components.map { it.id })
+        } else {
+            packageManager.uninstallAll()
+        }
         return emit(
             state = BuiltInEngineState.NOT_INSTALLED,
             step = 0,
             progressPercent = 0,
-            msg = "Runtime berhasil dihapus.",
-            storageUsedBytes = 0L,
+            msg = if (preserveUserData) {
+                "Binary runtime berhasil dihapus. Data prefix & container pengguna tetap dipertahankan."
+            } else {
+                "Seluruh runtime berhasil dihapus."
+            },
+            storageUsedBytes = if (preserveUserData) packageManager.installedStorageBytes() else 0L,
             canOpenRuntime = false,
             exeLauncherEnabled = false,
         )
