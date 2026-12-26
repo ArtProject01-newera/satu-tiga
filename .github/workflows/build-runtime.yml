@@ -1679,10 +1679,11 @@ jobs:
           ccache -s || true
 
           # Record exact install layout (note: Wine Android defaults exec_prefix to ${prefix}/armeabi-v7a unless --exec-prefix is passed).
+          # Use `sed -n '1,160p'` instead of `head -n 160` so `find` never hits SIGPIPE (Broken pipe) under `set -euo pipefail`.
           {
             echo "=== wine32-out layout ==="
             if [ -d "$RUNNER_TEMP/wine32-out" ]; then
-              find "$RUNNER_TEMP/wine32-out" -maxdepth 4 | head -n 160
+              find "$RUNNER_TEMP/wine32-out" -maxdepth 4 -print | sed -n '1,160p'
             else
               echo "MISSING: $RUNNER_TEMP/wine32-out"
             fi
@@ -1696,16 +1697,60 @@ jobs:
             grep -E '^(WINELOADER_PROGRAMS|prefix|exec_prefix|bindir|libdir|HOST_ARCH|PE_ARCHS|enable_loader)[[:space:]]*=' "$RUNNER_TEMP/wine32-build/Makefile" || true
           } | tee "$RUNNER_TEMP/wine32-layout.txt"
 
-          # Verify Wine was genuinely installed by `make install` (never create bin/ or dummy executables).
-          if [ ! -s "$RUNNER_TEMP/wine32-out/bin/wine" ]; then
-            echo "ERROR: Expected Wine 32-bit executable not found at $RUNNER_TEMP/wine32-out/bin/wine after make install." >&2
-            if [ -s "$RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wine" ]; then
-              echo "DIAGNOSTIC: Wine installed under Android ABI exec_prefix at $RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wine" >&2
+          # Dynamically resolve Wine 32-bit executable installed by `make install` (never create fake/dummy executables).
+          WINE_BIN=""
+          INSTALL_LAYOUT=""
+          for candidate in \
+            "$RUNNER_TEMP/wine32-out/bin/wine" \
+            "$RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wine"; do
+            if [ -f "$candidate" ] && [ -s "$candidate" ]; then
+              WINE_BIN="$candidate"
+              if [ "$candidate" = "$RUNNER_TEMP/wine32-out/bin/wine" ]; then
+                INSTALL_LAYOUT="standard_prefix"
+              else
+                INSTALL_LAYOUT="abi_exec_prefix"
+              fi
+              break
             fi
+          done
+          if [ -z "$WINE_BIN" ] && [ -d "$RUNNER_TEMP/wine32-out" ]; then
+            WINE_BIN=$(find "$RUNNER_TEMP/wine32-out" -type f -name "wine" -size +0c -print -quit)
+            if [ -n "$WINE_BIN" ]; then
+              INSTALL_LAYOUT="custom_subdir"
+            fi
+          fi
+          if [ -z "$WINE_BIN" ] || [ ! -f "$WINE_BIN" ] || [ ! -s "$WINE_BIN" ]; then
+            echo "ERROR: Real Wine 32-bit executable not found under $RUNNER_TEMP/wine32-out after make install." >&2
+            echo "=== Checked standard paths ===" >&2
+            echo "  - $RUNNER_TEMP/wine32-out/bin/wine" >&2
+            echo "  - $RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wine" >&2
+            echo "=== Full wine32-layout.txt ===" >&2
+            cat "$RUNNER_TEMP/wine32-layout.txt" >&2 || true
             echo "=== Tail of wine32-build.log ===" >&2
-            tail -n 80 "$RUNNER_TEMP/wine32-build.log" >&2
+            tail -n 120 "$RUNNER_TEMP/wine32-build.log" >&2 || true
             exit 1
           fi
+
+          WINE_BIN_DIR=$(dirname "$WINE_BIN")
+          WINESERVER_BIN=""
+          if [ -f "$WINE_BIN_DIR/wineserver" ] && [ -s "$WINE_BIN_DIR/wineserver" ]; then
+            WINESERVER_BIN="$WINE_BIN_DIR/wineserver"
+          elif [ -f "$RUNNER_TEMP/wine32-out/bin/wineserver" ] && [ -s "$RUNNER_TEMP/wine32-out/bin/wineserver" ]; then
+            WINESERVER_BIN="$RUNNER_TEMP/wine32-out/bin/wineserver"
+          elif [ -f "$RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wineserver" ] && [ -s "$RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wineserver" ]; then
+            WINESERVER_BIN="$RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wineserver"
+          elif [ -d "$RUNNER_TEMP/wine32-out" ]; then
+            WINESERVER_BIN=$(find "$RUNNER_TEMP/wine32-out" -type f -name "wineserver" -size +0c -print -quit)
+          fi
+          WINE_BIN_REL="${WINE_BIN#"$RUNNER_TEMP/wine32-out/"}"
+          echo "Resolved Wine 32-bit binary: $WINE_BIN (rel=$WINE_BIN_REL, layout=$INSTALL_LAYOUT)"
+          echo "Resolved wineserver binary: ${WINESERVER_BIN:-MISSING}"
+          {
+            echo "WINE32_BIN=$WINE_BIN"
+            echo "WINE32_BIN_REL=$WINE_BIN_REL"
+            echo "WINE32_SERVER_BIN=$WINESERVER_BIN"
+            echo "WINE32_INSTALL_LAYOUT=$INSTALL_LAYOUT"
+          } >> "$GITHUB_ENV"
 
       - name: Verify ELF32 ARM Wine 32-bit, Bionic linkage & package (.tar.xz)
         shell: bash
@@ -1713,22 +1758,59 @@ jobs:
           set -euo pipefail
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           READELF="$LLVM_BIN/llvm-readelf"
-          WINE_BIN="$RUNNER_TEMP/wine32-out/bin/wine"
-          WINESERVER_BIN="$RUNNER_TEMP/wine32-out/bin/wineserver"
-          if [ ! -d "$RUNNER_TEMP/wine32-out/bin" ]; then
-            echo "ERROR: $RUNNER_TEMP/wine32-out/bin does not exist; aborting before ELF validation." >&2
+          WINE_BIN="${WINE32_BIN:-}"
+          WINESERVER_BIN="${WINE32_SERVER_BIN:-}"
+          INSTALL_LAYOUT="${WINE32_INSTALL_LAYOUT:-}"
+
+          if [ -z "$WINE_BIN" ] || [ ! -f "$WINE_BIN" ] || [ ! -s "$WINE_BIN" ]; then
+            for candidate in \
+              "$RUNNER_TEMP/wine32-out/bin/wine" \
+              "$RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wine"; do
+              if [ -f "$candidate" ] && [ -s "$candidate" ]; then
+                WINE_BIN="$candidate"
+                if [ "$candidate" = "$RUNNER_TEMP/wine32-out/bin/wine" ]; then
+                  INSTALL_LAYOUT="standard_prefix"
+                else
+                  INSTALL_LAYOUT="abi_exec_prefix"
+                fi
+                break
+              fi
+            done
+          fi
+          if [ -z "$WINE_BIN" ] && [ -d "$RUNNER_TEMP/wine32-out" ]; then
+            WINE_BIN=$(find "$RUNNER_TEMP/wine32-out" -type f -name "wine" -size +0c -print -quit)
+            if [ -n "$WINE_BIN" ]; then
+              INSTALL_LAYOUT="custom_subdir"
+            fi
+          fi
+          if [ -z "$WINE_BIN" ] || [ ! -f "$WINE_BIN" ] || [ ! -s "$WINE_BIN" ]; then
+            echo "ERROR: Wine 32-bit executable missing or empty under $RUNNER_TEMP/wine32-out; aborting before ELF validation." >&2
+            [ -f "$RUNNER_TEMP/wine32-layout.txt" ] && cat "$RUNNER_TEMP/wine32-layout.txt" >&2 || true
+            [ -f "$RUNNER_TEMP/wine32-build.log" ] && tail -n 120 "$RUNNER_TEMP/wine32-build.log" >&2 || true
             exit 1
           fi
-          if [ ! -f "$WINE_BIN" ] || [ ! -s "$WINE_BIN" ]; then
-            echo "ERROR: Wine 32-bit executable missing or empty at $WINE_BIN." >&2
-            ls -la "$RUNNER_TEMP/wine32-out/bin" >&2
+
+          WINE_BIN_DIR=$(dirname "$WINE_BIN")
+          WINE_BIN_REL="${WINE32_BIN_REL:-${WINE_BIN#"$RUNNER_TEMP/wine32-out/"}}"
+          INSTALL_LAYOUT="${INSTALL_LAYOUT:-standard_prefix}"
+          if [ -z "$WINESERVER_BIN" ] || [ ! -f "$WINESERVER_BIN" ] || [ ! -s "$WINESERVER_BIN" ]; then
+            for candidate in \
+              "$WINE_BIN_DIR/wineserver" \
+              "$RUNNER_TEMP/wine32-out/bin/wineserver" \
+              "$RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wineserver"; do
+              if [ -f "$candidate" ] && [ -s "$candidate" ]; then
+                WINESERVER_BIN="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -z "$WINESERVER_BIN" ] || [ ! -f "$WINESERVER_BIN" ] || [ ! -s "$WINESERVER_BIN" ]; then
+            echo "ERROR: wineserver executable missing or empty near $WINE_BIN_DIR." >&2
+            ls -la "$WINE_BIN_DIR" >&2 || true
             exit 1
           fi
-          if [ ! -f "$WINESERVER_BIN" ] || [ ! -s "$WINESERVER_BIN" ]; then
-            echo "ERROR: wineserver executable missing or empty at $WINESERVER_BIN." >&2
-            ls -la "$RUNNER_TEMP/wine32-out/bin" >&2
-            exit 1
-          fi
+          echo "Verifying Wine 32-bit executable: $WINE_BIN (rel=$WINE_BIN_REL, layout=$INSTALL_LAYOUT)"
+          echo "Verifying wineserver executable: $WINESERVER_BIN"
           "$READELF" -h "$WINE_BIN" | tee "$RUNNER_TEMP/wine32-elf-header.txt"
           grep -q "ELF32" "$RUNNER_TEMP/wine32-elf-header.txt"
           grep -qE "Machine:[[:space:]]+ARM$" "$RUNNER_TEMP/wine32-elf-header.txt"
@@ -1805,11 +1887,12 @@ jobs:
           test -s "$ARCHIVE_PATH"
           xz -t "$ARCHIVE_PATH"
           tar -tJf "$ARCHIVE_PATH" > "$RUNNER_TEMP/wine32-archive-list.txt"
-          grep -qE "bin/wine$" "$RUNNER_TEMP/wine32-archive-list.txt"
+          grep -qE "(^|/)bin/wine$" "$RUNNER_TEMP/wine32-archive-list.txt"
           SHA256_HEX=$(sha256sum "$ARCHIVE_PATH" | tee "$GITHUB_WORKSPACE/dist-runtime-armv7/${ARCHIVE_NAME}.sha256" | awk '{print $1}')
           FILE_SIZE_BYTES=$(wc -c < "$ARCHIVE_PATH" | tr -d '[:space:]')
 
           ARCHIVE_NAME="$ARCHIVE_NAME" WINE_REF="$WINE_REF" SHA256_HEX="$SHA256_HEX" FILE_SIZE_BYTES="$FILE_SIZE_BYTES" \
+          WINE_BIN_REL="$WINE_BIN_REL" INSTALL_LAYOUT="$INSTALL_LAYOUT" \
           DYN_PATH="$RUNNER_TEMP/wine32-elf-dynamic.txt" STATS_PATH="$RUNNER_TEMP/wine32-elf-stats.json" \
           python3 - <<'PY'
           import json, os, re
@@ -1830,8 +1913,8 @@ jobs:
               "androidAbi": "armeabi-v7a",
               "target": "x86",
               "license": "LGPL-2.1",
-              "installLayout": "standard_prefix",
-              "wineBinaryRelPath": "bin/wine",
+              "installLayout": os.environ["INSTALL_LAYOUT"],
+              "wineBinaryRelPath": os.environ["WINE_BIN_REL"],
               "wineserverPresent": True,
               "elf32FileCount": stats["elf32FileCount"],
               "peModuleCount": stats["peModuleCount"],

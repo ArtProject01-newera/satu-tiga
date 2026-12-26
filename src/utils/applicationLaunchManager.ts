@@ -99,6 +99,16 @@ export interface NexoraAndroidBridge {
   browserStartDownload?: (url: string, fileName: string, mimeType: string) => boolean;
   browserOpenDownload?: (downloadId: number) => boolean;
   browserCancelDownload?: (downloadId: number) => boolean;
+  // Advanced Gamepad Mapping System (official InputDevice APIs & optional overlay)
+  getConnectedGamepadsJson?: () => string;
+  getGamepadCapabilitiesJson?: () => string;
+  getGamepadProfilesJson?: () => string;
+  saveGamepadProfileJson?: (profileJson: string) => boolean;
+  resetGamepadProfile?: (profileId: string) => boolean;
+  setActiveGamepadProfile?: (profileId: string) => boolean;
+  startGamepadOverlay?: (profileId: string) => boolean;
+  stopGamepadOverlay?: () => boolean;
+  isGamepadOverlayRunning?: () => boolean;
 }
 
 export interface NativeInstalledAndroidApp {

@@ -400,6 +400,23 @@ export const DESKTOP_APPS: DesktopAppMeta[] = [
     accentClass: 'bg-gradient-to-br from-emerald-500 to-cyan-700 text-white',
     modulePath: 'app/src/main/java/com/nexora/desktop/apps/BuiltinScannerScreen.kt',
   },
+  {
+    id: 'gaming',
+    name: 'Gaming Mode',
+    shortName: 'Gaming Mode',
+    description: 'Controller dashboard, advanced button mapping editor, touch mapping overlay, game profiles, dan live testing untuk PS4, PS5, Xbox, Bluetooth & USB gamepad.',
+    category: 'Utilities',
+    defaultWidth: 1120,
+    defaultHeight: 680,
+    minWidth: 680,
+    minHeight: 460,
+    pinnedOnTaskbar: false,
+    showOnDesktop: false,
+    showInStartMenu: true,
+    sourceType: 'internal',
+    accentClass: 'bg-gradient-to-br from-rose-600 to-red-800 text-white',
+    modulePath: 'core/system/src/main/java/com/nexora/system/gaming/GamepadDeviceManager.kt',
+  },
 
   // === Installed Android Apps (External Intent via PackageManager — strictly separated) ===
   {

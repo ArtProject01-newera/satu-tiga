@@ -336,6 +336,15 @@ class NexoraWebViewBridge(
     private val onGetAndroidFloatingSessionsJson: () -> String = { "[]" },
     private val onUpdateAndroidFloatingSession: (String, String, Int, Int, Int, Int) -> Boolean = { _, _, _, _, _, _ -> false },
     private val onOpenAndroidAppSettings: (String) -> Boolean = { false },
+    private val onGetConnectedGamepadsJson: () -> String = { "[]" },
+    private val onGetGamepadCapabilitiesJson: () -> String = { "{}" },
+    private val onGetGamepadProfilesJson: () -> String = { """{"activeProfileId":"free-fire","profiles":[]}""" },
+    private val onSaveGamepadProfileJson: (String) -> Boolean = { false },
+    private val onResetGamepadProfile: (String) -> Boolean = { false },
+    private val onSetActiveGamepadProfile: (String) -> Boolean = { false },
+    private val onStartGamepadOverlay: (String) -> Boolean = { false },
+    private val onStopGamepadOverlay: () -> Boolean = { false },
+    private val onIsGamepadOverlayRunning: () -> Boolean = { false },
 ) {
     @JavascriptInterface
     fun isAppInstalled(packageName: String): Boolean =
@@ -596,6 +605,44 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun openAndroidAppSettings(packageName: String): Boolean =
         onOpenAndroidAppSettings(packageName)
+
+    // --- Advanced Gamepad Mapping System (official InputDevice APIs & optional overlay) ---
+
+    @JavascriptInterface
+    fun getConnectedGamepadsJson(): String =
+        onGetConnectedGamepadsJson()
+
+    @JavascriptInterface
+    fun getGamepadCapabilitiesJson(): String =
+        onGetGamepadCapabilitiesJson()
+
+    @JavascriptInterface
+    fun getGamepadProfilesJson(): String =
+        onGetGamepadProfilesJson()
+
+    @JavascriptInterface
+    fun saveGamepadProfileJson(profileJson: String): Boolean =
+        onSaveGamepadProfileJson(profileJson)
+
+    @JavascriptInterface
+    fun resetGamepadProfile(profileId: String): Boolean =
+        onResetGamepadProfile(profileId)
+
+    @JavascriptInterface
+    fun setActiveGamepadProfile(profileId: String): Boolean =
+        onSetActiveGamepadProfile(profileId)
+
+    @JavascriptInterface
+    fun startGamepadOverlay(profileId: String): Boolean =
+        if (windowCompat.canDrawOverlays()) onStartGamepadOverlay(profileId) else false
+
+    @JavascriptInterface
+    fun stopGamepadOverlay(): Boolean =
+        onStopGamepadOverlay()
+
+    @JavascriptInterface
+    fun isGamepadOverlayRunning(): Boolean =
+        onIsGamepadOverlayRunning()
 }
 `,
   },

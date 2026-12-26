@@ -22,6 +22,7 @@ export type AppId =
   | 'notes'
   | 'weather'
   | 'scanner'
+  | 'gaming'
   // Installed Android Apps (External Intent via PackageManager — never on desktop by default)
   | 'chrome'
   | 'playstore'

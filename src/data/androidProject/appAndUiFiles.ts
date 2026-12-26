@@ -273,6 +273,12 @@ dependencies {
             android:name=".overlay.FloatingDesktopOverlayService"
             android:exported="false"
             android:stopWithTask="false" />
+
+        <!-- Optional non-touchable TYPE_APPLICATION_OVERLAY gamepad mapping guide (only started with explicit user consent) -->
+        <service
+            android:name=".gaming.GamepadOverlayService"
+            android:exported="false"
+            android:stopWithTask="false" />
     </application>
 </manifest>
 `,
@@ -586,6 +592,8 @@ import android.os.Bundle
 import android.os.StatFs
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -615,6 +623,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewAssetLoader
 import com.nexora.desktop.bridge.NexoraWebViewBridge
 import com.nexora.desktop.browser.NexoraBrowserEngine
+import com.nexora.desktop.gaming.GamepadOverlayService
 import com.nexora.desktop.overlay.FloatingDesktopOverlayService
 import com.nexora.runtime.builtin.BootstrapOperationMode
 import com.nexora.runtime.builtin.DeviceRuntimeProfile
@@ -625,6 +634,8 @@ import com.nexora.system.apps.AndroidAppLauncher
 import com.nexora.system.apps.AndroidWindowCompatibility
 import com.nexora.system.apps.UniversalAppCatalog
 import com.nexora.system.apps.UniversalFloatingWindowEngine
+import com.nexora.system.gaming.GamepadDeviceManager
+import com.nexora.system.gaming.GamepadProfileStore
 import com.nexora.system.launcher.ApplicationLaunchManager
 import com.nexora.system.logging.NexoraLogger
 import com.nexora.system.perf.NexoraStartupTracker
@@ -642,6 +653,8 @@ class MainActivity : ComponentActivity() {
     private var browserEngine: NexoraBrowserEngine? = null
     private var appCatalog: UniversalAppCatalog? = null
     private var floatingWindowEngine: UniversalFloatingWindowEngine? = null
+    private var gamepadManager: GamepadDeviceManager? = null
+    private var gamepadProfileStore: GamepadProfileStore? = null
     private var errorOverlay: LinearLayout? = null
     private var errorMessageView: TextView? = null
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -705,6 +718,12 @@ class MainActivity : ComponentActivity() {
             onEventJson = { eventJson -> dispatchBrowserEvent(eventJson) },
             onRequestFileChooser = { cb, params -> launchSafFileChooser(cb, params) },
         )
+
+        gamepadProfileStore = GamepadProfileStore(this)
+        gamepadManager = GamepadDeviceManager(
+            context = this,
+            onEventJson = { eventJson -> dispatchGamepadEvent(eventJson) },
+        ).also { it.startListening() }
 
         val desktopWebView = createDesktopWebView()
         webView = desktopWebView
@@ -925,6 +944,15 @@ class MainActivity : ComponentActivity() {
                         val engine = floatingWindowEngine ?: UniversalFloatingWindowEngine(this@MainActivity).also { floatingWindowEngine = it }
                         engine.openAppInfoSettings(pkg)
                     },
+                    onGetConnectedGamepadsJson = { gamepadManager?.getConnectedDevicesJson() ?: "[]" },
+                    onGetGamepadCapabilitiesJson = { gamepadManager?.getCapabilitiesJson() ?: "{}" },
+                    onGetGamepadProfilesJson = { gamepadProfileStore?.getAllProfilesJson() ?: """{"activeProfileId":"free-fire","profiles":[]}""" },
+                    onSaveGamepadProfileJson = { json -> gamepadProfileStore?.saveProfileJson(json) ?: false },
+                    onResetGamepadProfile = { id -> gamepadProfileStore?.resetProfile(id) ?: false },
+                    onSetActiveGamepadProfile = { id -> gamepadProfileStore?.setActiveProfileId(id) ?: false },
+                    onStartGamepadOverlay = { id -> GamepadOverlayService.start(this@MainActivity, id) },
+                    onStopGamepadOverlay = { GamepadOverlayService.stop(this@MainActivity) },
+                    onIsGamepadOverlayRunning = { GamepadOverlayService.isRunning },
                 ),
                 "NexoraAndroidBridge"
             )
@@ -1303,6 +1331,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun dispatchGamepadEvent(eventJson: String) {
+        runOnUiThread {
+            val view = webView ?: return@runOnUiThread
+            val quoted = JSONObject.quote(eventJson)
+            val script = "(function(){try{window.dispatchEvent(new CustomEvent('nexora:gamepad-event',{detail:JSON.parse($quoted)}));}catch(e){}})();"
+            view.evaluateJavascript(script, null)
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        gamepadManager?.handleKeyEvent(event)
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        gamepadManager?.handleGenericMotionEvent(event)
+        return super.onGenericMotionEvent(event)
+    }
+
     private fun launchSafFileChooser(
         filePathCallback: ValueCallback<Array<Uri>>?,
         fileChooserParams: WebChromeClient.FileChooserParams?
@@ -1510,6 +1557,9 @@ class MainActivity : ComponentActivity() {
         fileChooserCallback = null
         browserEngine?.destroyAll()
         browserEngine = null
+        gamepadManager?.stopListening()
+        gamepadManager = null
+        gamepadProfileStore = null
         browserContainer = null
         fullscreenVideoContainer = null
         webView?.apply {

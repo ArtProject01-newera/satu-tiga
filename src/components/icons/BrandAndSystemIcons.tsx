@@ -499,5 +499,31 @@ export function BrandAndSystemIconSvg({
           <path d="M14 19l6 5-6 5M24 29h10" fill="none" stroke="#38BDF8" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       );
+    case 'gaming':
+      return (
+        <svg viewBox="0 0 48 48" className={className} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+          <defs>
+            <linearGradient id="gm-body" x1="6" y1="12" x2="42" y2="38" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#262936" />
+              <stop offset="1" stopColor="#0E1017" />
+            </linearGradient>
+            <linearGradient id="gm-glow" x1="12" y1="12" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#F43F5E" />
+              <stop offset="1" stopColor="#B91C1C" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M15 14h18c5.5 0 9.5 4.2 10.6 10.2l1.2 6.8c.7 3.9-2.2 7.5-6.1 7.5-2.1 0-4.1-1-5.3-2.8l-2.1-3.1c-.6-.9-1.6-1.4-2.6-1.4h-9.4c-1 0-2 .5-2.6 1.4l-2.1 3.1a6.4 6.4 0 0 1-5.3 2.8c-3.9 0-6.8-3.6-6.1-7.5l1.2-6.8C5.5 18.2 9.5 14 15 14Z"
+            fill="url(#gm-body)"
+            stroke="url(#gm-glow)"
+            strokeWidth="2"
+          />
+          <path d="M15.5 21v7M12 24.5h7" stroke="#F1F5F9" strokeWidth="2.4" strokeLinecap="round" />
+          <circle cx="32.5" cy="21.5" r="1.9" fill="#F43F5E" />
+          <circle cx="36" cy="24.8" r="1.9" fill="#FCA5A5" />
+          <circle cx="32.5" cy="28" r="1.9" fill="#E11D48" />
+          <circle cx="29" cy="24.8" r="1.9" fill="#CBD5E1" />
+        </svg>
+      );
   }
 }

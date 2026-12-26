@@ -251,6 +251,14 @@ export const ICON_REGISTRY: Record<AppId, IconDescriptor> = {
     supportsAdaptiveIcon: false,
     resolutionPx: 192,
   },
+  gaming: {
+    appId: 'gaming',
+    sourceKind: 'nexora_builtin',
+    label: 'Gaming Mode',
+    cacheKey: 'builtin:gaming',
+    supportsAdaptiveIcon: false,
+    resolutionPx: 192,
+  },
 
   // === Preserved Technical Modules ===
   runtime: {
