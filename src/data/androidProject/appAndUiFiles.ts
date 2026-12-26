@@ -956,6 +956,9 @@ class MainActivity : ComponentActivity() {
                     onStartGamepadOverlay = { id -> GamepadOverlayService.start(this@MainActivity, id) },
                     onStopGamepadOverlay = { GamepadOverlayService.stop(this@MainActivity) },
                     onIsGamepadOverlayRunning = { GamepadOverlayService.isRunning },
+                    onGetGameBoosterTelemetryJson = { buildGameBoosterTelemetryJson() },
+                    onOptimizeNexoraMemoryJson = { optimizeNexoraMemoryJson() },
+                    onOpenSystemSettings = { target -> openSystemSettingsTarget(target) },
                 ),
                 "NexoraAndroidBridge"
             )
@@ -1241,7 +1244,12 @@ class MainActivity : ComponentActivity() {
         val legacyAbi2 = Build.CPU_ABI2.orEmpty()
         val appIs64Bit = runCatching { android.os.Process.is64Bit() }.getOrDefault(false)
         val osHas64 = abis64.isNotEmpty()
-        val cpuHas64 = osHas64 || abis.any { it == "arm64-v8a" || it == "x86_64" } || legacyAbi1 == "arm64-v8a" || legacyAbi2 == "arm64-v8a"
+        // Build.SUPPORTED_ABIS is authoritative; only consult legacy CPU_ABI/CPU_ABI2 if SUPPORTED_ABIS is empty.
+        val cpuHas64 = osHas64 || if (abis.isNotEmpty()) {
+            abis.any { it == "arm64-v8a" || it == "x86_64" }
+        } else {
+            legacyAbi1 == "arm64-v8a" || legacyAbi2 == "arm64-v8a"
+        }
         val appContainer = (application as? NexoraApplication)?.container
         val gpuCaps = runCatching { appContainer?.gpuDetector?.detect() }.getOrNull()
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -1305,6 +1313,10 @@ class MainActivity : ComponentActivity() {
             if (decision != null) {
                 put("supported", decision.supported)
                 put("deviceStatus", decision.deviceStatus.name)
+                put("arm64Supported", decision.arm64Supported)
+                put("arm32Supported", decision.arm32Supported)
+                put("canRunArm64Runtime", decision.canRunArm64Runtime)
+                put("compatibilityStatus", decision.compatibilityStatus)
                 put("selectedGraphics", decision.selectedGraphics.name)
                 put("turnipAllowed", decision.turnipAllowed)
                 put("dxvkAllowed", decision.dxvkAllowed)
@@ -1340,6 +1352,129 @@ class MainActivity : ComponentActivity() {
             val quoted = JSONObject.quote(eventJson)
             val script = "(function(){try{window.dispatchEvent(new CustomEvent('nexora:gamepad-event',{detail:JSON.parse($quoted)}));}catch(e){}})();"
             view.evaluateJavascript(script, null)
+        }
+    }
+
+    private fun buildGameBoosterTelemetryJson(): String {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+
+        val batteryIntent = runCatching {
+            registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val level = batteryIntent?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = batteryIntent?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1) ?: -1
+        val batteryPct = if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt() else -1
+        val status = batteryIntent?.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == android.os.BatteryManager.BATTERY_STATUS_FULL
+        val rawTempTenths = batteryIntent?.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+        val batteryTempC = if (rawTempTenths != Int.MIN_VALUE && rawTempTenths > -500 && rawTempTenths < 1200) {
+            rawTempTenths / 10.0
+        } else {
+            null
+        }
+
+        val networkJson = runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            val network = cm?.activeNetwork
+            val caps = if (cm != null && network != null) cm.getNetworkCapabilities(network) else null
+            val typeLabel = when {
+                caps == null -> "Offline"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+                else -> "Online"
+            }
+            Triple(
+                caps != null,
+                typeLabel,
+                if (caps != null) {
+                    Pair(!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED), caps.linkDownstreamBandwidthKbps)
+                } else {
+                    Pair(null, null)
+                }
+            )
+        }.getOrElse {
+            Triple(true, "Unavailable (izin ACCESS_NETWORK_STATE)", Pair(null, null))
+        }
+
+        val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { display }.getOrNull()
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { windowManager.defaultDisplay }.getOrNull()
+        }
+        val currentHz = activeDisplay?.refreshRate?.toDouble()
+        val supportedRates = JSONArray()
+        activeDisplay?.supportedModes?.map { it.refreshRate.toInt() }?.distinct()?.sorted()?.forEach { hz ->
+            supportedRates.put(hz)
+        }
+        val metrics = resources.displayMetrics
+
+        return JSONObject().apply {
+            put("sdkInt", Build.VERSION.SDK_INT)
+            put("cpuCores", Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
+            put("ramTotalBytes", memInfo.totalMem.coerceAtLeast(0L))
+            put("ramAvailBytes", memInfo.availMem.coerceAtLeast(0L))
+            put("lowMemory", memInfo.lowMemory)
+            if (batteryPct >= 0) put("batteryPercent", batteryPct) else put("batteryPercent", JSONObject.NULL)
+            put("batteryCharging", charging)
+            if (batteryTempC != null) put("batteryTempC", batteryTempC) else put("batteryTempC", JSONObject.NULL)
+            put("deviceTempC", JSONObject.NULL)
+            put("networkOnline", networkJson.first)
+            put("networkType", networkJson.second)
+            val metered = networkJson.third.first
+            val downlink = networkJson.third.second
+            if (metered != null) put("networkMetered", metered) else put("networkMetered", JSONObject.NULL)
+            if (downlink != null && downlink > 0) put("networkDownlinkKbps", downlink) else put("networkDownlinkKbps", JSONObject.NULL)
+            if (currentHz != null && currentHz > 0) put("currentRefreshRateHz", currentHz) else put("currentRefreshRateHz", JSONObject.NULL)
+            put("supportedRefreshRatesHz", supportedRates)
+            put("resolutionWidth", metrics.widthPixels)
+            put("resolutionHeight", metrics.heightPixels)
+        }.toString()
+    }
+
+    private fun optimizeNexoraMemoryJson(): String {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val before = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(before)
+        runOnUiThread {
+            runCatching { webView?.clearCache(false) }
+            runCatching { browserEngine?.trimMemory() }
+            runCatching { appCatalog?.clearIconCache() }
+            runCatching { NexoraLogger.trimBuffer() }
+        }
+        val after = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(after)
+        val delta = (after.availMem - before.availMem).coerceAtLeast(0L)
+        return JSONObject().apply {
+            put("ok", true)
+            put("beforeAvailBytes", before.availMem)
+            put("afterAvailBytes", after.availMem)
+            put("freedHintBytes", delta)
+            put("message", "Cache internal WebView, browser, ikon & log Nexora dibersihkan secara aman tanpa mematikan proses sistem.")
+        }.toString()
+    }
+
+    private fun openSystemSettingsTarget(target: String): Boolean {
+        val action = when (target.lowercase(Locale.US)) {
+            "dnd" -> android.provider.Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS
+            "display" -> android.provider.Settings.ACTION_DISPLAY_SETTINGS
+            "apps" -> android.provider.Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS
+            "wifi" -> android.provider.Settings.ACTION_WIFI_SETTINGS
+            "battery" -> android.provider.Settings.ACTION_BATTERY_SAVER_SETTINGS
+            else -> android.provider.Settings.ACTION_SETTINGS
+        }
+        return runCatching {
+            val intent = Intent(action).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            startActivity(intent)
+            true
+        }.getOrElse { err ->
+            NexoraLogger.warn("GameBooster", "Gagal membuka pengaturan Android ($target): \${err.message}")
+            false
         }
     }
 

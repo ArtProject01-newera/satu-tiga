@@ -251,3 +251,44 @@ test('isRuntimeSnapshotReady and getRepairableMissingIds handle restart restore 
   assert.equal(loadFirstLaunchMemory().status, 'NOT_INSTALLED');
 });
 
+test('evaluateArchitectureBreakdown never assumes Android 10 implies ARM64 and blocks 32-bit OS or stale legacy ABI', async () => {
+  const { evaluateArchitectureBreakdown } = await import('./firstLaunchSetup.ts');
+
+  const android10BrowserUnknown = evaluateArchitectureBreakdown({
+    browserHint: {
+      isAndroid: true,
+      androidVersion: 10,
+      abiDetected: 'Android (ABI tidak terekspos — perlu Build.SUPPORTED_ABIS JNI)',
+      isArm64: false,
+    },
+  });
+  assert.equal(android10BrowserUnknown.deviceStatus, 'DEVICE_UNSUPPORTED');
+  assert.equal(android10BrowserUnknown.hasArm64Abi, false);
+  assert.match(android10BrowserUnknown.reason, /INCOMPATIBLE/i);
+
+  const arm64CpuWith32BitOs = evaluateArchitectureBreakdown({
+    deviceReport: {
+      sdkInt: 29,
+      primaryAbi: 'armeabi-v7a',
+      supportedAbis: ['armeabi-v7a'],
+      supported64BitAbis: [],
+      supported32BitAbis: ['armeabi-v7a'],
+      legacyCpuAbi: 'arm64-v8a', // stale legacy value must NOT override SUPPORTED_ABIS
+      cpuIs64Bit: true,
+      osIs64Bit: false,
+      appProcessIs64Bit: false,
+      nativeArm64Probe: false,
+      hasVulkanLoader: false,
+      gpuVendor: 'ARM',
+      gpuRenderer: 'Mali',
+      vulkanVersionRaw: 0,
+      availableStorageBytes: 8e9,
+      totalRamBytes: 4e9,
+      cpuCores: 8,
+      deviceStatus: 'DEVICE_SUPPORTED', // must NOT be trusted when OS is 32-bit!
+    },
+  });
+  assert.equal(arm64CpuWith32BitOs.hasArm64Abi, false);
+  assert.equal(arm64CpuWith32BitOs.deviceStatus, 'DEVICE_UNSUPPORTED');
+  assert.match(arm64CpuWith32BitOs.reason, /INCOMPATIBLE/i);
+});

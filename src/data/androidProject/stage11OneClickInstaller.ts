@@ -637,8 +637,9 @@ object RuntimeHealthChecker {
             header[3] == 'F'.code.toByte()
         if (!magicOk) return false
         val is64Bit = header[4].toInt() == 2
+        val isLittleEndian = header[5].toInt() == 1
         val machine = (header[18].toInt() and 0xFF) or ((header[19].toInt() and 0xFF) shl 8)
-        return is64Bit && machine == EM_AARCH64
+        return is64Bit && isLittleEndian && machine == EM_AARCH64
     }
 
     fun inspectRuntime(runtimeRoot: File, prefixDir: File): HealthCheckReport {
@@ -649,19 +650,38 @@ object RuntimeHealthChecker {
         }
         checks += "Android API \${Build.VERSION.SDK_INT} memenuhi syarat."
 
-        if (!Build.SUPPORTED_ABIS.contains("arm64-v8a")) {
-            return HealthCheckReport(false, checks, "Perangkat tidak mendukung ABI arm64-v8a.")
+        val supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+        val supported64Abis = Build.SUPPORTED_64_BIT_ABIS?.toList().orEmpty()
+        if (!supportedAbis.contains("arm64-v8a") || !supported64Abis.contains("arm64-v8a")) {
+            return HealthCheckReport(false, checks, "INCOMPATIBLE: Perangkat tidak mendukung ABI 64-bit arm64-v8a (SUPPORTED_ABIS=\${supportedAbis.joinToString()}).")
         }
-        checks += "ABI arm64-v8a terdeteksi."
+        if (!android.os.Process.is64Bit()) {
+            return HealthCheckReport(false, checks, "INCOMPATIBLE: Proses aplikasi berjalan 32-bit; pasang APK arm64-v8a untuk menjalankan runtime ARM64.")
+        }
+        checks += "ABI arm64-v8a 64-bit terverifikasi."
 
         val wineBinary = File(runtimeRoot, "bin/wine")
-        if (!wineBinary.exists()) {
+        if (!wineBinary.exists() || wineBinary.length() <= 0L) {
             return HealthCheckReport(false, checks, "Binary Wine ARM64 resmi belum tersedia di \${wineBinary.absolutePath}.")
         }
         if (!isElfArm64(wineBinary)) {
-            return HealthCheckReport(false, checks, "Binary Wine bukan ELF 64-bit AArch64 yang valid.")
+            return HealthCheckReport(false, checks, "Binary Wine bukan ELF 64-bit little-endian AArch64 yang valid.")
         }
-        checks += "Binary Wine ELF AArch64 valid."
+        if (!wineBinary.canExecute()) {
+            return HealthCheckReport(false, checks, "Binary Wine belum memiliki izin eksekusi.")
+        }
+        checks += "Binary Wine ELF64 AArch64 valid."
+
+        val box64Binary = File(runtimeRoot, "bin/box64")
+        if (box64Binary.exists()) {
+            if (box64Binary.length() <= 0L || !isElfArm64(box64Binary)) {
+                return HealthCheckReport(false, checks, "Binary Box64 bukan ELF 64-bit little-endian AArch64 yang valid.")
+            }
+            if (!box64Binary.canExecute()) {
+                return HealthCheckReport(false, checks, "Binary Box64 belum memiliki izin eksekusi.")
+            }
+            checks += "Binary Box64 ELF64 AArch64 valid."
+        }
 
         if (!prefixDir.exists()) {
             return HealthCheckReport(false, checks, "Direktori Wine Prefix belum diinisialisasi.")
@@ -696,10 +716,17 @@ class OneClickRuntimeInstaller(
 
     suspend fun installFromManifestUrl(manifestUrl: String): OneClickInstallState {
         // 1-2. Android & ABI gate
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !Build.SUPPORTED_ABIS.contains("arm64-v8a")) {
+        val supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+        val supported64Abis = Build.SUPPORTED_64_BIT_ABIS?.toList().orEmpty()
+        if (
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            !supportedAbis.contains("arm64-v8a") ||
+            !supported64Abis.contains("arm64-v8a") ||
+            !android.os.Process.is64Bit()
+        ) {
             stateManager.save(
                 OneClickInstallState.UNSUPPORTED,
-                error = "Perangkat wajib Android 10+ (API 29) dengan ABI arm64-v8a."
+                error = "INCOMPATIBLE: Runtime ARM64 wajib Android 10+ (API 29), ABI arm64-v8a di SUPPORTED_ABIS/SUPPORTED_64_BIT_ABIS, dan proses 64-bit."
             )
             return OneClickInstallState.UNSUPPORTED
         }

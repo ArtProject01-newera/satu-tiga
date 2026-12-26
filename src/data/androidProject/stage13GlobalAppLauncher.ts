@@ -345,6 +345,9 @@ class NexoraWebViewBridge(
     private val onStartGamepadOverlay: (String) -> Boolean = { false },
     private val onStopGamepadOverlay: () -> Boolean = { false },
     private val onIsGamepadOverlayRunning: () -> Boolean = { false },
+    private val onGetGameBoosterTelemetryJson: () -> String = { "{}" },
+    private val onOptimizeNexoraMemoryJson: () -> String = { """{"ok":false,"freedHintBytes":0,"message":"Bridge belum terhubung."}""" },
+    private val onOpenSystemSettings: (String) -> Boolean = { false },
 ) {
     @JavascriptInterface
     fun isAppInstalled(packageName: String): Boolean =
@@ -643,6 +646,20 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun isGamepadOverlayRunning(): Boolean =
         onIsGamepadOverlayRunning()
+
+    // --- NEXORA Game Booster 1.0 (official Android telemetry, safe internal cleanup, settings shortcuts) ---
+
+    @JavascriptInterface
+    fun getGameBoosterTelemetryJson(): String =
+        onGetGameBoosterTelemetryJson()
+
+    @JavascriptInterface
+    fun optimizeNexoraMemoryJson(): String =
+        onOptimizeNexoraMemoryJson()
+
+    @JavascriptInterface
+    fun openSystemSettings(target: String): Boolean =
+        onOpenSystemSettings(target)
 }
 `,
   },

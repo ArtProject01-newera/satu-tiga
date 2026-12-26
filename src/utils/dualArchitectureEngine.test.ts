@@ -280,3 +280,58 @@ test('UI status resolver derives exact 7 required statuses honestly', () => {
     'RUNTIME_VERIFICATION_FAILED'
   );
 });
+
+test('ARM64 is blocked when missing from SUPPORTED_64_BIT_ABIS or API < 29, and PARTIALLY_SUPPORTED never reports INSTALLATION_COMPLETE', () => {
+  const missing64List = detectDeviceCapabilities({
+    hardwareCpuArch: 'aarch64',
+    supportedAbis: ['arm64-v8a', 'armeabi-v7a'],
+    supported64BitAbis: [],
+    supported32BitAbis: ['armeabi-v7a'],
+    appProcessIs64Bit: false,
+    appProcessAbi: 'armeabi-v7a',
+    nativeLibraryLoaded: true,
+    nativeElfValidForProcess: true,
+    androidApiLevel: 29,
+    totalRamBytes: 4 * 1024 ** 3,
+    availableRamBytes: 2 * 1024 ** 3,
+    availableStorageBytes: 8 * 1024 ** 3,
+    openGlEsMajor: 3,
+    openGlEsMinor: 2,
+    vulkanAvailable: false,
+    vulkanApiVersion: 0,
+    gpuVendor: 'ARM',
+    gpuRenderer: 'Mali',
+    turnipVerified: false,
+  });
+  const evalMissing64 = evaluateDualArchitecture(missing64List, 'MANUAL', 'arm64-v8a');
+  assert.equal(evalMissing64.canSwitchToArm64, false);
+  assert.equal(evalMissing64.status, 'PARTIALLY_SUPPORTED');
+  assert.equal(
+    resolveHonestUiDualArchStatus({
+      archEval: evalMissing64,
+      runtimeState: 'READY',
+      verifiedRequiredCount: 2,
+      requiredTotalCount: 2,
+      hasFailedComponents: false,
+    }),
+    'PARTIALLY_SUPPORTED'
+  );
+
+  const api28 = detectDeviceCapabilities({
+    ...arm64Device,
+    androidApiLevel: 28,
+    totalRamBytes: 4 * 1024 ** 3,
+    availableRamBytes: 2 * 1024 ** 3,
+    availableStorageBytes: 8 * 1024 ** 3,
+    openGlEsMajor: 3,
+    openGlEsMinor: 2,
+    vulkanAvailable: false,
+    vulkanApiVersion: 0,
+    gpuVendor: 'ARM',
+    gpuRenderer: 'Mali',
+    turnipVerified: false,
+  });
+  const evalApi28 = evaluateDualArchitecture(api28, 'AUTO');
+  assert.equal(evalApi28.status, 'UNSUPPORTED_ARCHITECTURE');
+  assert.equal(evalApi28.selectedAbi, null);
+});

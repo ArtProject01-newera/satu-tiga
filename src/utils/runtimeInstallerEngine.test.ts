@@ -157,3 +157,56 @@ test('isArchivePathSafe and inspectArchiveSafety detect path traversal entries',
   assert.equal(result.entryCount, 2);
   assert.deepEqual(result.unsafeEntries, ['../escape.sh']);
 });
+
+test('validateRuntimeManifest rejects repeating placeholder SHA-256 and cross-ABI components', () => {
+  const repeatedSha = validateRuntimeManifest({
+    schemaVersion: 1,
+    manifestId: 'bad-sha',
+    publishedAt: null,
+    trustedSourceNote: 'test',
+    components: [
+      {
+        componentId: 'wine-arm64',
+        componentName: 'Wine',
+        version: '9.22',
+        architecture: 'arm64-v8a',
+        officialDownloadUrl: 'https://releases.nexora.dev/wine.tar.xz',
+        fileSizeBytes: 1024,
+        sha256Checksum: 'a'.repeat(64),
+        license: 'LGPL-2.1',
+        dependencies: [],
+        minAndroidApi: 29,
+        compatibilityRequirements: [],
+      },
+    ],
+  });
+  assert.equal(repeatedSha.valid, false);
+  assert.ok(repeatedSha.errors.some((e) => e.includes('placeholder')));
+
+  const crossAbi = validateRuntimeManifest(
+    {
+      schemaVersion: 1,
+      manifestId: 'cross-abi',
+      publishedAt: null,
+      trustedSourceNote: 'test',
+      components: [
+        {
+          componentId: 'box86-dynarec',
+          componentName: 'Box86',
+          version: '0.3.8',
+          architecture: 'armeabi-v7a',
+          officialDownloadUrl: 'https://releases.nexora.dev/box86.tar.xz',
+          fileSizeBytes: 1024,
+          sha256Checksum: '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
+          license: 'MIT',
+          dependencies: [],
+          minAndroidApi: 29,
+          compatibilityRequirements: [],
+        },
+      ],
+    },
+    'arm64-v8a'
+  );
+  assert.equal(crossAbi.valid, false);
+  assert.ok(crossAbi.errors.some((e) => e.includes('arm64-v8a')));
+});

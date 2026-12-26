@@ -166,6 +166,14 @@ class DeviceDetector {
         val osIs64 = normalized64.isNotEmpty()
 
         val warnings = mutableListOf<String>()
+        if (normalizedAll.isEmpty()) {
+            warnings += "Build.SUPPORTED_ABIS kosong; tidak dapat memastikan arsitektur perangkat."
+        }
+        if (normalizedAll.any { it.equals("arm64-v8a", ignoreCase = true) } &&
+            normalized64.none { it.equals("arm64-v8a", ignoreCase = true) }
+        ) {
+            warnings += "arm64-v8a tercantum di SUPPORTED_ABIS tetapi tidak ada di SUPPORTED_64_BIT_ABIS; OS tidak mengizinkan eksekusi 64-bit."
+        }
         if (hwClass == HardwareCpuClass.ARM64 && !osIs64) {
             warnings += "CPU mendukung ARM64 tetapi OS Android berjalan 32-bit; runtime ARM64 tidak dapat dijalankan."
         }
@@ -368,10 +376,14 @@ class ArchitectureManager {
         mode: RuntimeSelectionMode = RuntimeSelectionMode.AUTO,
         manualTarget: RuntimeTargetAbi? = null,
     ): ArchitectureDecision {
-        val supportsArm64Abi = device.supportedAbis.any { it.equals("arm64-v8a", ignoreCase = true) }
+        val supportsArm64Abi =
+            device.supportedAbis.any { it.equals("arm64-v8a", ignoreCase = true) } &&
+                device.supported64BitAbis.any { it.equals("arm64-v8a", ignoreCase = true) }
         val supportsArmv7Abi = device.supportedAbis.any { it.equals("armeabi-v7a", ignoreCase = true) }
-        val canUseArm64 = supportsArm64Abi && device.androidOsIs64Bit && device.appProcessIs64Bit
-        val canUseArmv7 = supportsArmv7Abi
+        val apiOk = device.androidApiLevel == 0 || device.androidApiLevel >= 29
+        val nativeBitnessOk = !device.nativeLibraryLoaded || device.nativeElfValidForProcess
+        val canUseArm64 = apiOk && nativeBitnessOk && supportsArm64Abi && device.androidOsIs64Bit && device.appProcessIs64Bit
+        val canUseArmv7 = apiOk && nativeBitnessOk && supportsArmv7Abi
 
         val compatible = mutableListOf<RuntimeTargetAbi>()
         if (canUseArm64) compatible += RuntimeTargetAbi.ARM64
@@ -604,6 +616,24 @@ class RuntimeManager(
                 logs += "FAILED: $reqId kehilangan metadata SHA-256 terverifikasi."
                 continue
             }
+            if (spec.androidAbi != abi.abiId) {
+                failed += reqId
+                logs += "FAILED: Kontaminasi ABI pada $reqId (spec=\${spec.androidAbi}, target=\${abi.abiId})."
+                continue
+            }
+            val markerJson = runCatching { org.json.JSONObject(marker.readText()) }.getOrNull()
+            val markerSha = markerJson?.optString("sha256")?.trim()?.lowercase().orEmpty()
+            val markerAbi = markerJson?.optString("abi")?.trim().orEmpty()
+            if (markerJson == null || !integrityManager.isPlausibleSha256(markerSha) || markerSha != spec.verifiedSha256?.trim()?.lowercase()) {
+                failed += reqId
+                logs += "FAILED: Checksum SHA-256 pada marker $reqId tidak cocok atau tidak valid."
+                continue
+            }
+            if (markerAbi.isNotEmpty() && markerAbi != abi.abiId) {
+                failed += reqId
+                logs += "FAILED: ABI marker $reqId ($markerAbi) tidak cocok dengan target (\${abi.abiId})."
+                continue
+            }
             val nativeFiles = dir.walkTopDown()
                 .filter { it.isFile && (it.name.endsWith(".so") || it.name == "wine" || it.name == "box64" || it.name == "box86") }
                 .toList()
@@ -616,6 +646,14 @@ class RuntimeManager(
             if (badElf != null) {
                 failed += reqId
                 logs += "FAILED: Arsitektur ELF salah pada \${badElf.name} (wajib \${abi.abiId})."
+                continue
+            }
+            val nonExecBin = nativeFiles.firstOrNull {
+                (it.name == "wine" || it.name == "box64" || it.name == "box86") && !it.canExecute()
+            }
+            if (nonExecBin != null) {
+                failed += reqId
+                logs += "FAILED: Binary \${nonExecBin.name} pada $reqId belum memiliki izin eksekusi."
                 continue
             }
             val deps = requiredDependencies[reqId].orEmpty()

@@ -109,6 +109,10 @@ export interface NexoraAndroidBridge {
   startGamepadOverlay?: (profileId: string) => boolean;
   stopGamepadOverlay?: () => boolean;
   isGamepadOverlayRunning?: () => boolean;
+  // NEXORA Game Booster 1.0 (official Android telemetry, safe internal cleanup, system settings shortcuts)
+  getGameBoosterTelemetryJson?: () => string;
+  optimizeNexoraMemoryJson?: () => string;
+  openSystemSettings?: (target: string) => boolean;
 }
 
 export interface NativeInstalledAndroidApp {

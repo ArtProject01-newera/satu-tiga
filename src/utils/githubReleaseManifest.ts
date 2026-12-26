@@ -278,7 +278,7 @@ export function parseAndValidateReleaseManifest(
     const verificationStatus: ManifestVerificationStatus =
       rawVerification === 'VERIFIED' || rawVerification === 'UNVERIFIED' || rawVerification === 'INVALID'
         ? rawVerification
-        : 'VERIFIED';
+        : 'UNVERIFIED';
 
     components.push({
       id,
@@ -726,6 +726,17 @@ export async function downloadAndVerifyArchiveWeb(
         computedSha256,
         errorCode: 'CHECKSUM_FAILED',
         errorMessage: `CHECKSUM_FAILED: SHA-256 tidak cocok untuk ${component.fileName} (harapan=${component.sha256.slice(0, 12)}..., terukur=${computedSha256.slice(0, 12)}...).`,
+      };
+    }
+
+    if (component.fileSizeBytes > 0 && downloadedBytes !== component.fileSizeBytes) {
+      return {
+        ok: false,
+        componentId: component.id,
+        downloadedBytes,
+        computedSha256,
+        errorCode: 'DOWNLOAD_FAILED',
+        errorMessage: `DOWNLOAD_FAILED: Ukuran ${component.fileName} tidak cocok dengan manifest (harapan=${component.fileSizeBytes} B, terukur=${downloadedBytes} B).`,
       };
     }
 

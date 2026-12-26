@@ -1392,9 +1392,12 @@ object CompatibilityEvaluator {
         totalRamMb: Long,
         availableStorageMb: Long,
         gpuConfirmed: Boolean,
-        gpuSummary: String
+        gpuSummary: String,
+        supported64BitAbis: List<String> = supportedAbis.filter { it == "arm64-v8a" || it == "x86_64" },
+        appProcessIs64Bit: Boolean = supported64BitAbis.contains("arm64-v8a")
     ): DeviceCompatibilityReport {
-        val hasArm64 = supportedAbis.contains("arm64-v8a")
+        val osHas64 = supported64BitAbis.contains("arm64-v8a")
+        val hasArm64 = supportedAbis.contains("arm64-v8a") && osHas64 && appProcessIs64Bit
         val hasArm32 = supportedAbis.contains("armeabi-v7a")
         val checks = listOf(
             DeviceCompatibilityCheck(
@@ -1408,9 +1411,11 @@ object CompatibilityEvaluator {
                 label = "Arsitektur CPU (ARM64 Runtime / ARMv7 App)",
                 status = if (hasArm64) CheckStatus.PASS else CheckStatus.FAIL,
                 detail = when {
-                    hasArm64 -> "Mendukung arm64-v8a (\${supportedAbis.joinToString()})"
-                    hasArm32 -> "Hanya armeabi-v7a: shell NEXORA berjalan native, namun Wine/Box64 memerlukan arm64-v8a"
-                    else -> "ABI arm64-v8a maupun armeabi-v7a tidak ditemukan"
+                    hasArm64 -> "Mendukung arm64-v8a 64-bit penuh (\${supportedAbis.joinToString()})"
+                    supportedAbis.contains("arm64-v8a") && !osHas64 -> "INCOMPATIBLE: OS Android 32-bit (SUPPORTED_64_BIT_ABIS tidak memuat arm64-v8a); Android 10+ tidak otomatis mendukung ARM64"
+                    supportedAbis.contains("arm64-v8a") && !appProcessIs64Bit -> "INCOMPATIBLE: Proses aplikasi 32-bit (Process.is64Bit()=false); pasang APK varian arm64-v8a"
+                    hasArm32 -> "INCOMPATIBLE untuk ARM64: Hanya armeabi-v7a (shell NEXORA berjalan native, namun Wine/Box64 memerlukan arm64-v8a 64-bit)"
+                    else -> "INCOMPATIBLE: ABI arm64-v8a maupun armeabi-v7a tidak ditemukan"
                 }
             ),
             DeviceCompatibilityCheck(
@@ -1492,7 +1497,9 @@ class SystemInfoProvider(private val context: Context) {
             totalStorageMb = totalStorageMb,
             availableStorageMb = availStorageMb,
             usedStorageMb = (totalStorageMb - availStorageMb).coerceAtLeast(0L),
-            isArm64OnlyCompliant = abis.contains("arm64-v8a")
+            isArm64OnlyCompliant = abis.contains("arm64-v8a") &&
+                abis64.contains("arm64-v8a") &&
+                runCatching { android.os.Process.is64Bit() }.getOrDefault(false)
         )
     }
 

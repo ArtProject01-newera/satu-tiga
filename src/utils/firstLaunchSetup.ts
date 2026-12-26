@@ -232,52 +232,61 @@ export function evaluateArchitectureBreakdown(params: {
       : supportedAbis.filter((abi) => !abi.includes('64'));
     const legacyCpuAbi = report.legacyCpuAbi?.trim() || report.primaryAbi || supportedAbis[0] || '';
     const legacyCpuAbi2 = report.legacyCpuAbi2?.trim() || '';
-    const allAbis = [
-      ...supportedAbis,
-      ...supported64BitAbis,
-      legacyCpuAbi,
-      legacyCpuAbi2,
-    ].map((x) => x.toLowerCase());
-    const hasArm64Abi = allAbis.includes('arm64-v8a');
-    const cpuIs64Bit =
-      typeof report.cpuIs64Bit === 'boolean'
-        ? report.cpuIs64Bit
-        : supported64BitAbis.length > 0 || hasArm64Abi;
+    const authoritativeAbis =
+      supportedAbis.length > 0
+        ? supportedAbis
+        : [legacyCpuAbi, legacyCpuAbi2].filter((x) => x.length > 0);
+    const abis64Lower = supported64BitAbis.map((x) => x.toLowerCase());
+    const authLower = authoritativeAbis.map((x) => x.toLowerCase());
+    const hasArm64InSupported = authLower.includes('arm64-v8a');
+    const hasArm64In64Bit = abis64Lower.includes('arm64-v8a');
     const osIs64Bit =
       typeof report.osIs64Bit === 'boolean'
         ? report.osIs64Bit
         : supported64BitAbis.length > 0;
+    const hasArm64Abi = hasArm64InSupported && (supported64BitAbis.length === 0 ? osIs64Bit : hasArm64In64Bit);
+    const cpuIs64Bit =
+      typeof report.cpuIs64Bit === 'boolean'
+        ? report.cpuIs64Bit
+        : hasArm64In64Bit || supported64BitAbis.length > 0;
     const appProcessIs64Bit =
       typeof report.appProcessIs64Bit === 'boolean' ? report.appProcessIs64Bit : null;
     const apiOk = report.sdkInt >= 29;
     const warnings: string[] = [];
+    if (hasArm64InSupported && !hasArm64In64Bit && supported64BitAbis.length > 0) {
+      warnings.push('arm64-v8a tidak tercantum di Build.SUPPORTED_64_BIT_ABIS; OS tidak mengizinkan eksekusi 64-bit.');
+    }
     if (hasArm64Abi && report.primaryAbi && report.primaryAbi.toLowerCase() !== 'arm64-v8a') {
       warnings.push(`Primary ABI ${report.primaryAbi}, namun arm64-v8a tetap didukung.`);
     }
-    if (hasArm64Abi && osIs64Bit === false) {
-      warnings.push('Android OS melaporkan mode 32-bit meskipun CPU mendukung 64-bit.');
+    if (cpuIs64Bit && osIs64Bit === false) {
+      warnings.push('Android OS berjalan dalam mode 32-bit meskipun CPU mendukung 64-bit; runtime ARM64 tidak kompatibel (INCOMPATIBLE).');
     }
     if (hasArm64Abi && appProcessIs64Bit === false) {
       warnings.push('Proses aplikasi berjalan 32-bit (Process.is64Bit() = false); bangun/pasang APK arm64-v8a.');
     }
+    // Never trust DEVICE_SUPPORTED blindly if API < 29, ARM64 ABI is absent, or OS is 32-bit.
     const supported =
-      report.deviceStatus === 'DEVICE_SUPPORTED'
-        ? true
-        : report.deviceStatus === 'DEVICE_UNSUPPORTED'
-          ? false
-          : apiOk && hasArm64Abi;
+      apiOk &&
+      hasArm64Abi &&
+      osIs64Bit !== false &&
+      report.deviceStatus !== 'DEVICE_UNSUPPORTED';
 
     let reason = 'Android 10+ dan ABI arm64-v8a didukung (konfirmasi native JNI).';
     if (!apiOk) {
       reason = `Android API ${report.sdkInt} berada di bawah minimum API 29 (Android 10).`;
+    } else if (osIs64Bit === false) {
+      reason = `INCOMPATIBLE: OS Android berjalan 32-bit (SUPPORTED_64_BIT_ABIS kosong). Android 10+ tidak otomatis mendukung ARM64.`;
     } else if (!hasArm64Abi) {
-      reason = `Perangkat hanya melaporkan ABI [${supportedAbis.join(', ') || legacyCpuAbi || 'unknown'}] tanpa arm64-v8a.`;
+      reason = `INCOMPATIBLE: Perangkat hanya melaporkan ABI [${authoritativeAbis.join(', ') || 'unknown'}] tanpa arm64-v8a.`;
+    } else if (report.deviceStatus === 'DEVICE_UNSUPPORTED') {
+      reason = 'Perangkat dilaporkan tidak kompatibel oleh pemeriksaan native Android.';
     }
     return {
       source: 'android_native_jni',
       sdkInt: report.sdkInt,
-      primaryAbi: report.primaryAbi || supportedAbis[0] || legacyCpuAbi || 'unknown',
-      supportedAbis,
+      primaryAbi: report.primaryAbi || authoritativeAbis[0] || 'unknown',
+      supportedAbis: authoritativeAbis,
       supported64BitAbis,
       supported32BitAbis,
       legacyCpuAbi,
@@ -298,12 +307,17 @@ export function evaluateArchitectureBreakdown(params: {
   const warnings = [
     'Mode preview browser tidak memiliki akses Build.SUPPORTED_ABIS / Process.is64Bit(). Gunakan APK Android native untuk deteksi akurat.',
   ];
+  const androidBelow10 = Boolean(
+    hint?.isAndroid && (hint.androidVersion ?? 0) > 0 && (hint.androidVersion ?? 0) < 10
+  );
+  // Never assume Android 10+ automatically supports ARM64 without native Build.SUPPORTED_ABIS confirmation.
+  const browserCanClaimSupported = Boolean(hint?.isAndroid && !androidBelow10 && isArm64Hint);
   return {
     source: 'browser_hint',
     sdkInt: hint?.isAndroid && hint.androidVersion ? hint.androidVersion : null,
     primaryAbi: abi,
     supportedAbis: abi !== 'unknown' ? [abi] : [],
-    supported64BitAbis: isArm64Hint ? ['arm64-v8a'] : [],
+    supported64BitAbis: [],
     supported32BitAbis: [],
     legacyCpuAbi: '',
     legacyCpuAbi2: '',
@@ -311,14 +325,15 @@ export function evaluateArchitectureBreakdown(params: {
     osIs64Bit: null,
     appProcessIs64Bit: null,
     hasArm64Abi: isArm64Hint,
-    deviceStatus:
-      hint?.isAndroid && (hint.androidVersion ?? 0) > 0 && (hint.androidVersion ?? 0) < 10
-        ? 'DEVICE_UNSUPPORTED'
-        : 'DEVICE_SUPPORTED',
+    deviceStatus: browserCanClaimSupported ? 'DEVICE_SUPPORTED' : 'DEVICE_UNSUPPORTED',
     warnings,
-    reason: hint?.isAndroid
-      ? 'Hint User-Agent Android (bukan sumber utama); verifikasi akhir wajib via Android JNI.'
-      : 'Preview browser — status perangkat ARM64 hanya dapat dipastikan pada APK Android 10+ native.',
+    reason: androidBelow10
+      ? `Android ${hint?.androidVersion} berada di bawah minimum Android 10 (API 29).`
+      : hint?.isAndroid
+        ? isArm64Hint
+          ? 'Hint User-Agent menunjukkan ARM64 (belum dikonfirmasi JNI); verifikasi akhir wajib via Build.SUPPORTED_ABIS.'
+          : 'INCOMPATIBLE / Belum terkonfirmasi: Android 10+ tidak otomatis mendukung ARM64. Verifikasi akhir wajib via Build.SUPPORTED_ABIS di APK native.'
+        : 'Preview browser non-Android — kompatibilitas ARM64 hanya dapat dipastikan pada APK Android 10+ native.',
   };
 }
 

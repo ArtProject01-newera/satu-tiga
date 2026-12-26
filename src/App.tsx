@@ -44,8 +44,8 @@ const BrowserApp = lazy(() =>
 const GpuInspectorApp = lazy(() =>
   import('./components/apps/GpuInspectorApp').then((m) => ({ default: m.GpuInspectorApp }))
 );
-const GamepadMapperApp = lazy(() =>
-  import('./components/apps/GamepadMapperApp').then((m) => ({ default: m.GamepadMapperApp }))
+const GameBoosterApp = lazy(() =>
+  import('./components/apps/GameBoosterApp').then((m) => ({ default: m.GameBoosterApp }))
 );
 const AndroidIntentLauncherApp = lazy(() =>
   import('./components/apps/InfoAndIntentApps').then((m) => ({ default: m.AndroidIntentLauncherApp }))
@@ -1332,7 +1332,23 @@ export default function App() {
         return <WeatherApp />;
       case 'gaming':
         return (
-          <GamepadMapperApp
+          <GameBoosterApp
+            settings={settings}
+            batteryPercent={battery.percent}
+            batteryCharging={battery.charging}
+            wallpaperSrc={currentWallpaper.src}
+            onUpdateSettings={updateSettings}
+            onOptimizeMemory={() => {
+              setNotifications((prev) => prev.filter((item) => !item.read));
+              resetParallax();
+              const msg =
+                settings.language === 'id'
+                  ? 'Cache UI & notifikasi terbaca dibersihkan.'
+                  : 'UI cache and read notifications cleared.';
+              pushNotification('Optimasi Memori UI', msg);
+              return msg;
+            }}
+            onLockScreen={() => setIsLocked(true)}
             onNotify={(title, message) => pushNotification(title, message)}
           />
         );

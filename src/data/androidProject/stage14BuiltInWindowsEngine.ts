@@ -870,6 +870,11 @@ data class CompatibilityDecision(
     val detectedAbis: List<String> = emptyList(),
     /** Explicit device compatibility status separated from missing runtime binaries. */
     val deviceStatus: DeviceCompatibilityStatus = if (supported) DeviceCompatibilityStatus.DEVICE_SUPPORTED else DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
+    /** Explicit per-architecture support flags based on Build.SUPPORTED_ABIS and OS/process bitness. */
+    val arm64Supported: Boolean = false,
+    val arm32Supported: Boolean = false,
+    val canRunArm64Runtime: Boolean = false,
+    val compatibilityStatus: String = if (supported) "COMPATIBLE" else "INCOMPATIBLE",
 )
 
 /**
@@ -922,38 +927,52 @@ class RuntimeCompatibilityManager {
         val reasons = mutableListOf<String>()
         val warnings = mutableListOf<String>()
         val alternatives = mutableListOf<String>()
-        val abis = (profile.supportedAbis + listOf(profile.primaryAbi, profile.legacyCpuAbi, profile.legacyCpuAbi2))
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
+        // Build.SUPPORTED_ABIS is authoritative on Android 10+ (API 29+).
+        // Only fall back to deprecated CPU_ABI/CPU_ABI2 when SUPPORTED_ABIS is empty.
+        val supportedList = profile.supportedAbis.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val abis = if (supportedList.isNotEmpty()) {
+            supportedList
+        } else {
+            listOf(profile.primaryAbi, profile.legacyCpuAbi, profile.legacyCpuAbi2)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+        }
+        val abis64 = profile.supported64BitAbis.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
         if (profile.sdkInt < Build.VERSION_CODES.Q) {
             reasons.add("Android 10 (API 29) atau lebih baru diperlukan (terdeteksi API \${profile.sdkInt}).")
             alternatives.add("Perbarui OS ke Android 10+ atau gunakan perangkat Android 10+ 64-bit.")
         }
 
-        val hasArm64 = abis.any { it.equals("arm64-v8a", ignoreCase = true) } ||
-            profile.supported64BitAbis.any { it.equals("arm64-v8a", ignoreCase = true) }
-        val isArm32Only = !hasArm64 && abis.any { it.equals("armeabi-v7a", ignoreCase = true) || it.equals("armeabi", ignoreCase = true) }
+        val hasArm64InAll = abis.any { it.equals("arm64-v8a", ignoreCase = true) }
+        val hasArm64In64Bit = if (abis64.isNotEmpty()) {
+            abis64.any { it.equals("arm64-v8a", ignoreCase = true) }
+        } else {
+            hasArm64InAll && profile.osIs64Bit
+        }
+        val hasArm64 = hasArm64InAll && hasArm64In64Bit && profile.osIs64Bit
+        val hasArm32 = abis.any { it.equals("armeabi-v7a", ignoreCase = true) || it.equals("armeabi", ignoreCase = true) }
+        val isArm32Only = !hasArm64 && hasArm32
         if (!hasArm64) {
-            if (isArm32Only) {
+            if (hasArm64InAll && !profile.osIs64Bit) {
+                reasons.add("INCOMPATIBLE: CPU mungkin 64-bit tetapi OS Android berjalan dalam mode 32-bit (SUPPORTED_64_BIT_ABIS tidak memuat arm64-v8a). Android 10+ tidak otomatis mendukung ARM64.")
+                alternatives.add("Gunakan perangkat dengan OS Android 64-bit (arm64-v8a) untuk menjalankan Wine/Box64 ARM64.")
+            } else if (isArm32Only) {
                 if (hasVerifiedArmv7Runtime) {
                     warnings.add("Mode ARMv7 32-bit aktif dengan Box86 + Wine 32-bit terverifikasi (hanya untuk EXE x86 32-bit).")
                     alternatives.add("EXE x86_64 dan Windows ARM64 tetap membutuhkan perangkat arm64-v8a dengan Box64 + Wine ARM64.")
                 } else {
-                    reasons.add("Perangkat hanya mendukung ABI 32-bit (\${abis.joinToString()}); runtime Box86 + Wine 32-bit ARMv7 (ELF32 EM_ARM) belum terpasang/terverifikasi.")
-                    alternatives.add("Aplikasi NEXORA ARMv7-32bit (desktop shell, Browser, File Explorer, Floating Windows, APK Manager) tetap berjalan native. Pasang paket wine-arm32 + box86-dynarec terverifikasi atau gunakan perangkat Android 10+ arm64-v8a.")
+                    reasons.add("INCOMPATIBLE: Perangkat hanya mendukung ABI 32-bit (\${abis.joinToString()}); Android 10+ tidak otomatis mendukung ARM64 dan runtime Box86 + Wine 32-bit ARMv7 (ELF32 EM_ARM) belum terpasang/terverifikasi.")
+                    alternatives.add("Aplikasi NEXORA ARMv7-32bit (desktop shell, Browser, File Explorer, Floating Windows, APK Manager) tetap berjalan native. Pasang paket wine-arm32 + box86-dynarec terverifikasi (khusus EXE x86 32-bit) atau gunakan perangkat Android 10+ arm64-v8a.")
                 }
             } else {
-                reasons.add("Tidak ada ABI arm64-v8a yang terdeteksi pada perangkat (ABI: \${abis.joinToString().ifBlank { "kosong" }}).")
+                reasons.add("INCOMPATIBLE: Tidak ada ABI arm64-v8a yang terdeteksi pada perangkat (Build.SUPPORTED_ABIS: \${abis.joinToString().ifBlank { "kosong" }}).")
                 alternatives.add("Pasang NEXORA pada perangkat Android 10+ arm64-v8a.")
             }
         } else {
-            if (profile.primaryAbi != "arm64-v8a") {
-                warnings.add("ABI utama (\${profile.primaryAbi.ifBlank { "kosong" }}) bukan arm64-v8a, tetapi arm64-v8a tetap didukung oleh Build.SUPPORTED_ABIS.")
-            }
-            if (!profile.osIs64Bit) {
-                warnings.add("CPU mendukung 64-bit namun Android OS berjalan dalam mode 32-bit — binary arm64-v8a tidak dapat dimuat langsung.")
+            if (profile.primaryAbi.isNotBlank() && profile.primaryAbi != "arm64-v8a") {
+                warnings.add("ABI utama (\${profile.primaryAbi}) bukan arm64-v8a, tetapi arm64-v8a tetap didukung oleh Build.SUPPORTED_ABIS.")
             }
             if (!profile.appProcessIs64Bit) {
                 warnings.add("Proses aplikasi saat ini berjalan 32-bit (Process.is64Bit() = false); pasang APK khusus arm64-v8a agar berjalan 64-bit native.")
@@ -994,6 +1013,14 @@ class RuntimeCompatibilityManager {
         }
 
         val deviceSupported = reasons.isEmpty()
+        val canRunArm64 = deviceSupported && hasArm64 && profile.osIs64Bit && profile.appProcessIs64Bit
+        val compatStatus = when {
+            canRunArm64 -> "ARM64_COMPATIBLE"
+            hasArm64 && !profile.appProcessIs64Bit -> "ARM64_REQUIRES_64BIT_APK"
+            hasArm32 && hasVerifiedArmv7Runtime -> "ARM32_ONLY_X86_32"
+            hasArm32 -> "INCOMPATIBLE_ARM32_ONLY"
+            else -> "INCOMPATIBLE"
+        }
         return CompatibilityDecision(
             supported = deviceSupported,
             selectedGraphics = selectedGraphics,
@@ -1006,6 +1033,10 @@ class RuntimeCompatibilityManager {
             lowMemoryMode = tuning.lowMemoryMode,
             detectedAbis = abis,
             deviceStatus = if (deviceSupported) DeviceCompatibilityStatus.DEVICE_SUPPORTED else DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
+            arm64Supported = hasArm64,
+            arm32Supported = hasArm32,
+            canRunArm64Runtime = canRunArm64,
+            compatibilityStatus = compatStatus,
         )
     }
 
@@ -1674,7 +1705,10 @@ class RuntimePackageManager(
 
         try {
             while (attempt <= totalAttempts) {
-                stagingArchive.delete()
+                // Only clear stagingArchive on the first attempt so transient IO retries can use HTTP Range resume.
+                if (attempt == 1) {
+                    stagingArchive.delete()
+                }
                 stagingExtractDir.deleteRecursively()
                 var fromBundle = false
                 val attemptResult = runCatching {
@@ -1997,6 +2031,9 @@ class RuntimePackageManager(
         if (marker.installedFileCount <= 0 || marker.archiveSizeBytes <= 0L) {
             error("Metadata instalasi \${spec.id} korup.")
         }
+        if (!integrityManager.isPlausibleSha256(marker.sha256)) {
+            error("Checksum SHA-256 pada marker \${spec.id} tidak valid atau placeholder.")
+        }
         val expectedHash = spec.verifiedSha256?.trim()?.lowercase()
         if (expectedHash != null && marker.sha256 != expectedHash) {
             error("SHA-256 terpasang tidak cocok dengan katalog terbaru untuk \${spec.id}.")
@@ -2193,6 +2230,12 @@ class RuntimePackageManager(
             }
             .toList()
 
+        if (nativeCandidates.isEmpty()) {
+            throw SecurityException(
+                "Komponen \${spec.id} (\${spec.androidAbi}) tidak memuat binary/library native (.so atau bin/*) yang dapat diverifikasi."
+            )
+        }
+
         for (bin in nativeCandidates) {
             if (!integrityManager.isElfForAbi(bin, spec.androidAbi)) {
                 val expected = if (spec.androidAbi == "armeabi-v7a") {
@@ -2280,7 +2323,7 @@ class RuntimeHealthChecker(
             }
 
             val marker = repository.readInstalledMarker(comp.id)
-            if (marker == null || marker.archiveSizeBytes <= 0L || marker.installedFileCount <= 0) {
+            if (marker == null || marker.archiveSizeBytes <= 0L || marker.installedFileCount <= 0 || !integrityManager.isPlausibleSha256(marker.sha256)) {
                 failures.add("Penanda verifikasi SHA-256 belum valid untuk '\${comp.name}'.")
                 continue
             }
@@ -2494,18 +2537,34 @@ class RuntimeBootstrapper(
         totalRamBytes: Long = 0L,
     ): BootstrapSnapshot {
         val stat = StatFs(repository.runtimeRootDir().absolutePath)
-        val abis = Build.SUPPORTED_ABIS.toList()
+        val abis = Build.SUPPORTED_ABIS?.toList().orEmpty().filter { it.isNotBlank() }
+        val abis64 = Build.SUPPORTED_64_BIT_ABIS?.toList().orEmpty().filter { it.isNotBlank() }
+        val abis32 = Build.SUPPORTED_32_BIT_ABIS?.toList().orEmpty().filter { it.isNotBlank() }
+        @Suppress("DEPRECATION")
+        val legacyAbi1 = Build.CPU_ABI.orEmpty()
+        @Suppress("DEPRECATION")
+        val legacyAbi2 = Build.CPU_ABI2.orEmpty()
+        val osIs64 = abis64.isNotEmpty()
+        val appIs64 = runCatching { android.os.Process.is64Bit() }.getOrDefault(false)
+        val cpuIs64 = osIs64 || abis.any { it == "arm64-v8a" || it == "x86_64" }
         val profile = DeviceRuntimeProfile(
             sdkInt = Build.VERSION.SDK_INT,
-            primaryAbi = abis.firstOrNull().orEmpty(),
-            isArm64OnlyHost = abis.contains("arm64-v8a"),
+            primaryAbi = abis.firstOrNull()?.ifBlank { legacyAbi1 } ?: legacyAbi1,
+            isArm64OnlyHost = abis.contains("arm64-v8a") && abis32.isEmpty(),
             gpuVendor = gpuVendor,
             gpuRenderer = gpuRenderer,
             vulkanVersion = vulkanVersion,
             availableStorageBytes = stat.availableBytes,
             supportedAbis = abis,
             totalRamBytes = totalRamBytes,
-            cpuCores = Runtime.getRuntime().availableProcessors(),
+            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+            cpuIs64Bit = cpuIs64,
+            osIs64Bit = osIs64,
+            appProcessIs64Bit = appIs64,
+            supported64BitAbis = abis64,
+            supported32BitAbis = abis32,
+            legacyCpuAbi = legacyAbi1,
+            legacyCpuAbi2 = legacyAbi2,
         )
         return installOrRepairWithProfile(profile, mode)
     }
@@ -2557,17 +2616,18 @@ class RuntimeBootstrapper(
     }
 
     private fun resolveInstalledRuntimeVersion(components: List<RuntimeComponentSpec>): String? {
-        val wineMarker = repository.readInstalledMarker("wine-arm64")
+        val wineMarker = repository.readInstalledMarker("wine-arm64") ?: repository.readInstalledMarker("wine-arm32")
         if (!wineMarker?.version.isNullOrBlank()) return wineMarker?.version
-        val wineSpec = components.firstOrNull { it.id == "wine-arm64" }
+        val wineSpec = components.firstOrNull { it.id == "wine-arm64" || it.id == "wine-arm32" }
         if (!wineSpec?.version.isNullOrBlank()) return wineSpec?.version
         return components.firstOrNull { it.required && !it.version.isNullOrBlank() }?.version
     }
 
     /**
      * Synchronously hydrates the in-memory snapshot from durable installation-state.json /
-     * SharedPreferences before WebView renders its first frame. Never fakes READY unless
-     * every verified component directory and SHA-256 marker physically exists on disk.
+     * SharedPreferences before WebView renders its first frame. NEVER emits READY or
+     * INSTALLATION_COMPLETE purely from file existence; always enters VERIFYING until
+     * restoreOnStartup() completes ABI, SHA-256, and ELF header verification.
      */
     fun primeFromPersistedMetadata(): BootstrapSnapshot {
         val persisted = repository.loadPersistedInstallationState() ?: return _snapshot.value
@@ -2584,17 +2644,17 @@ class RuntimeBootstrapper(
         val gfx = runCatching { GraphicsBackendChoice.valueOf(persisted.selectedGraphics) }
             .getOrDefault(GraphicsBackendChoice.OPENGLES_FALLBACK)
         val hydrated = BootstrapSnapshot(
-            state = BuiltInEngineState.READY,
-            stepIndex = 13,
-            progressPercent = 100,
-            message = "Instalasi runtime dipulihkan dari penyimpanan lokal. Memverifikasi ulang integritas...",
+            state = BuiltInEngineState.VERIFYING,
+            stepIndex = 12,
+            progressPercent = 0,
+            message = "Memverifikasi ulang arsitektur ABI, SHA-256 & ELF komponen sebelum mengaktifkan runtime...",
             selectedGraphics = gfx,
-            verifiedComponentIds = persisted.verifiedComponentIds,
+            verifiedComponentIds = emptyList(),
             totalRequired = persisted.totalRequired.coerceAtLeast(persisted.verifiedComponentIds.size),
             storageUsedBytes = persisted.storageUsedBytes,
-            canOpenRuntime = true,
+            canOpenRuntime = false,
             lowMemoryMode = persisted.lowMemoryMode,
-            exeLauncherEnabled = true,
+            exeLauncherEnabled = false,
             deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
             installedVersion = persisted.version,
             installerVersion = persisted.installerVersion,
@@ -2954,6 +3014,28 @@ class RuntimeBootstrapper(
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
                 deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+            )
+        }
+        // Reject cross-ABI runtime installation (never install ARM64 binaries into a 32-bit process or ARM32 device).
+        val incompatibleComps = required.filter { comp ->
+            (comp.androidAbi == "arm64-v8a" && !decision.canRunArm64Runtime) ||
+                (comp.androidAbi == "armeabi-v7a" && !decision.arm32Supported)
+        }
+        if (incompatibleComps.isNotEmpty()) {
+            val reason = "INCOMPATIBLE: Komponen [\${incompatibleComps.joinToString { "\${it.id}(\${it.androidAbi})" }}] tidak kompatibel dengan OS/proses saat ini (status=\${decision.compatibilityStatus}, process64=\${profile.appProcessIs64Bit})."
+            recordLog("ERROR", 4, reason)
+            return emit(
+                state = BuiltInEngineState.DEVICE_UNSUPPORTED,
+                step = 4,
+                progressPercent = 0,
+                msg = reason,
+                gfx = decision.selectedGraphics,
+                totalRequired = totalRequired,
+                storageUsedBytes = packageManager.installedStorageBytes(),
+                lowMemoryMode = decision.lowMemoryMode,
+                detectedAbis = decision.detectedAbis,
+                alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
             )
         }
 

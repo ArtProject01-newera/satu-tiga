@@ -43,10 +43,12 @@ import {
 } from '../../utils/gamepadEngine';
 import { ControllerVisualizerSvg } from './gaming/ControllerVisualizerSvg';
 
-type GamingTab = 'dashboard' | 'editor' | 'overlay' | 'testing' | 'profiles' | 'settings';
+export type GamingTab = 'dashboard' | 'editor' | 'overlay' | 'testing' | 'profiles' | 'settings';
 
 interface GamepadMapperAppProps {
   onNotify?: (title: string, message: string) => void;
+  initialTab?: GamingTab;
+  embedded?: boolean;
 }
 
 const NAV_ITEMS: Array<{ id: GamingTab; label: string; icon: typeof Gamepad2 }> = [
@@ -58,8 +60,14 @@ const NAV_ITEMS: Array<{ id: GamingTab; label: string; icon: typeof Gamepad2 }> 
   { id: 'settings', label: 'Settings', icon: Settings2 },
 ];
 
-export function GamepadMapperApp({ onNotify }: GamepadMapperAppProps) {
-  const [activeTab, setActiveTab] = useState<GamingTab>('dashboard');
+export function GamepadMapperApp({ onNotify, initialTab, embedded }: GamepadMapperAppProps) {
+  const [activeTab, setActiveTab] = useState<GamingTab>(initialTab ?? 'dashboard');
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
   const [profiles, setProfiles] = useState<GamepadProfile[]>(() => loadGamepadProfiles());
   const [activeProfileId, setActiveProfileId] = useState<string>(() => loadActiveProfileId());
   const [deviceBindings, setDeviceBindings] = useState<Record<string, string>>(() =>
@@ -508,20 +516,37 @@ export function GamepadMapperApp({ onNotify }: GamepadMapperAppProps) {
   }, []);
 
   return (
-    <div className="h-full w-full flex flex-col md:flex-row bg-[#0B0D12] text-slate-100 select-none overflow-hidden [color-scheme:dark]">
-      {/* Left glassmorphism navigation rail */}
-      <aside className="w-full md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-white/10 bg-[#11141E]/90 backdrop-blur-md flex flex-col">
-        <div className="px-4 py-4 border-b border-white/10 flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-red-600/90 flex items-center justify-center text-white shrink-0">
-            <Gamepad2 className="w-4 h-4" />
+    <div
+      className={`h-full w-full flex flex-col ${
+        embedded
+          ? 'bg-transparent'
+          : 'md:flex-row bg-[#0B0D12]'
+      } text-slate-100 select-none overflow-hidden [color-scheme:dark]`}
+    >
+      {/* Navigation rail (top bar when embedded inside Game Booster, left rail standalone) */}
+      <aside
+        className={
+          embedded
+            ? 'w-full shrink-0 border-b border-red-500/20 bg-black/40 backdrop-blur-md flex items-center justify-between gap-2 px-3 py-2'
+            : 'w-full md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-white/10 bg-[#11141E]/90 backdrop-blur-md flex flex-col'
+        }
+      >
+        {!embedded && (
+          <div className="px-4 py-4 border-b border-white/10 flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-red-600/90 flex items-center justify-center text-white shrink-0">
+              <Gamepad2 className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-sm font-semibold tracking-tight text-white truncate">Gaming Mode</h1>
+              <p className="text-[11px] text-slate-400 truncate">Controller Mapper</p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <h1 className="text-sm font-semibold tracking-tight text-white truncate">Gaming Mode</h1>
-            <p className="text-[11px] text-slate-400 truncate">Controller Mapper</p>
-          </div>
-        </div>
+        )}
 
-        <nav className="flex md:flex-col gap-1 p-2 overflow-x-auto md:overflow-visible" aria-label="Gaming Mode navigation">
+        <nav
+          className={`flex ${embedded ? 'flex-row' : 'md:flex-col'} gap-1 ${embedded ? 'p-0' : 'p-2'} overflow-x-auto`}
+          aria-label="Gaming Mode navigation"
+        >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -530,9 +555,9 @@ export function GamepadMapperApp({ onNotify }: GamepadMapperAppProps) {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   active
-                    ? 'bg-red-600/20 text-red-200 border border-red-500/40'
+                    ? 'bg-red-600/25 text-red-100 border border-red-500/50'
                     : 'text-slate-300 hover:bg-white/5 hover:text-white border border-transparent'
                 }`}
               >
@@ -543,21 +568,32 @@ export function GamepadMapperApp({ onNotify }: GamepadMapperAppProps) {
           })}
         </nav>
 
-        <div className="hidden md:block mt-auto p-4 border-t border-white/10 space-y-2 text-[11px]">
-          <div className="text-slate-400">Active Profile</div>
-          <div className="font-semibold text-white truncate">{activeProfile.name}</div>
-          <div className="text-slate-400 tabular-nums">
-            {activeProfile.mappings.length} bindings · {activeProfile.glyphLayout === 'playstation' ? 'PlayStation' : 'Xbox'}
-          </div>
+        {embedded ? (
           <button
             type="button"
             onClick={scanControllers}
-            className="w-full mt-2 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-red-500/25 text-xs text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <RefreshCw className="w-3 h-3" />
-            <span>Quick Reconnect</span>
+            <RefreshCw className="w-3 h-3 text-red-400" />
+            <span>Scan</span>
           </button>
-        </div>
+        ) : (
+          <div className="hidden md:block mt-auto p-4 border-t border-white/10 space-y-2 text-[11px]">
+            <div className="text-slate-400">Active Profile</div>
+            <div className="font-semibold text-white truncate">{activeProfile.name}</div>
+            <div className="text-slate-400 tabular-nums">
+              {activeProfile.mappings.length} bindings · {activeProfile.glyphLayout === 'playstation' ? 'PlayStation' : 'Xbox'}
+            </div>
+            <button
+              type="button"
+              onClick={scanControllers}
+              className="w-full mt-2 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Quick Reconnect</span>
+            </button>
+          </div>
+        )}
       </aside>
 
       {/* Main workspace */}

@@ -241,18 +241,30 @@ export function evaluateDualArchitecture(
   mode: RuntimeSelectionMode = 'AUTO',
   manualTarget: RuntimeTargetAbi | null = null
 ): ArchitectureEvaluation {
-  const supportsArm64 = device.supportedAbis.some((abi) => abi.toLowerCase() === 'arm64-v8a');
+  const supportsArm64 =
+    device.supportedAbis.some((abi) => abi.toLowerCase() === 'arm64-v8a') &&
+    device.supported64BitAbis.some((abi) => abi.toLowerCase() === 'arm64-v8a');
   const supportsArmv7 = device.supportedAbis.some((abi) => abi.toLowerCase() === 'armeabi-v7a');
-  const canSwitchToArm64 = supportsArm64 && device.androidOsIs64Bit && device.appProcessIs64Bit;
-  const canSwitchToArmv7 = supportsArmv7;
+  const apiLevelOk = device.androidApiLevel === 0 || device.androidApiLevel >= 29;
+  const nativeBitnessOk = !device.nativeLibraryLoaded || device.nativeElfValidForProcess;
+  const canSwitchToArm64 =
+    apiLevelOk &&
+    nativeBitnessOk &&
+    supportsArm64 &&
+    device.androidOsIs64Bit &&
+    device.appProcessIs64Bit;
+  const canSwitchToArmv7 = apiLevelOk && nativeBitnessOk && supportsArmv7;
 
   const compatibleAbis: RuntimeTargetAbi[] = [];
   if (canSwitchToArm64) compatibleAbis.push('arm64-v8a');
   if (canSwitchToArmv7) compatibleAbis.push('armeabi-v7a');
 
   const warnings = [...device.warnings];
-  if (supportsArm64 && !device.appProcessIs64Bit) {
+  if (device.supportedAbis.some((abi) => abi.toLowerCase() === 'arm64-v8a') && !device.appProcessIs64Bit) {
     warnings.push('Proses aplikasi 32-bit; library ARM64 tidak pernah boleh dimuat.');
+  }
+  if (device.supportedAbis.some((abi) => abi.toLowerCase() === 'arm64-v8a') && !supportsArm64) {
+    warnings.push('arm64-v8a tidak tercantum di Build.SUPPORTED_64_BIT_ABIS; OS tidak mengizinkan eksekusi 64-bit.');
   }
 
   if (compatibleAbis.length === 0) {
@@ -422,10 +434,18 @@ export function resolveHonestUiDualArchStatus(params: {
   requiredTotalCount: number;
   hasFailedComponents: boolean;
 }): DualArchUiStatus {
-  if (params.archEval.status === 'UNSUPPORTED_ARCHITECTURE') {
+  if (params.archEval.status === 'UNSUPPORTED_ARCHITECTURE' || params.archEval.selectedAbi === null) {
     return 'UNSUPPORTED_ARCHITECTURE';
   }
-  if (params.hasFailedComponents || params.runtimeState === 'CHECKSUM_FAILED' || params.runtimeState === 'INSTALLATION_FAILED') {
+  if (params.archEval.status === 'PARTIALLY_SUPPORTED' || params.archEval.blockedReason !== null) {
+    return 'PARTIALLY_SUPPORTED';
+  }
+  if (
+    params.hasFailedComponents ||
+    params.runtimeState === 'CHECKSUM_FAILED' ||
+    params.runtimeState === 'INSTALLATION_FAILED' ||
+    params.runtimeState === 'RUNTIME_VERIFICATION_FAILED'
+  ) {
     return 'RUNTIME_VERIFICATION_FAILED';
   }
   if (
@@ -434,9 +454,6 @@ export function resolveHonestUiDualArchStatus(params: {
     params.verifiedRequiredCount >= params.requiredTotalCount
   ) {
     return 'INSTALLATION_COMPLETE';
-  }
-  if (params.archEval.status === 'PARTIALLY_SUPPORTED') {
-    return 'PARTIALLY_SUPPORTED';
   }
   if (params.verifiedRequiredCount > 0 && params.verifiedRequiredCount < params.requiredTotalCount) {
     return 'RUNTIME_VERIFICATION_FAILED';

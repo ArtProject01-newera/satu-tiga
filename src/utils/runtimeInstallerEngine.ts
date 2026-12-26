@@ -249,7 +249,10 @@ export function validateOfficialRuntimeUrl(rawUrl: string): {
   return { valid: true, reason: `HTTPS valid (${parsed.hostname})` };
 }
 
-export function validateRuntimeManifest(raw: unknown): ManifestValidationResult {
+export function validateRuntimeManifest(
+  raw: unknown,
+  targetAbi: 'arm64-v8a' | 'armeabi-v7a' = 'arm64-v8a'
+): ManifestValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
 
@@ -304,8 +307,8 @@ export function validateRuntimeManifest(raw: unknown): ManifestValidationResult 
     if (!c.version || typeof c.version !== 'string') {
       errors.push(`${label}: version wajib diisi.`);
     }
-    if (c.architecture !== 'arm64-v8a') {
-      errors.push(`${label}: architecture '${c.architecture}' ditolak (wajib arm64-v8a).`);
+    if (c.architecture !== targetAbi) {
+      errors.push(`${label}: architecture '${c.architecture}' ditolak (wajib ${targetAbi}).`);
     }
     const urlRes = validateOfficialRuntimeUrl(c.officialDownloadUrl || '');
     if (!urlRes.valid) {
@@ -314,8 +317,9 @@ export function validateRuntimeManifest(raw: unknown): ManifestValidationResult 
     if (typeof c.fileSizeBytes !== 'number' || c.fileSizeBytes <= 0) {
       errors.push(`${label}: fileSizeBytes wajib lebih dari 0.`);
     }
-    if (!c.sha256Checksum || !isValidSha256Hex(c.sha256Checksum)) {
-      errors.push(`${label}: sha256Checksum wajib 64 karakter hex.`);
+    const normalizedSha = normalizeSha256(c.sha256Checksum || '');
+    if (!c.sha256Checksum || !isValidSha256Hex(normalizedSha) || /^(.)\1{63}$/.test(normalizedSha)) {
+      errors.push(`${label}: sha256Checksum wajib 64 karakter hex valid (bukan placeholder).`);
     }
     if (!c.license || typeof c.license !== 'string') {
       errors.push(`${label}: license wajib dicantumkan.`);
@@ -483,12 +487,17 @@ export async function runHostPreflight(): Promise<HostPreflightReport> {
   const isAndroid = /android/i.test(ua);
   const verMatch = ua.match(/Android\s+(\d+(?:\.\d+)?)/i);
   const androidVersion = verMatch ? Number(verMatch[1]) : null;
-  const isArm64 = /aarch64|arm64|armv8/i.test(`${ua} ${platform}`);
+  // Never match armv8l (32-bit userspace on 64-bit hardware) as ARM64!
+  const hintLower = `${ua} ${platform}`.toLowerCase();
+  const isArm32Hint = /\b(armv7l?|armv8l|armeabi(-v7a)?)\b/.test(hintLower);
+  const isArm64 = !isArm32Hint && /\b(aarch64|arm64)\b/.test(hintLower);
   const abiDetected = isArm64
-    ? 'arm64-v8a (hint)'
-    : isAndroid
-      ? 'Android (ABI perlu konfirmasi JNI)'
-      : `Non-Android host (${platform})`;
+    ? 'arm64-v8a (hint — perlu konfirmasi JNI)'
+    : isArm32Hint
+      ? 'armeabi-v7a (hint — perlu konfirmasi JNI)'
+      : isAndroid
+        ? 'Android (ABI tidak terekspos — perlu Build.SUPPORTED_ABIS JNI)'
+        : `Non-Android host (${platform})`;
   const cpuCores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 0 : 0;
   const memoryGb = probeBrowserMemoryGb();
   const storage = await probeBrowserStorage();
