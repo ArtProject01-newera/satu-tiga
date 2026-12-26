@@ -296,6 +296,11 @@ jobs:
             echo "rel_arm64=app/build/outputs/apk/release/app-arm64-v8a-release-unsigned.apk" >> "$GITHUB_OUTPUT"
             echo "rel_arm32=app/build/outputs/apk/release/app-armeabi-v7a-release-unsigned.apk" >> "$GITHUB_OUTPUT"
             echo "verify_sig=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Unsigned Release APK::NEXORA_KEYSTORE_BASE64 secrets are missing. Unsigned Release APKs CANNOT be installed on Android (INSTALL_PARSE_FAILED_NO_CERTIFICATES). Configure signing secrets or install the Debug APKs."
+          fi
+          if [ -f "app/build/outputs/mapping/release/mapping.txt" ]; then
+            cp "app/build/outputs/mapping/release/mapping.txt" "$GITHUB_WORKSPACE/ci-artifacts/reports/release-r8-mapping.txt"
+            echo "Saved R8 deobfuscation mapping to ci-artifacts/reports/release-r8-mapping.txt"
           fi
 
       - name: Verify NEXORA-ARM64.apk (unzip ABI & runtime status check)
@@ -316,7 +321,7 @@ jobs:
             echo "=== unzip lib/ contents (NEXORA-ARM64.apk) ==="
             unzip -Z1 "$REL_ARM64" "lib/*" || true
             echo ""
-            echo "=== Dynamic Runtime manifest check (latest non-draft release with manifest.json) ==="
+            echo "=== Dynamic Runtime manifest check (runtime-arm64.json, fallback manifest.json) ==="
             RESOLVED_MANIFEST=$(python3 - <<'PY'
           import json
           import urllib.request
@@ -332,16 +337,17 @@ jobs:
           try:
               with urllib.request.urlopen(req, timeout=20) as resp:
                   releases = json.loads(resp.read().decode("utf-8"))
-              for rel in releases:
-                  if rel.get("draft"):
-                      continue
-                  for asset in rel.get("assets", []):
-                      if (
-                          str(asset.get("name", "")).lower() == "manifest.json"
-                          and asset.get("browser_download_url")
-                      ):
-                          print(f"{rel.get('tag_name')} {asset['browser_download_url']}")
-                          raise SystemExit(0)
+              for target_name in ("runtime-arm64.json", "manifest.json"):
+                  for rel in releases:
+                      if rel.get("draft"):
+                          continue
+                      for asset in rel.get("assets", []):
+                          if (
+                              str(asset.get("name", "")).lower() == target_name
+                              and asset.get("browser_download_url")
+                          ):
+                              print(f"{rel.get('tag_name')} {asset['browser_download_url']}")
+                              raise SystemExit(0)
           except Exception as exc:
               print(f"ERROR {exc}")
           PY
@@ -421,6 +427,12 @@ jobs:
             echo "Debug build outcome: ${{ steps.build_debug.outcome }}"
             echo "Release build outcome: ${{ steps.build_release.outcome }}"
             echo "Release signed: ${{ steps.keystore.outputs.signed || 'unknown' }}"
+            if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+              echo "Release installable on Android: YES (signed)"
+            else
+              echo "Release installable on Android: NO (UNSIGNED — configure NEXORA_KEYSTORE_BASE64 secrets or use NEXORA-*-debug.apk)"
+            fi
+            echo "Debug installable on Android: YES (debug-key signed)"
             echo ""
             echo "Generated APKs:"
             ls -lh "$GITHUB_WORKSPACE/ci-artifacts/apks/" 2>/dev/null || echo "None"

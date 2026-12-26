@@ -303,6 +303,11 @@ jobs:
             SRC_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release-unsigned.apk"
             SRC_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release-unsigned.apk"
             VERIFY_SIG="false"
+            echo "::warning title=Unsigned Release APK::NEXORA_KEYSTORE_BASE64 secrets are missing. Unsigned Release APKs CANNOT be installed on Android (INSTALL_PARSE_FAILED_NO_CERTIFICATES)."
+          fi
+          if [ -f "app/build/outputs/mapping/release/mapping.txt" ]; then
+            cp "app/build/outputs/mapping/release/mapping.txt" "$GITHUB_WORKSPACE/release-artifacts/reports/release-r8-mapping.txt"
+            echo "Saved R8 deobfuscation mapping to release-artifacts/reports/release-r8-mapping.txt"
           fi
           for f in "$SRC_ARM64" "$SRC_ARM32"; do
             if [ ! -f "$f" ]; then
@@ -344,6 +349,11 @@ jobs:
             echo "Event: $GITHUB_EVENT_NAME"
             echo "ABIs: arm64-v8a, armeabi-v7a"
             echo "Signed: ${{ steps.keystore.outputs.signed || 'unknown' }}"
+            if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+              echo "Installable on Android: YES (signed)"
+            else
+              echo "Installable on Android: NO (UNSIGNED — configure NEXORA_KEYSTORE_BASE64 secrets before installing)"
+            fi
             echo "Unit tests outcome: ${{ steps.unit_tests.outcome }}"
             echo "Build outcome: ${{ steps.assemble_release.outcome }}"
             echo "Create GitHub Release requested: ${{ inputs.create_github_release || false }}"

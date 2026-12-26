@@ -1482,3 +1482,71 @@ test('Windows EXE/MSI/BAT/CMD installation system wires Wine/Box64 backend, brid
   assert.ok(!modalSrc.includes('dangerouslySetInnerHTML'));
 });
 
+test('Debug & Release APK startup crash guards, R8 fullMode ProGuard rules, ABI packaging, and CI signing warnings are enforced', () => {
+  const appKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/NexoraApplication.kt')!;
+  const handlerIdx = appKt.content.indexOf('Thread.setDefaultUncaughtExceptionHandler');
+  const containerIdx = appKt.content.indexOf('DefaultNexoraContainer(this)');
+  assert.ok(handlerIdx > 0 && containerIdx > handlerIdx, 'UncaughtExceptionHandler wajib dipasang SEBELUM DefaultNexoraContainer(this)');
+  assert.ok(appKt.content.includes('nexora_last_crash.txt'), 'NexoraApplication wajib menyimpan laporan crash ke disk');
+  assert.ok(appKt.content.includes('fun hasContainer(): Boolean'), 'NexoraApplication wajib menyediakan guard hasContainer()');
+  assert.ok(appKt.content.includes('[STARTUP] app_onCreate_start'), 'NexoraApplication wajib mencatat startup trace');
+  assert.ok(appKt.content.includes('catch (t: Throwable)'), 'Inisialisasi DI wajib menangkap Throwable agar error startup tercatat');
+
+  const mainKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  for (const sym of [
+    'private fun safeContainer()',
+    'override fun onRenderProcessGone(',
+    'override fun onReceivedHttpError(',
+    '[STARTUP] activity_onCreate_start',
+    '[STARTUP] webview_created_ok',
+    '[STARTUP] webview_create_failed',
+    '[STARTUP] webview_ready',
+    'createDesktopWebView()',
+    'includeCrashReport = true',
+    'Salin Log',
+    'Hapus Log Crash',
+  ]) {
+    assert.ok(mainKt.content.includes(sym), `MainActivity.kt wajib memiliki ${sym}`);
+  }
+  assert.ok(!mainKt.content.includes('(application as? NexoraApplication)?.container'), 'MainActivity tidak boleh mengakses lateinit container tanpa safeContainer()');
+  assert.ok(!mainKt.content.includes('\u0000'), 'MainActivity.kt must not contain raw NUL bytes');
+
+  const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
+  for (const rule of [
+    'SourceFile,LineNumberTable',
+    '-renamesourcefileattribute SourceFile',
+    'com.nexora.desktop.NexoraApplication',
+    'com.nexora.desktop.MainActivity',
+    'com.nexora.desktop.overlay.FloatingDesktopOverlayService',
+    'com.nexora.desktop.gaming.GamepadOverlayService',
+    'com.nexora.system.apk.PackageInstallResultReceiver',
+    'com.nexora.desktop.di.**',
+    'com.nexora.data.**',
+    'androidx.room.**',
+    'androidx.sqlite.**',
+    'androidx.datastore.**',
+    'com.nexora.system.gaming.**',
+    'com.nexora.system.launcher.**',
+    'com.nexora.system.logging.**',
+    'com.nexora.system.perf.**',
+    'org.json.**',
+    'org.apache.commons.compress.**',
+    'org.tukaani.xz.**',
+  ]) {
+    assert.ok(proguard.content.includes(rule), `app/proguard-rules.pro wajib menyertakan ${rule}`);
+  }
+
+  const appGradle = findSourceFileByPath('app/build.gradle.kts')!;
+  assert.ok(appGradle.content.includes('useLegacyPackaging = false'), 'app/build.gradle.kts wajib mengatur jniLibs.useLegacyPackaging = false');
+  assert.ok(appGradle.content.includes('NEXORA WARNING: Release APK dibangun TANPA signingConfig'), 'app/build.gradle.kts wajib memberi peringatan bila Release unsigned');
+
+  const buildCi = findSourceFileByPath('.github/workflows/nexora-android-build.yml')!;
+  const releaseCi = findSourceFileByPath('.github/workflows/nexora-release.yml')!;
+  assert.ok(buildCi.content.includes('::warning title=Unsigned Release APK::'));
+  assert.ok(buildCi.content.includes('release-r8-mapping.txt'));
+  assert.ok(buildCi.content.includes('runtime-arm64.json'));
+  assert.ok(buildCi.content.includes('Release installable on Android:'));
+  assert.ok(releaseCi.content.includes('::warning title=Unsigned Release APK::'));
+  assert.ok(releaseCi.content.includes('release-r8-mapping.txt'));
+  assert.ok(releaseCi.content.includes('Installable on Android:'));
+});

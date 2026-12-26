@@ -62,6 +62,13 @@ android {
                 "proguard-rules.pro"
             )
             signingConfig = signingConfigs.findByName("release")
+            if (signingConfig == null) {
+                logger.warn(
+                    "NEXORA WARNING: Release APK dibangun TANPA signingConfig (unsigned). " +
+                        "APK unsigned TIDAK dapat dipasang di Android. " +
+                        "Atur env NEXORA_KEYSTORE_PATH/PASSWORD/KEY_ALIAS/KEY_PASSWORD atau gunakan APK debug."
+                )
+            }
             ndk {
                 debugSymbolLevel = "SYMBOL_TABLE"
             }
@@ -95,6 +102,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Keep .so libraries uncompressed & page-aligned (16KB arm64-v8a / 4KB armeabi-v7a) for Android 10-15+.
+            useLegacyPackaging = false
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/DEPENDENCIES"
@@ -156,7 +167,27 @@ dependencies {
     module: ':app',
     language: 'properties',
     description: 'Aturan R8/ProGuard agar JNI bridge dan kontrak Room tetap aman saat minify.',
-    content: `# Keep JNI bridge methods for arm64-v8a and armeabi-v7a native libraries
+    content: `# Keep debug info attributes so Release crash stack traces remain diagnosable
+-keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeInvisibleAnnotations,AnnotationDefault,*Annotation*
+-keepattributes JavascriptInterface
+-renamesourcefileattribute SourceFile
+
+# Keep AndroidX @Keep annotated members
+-keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers class * {
+    @androidx.annotation.Keep <fields>;
+    @androidx.annotation.Keep <methods>;
+}
+
+# Keep AndroidManifest components explicitly under R8 fullMode
+-keep class com.nexora.desktop.NexoraApplication { *; }
+-keep class com.nexora.desktop.MainActivity { *; }
+-keep class com.nexora.desktop.overlay.FloatingDesktopOverlayService { *; }
+-keep class com.nexora.desktop.gaming.GamepadOverlayService { *; }
+-keep class com.nexora.system.apk.PackageInstallResultReceiver { *; }
+-keep class com.nexora.desktop.di.** { *; }
+
+# Keep JNI bridge methods for arm64-v8a and armeabi-v7a native libraries
 -keep class com.nexora.nativecore.NexoraNativeBridge { *; }
 -keep class com.nexora.runtime.wine.NativeRuntimeProbe { *; }
 -keep class com.nexora.runtime.builtin.NativeEngineProbe { *; }
@@ -164,25 +195,49 @@ dependencies {
     native <methods>;
 }
 
-# Keep Room database, entities & runtime manifest DTOs
+# Keep Room database, entities, DAOs, migrations & runtime manifest DTOs (R8 fullMode safe)
 -keep class com.nexora.data.*Entity { *; }
 -keep class com.nexora.data.NexoraDatabase { *; }
 -keep class com.nexora.data.NexoraDatabase_Impl { *; }
+-keep class com.nexora.data.** { *; }
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep class androidx.room.** { *; }
+-keep class androidx.sqlite.** { *; }
+-keep class androidx.datastore.** { *; }
 -keep class com.nexora.runtime.api.** { *; }
 -keep class com.nexora.runtime.builtin.** { *; }
+-keep class com.nexora.runtime.wine.** { *; }
+-keep class com.nexora.runtime.box64.** { *; }
 
-# Keep WebView JavaScript bridge methods intact under R8 minify in Release APKs
--keepattributes JavascriptInterface
+# Keep WebView JavaScript bridge methods & system services intact under R8 minify in Release APKs
 -keep class com.nexora.desktop.bridge.NexoraWebViewBridge { *; }
 -keepclassmembers class com.nexora.desktop.bridge.NexoraWebViewBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
 -keep class com.nexora.desktop.browser.** { *; }
--keep class com.nexora.desktop.overlay.FloatingDesktopOverlayService { *; }
 -keep class com.nexora.system.apps.AndroidWindowCompatibility { *; }
 -keep class com.nexora.system.apps.UniversalAppCatalog { *; }
 -keep class com.nexora.system.apps.UniversalFloatingWindowEngine { *; }
+-keep class com.nexora.system.apps.** { *; }
+-keep class com.nexora.system.apk.** { *; }
+-keep class com.nexora.system.files.** { *; }
+-keep class com.nexora.system.gaming.** { *; }
+-keep class com.nexora.system.gpu.** { *; }
+-keep class com.nexora.system.info.** { *; }
+-keep class com.nexora.system.launcher.** { *; }
+-keep class com.nexora.system.logging.** { *; }
+-keep class com.nexora.system.perf.** { *; }
+-keep class com.nexora.system.security.** { *; }
 -keep class androidx.webkit.** { *; }
+
+# Keep JSON & archive extraction libraries used by runtime installer/manifest loader
+-keep class org.json.** { *; }
+-keep class org.apache.commons.compress.** { *; }
+-keep class org.tukaani.xz.** { *; }
+-dontwarn org.apache.commons.compress.**
+-dontwarn org.tukaani.xz.**
+-dontwarn java.lang.instrument.**
+-dontwarn javax.annotation.**
 `,
   },
   {
@@ -530,27 +585,99 @@ class FloatingDesktopOverlayService : Service() {
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.os.Build
+import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import com.nexora.desktop.di.DefaultNexoraContainer
 import com.nexora.desktop.di.NexoraContainer
 import com.nexora.system.logging.NexoraLogger
 import com.nexora.system.perf.NexoraMemoryGuard
 import com.nexora.system.perf.NexoraStartupTracker
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class NexoraApplication : Application() {
     lateinit var container: NexoraContainer
         private set
 
+    @Volatile
+    var startupError: String? = null
+        private set
+
+    fun hasContainer(): Boolean = ::container.isInitialized
+
+    fun crashLogFile(): File = File(filesDir, CRASH_LOG_FILE_NAME)
+
+    fun readLastCrashReport(): String? = runCatching {
+        val f = crashLogFile()
+        if (f.exists() && f.isFile && f.length() > 0L) {
+            f.readText(Charsets.UTF_8).take(MAX_CRASH_LOG_CHARS)
+        } else {
+            null
+        }
+    }.getOrNull()
+
+    fun clearLastCrashReport() {
+        runCatching {
+            val f = crashLogFile()
+            if (f.exists()) f.delete()
+        }
+    }
+
+    private fun persistCrashReport(threadName: String, throwable: Throwable) {
+        runCatching {
+            val ts = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US).format(Date())
+            val abis = Build.SUPPORTED_ABIS?.joinToString(",").orEmpty()
+            val is64 = runCatching { Process.is64Bit() }.getOrDefault(false)
+            val trace = Log.getStackTraceString(throwable)
+            val report = buildString {
+                appendLine("NEXORA Fatal Crash Report")
+                appendLine("Timestamp  : $ts")
+                appendLine("Version    : \${BuildConfig.VERSION_NAME} (\${BuildConfig.VERSION_CODE}) [\${BuildConfig.BUILD_TYPE}]")
+                appendLine("SDK / OS   : API \${Build.VERSION.SDK_INT} (\${Build.VERSION.RELEASE})")
+                appendLine("Device     : \${Build.MANUFACTURER} \${Build.MODEL}")
+                appendLine("ABIs       : $abis")
+                appendLine("Process64  : $is64")
+                appendLine("Thread     : $threadName")
+                appendLine("Exception  : \${throwable::class.java.name}: \${throwable.message}")
+                appendLine("--- Stack Trace ---")
+                appendLine(trace)
+            }.take(MAX_CRASH_LOG_CHARS)
+            crashLogFile().writeText(report, Charsets.UTF_8)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         NexoraStartupTracker.markAppCreate(SystemClock.elapsedRealtime())
-        NexoraLogger.info("App", "Memulai NEXORA Desktop Environment (arm64-v8a & armeabi-v7a)")
-        container = DefaultNexoraContainer(this)
 
+        // Install crash handler BEFORE initializing DI/container/native components
+        // so early fatal startup exceptions are always persisted to disk for diagnostics.
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             NexoraLogger.error("Crash", "Unhandled exception di \${thread.name}", throwable)
+            persistCrashReport(thread.name, throwable)
             previousHandler?.uncaughtException(thread, throwable)
+        }
+
+        val abis = Build.SUPPORTED_ABIS?.joinToString(",").orEmpty()
+        val is64 = runCatching { Process.is64Bit() }.getOrDefault(false)
+        NexoraLogger.info(
+            "Startup",
+            "[STARTUP] app_onCreate_start version=\${BuildConfig.VERSION_NAME} buildType=\${BuildConfig.BUILD_TYPE} api=\${Build.VERSION.SDK_INT} abis=[$abis] process64=$is64"
+        )
+
+        try {
+            container = DefaultNexoraContainer(this)
+            NexoraLogger.info("Startup", "[STARTUP] container_init_ok")
+        } catch (t: Throwable) {
+            val detail = "\${t::class.java.simpleName}: \${t.message ?: "unknown error"}"
+            startupError = detail
+            NexoraLogger.error("Startup", "[STARTUP] container_init_failed: $detail", t)
+            persistCrashReport("main (Application.onCreate)", t)
         }
     }
 
@@ -568,6 +695,11 @@ class NexoraApplication : Application() {
         val decision = NexoraMemoryGuard.recordTrim(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
         NexoraLogger.trimBuffer()
         NexoraLogger.error("Memory", "onLowMemory dipanggil: \${decision.summary}")
+    }
+
+    companion object {
+        private const val CRASH_LOG_FILE_NAME = "nexora_last_crash.txt"
+        private const val MAX_CRASH_LOG_CHARS = 32_768
     }
 }
 `,
@@ -600,6 +732,7 @@ import android.view.Window
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -611,7 +744,12 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.graphics.Typeface
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
@@ -660,9 +798,16 @@ class MainActivity : ComponentActivity() {
     private var originalWindowCallback: Window.Callback? = null
     private var errorOverlay: LinearLayout? = null
     private var errorMessageView: TextView? = null
+    private var errorLogView: TextView? = null
+    private var rootContainer: FrameLayout? = null
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var hasReportedFirstFrame = false
     private val runtimeExecutor = Executors.newSingleThreadExecutor()
+
+    private fun safeContainer(): com.nexora.desktop.di.NexoraContainer? {
+        val app = application as? NexoraApplication ?: return null
+        return if (app.hasContainer()) app.container else null
+    }
 
     private var lastInsetTopPx = 0
     private var lastInsetRightPx = 0
@@ -686,13 +831,28 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        NexoraLogger.info("Startup", "[STARTUP] activity_onCreate_start sdk=\${Build.VERSION.SDK_INT} abi=\${Build.SUPPORTED_ABIS?.firstOrNull().orEmpty()}")
+
+        runCatching {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }.onFailure { err ->
+            NexoraLogger.warn("Startup", "Gagal mengunci orientasi landscape: \${err.message}")
+        }
+
         NexoraStartupTracker.markActivityCreate(SystemClock.elapsedRealtime())
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-        )
-        WindowCompat.setDecorFitsSystemWindows(window, false)
+        runCatching {
+            enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+                navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+            )
+        }.onFailure { err ->
+            NexoraLogger.warn("Startup", "enableEdgeToEdge dilewati: \${err.message}")
+        }
+        runCatching {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+        }.onFailure { err ->
+            NexoraLogger.warn("Startup", "setDecorFitsSystemWindows dilewati: \${err.message}")
+        }
         configureDisplayCutoutAndBars()
 
         val root = FrameLayout(this).apply {
@@ -702,6 +862,7 @@ class MainActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
+        rootContainer = root
 
         val browserLayer = FrameLayout(this).apply {
             setBackgroundColor(AndroidColor.parseColor("#0F172A"))
@@ -714,29 +875,50 @@ class MainActivity : ComponentActivity() {
         }
         fullscreenVideoContainer = fullscreenLayer
 
-        browserEngine = NexoraBrowserEngine(
-            activity = this,
-            browserContainer = browserLayer,
-            fullscreenContainer = fullscreenLayer,
-            onEventJson = { eventJson -> dispatchBrowserEvent(eventJson) },
-            onRequestFileChooser = { cb, params -> launchSafFileChooser(cb, params) },
-        )
-
-        gamepadProfileStore = GamepadProfileStore(this)
-        gamepadManager = GamepadDeviceManager(
-            context = this,
-            onEventJson = { eventJson -> dispatchGamepadEvent(eventJson) },
-        ).also { it.startListening() }
-
-        val desktopWebView = createDesktopWebView()
-        webView = desktopWebView
-        root.addView(
-            desktopWebView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+        runCatching {
+            browserEngine = NexoraBrowserEngine(
+                activity = this,
+                browserContainer = browserLayer,
+                fullscreenContainer = fullscreenLayer,
+                onEventJson = { eventJson -> dispatchBrowserEvent(eventJson) },
+                onRequestFileChooser = { cb, params -> launchSafFileChooser(cb, params) },
             )
-        )
+        }.onFailure { err ->
+            NexoraLogger.error("Startup", "Inisialisasi NexoraBrowserEngine gagal (non-fatal)", err)
+        }
+
+        runCatching {
+            gamepadProfileStore = GamepadProfileStore(this)
+            gamepadManager = GamepadDeviceManager(
+                context = this,
+                onEventJson = { eventJson -> dispatchGamepadEvent(eventJson) },
+            ).also { it.startListening() }
+        }.onFailure { err ->
+            NexoraLogger.error("Startup", "Inisialisasi GamepadManager gagal (non-fatal)", err)
+        }
+
+        val overlay = buildErrorOverlay()
+        errorOverlay = overlay
+
+        val webViewResult = runCatching {
+            createDesktopWebView()
+        }
+        val desktopWebView = webViewResult.getOrNull()
+        webView = desktopWebView
+        if (desktopWebView != null) {
+            root.addView(
+                desktopWebView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            NexoraLogger.info("Startup", "[STARTUP] webview_created_ok")
+        } else {
+            val webErr = webViewResult.exceptionOrNull()
+            NexoraLogger.error("Startup", "[STARTUP] webview_create_failed", webErr)
+        }
+
         root.addView(
             browserLayer,
             FrameLayout.LayoutParams(0, 0)
@@ -748,9 +930,6 @@ class MainActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
-
-        val overlay = buildErrorOverlay()
-        errorOverlay = overlay
         root.addView(
             overlay,
             FrameLayout.LayoutParams(
@@ -773,9 +952,25 @@ class MainActivity : ComponentActivity() {
 
         setContentView(root)
         installKeyEventCallback()
-        clearCacheOnAppUpdate(desktopWebView)
-        scheduleRuntimeOperation("restore")
-        loadDesktopUi()
+
+        val appStartupError = (application as? NexoraApplication)?.startupError
+        if (desktopWebView == null) {
+            val cause = webViewResult.exceptionOrNull()
+            val detail = "\${cause?.javaClass?.simpleName ?: "WebViewError"}: \${cause?.message ?: "Android System WebView tidak tersedia atau sedang diperbarui."}"
+            showErrorOverlay(
+                "Android System WebView gagal diinisialisasi ($detail). Perbarui/aktifkan Android System WebView di Play Store lalu coba lagi.",
+                includeCrashReport = true,
+            )
+        } else {
+            if (!appStartupError.isNullOrBlank()) {
+                NexoraLogger.warn("Startup", "Container startup error terdeteksi: $appStartupError")
+            }
+            runCatching { clearCacheOnAppUpdate(desktopWebView) }
+                .onFailure { NexoraLogger.warn("Startup", "clearCacheOnAppUpdate dilewati: \${it.message}") }
+            runCatching { scheduleRuntimeOperation("restore") }
+                .onFailure { NexoraLogger.warn("Startup", "scheduleRuntimeOperation(restore) gagal: \${it.message}") }
+            loadDesktopUi()
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -842,8 +1037,12 @@ class MainActivity : ComponentActivity() {
             )
             val androidAppLauncher = AndroidAppLauncher(this@MainActivity)
             val windowCompat = AndroidWindowCompatibility(this@MainActivity)
-            val appContainer = (application as? NexoraApplication)?.container
-            appContainer?.runtimeBootstrapper?.primeFromPersistedMetadata()
+            val appContainer = safeContainer()
+            runCatching {
+                appContainer?.runtimeBootstrapper?.primeFromPersistedMetadata()
+            }.onFailure { err ->
+                NexoraLogger.error("Startup", "primeFromPersistedMetadata gagal (non-fatal)", err)
+            }
             appContainer?.runtimeBootstrapper?.setSnapshotListener { snap ->
                 dispatchRuntimeSnapshot(enrichRuntimeSnapshotJson(appContainer, snap.toJsonString()))
             }
@@ -909,7 +1108,7 @@ class MainActivity : ComponentActivity() {
                     onInspectWindowsPackageJson = { path -> inspectWindowsPackage(path) },
                     onInstallWindowsPackageJson = { path, installId, mode -> installWindowsPackage(path, installId, mode) },
                     onCancelWindowsInstall = { installId ->
-                        (application as? NexoraApplication)?.container?.windowsExeLauncher?.cancelInstall(installId) ?: false
+                        safeContainer()?.windowsExeLauncher?.cancelInstall(installId) ?: false
                     },
                     onGetInstalledWindowsAppsJson = { "[]" },
                     isNativeBrowserAvailable = { browserEngine != null },
@@ -1043,8 +1242,7 @@ class MainActivity : ComponentActivity() {
                     super.onPageFinished(view, url)
                     errorOverlay?.visibility = View.GONE
                     injectSafeAreaInsets()
-                    val latestSnap = (application as? NexoraApplication)
-                        ?.container
+                    val latestSnap = safeContainer()
                         ?.runtimeBootstrapper
                         ?.snapshot
                         ?.value
@@ -1055,7 +1253,7 @@ class MainActivity : ComponentActivity() {
                     if (!hasReportedFirstFrame) {
                         hasReportedFirstFrame = true
                         val coldMs = NexoraStartupTracker.markFirstFrame(SystemClock.elapsedRealtime())
-                        NexoraLogger.info("Startup", "NEXORA Desktop WebView siap (\${coldMs}ms) dari $url")
+                        NexoraLogger.info("Startup", "[STARTUP] webview_ready (\${coldMs}ms) dari $url")
                         runCatching { reportFullyDrawn() }
                     }
                 }
@@ -1072,6 +1270,46 @@ class MainActivity : ComponentActivity() {
                         showErrorOverlay("Asset desktop NEXORA gagal dimuat: $desc (\${request.url})")
                     }
                 }
+
+                override fun onReceivedHttpError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    errorResponse: WebResourceResponse
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    val status = errorResponse.statusCode
+                    val reqUrl = request.url?.toString().orEmpty()
+                    if (request.isForMainFrame || status >= 400) {
+                        NexoraLogger.warn("WebView", "HTTP $status pada $reqUrl")
+                    }
+                    if (request.isForMainFrame && status >= 400) {
+                        showErrorOverlay("Gagal memuat halaman desktop (HTTP $status) dari $reqUrl")
+                    }
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView,
+                    detail: RenderProcessGoneDetail
+                ): Boolean {
+                    val crashed = runCatching { detail.didCrash() }.getOrDefault(false)
+                    val priority = runCatching { detail.rendererPriorityAtExit() }.getOrDefault(-1)
+                    val msg = if (crashed) {
+                        "Renderer WebView mengalami crash (priority=$priority). Ketuk Muat Ulang Desktop untuk memulihkan sesi."
+                    } else {
+                        "Renderer WebView dihentikan oleh sistem Android karena memori rendah (priority=$priority). Ketuk Muat Ulang Desktop."
+                    }
+                    NexoraLogger.error("WebView", "[STARTUP] onRenderProcessGone: didCrash=$crashed priority=$priority")
+                    runCatching {
+                        (view.parent as? ViewGroup)?.removeView(view)
+                        view.removeJavascriptInterface("NexoraAndroidBridge")
+                        view.destroy()
+                    }
+                    if (webView === view) {
+                        webView = null
+                    }
+                    showErrorOverlay(msg, includeCrashReport = true)
+                    return true
+                }
             }
         }
     }
@@ -1081,7 +1319,7 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(BACKGROUND_COLOR)
-            setPadding(48, 48, 48, 48)
+            setPadding(40, 40, 40, 40)
             visibility = View.GONE
         }
         val title = TextView(this).apply {
@@ -1095,26 +1333,110 @@ class MainActivity : ComponentActivity() {
             setTextColor(AndroidColor.parseColor("#CBD5E1"))
             textSize = 13f
             gravity = Gravity.CENTER
-            setPadding(0, 16, 0, 32)
+            setPadding(0, 12, 0, 16)
+        }
+        val logText = TextView(this).apply {
+            setTextColor(AndroidColor.parseColor("#FCA5A5"))
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setPadding(20, 16, 20, 16)
+            setTextIsSelectable(true)
+        }
+        val logScroll = ScrollView(this).apply {
+            setBackgroundColor(AndroidColor.parseColor("#0F172A"))
+            addView(logText)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply {
+                bottomMargin = 20
+            }
+        }
+        val actionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
         }
         val retry = Button(this).apply {
             text = "Muat Ulang Desktop"
             setOnClickListener {
                 errorOverlay?.visibility = View.GONE
-                webView?.clearCache(true)
-                loadDesktopUi()
+                val current = webView
+                if (current != null) {
+                    current.clearCache(true)
+                    loadDesktopUi()
+                } else {
+                    val rebuilt = runCatching { createDesktopWebView() }
+                    val newWeb = rebuilt.getOrNull()
+                    if (newWeb != null) {
+                        webView = newWeb
+                        rootContainer?.addView(
+                            newWeb,
+                            0,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                        loadDesktopUi()
+                    } else {
+                        val err = rebuilt.exceptionOrNull()
+                        showErrorOverlay("WebView masih gagal dimuat: \${err?.message ?: "unknown"}", includeCrashReport = true)
+                    }
+                }
             }
         }
+        val copyLog = Button(this).apply {
+            text = "Salin Log"
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val text = logText.text?.toString().orEmpty()
+                if (cm != null && text.isNotBlank()) {
+                    cm.setPrimaryClip(ClipData.newPlainText("NEXORA Diagnostic Log", text))
+                    Toast.makeText(this@MainActivity, "Log diagnostik disalin.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        val clearLog = Button(this).apply {
+            text = "Hapus Log Crash"
+            setOnClickListener {
+                (application as? NexoraApplication)?.clearLastCrashReport()
+                logText.text = NexoraLogger.recentEntries().takeLast(30).joinToString("\\n")
+            }
+        }
+        actionsRow.addView(retry)
+        actionsRow.addView(copyLog)
+        actionsRow.addView(clearLog)
+
         errorMessageView = message
+        errorLogView = logText
         container.addView(title)
         container.addView(message)
-        container.addView(retry)
+        container.addView(logScroll)
+        container.addView(actionsRow)
         return container
     }
 
-    private fun showErrorOverlay(message: String) {
-        errorMessageView?.text = message
-        errorOverlay?.visibility = View.VISIBLE
+    private fun showErrorOverlay(message: String, includeCrashReport: Boolean = false) {
+        runOnUiThread {
+            errorMessageView?.text = message
+            val recentLogs = NexoraLogger.recentEntries().takeLast(30).joinToString("\\n")
+            val lastCrash = if (includeCrashReport) (application as? NexoraApplication)?.readLastCrashReport() else null
+            errorLogView?.text = buildString {
+                appendLine("Build: \${BuildConfig.VERSION_NAME} (\${BuildConfig.VERSION_CODE}) [\${BuildConfig.BUILD_TYPE}]")
+                appendLine("ABI  : \${Build.SUPPORTED_ABIS?.joinToString(",").orEmpty()} | API \${Build.VERSION.SDK_INT}")
+                if (!lastCrash.isNullOrBlank()) {
+                    appendLine()
+                    appendLine(lastCrash)
+                }
+                if (recentLogs.isNotBlank()) {
+                    appendLine()
+                    appendLine("--- Recent Logs ---")
+                    appendLine(recentLogs)
+                }
+            }
+            errorOverlay?.visibility = View.VISIBLE
+        }
     }
 
     private fun clearCacheOnAppUpdate(target: WebView) {
@@ -1166,8 +1488,7 @@ class MainActivity : ComponentActivity() {
         }
         browserEngine?.resumeAll()
         notifyWindowStateChanged()
-        val latestSnap = (application as? NexoraApplication)
-            ?.container
+        val latestSnap = safeContainer()
             ?.runtimeBootstrapper
             ?.snapshot
             ?.value
@@ -1208,7 +1529,7 @@ class MainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            runCatching { requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
         }
         configureDisplayCutoutAndBars()
         injectSafeAreaInsets()
@@ -1257,7 +1578,7 @@ class MainActivity : ComponentActivity() {
         } else {
             legacyAbi1 == "arm64-v8a" || legacyAbi2 == "arm64-v8a"
         }
-        val appContainer = (application as? NexoraApplication)?.container
+        val appContainer = safeContainer()
         val gpuCaps = runCatching { appContainer?.gpuDetector?.detect() }.getOrNull()
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
@@ -1294,7 +1615,7 @@ class MainActivity : ComponentActivity() {
 
     private fun buildRuntimeDeviceReportJson(): String {
         val profile = buildDeviceRuntimeProfile()
-        val appContainer = (application as? NexoraApplication)?.container
+        val appContainer = safeContainer()
         val decision = appContainer?.runtimeCompatibilityManager?.evaluateDevice(profile)
         val hasVulkanLoader = runCatching { NativeEngineProbe.checkHasVulkanLoader() }.getOrDefault(false)
         val nativeArm64 = runCatching { NativeEngineProbe.checkIsArm64Abi() }.getOrDefault(false)
@@ -1655,7 +1976,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun scheduleRuntimeOperation(op: String): Boolean {
-        val appContainer = (application as? NexoraApplication)?.container ?: return false
+        val appContainer = safeContainer() ?: return false
         if (runtimeExecutor.isShutdown) return false
         runtimeExecutor.execute {
             runCatching {
@@ -1704,7 +2025,7 @@ class MainActivity : ComponentActivity() {
         if (componentId.isEmpty() || componentId.contains('\\u0000') || componentId.contains('/') || componentId.contains("..")) {
             return false
         }
-        val appContainer = (application as? NexoraApplication)?.container ?: return false
+        val appContainer = safeContainer() ?: return false
         if (runtimeExecutor.isShutdown) return false
         runtimeExecutor.execute {
             runCatching {
@@ -1931,7 +2252,7 @@ class MainActivity : ComponentActivity() {
 
     private fun inspectWindowsPackage(rawPath: String): String {
         val obj = JSONObject()
-        val appContainer = (application as? NexoraApplication)?.container
+        val appContainer = safeContainer()
             ?: return obj.put("kind", "UNSUPPORTED")
                 .put("isExecutable", false)
                 .put("blockCode", "MISSING_RUNTIME")
@@ -1965,7 +2286,7 @@ class MainActivity : ComponentActivity() {
 
     private fun installWindowsPackage(rawPath: String, installId: String, mode: String): String {
         val obj = JSONObject()
-        val appContainer = (application as? NexoraApplication)?.container
+        val appContainer = safeContainer()
             ?: return obj.put("status", "blocked")
                 .put("blockCode", "MISSING_RUNTIME")
                 .put("reasons", JSONArray(listOf("Container runtime belum siap.")))
@@ -2022,7 +2343,7 @@ class MainActivity : ComponentActivity() {
 
     private fun executeWindowsExe(rawPath: String): String {
         val obj = JSONObject()
-        val appContainer = (application as? NexoraApplication)?.container
+        val appContainer = safeContainer()
         if (appContainer == null) {
             return obj.put("status", "blocked")
                 .put("blockCode", "MISSING_RUNTIME")
@@ -2059,8 +2380,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        (application as? NexoraApplication)?.container?.windowsExeLauncher?.cancelAllInstalls()
-        (application as? NexoraApplication)?.container?.runtimeBootstrapper?.setSnapshotListener(null)
+        safeContainer()?.windowsExeLauncher?.cancelAllInstalls()
+        safeContainer()?.runtimeBootstrapper?.setSnapshotListener(null)
         runtimeExecutor.shutdownNow()
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
@@ -2094,21 +2415,29 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun configureDisplayCutoutAndBars() {
-        val lp = window.attributes
-        lp.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-        } else {
-            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        runCatching {
+            val lp = window.attributes
+            lp.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            window.attributes = lp
+        }.onFailure { err ->
+            NexoraLogger.warn("Startup", "layoutInDisplayCutoutMode dilewati: \${err.message}")
         }
-        window.attributes = lp
 
-        window.isStatusBarContrastEnforced = false
-        window.isNavigationBarContrastEnforced = false
+        runCatching {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
 
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.statusBars())
+        runCatching {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+        }
     }
 
     companion object {
