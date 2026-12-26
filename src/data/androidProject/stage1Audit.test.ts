@@ -1550,3 +1550,43 @@ test('Debug & Release APK startup crash guards, R8 fullMode ProGuard rules, ABI 
   assert.ok(releaseCi.content.includes('release-r8-mapping.txt'));
   assert.ok(releaseCi.content.includes('Installable on Android:'));
 });
+
+test('All Kotlin source files import org.json types they reference unqualified and release signing validates all env vars', () => {
+  const pm = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimePackageManager.kt')!;
+  assert.ok(pm.content.includes('import org.json.JSONObject'), 'RuntimePackageManager.kt must import org.json.JSONObject');
+  assert.ok(pm.content.includes('import org.json.JSONArray'), 'RuntimePackageManager.kt must import org.json.JSONArray');
+
+  for (const file of ALL_ANDROID_SOURCE_FILES) {
+    if (!file.path.endsWith('.kt')) continue;
+    const stripped = file.content
+      .replace(/"""[\s\S]*?"""/g, '""')
+      .replace(/\/\/.*/g, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/"(?:\\.|[^"\\])*"/g, '""');
+    for (const sym of ['JSONObject', 'JSONArray']) {
+      const hasImport =
+        file.content.includes(`import org.json.${sym}`) ||
+        file.content.includes('import org.json.*');
+      if (hasImport) continue;
+      const unqualified = stripped.replace(new RegExp(`[\\w.]+\\.${sym}\\b`, 'g'), '');
+      assert.ok(
+        !new RegExp(`(?<![\\w.])${sym}(?![\\w])`).test(unqualified),
+        `${file.path} uses unqualified ${sym} without importing org.json.${sym}`
+      );
+    }
+  }
+
+  const appGradle = findSourceFileByPath('app/build.gradle.kts')!;
+  for (const token of [
+    'NEXORA_KEYSTORE_PATH',
+    'NEXORA_KEYSTORE_PASSWORD',
+    'NEXORA_KEY_ALIAS',
+    'NEXORA_KEY_PASSWORD',
+    'ksFile.isFile',
+    'enableV1Signing = true',
+    'enableV2Signing = true',
+  ]) {
+    assert.ok(appGradle.content.includes(token), `app/build.gradle.kts must check ${token}`);
+  }
+});
+

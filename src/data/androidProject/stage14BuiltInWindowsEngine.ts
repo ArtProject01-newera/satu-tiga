@@ -1638,6 +1638,8 @@ class RuntimeIntegrityManager {
       'Installer atomik: copy bundled asset atau HTTPS resmi -> staging -> verifikasi ukuran, SHA-256 & ELF64 EM_AARCH64 -> backup -> swap atomik -> rollback otomatis saat gagal.',
     content: `package com.nexora.runtime.builtin
 
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL

@@ -254,7 +254,7 @@ jobs:
             echo "INFO: Signing secrets found; assembling signed release APKs."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "INFO: Signing secrets not configured; assembling unsigned release APKs."
+            echo "::warning title=Unsigned Release APK::Release signing secrets (NEXORA_KEYSTORE_BASE64, NEXORA_KEYSTORE_PASSWORD, NEXORA_KEY_ALIAS, NEXORA_KEY_PASSWORD) are missing or incomplete. Skipping unsigned release APK generation because unsigned APKs cannot be installed on Android (INSTALL_PARSE_FAILED_NO_CERTIFICATES)."
           fi
 
       - name: Clean previous build outputs
@@ -286,6 +286,7 @@ jobs:
 
       - name: Assemble Release APKs (NEXORA-ARM64.apk & NEXORA-ARMv7-32bit.apk)
         id: assemble_release
+        if: steps.keystore.outputs.signed == 'true'
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         env:
@@ -295,23 +296,16 @@ jobs:
         run: |
           set -euo pipefail
           LOG_FILE="$GITHUB_WORKSPACE/release-artifacts/reports/gradle-release.log" "$RUNNER_TEMP/gradle-retry.sh" :app:assembleRelease --stacktrace
-          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
-            SRC_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
-            SRC_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"
-            VERIFY_SIG="true"
-          else
-            SRC_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release-unsigned.apk"
-            SRC_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release-unsigned.apk"
-            VERIFY_SIG="false"
-            echo "::warning title=Unsigned Release APK::NEXORA_KEYSTORE_BASE64 secrets are missing. Unsigned Release APKs CANNOT be installed on Android (INSTALL_PARSE_FAILED_NO_CERTIFICATES)."
-          fi
+          SRC_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
+          SRC_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"
+          VERIFY_SIG="true"
           if [ -f "app/build/outputs/mapping/release/mapping.txt" ]; then
             cp "app/build/outputs/mapping/release/mapping.txt" "$GITHUB_WORKSPACE/release-artifacts/reports/release-r8-mapping.txt"
             echo "Saved R8 deobfuscation mapping to release-artifacts/reports/release-r8-mapping.txt"
           fi
           for f in "$SRC_ARM64" "$SRC_ARM32"; do
             if [ ! -f "$f" ]; then
-              echo "ERROR: Expected Release APK not found: $f"
+              echo "ERROR: Expected signed Release APK not found: $f"
               ls -la app/build/outputs/apk/release/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
               exit 1
             fi
@@ -324,6 +318,17 @@ jobs:
             echo ""
             echo "=== ARMv7 32-bit (armeabi-v7a) ==="
             bash scripts/verify_apk_arm64.sh "$SRC_ARM32" "$VERIFY_SIG" "armeabi-v7a"
+            PKG_REL64=$(aapt2 dump badging "$SRC_ARM64" | grep -m1 -oE "package: name='[^']+'" | cut -d"'" -f2)
+            PKG_REL32=$(aapt2 dump badging "$SRC_ARM32" | grep -m1 -oE "package: name='[^']+'" | cut -d"'" -f2)
+            CERT_REL64=$(apksigner verify --print-certs "$SRC_ARM64" | grep -m1 "SHA-256 digest:" | awk '{print $NF}')
+            CERT_REL32=$(apksigner verify --print-certs "$SRC_ARM32" | grep -m1 "SHA-256 digest:" | awk '{print $NF}')
+            echo ""
+            echo "Release applicationId parity: arm64=$PKG_REL64 armv7=$PKG_REL32"
+            echo "Release signing cert SHA-256 parity: arm64=$CERT_REL64 armv7=$CERT_REL32"
+            if [ -z "$PKG_REL64" ] || [ "$PKG_REL64" != "$PKG_REL32" ] || [ -z "$CERT_REL64" ] || [ "$CERT_REL64" != "$CERT_REL32" ]; then
+              echo "ERROR: Signed Release APK applicationId or signing cert mismatch between ARM64 and ARMv7 variants." >&2
+              exit 1
+            fi
           } 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/abi-and-signature-report.txt"
           (cd "$GITHUB_WORKSPACE/release-artifacts/apks" && sha256sum *.apk > "$GITHUB_WORKSPACE/release-artifacts/reports/SHA256SUMS.txt")
 
@@ -352,7 +357,7 @@ jobs:
             if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
               echo "Installable on Android: YES (signed)"
             else
-              echo "Installable on Android: NO (UNSIGNED — configure NEXORA_KEYSTORE_BASE64 secrets before installing)"
+              echo "Installable on Android: NO (UNSIGNED — skipped; configure NEXORA_KEYSTORE_BASE64, NEXORA_KEYSTORE_PASSWORD, NEXORA_KEY_ALIAS, NEXORA_KEY_PASSWORD secrets before installing)"
             fi
             echo "Unit tests outcome: ${{ steps.unit_tests.outcome }}"
             echo "Build outcome: ${{ steps.assemble_release.outcome }}"
@@ -362,7 +367,7 @@ jobs:
           cat "$GITHUB_WORKSPACE/release-artifacts/reports/release-status.txt"
 
       - name: Upload ARM64 Release APK artifact (NEXORA-ARM64-APK)
-        if: steps.assemble_release.outcome == 'success'
+        if: steps.keystore.outputs.signed == 'true' && steps.assemble_release.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
           name: NEXORA-ARM64-APK
@@ -371,7 +376,7 @@ jobs:
           retention-days: 90
 
       - name: Upload ARMv7 32-bit Release APK artifact (NEXORA-ARMv7-32bit-APK)
-        if: steps.assemble_release.outcome == 'success'
+        if: steps.keystore.outputs.signed == 'true' && steps.assemble_release.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
           name: NEXORA-ARMv7-32bit-APK
@@ -392,6 +397,7 @@ jobs:
         if: >
           github.event_name == 'workflow_dispatch' &&
           inputs.create_github_release == true &&
+          steps.keystore.outputs.signed == 'true' &&
           steps.assemble_release.outcome == 'success'
         uses: softprops/action-gh-release@v3
         with:

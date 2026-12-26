@@ -39,12 +39,24 @@ android {
 
     signingConfigs {
         val ksPath = System.getenv("NEXORA_KEYSTORE_PATH")
-        if (!ksPath.isNullOrBlank()) {
+        val ksPassword = System.getenv("NEXORA_KEYSTORE_PASSWORD")
+        val ksAlias = System.getenv("NEXORA_KEY_ALIAS")
+        val ksKeyPassword = System.getenv("NEXORA_KEY_PASSWORD")
+        val ksFile = ksPath?.takeIf { it.isNotBlank() }?.let(::file)
+        if (
+            ksFile != null &&
+            ksFile.isFile &&
+            !ksPassword.isNullOrBlank() &&
+            !ksAlias.isNullOrBlank() &&
+            !ksKeyPassword.isNullOrBlank()
+        ) {
             create("release") {
-                storeFile = file(ksPath)
-                storePassword = System.getenv("NEXORA_KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("NEXORA_KEY_ALIAS")
-                keyPassword = System.getenv("NEXORA_KEY_PASSWORD")
+                storeFile = ksFile
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
             }
         }
     }
@@ -65,8 +77,9 @@ android {
             if (signingConfig == null) {
                 logger.warn(
                     "NEXORA WARNING: Release APK dibangun TANPA signingConfig (unsigned). " +
-                        "APK unsigned TIDAK dapat dipasang di Android. " +
-                        "Atur env NEXORA_KEYSTORE_PATH/PASSWORD/KEY_ALIAS/KEY_PASSWORD atau gunakan APK debug."
+                        "APK unsigned TIDAK dapat dipasang di Android (INSTALL_PARSE_FAILED_NO_CERTIFICATES). " +
+                        "Atur lengkap env NEXORA_KEYSTORE_PATH (file valid), NEXORA_KEYSTORE_PASSWORD, " +
+                        "NEXORA_KEY_ALIAS, dan NEXORA_KEY_PASSWORD melalui GitHub Secrets, atau gunakan APK debug."
                 )
             }
             ndk {
