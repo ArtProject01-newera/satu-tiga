@@ -107,8 +107,17 @@ jobs:
           set -euo pipefail
           GRADLE_CMD=gradle
           [ -f ./gradlew ] && chmod +x ./gradlew && GRADLE_CMD=./gradlew
-          mkdir -p "$GITHUB_WORKSPACE/out-armv7/lib/armeabi-v7a" "$GITHUB_WORKSPACE/out-armv7/reports"
+          mkdir -p "$GITHUB_WORKSPACE/out-armv7/lib/armeabi-v7a" "$GITHUB_WORKSPACE/out-armv7/reports/tests"
+          set +e
           $GRADLE_CMD verifyAllowedAbiPolicy :core:native:assembleRelease :runtime:builtin:testDebugUnitTest :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/out-armv7/reports/gradle-armv7.log"
+          BUILD_RC=${PIPESTATUS[0]}
+          set -e
+          find . -path "*/build/test-results/*/TEST-*.xml" -type f -exec cp --parents {} "$GITHUB_WORKSPACE/out-armv7/reports/tests/" \; 2>/dev/null || true
+          find . -path "*/build/reports/tests/*" -type f -exec cp --parents {} "$GITHUB_WORKSPACE/out-armv7/reports/tests/" \; 2>/dev/null || true
+          if [ "$BUILD_RC" -ne 0 ]; then
+            echo "ERROR: ARMv7 build/tests failed (exit code $BUILD_RC). Saved test reports under out-armv7/reports/tests/."
+            exit "$BUILD_RC"
+          fi
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           SO_FILE=$(find core/native/build -name "libnexora_native.so" -path "*armeabi-v7a*" | head -n1 || true)
           test -n "$SO_FILE" && test -s "$SO_FILE"
@@ -131,13 +140,24 @@ jobs:
           bash scripts/verify_apk_arm64.sh "$APK_ARM32" false "armeabi-v7a" 2>&1 | tee "$GITHUB_WORKSPACE/out-armv7/reports/apk-verify-armv7.txt"
           (cd "$GITHUB_WORKSPACE/out-armv7" && sha256sum NEXORA-ARMv7-32bit.apk lib/armeabi-v7a/libnexora_native.so > reports/SHA256SUMS-armv7.txt)
 
-      - name: Upload ARMv7 APK & Native Bridge artifact
+      - name: Upload ARMv7 build & test reports
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: NEXORA-armv7-build
-          path: out-armv7/
+          name: NEXORA-armv7-reports
+          path: out-armv7/reports/
           if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload ARMv7 APK & Native Bridge artifact
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-armv7-build
+          path: |
+            out-armv7/NEXORA-ARMv7-32bit.apk
+            out-armv7/lib/armeabi-v7a/libnexora_native.so
+          if-no-files-found: error
           retention-days: 30
 
   box86-armv7:

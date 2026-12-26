@@ -257,6 +257,33 @@ jobs:
             echo "INFO: Signing secrets not configured; assembling unsigned release APKs."
           fi
 
+      - name: Clean previous build outputs
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          LOG_FILE="$GITHUB_WORKSPACE/release-artifacts/reports/gradle-clean.log" "$RUNNER_TEMP/gradle-retry.sh" clean --stacktrace
+
+      - name: Run unit tests (testDebugUnitTest & :runtime:builtin:testReleaseUnitTest)
+        id: unit_tests
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/release-artifacts/reports/tests"
+          set +e
+          LOG_FILE="$GITHUB_WORKSPACE/release-artifacts/reports/gradle-unit-tests.log" "$RUNNER_TEMP/gradle-retry.sh" testDebugUnitTest :runtime:builtin:testReleaseUnitTest --stacktrace
+          TEST_RC=$?
+          set -e
+          find . -path "*/build/test-results/*/TEST-*.xml" -type f -exec cp --parents {} "$GITHUB_WORKSPACE/release-artifacts/reports/tests/" \; 2>/dev/null || true
+          find . -path "*/build/reports/tests/*" -type f -exec cp --parents {} "$GITHUB_WORKSPACE/release-artifacts/reports/tests/" \; 2>/dev/null || true
+          if [ "$TEST_RC" -ne 0 ]; then
+            echo "ERROR: Unit tests failed (exit code $TEST_RC). Saved test reports under release-artifacts/reports/tests/."
+            grep -rnE '<failure ' "$GITHUB_WORKSPACE/release-artifacts/reports/tests/" || true
+          fi
+          echo "test_exit_code=$TEST_RC" >> "$GITHUB_OUTPUT"
+          exit "$TEST_RC"
+
       - name: Assemble Release APKs (NEXORA-ARM64.apk & NEXORA-ARMv7-32bit.apk)
         id: assemble_release
         shell: bash
@@ -267,7 +294,7 @@ jobs:
           NEXORA_KEY_PASSWORD: ${{ secrets.NEXORA_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          LOG_FILE="$GITHUB_WORKSPACE/release-artifacts/reports/gradle-release.log" "$RUNNER_TEMP/gradle-retry.sh" clean testDebugUnitTest :app:assembleRelease --stacktrace
+          LOG_FILE="$GITHUB_WORKSPACE/release-artifacts/reports/gradle-release.log" "$RUNNER_TEMP/gradle-retry.sh" :app:assembleRelease --stacktrace
           if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
             SRC_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
             SRC_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"
@@ -317,6 +344,7 @@ jobs:
             echo "Event: $GITHUB_EVENT_NAME"
             echo "ABIs: arm64-v8a, armeabi-v7a"
             echo "Signed: ${{ steps.keystore.outputs.signed || 'unknown' }}"
+            echo "Unit tests outcome: ${{ steps.unit_tests.outcome }}"
             echo "Build outcome: ${{ steps.assemble_release.outcome }}"
             echo "Create GitHub Release requested: ${{ inputs.create_github_release || false }}"
             ls -lh "$GITHUB_WORKSPACE/release-artifacts/apks/" 2>/dev/null || echo "No APK generated."

@@ -123,7 +123,18 @@ jobs:
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/runtime-artifacts/reports/tests"
+          set +e
           $GRADLE_CMD verifyAllowedAbiPolicy :core:native:assembleRelease :runtime:builtin:compileDebugKotlin :runtime:builtin:compileReleaseKotlin :runtime:builtin:testDebugUnitTest :runtime:builtin:testReleaseUnitTest :runtime:builtin:assembleDebug :runtime:builtin:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/runtime-artifacts/reports/gradle-runtime.log"
+          BUILD_RC=${PIPESTATUS[0]}
+          set -e
+          find . -path "*/build/test-results/*/TEST-*.xml" -type f -exec cp --parents {} "$GITHUB_WORKSPACE/runtime-artifacts/reports/tests/" \; 2>/dev/null || true
+          find . -path "*/build/reports/tests/*" -type f -exec cp --parents {} "$GITHUB_WORKSPACE/runtime-artifacts/reports/tests/" \; 2>/dev/null || true
+          if [ "$BUILD_RC" -ne 0 ]; then
+            echo "ERROR: Runtime build/tests failed (exit code $BUILD_RC). Saved test reports under runtime-artifacts/reports/tests/."
+            grep -rnE '<failure ' "$GITHUB_WORKSPACE/runtime-artifacts/reports/tests/" || true
+          fi
+          exit "$BUILD_RC"
 
       - name: Inspect ELF64 (arm64-v8a) & ELF32 (armeabi-v7a) headers, dynamic deps, alignment, JNI exports, and SHA-256 manifest
         id: verify_elf

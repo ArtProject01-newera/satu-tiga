@@ -107,8 +107,17 @@ jobs:
           set -euo pipefail
           GRADLE_CMD=gradle
           [ -f ./gradlew ] && chmod +x ./gradlew && GRADLE_CMD=./gradlew
-          mkdir -p "$GITHUB_WORKSPACE/out-arm64/lib/arm64-v8a" "$GITHUB_WORKSPACE/out-arm64/reports"
+          mkdir -p "$GITHUB_WORKSPACE/out-arm64/lib/arm64-v8a" "$GITHUB_WORKSPACE/out-arm64/reports/tests"
+          set +e
           $GRADLE_CMD verifyAllowedAbiPolicy :core:native:assembleRelease :runtime:builtin:testDebugUnitTest :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/out-arm64/reports/gradle-arm64.log"
+          BUILD_RC=${PIPESTATUS[0]}
+          set -e
+          find . -path "*/build/test-results/*/TEST-*.xml" -type f -exec cp --parents {} "$GITHUB_WORKSPACE/out-arm64/reports/tests/" \; 2>/dev/null || true
+          find . -path "*/build/reports/tests/*" -type f -exec cp --parents {} "$GITHUB_WORKSPACE/out-arm64/reports/tests/" \; 2>/dev/null || true
+          if [ "$BUILD_RC" -ne 0 ]; then
+            echo "ERROR: ARM64 build/tests failed (exit code $BUILD_RC). Saved test reports under out-arm64/reports/tests/."
+            exit "$BUILD_RC"
+          fi
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           SO_FILE=$(find core/native/build -name "libnexora_native.so" -path "*arm64-v8a*" | head -n1 || true)
           test -n "$SO_FILE" && test -s "$SO_FILE"
@@ -127,13 +136,24 @@ jobs:
           bash scripts/verify_apk_arm64.sh "$APK_ARM64" false "arm64-v8a" 2>&1 | tee "$GITHUB_WORKSPACE/out-arm64/reports/apk-verify-arm64.txt"
           (cd "$GITHUB_WORKSPACE/out-arm64" && sha256sum NEXORA-ARM64.apk lib/arm64-v8a/libnexora_native.so > reports/SHA256SUMS-arm64.txt)
 
-      - name: Upload ARM64 APK & Native Bridge artifact
+      - name: Upload ARM64 build & test reports
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: NEXORA-arm64-build
-          path: out-arm64/
+          name: NEXORA-arm64-reports
+          path: out-arm64/reports/
           if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload ARM64 APK & Native Bridge artifact
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-arm64-build
+          path: |
+            out-arm64/NEXORA-ARM64.apk
+            out-arm64/lib/arm64-v8a/libnexora_native.so
+          if-no-files-found: error
           retention-days: 30
 
   box64-arm64:

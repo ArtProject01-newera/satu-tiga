@@ -2520,13 +2520,17 @@ class RuntimeBootstrapper(
         snapshotListener = listener
     }
 
+    private val snapshotLock = Any()
+    private var snapshotGeneration = 0L
     private val _snapshot = MutableStateFlow(BootstrapSnapshot())
     val snapshot: StateFlow<BootstrapSnapshot> = _snapshot.asStateFlow()
     private val operationLogs = mutableListOf<RuntimeLogEntry>()
 
     private fun recordLog(level: String, step: Int, message: String) {
-        if (operationLogs.size >= 80) operationLogs.removeAt(0)
-        operationLogs.add(RuntimeLogEntry(System.currentTimeMillis(), level, step, message))
+        synchronized(snapshotLock) {
+            if (operationLogs.size >= 80) operationLogs.removeAt(0)
+            operationLogs.add(RuntimeLogEntry(System.currentTimeMillis(), level, step, message))
+        }
     }
 
     fun installOrRepair(
@@ -2625,57 +2629,157 @@ class RuntimeBootstrapper(
 
     /**
      * Synchronously hydrates the in-memory snapshot from durable installation-state.json /
-     * SharedPreferences before WebView renders its first frame. NEVER emits READY or
-     * INSTALLATION_COMPLETE purely from file existence; always enters VERIFYING until
-     * restoreOnStartup() completes ABI, SHA-256, and ELF header verification.
+     * SharedPreferences before WebView renders its first frame. Performs real offline verification
+     * (cached manifest, component directories, non-empty files, SHA-256 markers matching catalog,
+     * ELF64/ELF32 headers per ABI, executable bits on bin/*, Wine prefix, and strict ABI
+     * separation) without touching the network or starting downloads. Emits READY ONLY when every
+     * required component passes all checks; otherwise fails closed with canOpenRuntime = false.
      */
     fun primeFromPersistedMetadata(): BootstrapSnapshot {
+        val startGen = synchronized(snapshotLock) { snapshotGeneration }
         val persisted = repository.loadPersistedInstallationState() ?: return _snapshot.value
         if (persisted.status != "INSTALLED" || !persisted.canOpenRuntime || persisted.verifiedComponentIds.isEmpty()) {
             return _snapshot.value
         }
-        val allPresent = persisted.verifiedComponentIds.all { id ->
-            val dir = repository.componentDir(id)
-            dir.exists() && dir.isDirectory && repository.readInstalledMarker(id) != null
-        }
-        if (!allPresent || !repository.prefixDir().exists()) {
+        val catalog = repository.loadBestCatalog()
+        val required = catalog.components.filter { it.required }
+        if (required.isEmpty()) {
             return _snapshot.value
         }
         val gfx = runCatching { GraphicsBackendChoice.valueOf(persisted.selectedGraphics) }
             .getOrDefault(GraphicsBackendChoice.OPENGLES_FALLBACK)
-        val hydrated = BootstrapSnapshot(
-            state = BuiltInEngineState.VERIFYING,
-            stepIndex = 12,
-            progressPercent = 0,
-            message = "Memverifikasi ulang arsitektur ABI, SHA-256 & ELF komponen sebelum mengaktifkan runtime...",
-            selectedGraphics = gfx,
-            verifiedComponentIds = emptyList(),
-            totalRequired = persisted.totalRequired.coerceAtLeast(persisted.verifiedComponentIds.size),
-            storageUsedBytes = persisted.storageUsedBytes,
-            canOpenRuntime = false,
-            lowMemoryMode = persisted.lowMemoryMode,
-            exeLauncherEnabled = false,
-            deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
-            installedVersion = persisted.version,
-            installerVersion = persisted.installerVersion,
-            componentStates = persisted.componentRecords,
-            logs = operationLogs.toList(),
-        )
-        _snapshot.value = hydrated
-        snapshotListener?.invoke(hydrated)
-        return hydrated
+        val distinctAbis = required.map { it.androidAbi }
+            .filter { it == "arm64-v8a" || it == "armeabi-v7a" }
+            .distinct()
+        val usedBytes = packageManager.installedStorageBytes()
+        val versionLabel = resolveInstalledRuntimeVersion(catalog.components) ?: persisted.version
+        val logsCopy = synchronized(snapshotLock) { operationLogs.toList() }
+
+        val hydrated = if (distinctAbis.size > 1) {
+            BootstrapSnapshot(
+                state = BuiltInEngineState.DEVICE_UNSUPPORTED,
+                stepIndex = 4,
+                progressPercent = 0,
+                message = "INCOMPATIBLE: Manifest mencampur ABI tidak kompatibel (\${distinctAbis.joinToString(", ")}).",
+                selectedGraphics = gfx,
+                totalRequired = required.size,
+                storageUsedBytes = usedBytes,
+                canOpenRuntime = false,
+                lowMemoryMode = persisted.lowMemoryMode,
+                detectedAbis = distinctAbis,
+                exeLauncherEnabled = false,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
+                installedVersion = versionLabel,
+                installerVersion = persisted.installerVersion,
+                componentStates = buildComponentRecords(
+                    components = catalog.components,
+                    verifiedIds = emptyList(),
+                    failedIds = required.map { it.id },
+                    missingIds = emptyList(),
+                ),
+                logs = logsCopy,
+            )
+        } else {
+            val health = healthChecker.runChecks(required)
+            val persistedCoversRequired = required.all { persisted.verifiedComponentIds.contains(it.id) }
+            if (health.healthy && persistedCoversRequired) {
+                BootstrapSnapshot(
+                    state = BuiltInEngineState.READY,
+                    stepIndex = 13,
+                    progressPercent = 100,
+                    message = "Instalasi sebelumnya dipulihkan dan terverifikasi secara offline. Siap membuka NEXORA Desktop.",
+                    selectedGraphics = gfx,
+                    verifiedComponentIds = health.verifiedComponents,
+                    totalRequired = required.size,
+                    storageUsedBytes = usedBytes,
+                    canOpenRuntime = true,
+                    lowMemoryMode = persisted.lowMemoryMode,
+                    detectedAbis = distinctAbis,
+                    exeLauncherEnabled = true,
+                    deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                    installedVersion = versionLabel,
+                    installerVersion = persisted.installerVersion,
+                    componentStates = buildComponentRecords(
+                        components = catalog.components,
+                        verifiedIds = health.verifiedComponents,
+                        failedIds = emptyList(),
+                        missingIds = emptyList(),
+                    ),
+                    logs = logsCopy,
+                )
+            } else {
+                val missingIds = required.map { it.id }.filterNot { health.verifiedComponents.contains(it) }
+                val corruptIds = missingIds.filter { id ->
+                    val dir = repository.componentDir(id)
+                    dir.exists() && dir.isDirectory
+                }
+                val missingOnlyIds = missingIds.filterNot { corruptIds.contains(it) }
+                val realPct = if (required.isEmpty()) 0 else (health.verifiedComponents.size * 100) / required.size
+                val failureMsg = health.failures.joinToString(" ").ifBlank {
+                    "Metadata instalasi tidak lengkap atau komponen wajib belum terverifikasi."
+                }
+                BootstrapSnapshot(
+                    state = BuiltInEngineState.RUNTIME_MISSING,
+                    stepIndex = 6,
+                    progressPercent = realPct,
+                    message = failureMsg,
+                    selectedGraphics = gfx,
+                    missingRequired = missingOnlyIds.ifEmpty { missingIds },
+                    verifiedComponentIds = health.verifiedComponents,
+                    failedComponentIds = corruptIds,
+                    totalRequired = required.size,
+                    storageUsedBytes = usedBytes,
+                    canOpenRuntime = false,
+                    lowMemoryMode = persisted.lowMemoryMode,
+                    detectedAbis = distinctAbis,
+                    exeLauncherEnabled = false,
+                    deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                    installedVersion = versionLabel,
+                    installerVersion = persisted.installerVersion,
+                    componentStates = buildComponentRecords(
+                        components = catalog.components,
+                        verifiedIds = health.verifiedComponents,
+                        failedIds = corruptIds,
+                        missingIds = missingOnlyIds,
+                    ),
+                    logs = logsCopy,
+                )
+            }
+        }
+        val applied = synchronized(snapshotLock) {
+            if (snapshotGeneration == startGen) {
+                snapshotGeneration++
+                _snapshot.value = hydrated
+                hydrated
+            } else {
+                _snapshot.value
+            }
+        }
+        if (applied === hydrated) {
+            snapshotListener?.invoke(applied)
+        }
+        return applied
     }
 
     /**
      * Offline cold-start restoration invoked on every APK launch, process recreation, or reboot.
      * Checks persisted metadata, cached verified manifest, real directories, markers, versions,
-     * ELF64 headers, and Wine prefix without touching the network or deleting healthy files.
+     * ELF headers per ABI, executable bits, and Wine prefix without touching the network or
+     * deleting healthy files.
      */
     fun restoreOnStartup(profile: DeviceRuntimeProfile): BootstrapSnapshot {
         val persisted = repository.loadPersistedInstallationState()
         val catalog = repository.loadBestCatalog()
         val required = catalog.components.filter { it.required }
-        val decision = compatibilityManager.evaluateDevice(profile)
+        val health = healthChecker.runChecks(required)
+        val distinctAbis = required.map { it.androidAbi }
+            .filter { it == "arm64-v8a" || it == "armeabi-v7a" }
+            .distinct()
+        val allRequiredArm32 = required.isNotEmpty() && required.all { it.androidAbi == "armeabi-v7a" }
+        val decision = compatibilityManager.evaluateDevice(
+            profile,
+            hasVerifiedArmv7Runtime = allRequiredArm32 && health.healthy,
+        )
         val usedBytes = packageManager.installedStorageBytes()
         if (!decision.supported) {
             return emit(
@@ -2693,7 +2797,31 @@ class RuntimeBootstrapper(
                 catalogComponents = catalog.components,
             )
         }
-        val health = healthChecker.runChecks(required)
+        val incompatibleComps = required.filter { comp ->
+            (comp.androidAbi == "arm64-v8a" && !decision.canRunArm64Runtime) ||
+                (comp.androidAbi == "armeabi-v7a" && !decision.arm32Supported)
+        }
+        if (distinctAbis.size > 1 || incompatibleComps.isNotEmpty()) {
+            val abiMsg = if (distinctAbis.size > 1) {
+                "INCOMPATIBLE: Manifest mencampur ABI tidak kompatibel (\${distinctAbis.joinToString(", ")})."
+            } else {
+                "INCOMPATIBLE: Komponen [\${incompatibleComps.joinToString { "\${it.id}(\${it.androidAbi})" }}] tidak kompatibel dengan OS/proses saat ini (status=\${decision.compatibilityStatus}, process64=\${profile.appProcessIs64Bit})."
+            }
+            return emit(
+                state = BuiltInEngineState.DEVICE_UNSUPPORTED,
+                step = 4,
+                progressPercent = 0,
+                msg = abiMsg,
+                gfx = decision.selectedGraphics,
+                totalRequired = required.size,
+                storageUsedBytes = usedBytes,
+                lowMemoryMode = decision.lowMemoryMode,
+                detectedAbis = decision.detectedAbis,
+                alternatives = decision.alternatives,
+                deviceStatus = DeviceCompatibilityStatus.DEVICE_UNSUPPORTED,
+                catalogComponents = catalog.components,
+            )
+        }
         val realPct = if (required.isEmpty()) 0 else (health.verifiedComponents.size * 100) / required.size
         val versionLabel = resolveInstalledRuntimeVersion(catalog.components) ?: persisted?.version
         return if (health.healthy) {
@@ -3222,6 +3350,7 @@ class RuntimeBootstrapper(
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
                 exeLauncherEnabled = true,
+                catalogComponents = catalog.components,
             )
         } else {
             val missingIds = required.map { it.id }.filterNot { health.verifiedComponents.contains(it) }
@@ -3249,6 +3378,7 @@ class RuntimeBootstrapper(
                 alternatives = decision.alternatives,
                 exeLauncherEnabled = false,
                 deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                catalogComponents = catalog.components,
             )
         }
     }
@@ -3390,9 +3520,12 @@ class RuntimeBootstrapper(
             installedVersion = resolvedVersion,
             installerVersion = BuiltInRuntimeRepository.DEFAULT_INSTALLER_VERSION,
             componentStates = componentRecords,
-            logs = operationLogs.toList(),
+            logs = synchronized(snapshotLock) { operationLogs.toList() },
         )
-        _snapshot.value = snap
+        synchronized(snapshotLock) {
+            snapshotGeneration++
+            _snapshot.value = snap
+        }
         snapshotListener?.invoke(snap)
         return snap
     }
@@ -5276,8 +5409,15 @@ class BuiltInRuntimeEngineTest {
                 manifestFetcher = { error("Network must not be called during restoreOnStartup") },
             )
             bs2.primeFromPersistedMetadata()
-            assertEquals(BuiltInEngineState.READY, bs2.snapshot.value.state)
-            assertTrue(bs2.snapshot.value.canOpenRuntime)
+            assertEquals(
+                "primeFromPersistedMetadata() harus mengembalikan READY saat file & metadata valid (actual=\${bs2.snapshot.value.state}, message=\${bs2.snapshot.value.message})",
+                BuiltInEngineState.READY,
+                bs2.snapshot.value.state,
+            )
+            assertTrue(
+                "canOpenRuntime harus true setelah primeFromPersistedMetadata() valid (actual=\${bs2.snapshot.value.canOpenRuntime}, message=\${bs2.snapshot.value.message})",
+                bs2.snapshot.value.canOpenRuntime,
+            )
 
             val restoredSnap = bs2.restoreOnStartup(profile)
             assertEquals(BuiltInEngineState.READY, restoredSnap.state)
@@ -5392,6 +5532,369 @@ class BuiltInRuntimeEngineTest {
             assertEquals(BuiltInEngineState.READY, repaired.state)
             assertTrue(repaired.canOpenRuntime)
             assertEquals(wineModifiedBefore, wineBin.lastModified())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restoreOnStartupOnEmptyDirectoryReturnsNotInstalledWithoutNetwork() {
+        val tempRoot = Files.createTempDirectory("nexora-empty-restore-test").toFile()
+        try {
+            val integrity = RuntimeIntegrityManager()
+            val repo = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = { null })
+            val profile = DeviceRuntimeProfile(
+                sdkInt = 34,
+                primaryAbi = "arm64-v8a",
+                isArm64OnlyHost = true,
+                gpuVendor = "Qualcomm",
+                gpuRenderer = "Adreno 740",
+                vulkanVersion = RuntimeCompatibilityManager.VULKAN_1_3,
+                availableStorageBytes = 8L * 1024L * 1024L * 1024L,
+                supportedAbis = listOf("arm64-v8a"),
+                totalRamBytes = 8L * 1024L * 1024L * 1024L,
+                cpuCores = 8,
+            )
+            val bs = RuntimeBootstrapper(
+                repository = repo,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo, integrity),
+                healthChecker = RuntimeHealthChecker(repo, integrity),
+                manifestFetcher = { error("Network must not be called on empty restore") },
+            )
+            val primed = bs.primeFromPersistedMetadata()
+            assertEquals(BuiltInEngineState.NOT_INSTALLED, primed.state)
+            assertFalse(primed.canOpenRuntime)
+
+            val restored = bs.restoreOnStartup(profile)
+            assertEquals(BuiltInEngineState.NOT_INSTALLED, restored.state)
+            assertFalse(restored.canOpenRuntime)
+            assertFalse(restored.exeLauncherEnabled)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restoreOnStartupHandlesCorruptedMetadataSafelyWithoutFakingReady() {
+        val tempRoot = Files.createTempDirectory("nexora-corrupt-meta-test").toFile()
+        try {
+            val integrity = RuntimeIntegrityManager()
+            val wineZip = buildZipBytes(mapOf("bin/wine" to syntheticElfHeader(2, 1, 183)))
+            val boxZip = buildZipBytes(mapOf("bin/box64" to syntheticElfHeader(2, 1, 183)))
+            val wineSha = integrity.computeSha256(ByteArrayInputStream(wineZip))
+            val boxSha = integrity.computeSha256(ByteArrayInputStream(boxZip))
+            val manifestJson = """
+                {
+                  "components": [
+                    {
+                      "id": "wine-arm64",
+                      "name": "Wine ARM64",
+                      "role": "WINE_LAYER",
+                      "upstreamProject": "WineHQ",
+                      "upstreamRepoUrl": "https://gitlab.winehq.org/wine/wine",
+                      "license": "LGPL-2.1",
+                      "androidAbi": "arm64-v8a",
+                      "windowsTargetArch": "x86_64",
+                      "required": true,
+                      "version": "9.22",
+                      "bundledAssetPath": "wine.zip",
+                      "verifiedSha256": "$wineSha",
+                      "fileSizeBytes": \${wineZip.size}
+                    },
+                    {
+                      "id": "box64-dynarec",
+                      "name": "Box64 ARM64",
+                      "role": "CPU_TRANSLATION",
+                      "upstreamProject": "Box64",
+                      "upstreamRepoUrl": "https://github.com/ptitSeb/box64",
+                      "license": "MIT",
+                      "androidAbi": "arm64-v8a",
+                      "windowsTargetArch": "x86_64",
+                      "required": true,
+                      "version": "0.3.2",
+                      "bundledAssetPath": "box64.zip",
+                      "verifiedSha256": "$boxSha",
+                      "fileSizeBytes": \${boxZip.size}
+                    }
+                  ]
+                }
+            """.trimIndent()
+            val assetOpener: (String) -> java.io.InputStream? = { path ->
+                when (path) {
+                    "wine.zip" -> ByteArrayInputStream(wineZip)
+                    "box64.zip" -> ByteArrayInputStream(boxZip)
+                    else -> null
+                }
+            }
+            val profile = DeviceRuntimeProfile(
+                sdkInt = 34,
+                primaryAbi = "arm64-v8a",
+                isArm64OnlyHost = true,
+                gpuVendor = "Qualcomm",
+                gpuRenderer = "Adreno 740",
+                vulkanVersion = RuntimeCompatibilityManager.VULKAN_1_3,
+                availableStorageBytes = 8L * 1024L * 1024L * 1024L,
+                supportedAbis = listOf("arm64-v8a"),
+                totalRamBytes = 8L * 1024L * 1024L * 1024L,
+                cpuCores = 8,
+            )
+
+            // Case 1: corrupted installation-state.json without installed files must never report READY
+            val repo = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = assetOpener)
+            repo.installationStateFile().writeText("{corrupted-json!!!")
+            val bsEmpty = RuntimeBootstrapper(
+                repository = repo,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo, integrity),
+                healthChecker = RuntimeHealthChecker(repo, integrity),
+                manifestFetcher = { error("Network must not be called for corrupt metadata") },
+            )
+            assertEquals(BuiltInEngineState.NOT_INSTALLED, bsEmpty.primeFromPersistedMetadata().state)
+            assertFalse(bsEmpty.snapshot.value.canOpenRuntime)
+            assertEquals(BuiltInEngineState.NOT_INSTALLED, bsEmpty.restoreOnStartup(profile).state)
+
+            // Case 2: valid install on disk + corrupted installation-state.json -> prime fails closed,
+            // restoreOnStartup recovers READY offline and rewrites valid installation-state.json
+            repo.saveVerifiedManifest(manifestJson)
+            val parsedManifest = RuntimeCatalog.parseJson(manifestJson)
+            val bsInstall = RuntimeBootstrapper(
+                repository = repo,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo, integrity),
+                healthChecker = RuntimeHealthChecker(repo, integrity),
+                manifestFetcher = { Result.success(parsedManifest) },
+            )
+            assertEquals(BuiltInEngineState.READY, bsInstall.installOrRepairWithProfile(profile, BootstrapOperationMode.INSTALL).state)
+
+            repo.installationStateFile().writeText("not-json-at-all")
+            val repo2 = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = assetOpener)
+            val bsRecover = RuntimeBootstrapper(
+                repository = repo2,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo2, integrity),
+                healthChecker = RuntimeHealthChecker(repo2, integrity),
+                manifestFetcher = { error("Network must not be called during recovery") },
+            )
+            assertFalse(bsRecover.primeFromPersistedMetadata().canOpenRuntime)
+            val recovered = bsRecover.restoreOnStartup(profile)
+            assertEquals(BuiltInEngineState.READY, recovered.state)
+            assertTrue(recovered.canOpenRuntime)
+            assertEquals("INSTALLED", repo2.loadPersistedInstallationState()?.status)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun primeAndRestoreRejectMissingRuntimeFilesEvenWhenMetadataClaimsInstalled() {
+        val tempRoot = Files.createTempDirectory("nexora-missing-files-test").toFile()
+        try {
+            val integrity = RuntimeIntegrityManager()
+            val wineZip = buildZipBytes(mapOf("bin/wine" to syntheticElfHeader(2, 1, 183)))
+            val boxZip = buildZipBytes(mapOf("bin/box64" to syntheticElfHeader(2, 1, 183)))
+            val wineSha = integrity.computeSha256(ByteArrayInputStream(wineZip))
+            val boxSha = integrity.computeSha256(ByteArrayInputStream(boxZip))
+            val manifestJson = """
+                {
+                  "components": [
+                    {
+                      "id": "wine-arm64",
+                      "name": "Wine ARM64",
+                      "role": "WINE_LAYER",
+                      "upstreamProject": "WineHQ",
+                      "upstreamRepoUrl": "https://gitlab.winehq.org/wine/wine",
+                      "license": "LGPL-2.1",
+                      "androidAbi": "arm64-v8a",
+                      "windowsTargetArch": "x86_64",
+                      "required": true,
+                      "version": "9.22",
+                      "bundledAssetPath": "wine.zip",
+                      "verifiedSha256": "$wineSha",
+                      "fileSizeBytes": \${wineZip.size}
+                    },
+                    {
+                      "id": "box64-dynarec",
+                      "name": "Box64 ARM64",
+                      "role": "CPU_TRANSLATION",
+                      "upstreamProject": "Box64",
+                      "upstreamRepoUrl": "https://github.com/ptitSeb/box64",
+                      "license": "MIT",
+                      "androidAbi": "arm64-v8a",
+                      "windowsTargetArch": "x86_64",
+                      "required": true,
+                      "version": "0.3.2",
+                      "bundledAssetPath": "box64.zip",
+                      "verifiedSha256": "$boxSha",
+                      "fileSizeBytes": \${boxZip.size}
+                    }
+                  ]
+                }
+            """.trimIndent()
+            val assetOpener: (String) -> java.io.InputStream? = { path ->
+                when (path) {
+                    "wine.zip" -> ByteArrayInputStream(wineZip)
+                    "box64.zip" -> ByteArrayInputStream(boxZip)
+                    else -> null
+                }
+            }
+            val profile = DeviceRuntimeProfile(
+                sdkInt = 34,
+                primaryAbi = "arm64-v8a",
+                isArm64OnlyHost = true,
+                gpuVendor = "Qualcomm",
+                gpuRenderer = "Adreno 740",
+                vulkanVersion = RuntimeCompatibilityManager.VULKAN_1_3,
+                availableStorageBytes = 8L * 1024L * 1024L * 1024L,
+                supportedAbis = listOf("arm64-v8a"),
+                totalRamBytes = 8L * 1024L * 1024L * 1024L,
+                cpuCores = 8,
+            )
+
+            val repo1 = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = assetOpener)
+            repo1.saveVerifiedManifest(manifestJson)
+            val parsedManifest = RuntimeCatalog.parseJson(manifestJson)
+            val bs1 = RuntimeBootstrapper(
+                repository = repo1,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo1, integrity),
+                healthChecker = RuntimeHealthChecker(repo1, integrity),
+                manifestFetcher = { Result.success(parsedManifest) },
+            )
+            assertEquals(BuiltInEngineState.READY, bs1.installOrRepairWithProfile(profile, BootstrapOperationMode.INSTALL).state)
+
+            // Delete both component directories while leaving installation-state.json claiming INSTALLED
+            repo1.componentDir("wine-arm64").deleteRecursively()
+            repo1.componentDir("box64-dynarec").deleteRecursively()
+
+            val repo2 = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = assetOpener)
+            val bs2 = RuntimeBootstrapper(
+                repository = repo2,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo2, integrity),
+                healthChecker = RuntimeHealthChecker(repo2, integrity),
+                manifestFetcher = { error("Network must not be called during restore check") },
+            )
+            val primed = bs2.primeFromPersistedMetadata()
+            assertEquals(BuiltInEngineState.RUNTIME_MISSING, primed.state)
+            assertFalse(primed.canOpenRuntime)
+            assertFalse(primed.exeLauncherEnabled)
+
+            val restored = bs2.restoreOnStartup(profile)
+            assertEquals(BuiltInEngineState.RUNTIME_MISSING, restored.state)
+            assertFalse(restored.canOpenRuntime)
+            assertTrue(restored.missingRequired.containsAll(listOf("wine-arm64", "box64-dynarec")))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun repeatedRestoreAndRestartStayReadyWithoutRedownloadOrFileChanges() {
+        val tempRoot = Files.createTempDirectory("nexora-repeat-restore-test").toFile()
+        try {
+            val integrity = RuntimeIntegrityManager()
+            val wineZip = buildZipBytes(mapOf("bin/wine" to syntheticElfHeader(2, 1, 183)))
+            val boxZip = buildZipBytes(mapOf("bin/box64" to syntheticElfHeader(2, 1, 183)))
+            val wineSha = integrity.computeSha256(ByteArrayInputStream(wineZip))
+            val boxSha = integrity.computeSha256(ByteArrayInputStream(boxZip))
+            val manifestJson = """
+                {
+                  "components": [
+                    {
+                      "id": "wine-arm64",
+                      "name": "Wine ARM64",
+                      "role": "WINE_LAYER",
+                      "upstreamProject": "WineHQ",
+                      "upstreamRepoUrl": "https://gitlab.winehq.org/wine/wine",
+                      "license": "LGPL-2.1",
+                      "androidAbi": "arm64-v8a",
+                      "windowsTargetArch": "x86_64",
+                      "required": true,
+                      "version": "9.22",
+                      "bundledAssetPath": "wine.zip",
+                      "verifiedSha256": "$wineSha",
+                      "fileSizeBytes": \${wineZip.size}
+                    },
+                    {
+                      "id": "box64-dynarec",
+                      "name": "Box64 ARM64",
+                      "role": "CPU_TRANSLATION",
+                      "upstreamProject": "Box64",
+                      "upstreamRepoUrl": "https://github.com/ptitSeb/box64",
+                      "license": "MIT",
+                      "androidAbi": "arm64-v8a",
+                      "windowsTargetArch": "x86_64",
+                      "required": true,
+                      "version": "0.3.2",
+                      "bundledAssetPath": "box64.zip",
+                      "verifiedSha256": "$boxSha",
+                      "fileSizeBytes": \${boxZip.size}
+                    }
+                  ]
+                }
+            """.trimIndent()
+            var assetOpens = 0
+            val assetOpener: (String) -> java.io.InputStream? = { path ->
+                when (path) {
+                    "wine.zip" -> {
+                        assetOpens++
+                        ByteArrayInputStream(wineZip)
+                    }
+                    "box64.zip" -> {
+                        assetOpens++
+                        ByteArrayInputStream(boxZip)
+                    }
+                    else -> null
+                }
+            }
+            val profile = DeviceRuntimeProfile(
+                sdkInt = 34,
+                primaryAbi = "arm64-v8a",
+                isArm64OnlyHost = true,
+                gpuVendor = "Qualcomm",
+                gpuRenderer = "Adreno 740",
+                vulkanVersion = RuntimeCompatibilityManager.VULKAN_1_3,
+                availableStorageBytes = 8L * 1024L * 1024L * 1024L,
+                supportedAbis = listOf("arm64-v8a"),
+                totalRamBytes = 8L * 1024L * 1024L * 1024L,
+                cpuCores = 8,
+            )
+
+            val repo1 = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = assetOpener)
+            repo1.saveVerifiedManifest(manifestJson)
+            val parsedManifest = RuntimeCatalog.parseJson(manifestJson)
+            val bs1 = RuntimeBootstrapper(
+                repository = repo1,
+                compatibilityManager = RuntimeCompatibilityManager(),
+                packageManager = RuntimePackageManager(repo1, integrity),
+                healthChecker = RuntimeHealthChecker(repo1, integrity),
+                manifestFetcher = { Result.success(parsedManifest) },
+            )
+            assertEquals(BuiltInEngineState.READY, bs1.installOrRepairWithProfile(profile, BootstrapOperationMode.INSTALL).state)
+            val opensAfterInstall = assetOpens
+            val wineModified = File(repo1.componentDir("wine-arm64"), "bin/wine").lastModified()
+
+            repeat(3) {
+                val repoRestart = BuiltInRuntimeRepository(rootDir = tempRoot, assetOpener = assetOpener)
+                val bsRestart = RuntimeBootstrapper(
+                    repository = repoRestart,
+                    compatibilityManager = RuntimeCompatibilityManager(),
+                    packageManager = RuntimePackageManager(repoRestart, integrity),
+                    healthChecker = RuntimeHealthChecker(repoRestart, integrity),
+                    manifestFetcher = { error("Network must not be called on repeated restart") },
+                )
+                val primed = bsRestart.primeFromPersistedMetadata()
+                assertEquals(BuiltInEngineState.READY, primed.state)
+                assertTrue(primed.canOpenRuntime)
+
+                val restored = bsRestart.restoreOnStartup(profile)
+                assertEquals(BuiltInEngineState.READY, restored.state)
+                assertTrue(restored.canOpenRuntime)
+                assertEquals("9.22", restored.installedVersion)
+            }
+            assertEquals("Valid runtime must never be re-downloaded or re-extracted on restart", opensAfterInstall, assetOpens)
+            assertEquals(wineModified, File(repo1.componentDir("wine-arm64"), "bin/wine").lastModified())
         } finally {
             tempRoot.deleteRecursively()
         }
