@@ -596,6 +596,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.PermissionRequest
@@ -655,6 +656,7 @@ class MainActivity : ComponentActivity() {
     private var floatingWindowEngine: UniversalFloatingWindowEngine? = null
     private var gamepadManager: GamepadDeviceManager? = null
     private var gamepadProfileStore: GamepadProfileStore? = null
+    private var originalWindowCallback: Window.Callback? = null
     private var errorOverlay: LinearLayout? = null
     private var errorMessageView: TextView? = null
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -769,6 +771,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContentView(root)
+        installKeyEventCallback()
         clearCacheOnAppUpdate(desktopWebView)
         scheduleRuntimeOperation("restore")
         loadDesktopUi()
@@ -1340,9 +1343,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        gamepadManager?.handleKeyEvent(event)
-        return super.dispatchKeyEvent(event)
+    /**
+     * Intercepts key events through the public [Window.Callback] API instead of overriding
+     * androidx.core.app.ComponentActivity.dispatchKeyEvent (annotated with
+     * @RestrictTo(LIBRARY_GROUP_PREFIX), which triggers Android Lint RestrictedApi).
+     *
+     * Delegating via [Window.Callback] observes physical keyboards, navigation keys, keyboard
+     * shortcuts, gamepad buttons/D-pad, and external peripherals before a focused WebView can
+     * consume them—preserving full input behavior without suppressing Lint.
+     */
+    private fun installKeyEventCallback() {
+        if (originalWindowCallback != null) return
+        val baseCallback = window.callback ?: return
+        originalWindowCallback = baseCallback
+        window.callback = object : Window.Callback by baseCallback {
+            override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
+                if (event == null) return false
+                gamepadManager?.handleKeyEvent(event)
+                return baseCallback.dispatchKeyEvent(event)
+            }
+        }
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
@@ -1557,6 +1577,12 @@ class MainActivity : ComponentActivity() {
         fileChooserCallback = null
         browserEngine?.destroyAll()
         browserEngine = null
+        originalWindowCallback?.let { base ->
+            if (window.callback !== base) {
+                window.callback = base
+            }
+        }
+        originalWindowCallback = null
         gamepadManager?.stopListening()
         gamepadManager = null
         gamepadProfileStore = null
