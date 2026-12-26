@@ -2095,12 +2095,19 @@ class RuntimePackageManager(
         doc
     }
 
+    companion object {
+        const val DEFAULT_RUNTIME_RELEASES_API_URL =
+            "https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=20"
+    }
+
     /**
-     * Fetches manifest.json directly from GitHub Releases or resolves the manifest.json asset
-     * from a GitHub Releases API endpoint, then validates HTTPS + SHA-256 via fetchOfficialManifest().
+     * Fetches manifest.json directly from an HTTPS URL, a single GitHub Release API object,
+     * or the GitHub Releases list API (picking the newest published non-draft release that
+     * actually includes a manifest.json asset), then validates HTTPS + SHA-256 via
+     * fetchOfficialManifest().
      */
     fun fetchLatestGitHubReleaseManifest(
-        manifestOrReleasesUrl: String = "https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-runtime/manifest.json",
+        manifestOrReleasesUrl: String = DEFAULT_RUNTIME_RELEASES_API_URL,
     ): Result<BuiltInRuntimeCatalogDocument> = runCatching {
         val url = validateOfficialHttpsUrl(manifestOrReleasesUrl).getOrThrow()
         if (url.path.endsWith("/manifest.json", ignoreCase = true)) {
@@ -2118,7 +2125,7 @@ class RuntimePackageManager(
                 throw IllegalStateException("Akses ditolak (HTTP \${conn.responseCode}): repositori mungkin masih Private.")
             }
             if (conn.responseCode == 404) {
-                throw IllegalStateException("manifest.json belum terbit atau repositori masih Private (HTTP 404).")
+                throw IllegalStateException("Rilis atau manifest.json belum ditemukan (HTTP 404).")
             }
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("HTTP \${conn.responseCode} saat memeriksa GitHub Releases.")
@@ -2127,11 +2134,40 @@ class RuntimePackageManager(
         } finally {
             conn.disconnect()
         }
-        val json = org.json.JSONObject(body)
-        if (json.has("components")) {
-            return@runCatching fetchOfficialManifest(url.toString()).getOrThrow()
+        val trimmed = body.trim()
+        val releaseObj = if (trimmed.startsWith("[")) {
+            val list = org.json.JSONArray(trimmed)
+            var matched: org.json.JSONObject? = null
+            for (i in 0 until list.length()) {
+                val candidate = list.optJSONObject(i) ?: continue
+                if (candidate.optBoolean("draft", false)) continue
+                val assets = candidate.optJSONArray("assets") ?: continue
+                var hasManifest = false
+                for (j in 0 until assets.length()) {
+                    val asset = assets.optJSONObject(j) ?: continue
+                    if (asset.optString("name").equals("manifest.json", ignoreCase = true) &&
+                        asset.optString("browser_download_url").isNotBlank()
+                    ) {
+                        hasManifest = true
+                        break
+                    }
+                }
+                if (hasManifest) {
+                    matched = candidate
+                    break
+                }
+            }
+            matched ?: throw IllegalStateException(
+                "Tidak ada rilis GitHub (non-draft) yang menyertakan asset manifest.json."
+            )
+        } else {
+            val json = org.json.JSONObject(trimmed)
+            if (json.has("components")) {
+                return@runCatching fetchOfficialManifest(url.toString()).getOrThrow()
+            }
+            json
         }
-        val assets = json.optJSONArray("assets")
+        val assets = releaseObj.optJSONArray("assets")
             ?: throw IllegalStateException("Rilis GitHub tidak memiliki daftar asset.")
         var manifestDownloadUrl: String? = null
         for (i in 0 until assets.length()) {
@@ -2887,7 +2923,7 @@ class RuntimeBootstrapper(
             )
         }
 
-        val manifestUrl = "https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-runtime/manifest.json"
+        val manifestUrl = RuntimePackageManager.DEFAULT_RUNTIME_RELEASES_API_URL
         recordLog("INFO", 1, "Mengambil manifest.json dari \$manifestUrl (mode=\$mode)...")
         val fetchResult = manifestFetcher?.invoke(manifestUrl)
             ?: packageManager.fetchLatestGitHubReleaseManifest(manifestUrl)

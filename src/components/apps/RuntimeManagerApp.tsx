@@ -67,6 +67,13 @@ import {
   type RuntimeSelectionMode,
   type RuntimeTargetAbi,
 } from '../../utils/dualArchitectureEngine';
+import {
+  RUNTIME_MANIFEST_CONFIG,
+  fetchGitHubReleaseManifest,
+  loadSavedManifestUrl,
+  saveManifestUrl,
+  type ManifestFetchResult,
+} from '../../utils/githubReleaseManifest';
 
 type RuntimeCenterTab = 'center' | 'components' | 'exe' | 'licenses';
 
@@ -200,9 +207,33 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
   const [componentActionError, setComponentActionError] = useState<string | null>(null);
   const [archMode, setArchMode] = useState<RuntimeSelectionMode>('AUTO');
   const [manualAbi, setManualAbi] = useState<RuntimeTargetAbi | null>(null);
+  const [manifestUrlInput, setManifestUrlInput] = useState<string>(loadSavedManifestUrl);
+  const [manifestRefreshing, setManifestRefreshing] = useState(false);
+  const [manifestStatus, setManifestStatus] = useState<ManifestFetchResult | null>(null);
   const [operationLogs, setOperationLogs] = useState<
     Array<{ id: string; time: string; level: 'INFO' | 'WARN' | 'ERROR'; message: string }>
   >([]);
+
+  const handleRefreshManifest = async (urlOverride?: string) => {
+    const targetUrl = (urlOverride ?? manifestUrlInput).trim() || RUNTIME_MANIFEST_CONFIG.releasesApiUrl;
+    setManifestUrlInput(targetUrl);
+    saveManifestUrl(targetUrl);
+    setManifestRefreshing(true);
+    try {
+      const result = await fetchGitHubReleaseManifest(targetUrl);
+      setManifestStatus(result);
+      if (result.ok && result.manifest) {
+        appendLog(
+          'INFO',
+          `Manifest valid (${result.manifest.releaseTag ?? 'direct'}): ${result.manifest.components.length} komponen`
+        );
+      } else {
+        appendLog('ERROR', `Manifest gagal (${result.errorCode ?? 'ERROR'}): ${result.errorMessage ?? 'Tidak tersedia'}`);
+      }
+    } finally {
+      setManifestRefreshing(false);
+    }
+  };
 
   const appendLog = (level: 'INFO' | 'WARN' | 'ERROR', message: string) => {
     const time = new Date().toLocaleTimeString('id-ID', { hour12: false });
@@ -1312,6 +1343,84 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
                   }
                 />
               )}
+
+              {/* Runtime Manifest Source & Dynamic GitHub Releases Status */}
+              <section className="artdesk-card rounded-2xl p-4 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="text-[13px] font-semibold tracking-tight text-slate-900 dark:text-white">
+                      Sumber Manifest Runtime (GitHub Releases)
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Resolusi dinamis rilis non-draft terbaru dengan <span className="font-mono">manifest.json</span>.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`px-2 py-0.5 rounded-md border font-mono text-[10px] font-semibold ${
+                        manifestStatus?.validationStatus === 'VALID'
+                          ? 'text-emerald-700 dark:text-emerald-200 bg-emerald-500/12 border-emerald-400/40'
+                          : manifestStatus?.validationStatus === 'INVALID' ||
+                              manifestStatus?.validationStatus === 'UNAVAILABLE'
+                            ? 'text-rose-700 dark:text-rose-200 bg-rose-500/12 border-rose-400/40'
+                            : 'text-slate-600 dark:text-slate-300 bg-slate-500/10 border-slate-300/60 dark:border-slate-500/30'
+                      }`}
+                    >
+                      {manifestStatus?.validationStatus ?? 'BELUM DICEK'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={manifestRefreshing}
+                      onClick={() => void handleRefreshManifest()}
+                      className="h-8 px-3 rounded-lg border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-900 dark:text-sky-100 text-[11px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${manifestRefreshing ? 'animate-spin' : ''}`} />
+                      Refresh Manifest
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="url"
+                    aria-label="Current Manifest URL"
+                    value={manifestUrlInput}
+                    onChange={(e) => setManifestUrlInput(e.target.value)}
+                    placeholder={RUNTIME_MANIFEST_CONFIG.releasesApiUrl}
+                    className="flex-1 min-w-0 h-8.5 px-2.5 rounded-lg bg-slate-100 dark:bg-[#050b20]/80 border border-slate-300 dark:border-indigo-300/25 font-mono text-[10.5px] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-sky-400"
+                  />
+                  {manifestUrlInput !== RUNTIME_MANIFEST_CONFIG.releasesApiUrl && (
+                    <button
+                      type="button"
+                      disabled={manifestRefreshing}
+                      onClick={() => void handleRefreshManifest(RUNTIME_MANIFEST_CONFIG.releasesApiUrl)}
+                      className="h-8.5 px-2.5 rounded-lg border border-slate-300 dark:border-indigo-300/25 text-[10.5px] text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-white/10 shrink-0 cursor-pointer"
+                    >
+                      Reset Otomatis
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[10.5px] font-mono text-slate-600 dark:text-slate-300">
+                  <div className="truncate">
+                    <span className="text-slate-400">Release Version:</span>{' '}
+                    {manifestStatus?.manifest?.releaseTag ?? '—'}
+                  </div>
+                  <div className="truncate">
+                    <span className="text-slate-400">Last Checked:</span>{' '}
+                    {manifestStatus?.lastCheckedAt
+                      ? new Date(manifestStatus.lastCheckedAt).toLocaleString('id-ID', { hour12: false })
+                      : 'Belum diperiksa'}
+                  </div>
+                  <div className="truncate">
+                    <span className="text-slate-400">Komponen:</span>{' '}
+                    {manifestStatus?.manifest ? `${manifestStatus.manifest.components.length} tervalidasi` : '0'}
+                  </div>
+                </div>
+                {manifestStatus && !manifestStatus.ok && (
+                  <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-400/30 text-[11px] text-rose-800 dark:text-rose-200">
+                    {manifestStatus.errorMessage}
+                  </div>
+                )}
+              </section>
 
               {/* Automatic Compatibility Detection (8 Responsive Cards) */}
               <section className="artdesk-card rounded-2xl p-4 sm:p-4.5 space-y-3 text-xs">

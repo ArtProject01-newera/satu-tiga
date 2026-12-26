@@ -194,6 +194,9 @@ test('downloadAndVerifyArchiveWeb verifies SHA-256 and catches corrupted downloa
   const okRes = await downloadAndVerifyArchiveWeb(
     {
       ...SAMPLE_MANIFEST.components[1],
+      androidAbi: 'arm64-v8a',
+      dependencies: [],
+      verificationStatus: 'VERIFIED',
       fileSizeBytes: payload.length,
       sha256: expectedSha,
     },
@@ -211,6 +214,9 @@ test('downloadAndVerifyArchiveWeb verifies SHA-256 and catches corrupted downloa
   const corruptRes = await downloadAndVerifyArchiveWeb(
     {
       ...SAMPLE_MANIFEST.components[1],
+      androidAbi: 'arm64-v8a',
+      dependencies: [],
+      verificationStatus: 'VERIFIED',
       fileSizeBytes: payload.length,
       sha256: expectedSha,
     },
@@ -221,3 +227,92 @@ test('downloadAndVerifyArchiveWeb verifies SHA-256 and catches corrupted downloa
   assert.equal(corruptRes.ok, false);
   assert.equal(corruptRes.errorCode, 'CHECKSUM_FAILED');
 });
+
+test('fetchGitHubReleaseManifest dynamically skips drafts and releases without manifest.json', async () => {
+  const v2ManifestUrl =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.2.0-runtime/manifest.json';
+  const v2Manifest = {
+    ...SAMPLE_MANIFEST,
+    releaseTag: 'v0.2.0-runtime',
+    components: [
+      {
+        ...SAMPLE_MANIFEST.components[0],
+        androidAbi: 'arm64-v8a',
+        dependencies: ['libc++_shared.so'],
+        verificationStatus: 'VERIFIED',
+      },
+      {
+        ...SAMPLE_MANIFEST.components[1],
+        id: 'box86-dynarec',
+        name: 'Box86 Runtime',
+        version: 'v0.3.8',
+        architecture: 'armeabi-v7a',
+        androidAbi: 'armeabi-v7a',
+        fileName: 'box86-v0.3.8-android-armv7-bionic.tar.xz',
+        downloadUrl:
+          'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.2.0-runtime/box86-v0.3.8-android-armv7-bionic.tar.xz',
+        dependencies: [],
+        verificationStatus: 'UNVERIFIED',
+      },
+    ],
+  };
+
+  const res = await fetchGitHubReleaseManifest(
+    'https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=20',
+    async (input) => {
+      const url = String(input);
+      if (url.includes('api.github.com')) {
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: 'v0.3.0-draft',
+              draft: true,
+              assets: [{ name: 'manifest.json', browser_download_url: 'https://github.com/x/y/draft.json' }],
+            },
+            {
+              tag_name: 'v0.2.1-partial',
+              draft: false,
+              assets: [{ name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/x/y/sums.txt' }],
+            },
+            {
+              tag_name: 'v0.2.0-runtime',
+              draft: false,
+              prerelease: true,
+              assets: [{ name: 'manifest.json', browser_download_url: v2ManifestUrl }],
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify(v2Manifest), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.validationStatus, 'VALID');
+  assert.ok(res.lastCheckedAt);
+  assert.equal(res.manifest?.releaseTag, 'v0.2.0-runtime');
+  assert.equal(res.manifest?.sourceUrl, v2ManifestUrl);
+  assert.equal(res.manifest?.components[0]?.androidAbi, 'arm64-v8a');
+  assert.deepEqual(res.manifest?.components[0]?.dependencies, ['libc++_shared.so']);
+  assert.equal(res.manifest?.components[1]?.androidAbi, 'armeabi-v7a');
+  assert.equal(res.manifest?.components[1]?.verificationStatus, 'UNVERIFIED');
+
+  const noManifest = await fetchGitHubReleaseManifest(
+    'https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=20',
+    async () =>
+      new Response(
+        JSON.stringify([
+          { tag_name: 'v0.9.0-empty', draft: false, assets: [] },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+  );
+  assert.equal(noManifest.ok, false);
+  assert.equal(noManifest.errorCode, 'NOT_FOUND');
+  assert.equal(noManifest.validationStatus, 'UNAVAILABLE');
+});
+

@@ -185,7 +185,9 @@ jobs:
           ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
           tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
           test -s "$ARCHIVE_PATH"
-          tar -tJf "$ARCHIVE_PATH" | grep -q "bin/box64"
+          xz -t "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" > "$RUNNER_TEMP/box64-archive-list.txt"
+          grep -q "bin/box64" "$RUNNER_TEMP/box64-archive-list.txt"
 
           ARCHIVE_NAME="$ARCHIVE_NAME" BOX64_REF="$BOX64_REF" SEG_PATH="$RUNNER_TEMP/box64-elf-segments.txt" \
           python3 - <<'PY'
@@ -584,7 +586,9 @@ jobs:
           ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
           tar -C "$RUNNER_TEMP/wine-out" -cJf "$ARCHIVE_PATH" .
           test -s "$ARCHIVE_PATH"
-          tar -tJf "$ARCHIVE_PATH" | grep -qE "bin/wine(64)?$"
+          xz -t "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" > "$RUNNER_TEMP/wine-archive-list.txt"
+          grep -qE "bin/wine(64)?$" "$RUNNER_TEMP/wine-archive-list.txt"
 
           ARCHIVE_NAME="$ARCHIVE_NAME" WINE_REF="$WINE_REF" \
           python3 - <<'PY'
@@ -710,46 +714,26 @@ jobs:
           ccache -s || true
 
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          READELF="$LLVM_BIN/llvm-readelf"
-          ICD_SO=$(find "$RUNNER_TEMP/mesa-out" -type f -name "libvulkan_freedreno.so" | head -n1 || true)
-          test -n "$ICD_SO" && test -s "$ICD_SO"
-          "$READELF" -h "$ICD_SO" | tee "$RUNNER_TEMP/turnip64-elf-header.txt"
-          grep -q "ELF64" "$RUNNER_TEMP/turnip64-elf-header.txt"
-          grep -qE "Machine:[[:space:]]+AArch64$" "$RUNNER_TEMP/turnip64-elf-header.txt"
-          "$READELF" -d "$ICD_SO" | tee "$RUNNER_TEMP/turnip64-elf-dynamic.txt"
-          if grep -qE "libc\.so\.6|ld-linux" "$RUNNER_TEMP/turnip64-elf-dynamic.txt"; then
-            echo "ERROR: libvulkan_freedreno.so ARM64 tertaut ke glibc Linux."
-            exit 1
-          fi
+          chmod +x scripts/package_mesa_turnip.sh
+          bash scripts/package_mesa_turnip.sh \
+            --mesa-out "$RUNNER_TEMP/mesa-out" \
+            --build-dir "$RUNNER_TEMP/mesa-build" \
+            --stage-dir "$RUNNER_TEMP/stage-turnip64" \
+            --dist-dir "$GITHUB_WORKSPACE/dist-runtime" \
+            --abi "arm64-v8a" \
+            --version "$MESA_REF" \
+            --readelf "$LLVM_BIN/llvm-readelf" 2>&1 | tee "$RUNNER_TEMP/mesa-turnip64-package.log"
 
-          SAFE_VER="${MESA_REF//\//-}"
-          STAGE="$RUNNER_TEMP/stage-turnip64"
-          mkdir -p "$STAGE/lib" "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime"
-          cp "$ICD_SO" "$STAGE/lib/libvulkan_freedreno.so"
-          cp "$RUNNER_TEMP/turnip64-elf-header.txt" "$RUNNER_TEMP/turnip64-elf-dynamic.txt" "$STAGE/meta/"
-          ARCHIVE_NAME="mesa-turnip-${SAFE_VER}-android-arm64-bionic.tar.xz"
-          ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
-          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
-          test -s "$ARCHIVE_PATH"
-          tar -tJf "$ARCHIVE_PATH" | grep -q "lib/libvulkan_freedreno.so"
-
-          ARCHIVE_NAME="$ARCHIVE_NAME" MESA_REF="$MESA_REF" \
-          python3 - <<'PY'
-          import json, os
-          meta = {
-              "id": "mesa-turnip-adreno",
-              "name": "Mesa/Turnip Vulkan Driver",
-              "version": os.environ["MESA_REF"],
-              "architecture": "arm64-v8a",
-              "androidAbi": "arm64-v8a",
-              "target": "android-bionic-api29-kgsl",
-              "license": "MIT",
-              "fileName": os.environ["ARCHIVE_NAME"],
-          }
-          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime", "mesa-turnip.meta.json")
-          with open(out_path, "w", encoding="utf-8") as f:
-              json.dump(meta, f, indent=2)
-          PY
+      - name: Upload Mesa/Turnip ARM64 diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: mesa-turnip-arm64-diagnostics
+          path: |
+            ${{ runner.temp }}/mesa-turnip64-package.log
+            dist-runtime/mesa-turnip-build-report.txt
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload Mesa/Turnip ARM64 artifact
         uses: actions/upload-artifact@v6
@@ -959,8 +943,10 @@ jobs:
           ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
           tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
           test -s "$ARCHIVE_PATH"
-          tar -tJf "$ARCHIVE_PATH" | grep -q "x64/d3d11.dll"
-          tar -tJf "$ARCHIVE_PATH" | grep -q "x32/d3d11.dll"
+          xz -t "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" > "$RUNNER_TEMP/dxvk-archive-list.txt"
+          grep -q "x64/d3d11.dll" "$RUNNER_TEMP/dxvk-archive-list.txt"
+          grep -q "x32/d3d11.dll" "$RUNNER_TEMP/dxvk-archive-list.txt"
 
           ARCHIVE_NAME="$ARCHIVE_NAME" DXVK_REF="$DXVK_REF" \
           python3 - <<'PY'
@@ -1191,6 +1177,8 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$BOX86_REF" https://github.com/ptitSeb/box86.git "$RUNNER_TEMP/box86-src"
+          python3 scripts/patch_box86_android_ndk.py "$RUNNER_TEMP/box86-src" | tee "$RUNNER_TEMP/box86-patch-report.txt"
+          git -C "$RUNNER_TEMP/box86-src" diff > "$RUNNER_TEMP/box86-android-ndk.patch" || true
           echo "BOX86_REF=$BOX86_REF" >> "$GITHUB_ENV"
 
       - name: Compile Box86 for Android ARMv7 (armeabi-v7a)
@@ -1219,11 +1207,24 @@ jobs:
             -DARM_DYNAREC=ON \
             -DCMAKE_C_FLAGS="-D_FILE_OFFSET_BITS=64" \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=4096" \
-            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/box86-out"
-          cmake --build "$RUNNER_TEMP/box86-build" --parallel "$JOBS"
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/box86-out" 2>&1 | tee "$RUNNER_TEMP/box86-build.log"
+          cmake --build "$RUNNER_TEMP/box86-build" --parallel "$JOBS" 2>&1 | tee -a "$RUNNER_TEMP/box86-build.log"
           ccache -s || true
           mkdir -p "$RUNNER_TEMP/box86-out/bin"
           cp "$RUNNER_TEMP/box86-build/box86" "$RUNNER_TEMP/box86-out/bin/box86"
+          chmod +x "$RUNNER_TEMP/box86-out/bin/box86"
+
+      - name: Upload Box86 ARMv7 diagnostic logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: box86-armv7-diagnostics
+          path: |
+            ${{ runner.temp }}/box86-patch-report.txt
+            ${{ runner.temp }}/box86-android-ndk.patch
+            ${{ runner.temp }}/box86-build.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Verify ELF32 ARM (EM_ARM=40), Bionic linkage & package Box86 (.tar.xz)
         shell: bash
@@ -1256,7 +1257,9 @@ jobs:
           ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME"
           tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
           test -s "$ARCHIVE_PATH"
-          tar -tJf "$ARCHIVE_PATH" | grep -q "bin/box86"
+          xz -t "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" > "$RUNNER_TEMP/box86-archive-list.txt"
+          grep -q "bin/box86" "$RUNNER_TEMP/box86-archive-list.txt"
 
           ARCHIVE_NAME="$ARCHIVE_NAME" BOX86_REF="$BOX86_REF" SEG_PATH="$RUNNER_TEMP/box86-elf-segments.txt" \
           python3 - <<'PY'
@@ -1598,7 +1601,9 @@ jobs:
           ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME"
           tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
           test -s "$ARCHIVE_PATH"
-          tar -tJf "$ARCHIVE_PATH" | grep -qE "bin/wine$"
+          xz -t "$ARCHIVE_PATH"
+          tar -tJf "$ARCHIVE_PATH" > "$RUNNER_TEMP/wine32-archive-list.txt"
+          grep -qE "bin/wine$" "$RUNNER_TEMP/wine32-archive-list.txt"
 
           ARCHIVE_NAME="$ARCHIVE_NAME" WINE_REF="$WINE_REF" \
           python3 - <<'PY'
@@ -1723,50 +1728,26 @@ jobs:
         run: |
           set -euo pipefail
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          READELF="$LLVM_BIN/llvm-readelf"
-          SO_FILE=$(find "$RUNNER_TEMP/mesa-armv7-out" -type f -name "libvulkan_freedreno.so" | head -n1 || true)
-          test -n "$SO_FILE" && test -s "$SO_FILE"
-          "$READELF" -h "$SO_FILE" | tee "$RUNNER_TEMP/turnip32-elf-header.txt"
-          grep -q "ELF32" "$RUNNER_TEMP/turnip32-elf-header.txt"
-          grep -qE "Machine:[[:space:]]+ARM$" "$RUNNER_TEMP/turnip32-elf-header.txt"
-          if grep -qE "ELF64|AArch64" "$RUNNER_TEMP/turnip32-elf-header.txt"; then
-            echo "ERROR: Kontaminasi ELF64/ARM64 terdeteksi pada Mesa Turnip ARMv7."
-            exit 1
-          fi
-          "$READELF" -d "$SO_FILE" | tee "$RUNNER_TEMP/turnip32-elf-dynamic.txt"
-          if grep -qE "libc\.so\.6|ld-linux|/system/lib64" "$RUNNER_TEMP/turnip32-elf-dynamic.txt"; then
-            echo "ERROR: libvulkan_freedreno.so ARMv7 tertaut ke glibc Linux atau /system/lib64."
-            exit 1
-          fi
+          chmod +x scripts/package_mesa_turnip.sh
+          bash scripts/package_mesa_turnip.sh \
+            --mesa-out "$RUNNER_TEMP/mesa-armv7-out" \
+            --build-dir "$RUNNER_TEMP/mesa-armv7-build" \
+            --stage-dir "$RUNNER_TEMP/stage-turnip32" \
+            --dist-dir "$GITHUB_WORKSPACE/dist-runtime-armv7" \
+            --abi "armeabi-v7a" \
+            --version "$MESA_REF" \
+            --readelf "$LLVM_BIN/llvm-readelf" 2>&1 | tee "$RUNNER_TEMP/mesa-turnip32-package.log"
 
-          SAFE_VER="${MESA_REF//\//-}"
-          STAGE="$RUNNER_TEMP/stage-turnip32"
-          mkdir -p "$STAGE/lib" "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime-armv7"
-          cp "$SO_FILE" "$STAGE/lib/libvulkan_freedreno.so"
-          cp "$RUNNER_TEMP/turnip32-elf-header.txt" "$RUNNER_TEMP/turnip32-elf-dynamic.txt" "$STAGE/meta/"
-          ARCHIVE_NAME="mesa-turnip-${SAFE_VER}-android-armv7-bionic.tar.xz"
-          ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME"
-          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
-          test -s "$ARCHIVE_PATH"
-          tar -tJf "$ARCHIVE_PATH" | grep -q "lib/libvulkan_freedreno.so"
-
-          ARCHIVE_NAME="$ARCHIVE_NAME" MESA_REF="$MESA_REF" \
-          python3 - <<'PY'
-          import json, os
-          meta = {
-              "id": "mesa-turnip-armv7",
-              "name": "Mesa Turnip Adreno Vulkan (ARMv7)",
-              "version": os.environ["MESA_REF"],
-              "architecture": "armeabi-v7a",
-              "androidAbi": "armeabi-v7a",
-              "target": "all_d3d",
-              "license": "MIT",
-              "fileName": os.environ["ARCHIVE_NAME"],
-          }
-          out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime-armv7", "turnip32.meta.json")
-          with open(out_path, "w", encoding="utf-8") as f:
-              json.dump(meta, f, indent=2)
-          PY
+      - name: Upload Mesa/Turnip ARMv7 diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: mesa-turnip-armv7-diagnostics
+          path: |
+            ${{ runner.temp }}/mesa-turnip32-package.log
+            dist-runtime-armv7/mesa-turnip-build-report.txt
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload Mesa Turnip ARMv7 artifact
         uses: actions/upload-artifact@v6

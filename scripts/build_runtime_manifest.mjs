@@ -144,6 +144,9 @@ for (const fileName of files) {
     fileSizeBytes: sizeBytes,
     sha256,
     officialDownloadUrl: baseUrl ? `${baseUrl}/${encodeURIComponent(fileName)}` : null,
+    downloadUrl: baseUrl ? `${baseUrl}/${encodeURIComponent(fileName)}` : null,
+    dependencies: [],
+    verificationStatus: 'VERIFIED',
     minAndroidApi: 29,
   });
 }

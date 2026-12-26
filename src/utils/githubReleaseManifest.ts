@@ -1,11 +1,21 @@
 import { isValidSha256Hex, normalizeSha256 } from './cryptoAndApk.ts';
 
 export const DEFAULT_GITHUB_MANIFEST_REPO = 'ArtProject01-newera/satu-tiga';
-export const DEFAULT_GITHUB_RELEASE_TAG = 'v0.1.0-runtime';
-export const DEFAULT_GITHUB_MANIFEST_URL = `https://github.com/${DEFAULT_GITHUB_MANIFEST_REPO}/releases/download/${DEFAULT_GITHUB_RELEASE_TAG}/manifest.json`;
-export const DEFAULT_GITHUB_RELEASES_API_URL = `https://api.github.com/repos/${DEFAULT_GITHUB_MANIFEST_REPO}/releases/latest`;
-const LEGACY_SATU_DUA_API_URL = 'https://api.github.com/repos/ArtProject01-newera/satu-dua/releases/latest';
+export const DEFAULT_GITHUB_RELEASES_API_URL = `https://api.github.com/repos/${DEFAULT_GITHUB_MANIFEST_REPO}/releases?per_page=20`;
+export const DEFAULT_GITHUB_MANIFEST_URL = DEFAULT_GITHUB_RELEASES_API_URL;
 export const MANIFEST_URL_STORAGE_KEY = 'nexora.runtime.manifest.url.v1';
+
+export const RUNTIME_MANIFEST_CONFIG = {
+  repository: DEFAULT_GITHUB_MANIFEST_REPO,
+  releasesApiUrl: DEFAULT_GITHUB_RELEASES_API_URL,
+  latestReleaseApiUrl: `https://api.github.com/repos/${DEFAULT_GITHUB_MANIFEST_REPO}/releases/latest`,
+  manifestAssetName: 'manifest.json',
+  storageKey: MANIFEST_URL_STORAGE_KEY,
+  supportedAbis: ['arm64-v8a', 'armeabi-v7a'] as const,
+} as const;
+
+const LEGACY_SATU_DUA_API_URL = 'https://api.github.com/repos/ArtProject01-newera/satu-dua/releases/latest';
+const LEGACY_PINNED_V010_MANIFEST_URL = `https://github.com/${DEFAULT_GITHUB_MANIFEST_REPO}/releases/download/v0.1.0-runtime/manifest.json`;
 
 const BLOCKED_HOSTS = new Set([
   'example.com',
@@ -18,17 +28,23 @@ const BLOCKED_HOSTS = new Set([
   '0.0.0.0',
 ]);
 
+export type ManifestVerificationStatus = 'VERIFIED' | 'UNVERIFIED' | 'INVALID';
+export type ManifestValidationStatus = 'VALID' | 'INVALID' | 'UNAVAILABLE';
+
 export interface ManifestComponentEntry {
   id: string;
   name: string;
   version: string;
   architecture: string;
+  androidAbi: string;
   target: string | null;
   license: string | null;
   fileName: string;
   fileSizeBytes: number;
   downloadUrl: string;
   sha256: string;
+  dependencies: string[];
+  verificationStatus: ManifestVerificationStatus;
 }
 
 export interface GitHubReleaseManifest {
@@ -44,6 +60,8 @@ export interface ManifestFetchResult {
   ok: boolean;
   manifest: GitHubReleaseManifest | null;
   httpStatus?: number;
+  lastCheckedAt?: string;
+  validationStatus?: ManifestValidationStatus;
   diagnostics?: string[];
   errorCode?:
     | 'INVALID_URL'
@@ -73,15 +91,19 @@ export interface ArchiveDownloadResult {
 }
 
 export function loadSavedManifestUrl(): string {
-  if (typeof localStorage === 'undefined') return DEFAULT_GITHUB_MANIFEST_URL;
+  if (typeof localStorage === 'undefined') return RUNTIME_MANIFEST_CONFIG.releasesApiUrl;
   try {
-    const saved = localStorage.getItem(MANIFEST_URL_STORAGE_KEY)?.trim();
-    if (!saved || saved === LEGACY_SATU_DUA_API_URL) {
-      return DEFAULT_GITHUB_MANIFEST_URL;
+    const saved = localStorage.getItem(RUNTIME_MANIFEST_CONFIG.storageKey)?.trim();
+    if (
+      !saved ||
+      saved === LEGACY_SATU_DUA_API_URL ||
+      saved === LEGACY_PINNED_V010_MANIFEST_URL
+    ) {
+      return RUNTIME_MANIFEST_CONFIG.releasesApiUrl;
     }
     return saved;
   } catch {
-    return DEFAULT_GITHUB_MANIFEST_URL;
+    return RUNTIME_MANIFEST_CONFIG.releasesApiUrl;
   }
 }
 
@@ -90,9 +112,9 @@ export function saveManifestUrl(url: string): void {
   try {
     const trimmed = url.trim();
     if (!trimmed) {
-      localStorage.removeItem(MANIFEST_URL_STORAGE_KEY);
+      localStorage.removeItem(RUNTIME_MANIFEST_CONFIG.storageKey);
     } else {
-      localStorage.setItem(MANIFEST_URL_STORAGE_KEY, trimmed);
+      localStorage.setItem(RUNTIME_MANIFEST_CONFIG.storageKey, trimmed);
     }
   } catch {
     // ignore storage errors
@@ -246,22 +268,38 @@ export function parseAndValidateReleaseManifest(
       };
     }
 
+    const androidAbi = typeof c.androidAbi === 'string' && c.androidAbi.trim()
+      ? c.androidAbi.trim()
+      : architecture || 'unknown';
+    const dependencies = Array.isArray(c.dependencies)
+      ? c.dependencies.filter((d): d is string => typeof d === 'string' && d.trim().length > 0).map((d) => d.trim())
+      : [];
+    const rawVerification = typeof c.verificationStatus === 'string' ? c.verificationStatus.trim().toUpperCase() : '';
+    const verificationStatus: ManifestVerificationStatus =
+      rawVerification === 'VERIFIED' || rawVerification === 'UNVERIFIED' || rawVerification === 'INVALID'
+        ? rawVerification
+        : 'VERIFIED';
+
     components.push({
       id,
       name,
       version,
-      architecture: architecture || 'unknown',
+      architecture: architecture || androidAbi,
+      androidAbi,
       target: typeof c.target === 'string' ? c.target : null,
       license: typeof c.license === 'string' ? c.license : null,
       fileName,
       fileSizeBytes: Math.round(sizeBytes),
       downloadUrl: rawUrl.trim(),
       sha256: normalizedSha,
+      dependencies,
+      verificationStatus,
     });
   }
 
   return {
     ok: true,
+    validationStatus: 'VALID',
     manifest: {
       schemaVersion: typeof obj.schemaVersion === 'number' ? obj.schemaVersion : 1,
       repository: typeof obj.repository === 'string' ? obj.repository : null,
@@ -273,14 +311,36 @@ export function parseAndValidateReleaseManifest(
   };
 }
 
+function findManifestAssetInRelease(
+  release: Record<string, unknown>
+): { assetUrl: string; tagName: string | null } | null {
+  if (release.draft === true) return null;
+  if (!Array.isArray(release.assets)) return null;
+  const assets = release.assets as Array<Record<string, unknown>>;
+  const manifestAsset = assets.find(
+    (a) =>
+      typeof a.name === 'string' &&
+      a.name.toLowerCase() === RUNTIME_MANIFEST_CONFIG.manifestAssetName &&
+      typeof a.browser_download_url === 'string' &&
+      a.browser_download_url.trim().length > 0
+  );
+  if (!manifestAsset) return null;
+  return {
+    assetUrl: String(manifestAsset.browser_download_url).trim(),
+    tagName: typeof release.tag_name === 'string' ? release.tag_name : null,
+  };
+}
+
 /**
- * Fetches manifest.json directly from an HTTPS URL or resolves the manifest.json asset
- * from the GitHub Releases Latest API endpoint.
+ * Fetches manifest.json directly from an HTTPS URL, resolves the manifest.json asset
+ * from a single GitHub Release API object, or dynamically scans the GitHub Releases
+ * list API (/releases?per_page=20) for the newest non-draft release containing manifest.json.
  */
 export async function fetchGitHubReleaseManifest(
-  sourceUrl: string = DEFAULT_GITHUB_MANIFEST_URL,
+  sourceUrl: string = RUNTIME_MANIFEST_CONFIG.releasesApiUrl,
   fetchImpl: typeof fetch = fetch
 ): Promise<ManifestFetchResult> {
+  const lastCheckedAt = new Date().toISOString();
   const diagnostics: string[] = [];
   const urlCheck = validateManifestHttpsUrl(sourceUrl);
   if (!urlCheck.valid || !urlCheck.url) {
@@ -288,6 +348,8 @@ export async function fetchGitHubReleaseManifest(
     return {
       ok: false,
       manifest: null,
+      lastCheckedAt,
+      validationStatus: 'INVALID',
       diagnostics,
       errorCode: 'INVALID_URL',
       errorMessage: urlCheck.reason,
@@ -297,16 +359,12 @@ export async function fetchGitHubReleaseManifest(
   const targetUrl = urlCheck.url.toString();
   diagnostics.push(`GET ${targetUrl}`);
 
-  const parseJsonText = (rawText: string, label: string): { ok: true; data: Record<string, unknown> } | { ok: false; error: string } => {
+  const parseJsonAny = (
+    rawText: string,
+    label: string
+  ): { ok: true; data: unknown } | { ok: false; error: string } => {
     try {
-      const parsed = JSON.parse(rawText) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return {
-          ok: false,
-          error: `Isi ${label} bukan objek JSON yang valid (cuplikan: ${rawText.slice(0, 120).replace(/\s+/g, ' ')}).`,
-        };
-      }
-      return { ok: true, data: parsed as Record<string, unknown> };
+      return { ok: true, data: JSON.parse(rawText) as unknown };
     } catch (parseErr) {
       const msg = parseErr instanceof Error ? parseErr.message : 'JSON parse error';
       const snippet = rawText.slice(0, 120).replace(/\s+/g, ' ');
@@ -315,6 +373,94 @@ export async function fetchGitHubReleaseManifest(
         error: `Gagal parsing JSON dari ${label}: ${msg} (cuplikan: "${snippet}")`,
       };
     }
+  };
+
+  const fetchAndValidateAsset = async (
+    assetUrl: string,
+    resolvedTag: string | null
+  ): Promise<ManifestFetchResult> => {
+    diagnostics.push(
+      `Asset manifest.json ditemukan${resolvedTag ? ` (release ${resolvedTag})` : ''}: GET ${assetUrl}`
+    );
+    const assetCheck = validateManifestHttpsUrl(assetUrl);
+    if (!assetCheck.valid) {
+      diagnostics.push(`Asset URL ditolak: ${assetCheck.reason}`);
+      return {
+        ok: false,
+        manifest: null,
+        lastCheckedAt,
+        validationStatus: 'INVALID',
+        diagnostics,
+        errorCode: 'INVALID_URL',
+        errorMessage: assetCheck.reason,
+      };
+    }
+    const manifestRes = await fetchImpl(assetUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    const assetContentType = manifestRes.headers.get('content-type') || 'unknown';
+    diagnostics.push(`Asset HTTP ${manifestRes.status} (Content-Type: ${assetContentType})`);
+    if (manifestRes.status === 401 || manifestRes.status === 403) {
+      return {
+        ok: false,
+        manifest: null,
+        httpStatus: manifestRes.status,
+        lastCheckedAt,
+        validationStatus: 'UNAVAILABLE',
+        diagnostics,
+        errorCode: 'REPO_PRIVATE',
+        errorMessage: `Akses ke asset manifest.json ditolak (HTTP ${manifestRes.status}). Pastikan repositori bersifat Public.`,
+      };
+    }
+    if (!manifestRes.ok) {
+      return {
+        ok: false,
+        manifest: null,
+        httpStatus: manifestRes.status,
+        lastCheckedAt,
+        validationStatus: 'UNAVAILABLE',
+        diagnostics,
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: `Gagal mengunduh asset manifest.json (HTTP ${manifestRes.status}).`,
+      };
+    }
+    const assetText = await manifestRes.text();
+    const parsedAsset = parseJsonAny(assetText, 'asset manifest.json');
+    if (!parsedAsset.ok || !parsedAsset.data || typeof parsedAsset.data !== 'object' || Array.isArray(parsedAsset.data)) {
+      const errMsg = !parsedAsset.ok
+        ? parsedAsset.error
+        : 'Isi asset manifest.json bukan objek JSON yang valid.';
+      diagnostics.push(`Parse error: ${errMsg}`);
+      return {
+        ok: false,
+        manifest: null,
+        httpStatus: manifestRes.status,
+        lastCheckedAt,
+        validationStatus: 'INVALID',
+        diagnostics,
+        errorCode: 'INVALID_MANIFEST',
+        errorMessage: errMsg,
+      };
+    }
+    const result = parseAndValidateReleaseManifest(parsedAsset.data, assetUrl);
+    if (result.ok && result.manifest) {
+      if (!result.manifest.releaseTag && resolvedTag) {
+        result.manifest.releaseTag = resolvedTag;
+      }
+      diagnostics.push(
+        `Validasi OK: [${result.manifest.components.map((c) => `${c.id}@${c.version}`).join(', ')}]`
+      );
+    } else if (result.errorMessage) {
+      diagnostics.push(`Validasi gagal: ${result.errorMessage}`);
+    }
+    return {
+      ...result,
+      httpStatus: manifestRes.status,
+      lastCheckedAt,
+      validationStatus: result.ok ? 'VALID' : 'INVALID',
+      diagnostics,
+    };
   };
 
   try {
@@ -330,9 +476,11 @@ export async function fetchGitHubReleaseManifest(
         ok: false,
         manifest: null,
         httpStatus: res.status,
+        lastCheckedAt,
+        validationStatus: 'UNAVAILABLE',
         diagnostics,
         errorCode: 'REPO_PRIVATE',
-        errorMessage: `Akses ditolak (HTTP ${res.status}). Repositori ${DEFAULT_GITHUB_MANIFEST_REPO} kemungkinan masih Private atau batas permintaan GitHub tercapai.`,
+        errorMessage: `Akses ditolak (HTTP ${res.status}). Repositori ${RUNTIME_MANIFEST_CONFIG.repository} kemungkinan masih Private atau batas permintaan GitHub tercapai.`,
       };
     }
     if (res.status === 404) {
@@ -340,9 +488,11 @@ export async function fetchGitHubReleaseManifest(
         ok: false,
         manifest: null,
         httpStatus: res.status,
+        lastCheckedAt,
+        validationStatus: 'UNAVAILABLE',
         diagnostics,
         errorCode: 'NOT_FOUND',
-        errorMessage: `File manifest.json belum ditemukan (HTTP 404). Pastikan rilis ${DEFAULT_GITHUB_RELEASE_TAG} sudah dipublikasikan oleh build-runtime.yml dan repositori ${DEFAULT_GITHUB_MANIFEST_REPO} bersifat Public (bukan Private).`,
+        errorMessage: `File manifest.json belum ditemukan (HTTP 404). Pastikan ada rilis GitHub (non-draft) dengan asset manifest.json pada repositori ${RUNTIME_MANIFEST_CONFIG.repository} dan repositori bersifat Public (bukan Private).`,
       };
     }
     if (!res.ok) {
@@ -350,6 +500,8 @@ export async function fetchGitHubReleaseManifest(
         ok: false,
         manifest: null,
         httpStatus: res.status,
+        lastCheckedAt,
+        validationStatus: 'UNAVAILABLE',
         diagnostics,
         errorCode: 'NETWORK_ERROR',
         errorMessage: `Gagal mengambil manifest dari GitHub (HTTP ${res.status}).`,
@@ -358,103 +510,89 @@ export async function fetchGitHubReleaseManifest(
 
     const rawText = await res.text();
     diagnostics.push(`Ukuran respons: ${rawText.length} karakter`);
-    const parsedTop = parseJsonText(rawText, 'manifest.json');
+    const parsedTop = parseJsonAny(rawText, 'manifest.json');
     if (!parsedTop.ok) {
       diagnostics.push(`Parse error: ${parsedTop.error}`);
       return {
         ok: false,
         manifest: null,
         httpStatus: res.status,
+        lastCheckedAt,
+        validationStatus: 'INVALID',
         diagnostics,
         errorCode: 'INVALID_MANIFEST',
         errorMessage: parsedTop.error,
       };
     }
-    const payload = parsedTop.data;
 
-    // If the response is a GitHub Releases API object, locate the manifest.json asset URL.
-    if (Array.isArray(payload.assets) && !Array.isArray(payload.components)) {
-      const assets = payload.assets as Array<Record<string, unknown>>;
-      const manifestAsset = assets.find(
-        (a) =>
-          typeof a.name === 'string' &&
-          a.name.toLowerCase() === 'manifest.json' &&
-          typeof a.browser_download_url === 'string'
+    // Dynamic GitHub Releases list API: pick newest non-draft release containing manifest.json
+    if (Array.isArray(parsedTop.data)) {
+      let skippedDrafts = 0;
+      let skippedWithoutManifest = 0;
+      for (const entry of parsedTop.data) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const releaseObj = entry as Record<string, unknown>;
+        if (releaseObj.draft === true) {
+          skippedDrafts += 1;
+          continue;
+        }
+        const found = findManifestAssetInRelease(releaseObj);
+        if (found) {
+          return await fetchAndValidateAsset(found.assetUrl, found.tagName);
+        }
+        skippedWithoutManifest += 1;
+      }
+      diagnostics.push(
+        `Dipindai ${parsedTop.data.length} rilis (draft dilewati: ${skippedDrafts}, tanpa manifest.json: ${skippedWithoutManifest}).`
       );
-      if (!manifestAsset) {
-        diagnostics.push(`Asset manifest.json tidak ada (ditemukan ${assets.length} asset lain).`);
+      return {
+        ok: false,
+        manifest: null,
+        httpStatus: res.status,
+        lastCheckedAt,
+        validationStatus: 'UNAVAILABLE',
+        diagnostics,
+        errorCode: 'NOT_FOUND',
+        errorMessage:
+          'Tidak ditemukan rilis GitHub terpublikasi (non-draft) yang menyertakan asset manifest.json.',
+      };
+    }
+
+    if (!parsedTop.data || typeof parsedTop.data !== 'object') {
+      return {
+        ok: false,
+        manifest: null,
+        httpStatus: res.status,
+        lastCheckedAt,
+        validationStatus: 'INVALID',
+        diagnostics,
+        errorCode: 'INVALID_MANIFEST',
+        errorMessage: 'Isi manifest.json bukan objek JSON atau daftar rilis GitHub.',
+      };
+    }
+
+    const payload = parsedTop.data as Record<string, unknown>;
+
+    // Single GitHub Release API object
+    if (Array.isArray(payload.assets) && !Array.isArray(payload.components)) {
+      const found = findManifestAssetInRelease(payload);
+      if (!found) {
+        diagnostics.push(
+          `Asset manifest.json tidak ada (ditemukan ${payload.assets.length} asset lain).`
+        );
         return {
           ok: false,
           manifest: null,
           httpStatus: res.status,
+          lastCheckedAt,
+          validationStatus: 'UNAVAILABLE',
           diagnostics,
           errorCode: 'NOT_FOUND',
           errorMessage:
-            'Rilis GitHub ditemukan, tetapi tidak menyertakan asset manifest.json.',
+            'Rilis GitHub ditemukan, tetapi tidak menyertakan asset manifest.json (atau masih berstatus draft).',
         };
       }
-      const assetUrl = String(manifestAsset.browser_download_url);
-      diagnostics.push(`Asset manifest.json ditemukan: GET ${assetUrl}`);
-      const assetCheck = validateManifestHttpsUrl(assetUrl);
-      if (!assetCheck.valid) {
-        diagnostics.push(`Asset URL ditolak: ${assetCheck.reason}`);
-        return {
-          ok: false,
-          manifest: null,
-          httpStatus: res.status,
-          diagnostics,
-          errorCode: 'INVALID_URL',
-          errorMessage: assetCheck.reason,
-        };
-      }
-      const manifestRes = await fetchImpl(assetUrl, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
-      const assetContentType = manifestRes.headers.get('content-type') || 'unknown';
-      diagnostics.push(`Asset HTTP ${manifestRes.status} (Content-Type: ${assetContentType})`);
-      if (manifestRes.status === 401 || manifestRes.status === 403) {
-        return {
-          ok: false,
-          manifest: null,
-          httpStatus: manifestRes.status,
-          diagnostics,
-          errorCode: 'REPO_PRIVATE',
-          errorMessage: `Akses ke asset manifest.json ditolak (HTTP ${manifestRes.status}). Pastikan repositori bersifat Public.`,
-        };
-      }
-      if (!manifestRes.ok) {
-        return {
-          ok: false,
-          manifest: null,
-          httpStatus: manifestRes.status,
-          diagnostics,
-          errorCode: 'NETWORK_ERROR',
-          errorMessage: `Gagal mengunduh asset manifest.json (HTTP ${manifestRes.status}).`,
-        };
-      }
-      const assetText = await manifestRes.text();
-      const parsedAsset = parseJsonText(assetText, 'asset manifest.json');
-      if (!parsedAsset.ok) {
-        diagnostics.push(`Parse error: ${parsedAsset.error}`);
-        return {
-          ok: false,
-          manifest: null,
-          httpStatus: manifestRes.status,
-          diagnostics,
-          errorCode: 'INVALID_MANIFEST',
-          errorMessage: parsedAsset.error,
-        };
-      }
-      const result = parseAndValidateReleaseManifest(parsedAsset.data, assetUrl);
-      if (result.ok && result.manifest) {
-        diagnostics.push(
-          `Validasi OK: [${result.manifest.components.map((c) => `${c.id}@${c.version}`).join(', ')}]`
-        );
-      } else if (result.errorMessage) {
-        diagnostics.push(`Validasi gagal: ${result.errorMessage}`);
-      }
-      return { ...result, httpStatus: manifestRes.status, diagnostics };
+      return await fetchAndValidateAsset(found.assetUrl, found.tagName);
     }
 
     const result = parseAndValidateReleaseManifest(payload, targetUrl);
@@ -465,13 +603,21 @@ export async function fetchGitHubReleaseManifest(
     } else if (result.errorMessage) {
       diagnostics.push(`Validasi gagal: ${result.errorMessage}`);
     }
-    return { ...result, httpStatus: res.status, diagnostics };
+    return {
+      ...result,
+      httpStatus: res.status,
+      lastCheckedAt,
+      validationStatus: result.ok ? 'VALID' : 'INVALID',
+      diagnostics,
+    };
   } catch (err) {
     const detail = err instanceof Error ? err.message : 'Kesalahan jaringan tidak diketahui';
     diagnostics.push(`Exception jaringan/fetch: ${detail}`);
     return {
       ok: false,
       manifest: null,
+      lastCheckedAt,
+      validationStatus: 'UNAVAILABLE',
       diagnostics,
       errorCode: 'NETWORK_ERROR',
       errorMessage: `Gagal terhubung ke GitHub Releases (${detail}). Periksa koneksi internet, pastikan repositori bersifat Public, dan pada browser pastikan tidak terblokir kebijakan CORS.`,

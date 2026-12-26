@@ -174,6 +174,8 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$BOX86_REF" https://github.com/ptitSeb/box86.git "$RUNNER_TEMP/box86-src"
+          python3 scripts/patch_box86_android_ndk.py "$RUNNER_TEMP/box86-src" | tee "$RUNNER_TEMP/box86-patch-report.txt"
+          git -C "$RUNNER_TEMP/box86-src" diff > "$RUNNER_TEMP/box86-android-ndk.patch" || true
           NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
           cmake -S "$RUNNER_TEMP/box86-src" -B "$RUNNER_TEMP/box86-build" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
@@ -181,8 +183,8 @@ jobs:
             -DANDROID_STL=c++_shared -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release -DARM=1 -DARM_DYNAREC=ON \
             -DCMAKE_C_FLAGS="-D_FILE_OFFSET_BITS=64" \
-            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=4096"
-          cmake --build "$RUNNER_TEMP/box86-build" --parallel "$(nproc)"
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=4096" 2>&1 | tee "$RUNNER_TEMP/box86-build.log"
+          cmake --build "$RUNNER_TEMP/box86-build" --parallel "$(nproc)" 2>&1 | tee -a "$RUNNER_TEMP/box86-build.log"
           LLVM_BIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           "$LLVM_BIN/llvm-readelf" -h "$RUNNER_TEMP/box86-build/box86" | tee "$RUNNER_TEMP/box86-hdr.txt"
           grep -q "ELF32" "$RUNNER_TEMP/box86-hdr.txt"
@@ -194,8 +196,21 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/stage/bin" "$GITHUB_WORKSPACE/dist-armv7"
           cp "$RUNNER_TEMP/box86-build/box86" "$RUNNER_TEMP/stage/bin/box86"
+          chmod +x "$RUNNER_TEMP/stage/bin/box86"
           tar -C "$RUNNER_TEMP/stage" -cJf "$GITHUB_WORKSPACE/dist-armv7/box86-${BOX86_REF}-android-armv7-bionic.tar.xz" .
           (cd "$GITHUB_WORKSPACE/dist-armv7" && sha256sum *.tar.xz > SHA256SUMS-box86.txt)
+
+      - name: Upload Box86 ARMv7 diagnostic logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: box86-armv7-diagnostics
+          path: |
+            ${{ runner.temp }}/box86-patch-report.txt
+            ${{ runner.temp }}/box86-android-ndk.patch
+            ${{ runner.temp }}/box86-build.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload Box86 ARMv7 artifact
         uses: actions/upload-artifact@v6

@@ -457,7 +457,7 @@ export function InitialSetupScreen({
         res.errorCode === 'REPO_PRIVATE'
           ? 'Ubah visibility repositori ArtProject01-newera/satu-tiga menjadi Public di GitHub Settings agar aplikasi dapat mengunduh manifest.json dan arsip rilis tanpa token.'
           : res.errorCode === 'NOT_FOUND'
-            ? 'Pastikan workflow build-runtime.yml sudah menerbitkan tag v0.1.0-runtime beserta asset manifest.json, dan pastikan repositori bersifat Public (bukan Private).'
+            ? 'Pastikan workflow build-runtime.yml sudah menerbitkan rilis GitHub (non-draft) beserta asset manifest.json, dan pastikan repositori bersifat Public (bukan Private).'
             : res.errorCode === 'INVALID_MANIFEST'
               ? 'Periksa tab Logs untuk melihat detail error parsing JSON dan cuplikan isi respons server.'
               : res.errorCode === 'NETWORK_ERROR'
