@@ -31,6 +31,7 @@ export type AndroidRequestedLaunchMode = 'floating' | 'fullscreen';
 
 export type AndroidSessionMode =
   | 'freeform'
+  | 'multi_window_fallback'
   | 'fullscreen_fallback'
   | 'fullscreen'
   | 'pip_supported';
@@ -48,6 +49,8 @@ export interface UniversalAndroidApp extends NativeInstalledAndroidApp {
   category: Exclude<AndroidAppCategory, 'All'>;
   supportsMultiWindow: boolean;
   supportsPip: boolean;
+  launcherActivity?: string | null;
+  freeformHintSupported?: boolean;
   iconDataUrl: string | null;
 }
 
@@ -63,6 +66,9 @@ export interface AndroidFloatingSession {
   zIndex: number;
   supportsMultiWindow: boolean;
   supportsPip: boolean;
+  launcherActivity?: string | null;
+  fallbackReason?: string | null;
+  windowControlCapability?: 'freeform_bounds_hint' | 'system_managed_only';
   launchedAt: number;
   lastUpdatedAt: number;
   note: string;
@@ -70,10 +76,19 @@ export interface AndroidFloatingSession {
 
 export interface AndroidFloatingLaunchOutcome {
   ok: boolean;
-  status: 'freeform' | 'fullscreen' | 'not_installed' | 'disabled' | 'failed' | 'preview_only';
+  status:
+    | 'freeform'
+    | 'multi_window'
+    | 'fullscreen'
+    | 'not_installed'
+    | 'disabled'
+    | 'failed'
+    | 'preview_only';
   mode: AndroidSessionMode | null;
   message: string;
   packageName: string;
+  fallbackReason?: string | null;
+  windowControlCapability?: 'freeform_bounds_hint' | 'system_managed_only';
   session?: AndroidFloatingSession;
 }
 
@@ -142,6 +157,12 @@ export function getUniversalAndroidApps(): UniversalAndroidApp[] | null {
         ),
         supportsMultiWindow: Boolean(item.supportsMultiWindow),
         supportsPip: Boolean(item.supportsPip),
+        launcherActivity:
+          typeof item.launcherActivity === 'string' ? item.launcherActivity : null,
+        freeformHintSupported:
+          typeof item.freeformHintSupported === 'boolean'
+            ? item.freeformHintSupported
+            : undefined,
         iconDataUrl:
           typeof item.iconDataUrl === 'string' && item.iconDataUrl.startsWith('data:image/')
             ? item.iconDataUrl
@@ -195,6 +216,7 @@ export function readNativeFloatingSessions(): AndroidFloatingSession[] | null {
             : null,
         mode:
           s.mode === 'freeform' ||
+          s.mode === 'multi_window_fallback' ||
           s.mode === 'fullscreen_fallback' ||
           s.mode === 'pip_supported'
             ? s.mode
@@ -216,6 +238,12 @@ export function readNativeFloatingSessions(): AndroidFloatingSession[] | null {
         zIndex: typeof s.zIndex === 'number' ? s.zIndex : idx + 1,
         supportsMultiWindow: Boolean(s.supportsMultiWindow),
         supportsPip: Boolean(s.supportsPip),
+        launcherActivity: typeof s.launcherActivity === 'string' ? s.launcherActivity : null,
+        fallbackReason: typeof s.fallbackReason === 'string' ? s.fallbackReason : null,
+        windowControlCapability:
+          s.windowControlCapability === 'freeform_bounds_hint'
+            ? 'freeform_bounds_hint'
+            : 'system_managed_only',
         launchedAt: typeof s.launchedAt === 'number' ? s.launchedAt : Date.now(),
         lastUpdatedAt: typeof s.lastUpdatedAt === 'number' ? s.lastUpdatedAt : Date.now(),
         note: typeof s.note === 'string' ? s.note : '',
@@ -408,31 +436,49 @@ export function launchUniversalAndroidApp(
         message?: string;
         supportsMultiWindow?: boolean;
         supportsFreeform?: boolean;
+        launcherActivity?: string | null;
+        fallbackReason?: string | null;
+        windowControlCapability?: string;
       };
       const status =
         parsed.status === 'freeform' ||
+        parsed.status === 'multi_window' ||
         parsed.status === 'fullscreen' ||
         parsed.status === 'not_installed' ||
         parsed.status === 'disabled'
           ? parsed.status
           : 'failed';
 
-      if (status === 'freeform' || status === 'fullscreen') {
+      if (status === 'freeform' || status === 'multi_window' || status === 'fullscreen') {
         const sessionMode: AndroidSessionMode =
           status === 'freeform'
             ? 'freeform'
+            : status === 'multi_window' || parsed.mode === 'multi_window_fallback'
+            ? 'multi_window_fallback'
             : requestedMode === 'floating'
             ? 'fullscreen_fallback'
             : 'fullscreen';
+        const windowControlCapability: 'freeform_bounds_hint' | 'system_managed_only' =
+          parsed.windowControlCapability === 'freeform_bounds_hint' || sessionMode === 'freeform'
+            ? 'freeform_bounds_hint'
+            : 'system_managed_only';
+        const launcherActivity =
+          typeof parsed.launcherActivity === 'string' ? parsed.launcherActivity : null;
+        const fallbackReason =
+          typeof parsed.fallbackReason === 'string' ? parsed.fallbackReason : null;
         return {
           ok: true,
           status,
           mode: sessionMode,
           packageName: app.packageName,
+          fallbackReason,
+          windowControlCapability,
           message:
             parsed.message ||
             (sessionMode === 'freeform'
               ? `${app.label} dibuka dengan hint Android Freeform Window.`
+              : sessionMode === 'multi_window_fallback'
+              ? `${app.label} dibuka dengan kompatibilitas Android Multi-Window (ukuran jendela diatur sistem Android).`
               : sessionMode === 'fullscreen_fallback'
               ? `${app.label} dibuka fullscreen karena perangkat/aplikasi tidak mendukung freeform.`
               : `${app.label} dibuka dalam mode fullscreen Android.`),
@@ -448,11 +494,16 @@ export function launchUniversalAndroidApp(
             zIndex: Date.now(),
             supportsMultiWindow: parsed.supportsMultiWindow ?? app.supportsMultiWindow,
             supportsPip: app.supportsPip,
+            launcherActivity,
+            fallbackReason,
+            windowControlCapability,
             launchedAt: Date.now(),
             lastUpdatedAt: Date.now(),
             note:
               sessionMode === 'freeform'
                 ? 'Berjalan sebagai Activity Android native dengan launch bounds freeform.'
+                : sessionMode === 'multi_window_fallback'
+                ? 'Berjalan sebagai Activity Android native dengan dukungan Multi-Window sistem.'
                 : 'Berjalan sebagai Activity Android fullscreen native.',
           },
         };

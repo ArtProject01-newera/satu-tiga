@@ -377,6 +377,7 @@ class NexoraWindowManager(
     content: `package com.nexora.system.apps
 
 import android.app.ActivityOptions
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -490,19 +491,27 @@ class AndroidAppLauncher(private val context: Context) {
         intent: Intent,
         bounds: Rect?,
     ): LaunchOutcome {
-        return runCatching {
+        return try {
             val options = ActivityOptions.makeBasic().apply {
                 if (bounds != null) {
                     setLaunchBounds(bounds)
                 }
             }
-            // Only hint adjacent launch when device truly supports freeform AND is not known to force split-screen (e.g. MIUI/HyperOS)
+            // Only hint multiple task when device truly supports freeform AND is not known to force split-screen (e.g. MIUI/HyperOS)
             if (bounds != null && !compat.isMiuiOrHyperOs()) {
                 intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
             }
             context.startActivity(intent, options.toBundle())
             LaunchOutcome.LaunchedNative(packageName, AndroidLaunchWindowMode.FREEFORM)
-        }.getOrElse {
+        } catch (_: ActivityNotFoundException) {
+            LaunchOutcome.LaunchFailed(
+                packageName = packageName,
+                reason = "Activity tujuan tidak ditemukan untuk $packageName.",
+            )
+        } catch (_: SecurityException) {
+            // Some OEM ROMs deny freeform launch options via SecurityException; retry as standard launch
+            launchStandardFullscreen(packageName, intent)
+        } catch (_: Exception) {
             // Safe honest fallback to standard fullscreen Activity if freeform launch is denied
             launchStandardFullscreen(packageName, intent)
         }
@@ -512,10 +521,20 @@ class AndroidAppLauncher(private val context: Context) {
         packageName: String,
         intent: Intent,
     ): LaunchOutcome {
-        return runCatching {
+        return try {
             context.startActivity(intent)
             LaunchOutcome.LaunchedNative(packageName, AndroidLaunchWindowMode.FULLSCREEN_ACTIVITY)
-        }.getOrElse { err ->
+        } catch (_: ActivityNotFoundException) {
+            LaunchOutcome.LaunchFailed(
+                packageName = packageName,
+                reason = "Activity utama tidak ditemukan untuk $packageName.",
+            )
+        } catch (_: SecurityException) {
+            LaunchOutcome.LaunchFailed(
+                packageName = packageName,
+                reason = "Sistem Android membatasi peluncuran langsung untuk $packageName.",
+            )
+        } catch (err: Exception) {
             LaunchOutcome.LaunchFailed(
                 packageName = packageName,
                 reason = err.message ?: "Gagal menjalankan Activity Android ($packageName).",
@@ -535,30 +554,44 @@ class AndroidAppLauncher(private val context: Context) {
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import org.json.JSONArray
 import org.json.JSONObject
+
+data class TargetActivityCompatibility(
+    val packageName: String,
+    val launcherActivity: String?,
+    val isEnabled: Boolean,
+    val excludeFromRecents: Boolean,
+    val supportsMultiWindowHost: Boolean,
+    val resizeabilityNote: String,
+)
 
 data class WindowCompatibilityReport(
     val apiLevel: Int,
     val arm64Host: Boolean,
+    val arm32Host: Boolean,
+    val supportedAbis: List<String>,
     val manufacturer: String,
     val isMiuiOrHyperOs: Boolean,
     val romVersionLabel: String?,
     val freeformDeclared: Boolean,
     val freeformReliable: Boolean,
     val multiWindowSupported: Boolean,
+    val recommendedLaunchMode: String,
     val canDrawOverlays: Boolean,
 )
 
 /**
  * Queries public Android APIs (API 29+) to honestly report multi-window,
- * native freeform, MIUI/HyperOS quirks, and overlay permission status.
+ * native freeform, MIUI/HyperOS quirks, ARM64/ARMv7 ABIs, and overlay permission status.
  *
  * Never claims native Freeform works on devices where FEATURE_FREEFORM_WINDOW_MANAGEMENT
- * is absent or heavily restricted by OEM ROMs.
+ * is absent or heavily restricted by OEM ROMs. Never accesses hidden resizeMode APIs.
  */
 class AndroidWindowCompatibility(private val context: Context) {
 
@@ -592,36 +625,101 @@ class AndroidWindowCompatibility(private val context: Context) {
         }.getOrDefault(false)
     }
 
+    /**
+     * Inspects a target app's launcher Activity using only public PackageManager APIs.
+     * Does not read @hide ActivityInfo.resizeMode so builds stay clean on standard Android SDKs.
+     */
+    fun inspectTargetActivity(packageName: String): TargetActivityCompatibility {
+        val pm = context.packageManager
+        val appInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(packageName, 0)
+            }
+        }.getOrNull()
+        val isEnabled = appInfo?.enabled ?: false
+
+        val launchIntent = runCatching { pm.getLaunchIntentForPackage(packageName) }.getOrNull()
+        val component = launchIntent?.component
+        val activityInfo = if (component != null) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getActivityInfo(component, PackageManager.ComponentInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getActivityInfo(component, 0)
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        val excludeFromRecents = activityInfo != null &&
+            (activityInfo.flags and ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS) != 0
+        val supportsMultiWindowHost = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            isEnabled &&
+            activityInfo != null &&
+            !excludeFromRecents
+        val resizeabilityNote = if (supportsMultiWindowHost) "system_managed" else "public_api_only"
+
+        return TargetActivityCompatibility(
+            packageName = packageName,
+            launcherActivity = component?.className,
+            isEnabled = isEnabled,
+            excludeFromRecents = excludeFromRecents,
+            supportsMultiWindowHost = supportsMultiWindowHost,
+            resizeabilityNote = resizeabilityNote,
+        )
+    }
+
     fun inspect(isInMultiWindowMode: Boolean = false, overlayRunning: Boolean = false): WindowCompatibilityReport {
-        val arm64 = Build.SUPPORTED_ABIS.any { it.equals("arm64-v8a", ignoreCase = true) }
+        val abis = Build.SUPPORTED_ABIS?.toList().orEmpty()
+        val arm64 = abis.any { it.equals("arm64-v8a", ignoreCase = true) }
+        val arm32 = abis.any { it.equals("armeabi-v7a", ignoreCase = true) }
         val miui = isMiuiOrHyperOs()
         val freeformDeclared = supportsNativeFreeform()
+        val freeformReliable = freeformDeclared && !miui
+        val multiWindowSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val recommendedLaunchMode = when {
+            freeformReliable -> "freeform"
+            multiWindowSupported -> "multi_window"
+            else -> "normal"
+        }
         return WindowCompatibilityReport(
             apiLevel = Build.VERSION.SDK_INT,
             arm64Host = arm64,
+            arm32Host = arm32,
+            supportedAbis = abis,
             manufacturer = Build.MANUFACTURER,
             isMiuiOrHyperOs = miui,
             romVersionLabel = getRomVersionLabel(),
             freeformDeclared = freeformDeclared,
             // Many MIUI/HyperOS phones restrict third-party freeform windows even when multi-window exists
-            freeformReliable = freeformDeclared && !miui,
-            multiWindowSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+            freeformReliable = freeformReliable,
+            multiWindowSupported = multiWindowSupported,
+            recommendedLaunchMode = recommendedLaunchMode,
             canDrawOverlays = canDrawOverlays(),
         )
     }
 
     fun toJsonString(isInMultiWindowMode: Boolean = false, overlayRunning: Boolean = false): String {
         val r = inspect(isInMultiWindowMode, overlayRunning)
+        val abisJson = JSONArray().apply { r.supportedAbis.forEach { put(it) } }
         return JSONObject().apply {
             put("runtime", "android_native")
             put("apiLevel", r.apiLevel)
             put("arm64Host", r.arm64Host)
+            put("arm32Host", r.arm32Host)
+            put("supportedAbis", abisJson)
             put("manufacturer", r.manufacturer)
             put("isMiuiOrHyperOs", r.isMiuiOrHyperOs)
             put("romVersionLabel", r.romVersionLabel ?: JSONObject.NULL)
             put("freeformSupported", r.freeformDeclared)
             put("freeformReliable", r.freeformReliable)
             put("multiWindowSupported", r.multiWindowSupported)
+            put("recommendedLaunchMode", r.recommendedLaunchMode)
             put("inMultiWindowMode", isInMultiWindowMode)
             put("canDrawOverlays", r.canDrawOverlays)
             put("overlayRunning", overlayRunning)

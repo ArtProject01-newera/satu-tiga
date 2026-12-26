@@ -640,10 +640,17 @@ export function AndroidAppLibraryPanel({
                           Mode:{' '}
                           {s.mode === 'freeform'
                             ? 'Android Freeform'
+                            : s.mode === 'multi_window_fallback'
+                            ? 'Multi-Window Fallback'
                             : s.mode === 'fullscreen_fallback'
                             ? 'Fullscreen Fallback'
                             : 'Fullscreen'}
                         </div>
+                        {s.fallbackReason && (
+                          <div className="text-amber-300/90 truncate" title={s.fallbackReason}>
+                            Alasan: {s.fallbackReason}
+                          </div>
+                        )}
                         <div className="text-slate-400">
                           Bounds: {Math.round(s.bounds.width)}×{Math.round(s.bounds.height)} @ (
                           {Math.round(s.bounds.x)}, {Math.round(s.bounds.y)})

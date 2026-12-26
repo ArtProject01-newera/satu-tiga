@@ -202,12 +202,15 @@ export interface AndroidWindowCapabilities {
   runtime: 'android_native' | 'web_preview';
   apiLevel: number | null;
   arm64Host: boolean | null;
+  arm32Host?: boolean | null;
+  supportedAbis?: string[];
   manufacturer: string | null;
   isMiuiOrHyperOs: boolean;
   romVersionLabel: string | null;
   freeformSupported: boolean;
   freeformReliable: boolean;
   multiWindowSupported: boolean;
+  recommendedLaunchMode?: 'freeform' | 'multi_window' | 'normal';
   inMultiWindowMode: boolean;
   canDrawOverlays: boolean;
   overlayRunning: boolean;
@@ -245,12 +248,22 @@ export function getAndroidWindowCapabilities(): AndroidWindowCapabilities {
         runtime: 'android_native',
         apiLevel: typeof parsed.apiLevel === 'number' ? parsed.apiLevel : null,
         arm64Host: typeof parsed.arm64Host === 'boolean' ? parsed.arm64Host : null,
+        arm32Host: typeof parsed.arm32Host === 'boolean' ? parsed.arm32Host : null,
+        supportedAbis: Array.isArray(parsed.supportedAbis)
+          ? parsed.supportedAbis.filter((v): v is string => typeof v === 'string')
+          : undefined,
         manufacturer: typeof parsed.manufacturer === 'string' ? parsed.manufacturer : null,
         isMiuiOrHyperOs: Boolean(parsed.isMiuiOrHyperOs),
         romVersionLabel: typeof parsed.romVersionLabel === 'string' ? parsed.romVersionLabel : null,
         freeformSupported: Boolean(parsed.freeformSupported),
         freeformReliable: Boolean(parsed.freeformReliable),
         multiWindowSupported: Boolean(parsed.multiWindowSupported),
+        recommendedLaunchMode:
+          parsed.recommendedLaunchMode === 'freeform' ||
+          parsed.recommendedLaunchMode === 'multi_window' ||
+          parsed.recommendedLaunchMode === 'normal'
+            ? parsed.recommendedLaunchMode
+            : undefined,
         inMultiWindowMode: Boolean(parsed.inMultiWindowMode),
         canDrawOverlays: Boolean(parsed.canDrawOverlays),
         overlayRunning: Boolean(parsed.overlayRunning),

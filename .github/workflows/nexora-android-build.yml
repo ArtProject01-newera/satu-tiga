@@ -260,30 +260,51 @@ jobs:
             echo ""
             echo "=== Dynamic Runtime manifest check (latest non-draft release with manifest.json) ==="
             RESOLVED_MANIFEST=$(python3 - <<'PY'
-            import json, urllib.request
-            api_url = "https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=20"
-            req = urllib.request.Request(api_url, headers={"Accept": "application/vnd.github+json", "User-Agent": "nexora-ci"})
-            try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    releases = json.loads(resp.read().decode("utf-8"))
-                for rel in releases:
-                    if rel.get("draft"):
-                        continue
-                    for asset in rel.get("assets", []):
-                        if str(asset.get("name", "")).lower() == "manifest.json" and asset.get("browser_download_url"):
-                            print(f"{rel.get('tag_name')} {asset['browser_download_url']}")
-                            raise SystemExit(0)
-            except Exception as exc:
-                print(f"ERROR {exc}")
-            PY
-            )
+          import json
+          import urllib.request
+
+          api_url = "https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=20"
+          req = urllib.request.Request(
+              api_url,
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "nexora-ci",
+              },
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  releases = json.loads(resp.read().decode("utf-8"))
+              for rel in releases:
+                  if rel.get("draft"):
+                      continue
+                  for asset in rel.get("assets", []):
+                      if (
+                          str(asset.get("name", "")).lower() == "manifest.json"
+                          and asset.get("browser_download_url")
+                      ):
+                          print(f"{rel.get('tag_name')} {asset['browser_download_url']}")
+                          raise SystemExit(0)
+          except Exception as exc:
+              print(f"ERROR {exc}")
+          PY
+          )
             echo "Resolved: ${RESOLVED_MANIFEST:-NONE}"
-            ARM64_MANIFEST_URL=$(echo "$RESOLVED_MANIFEST" | awk '{print $2}')
-            if [ -n "${ARM64_MANIFEST_URL:-}" ] && [ "$ARM64_MANIFEST_URL" != "NONE" ]; then
+            ARM64_MANIFEST_URL=""
+            case "${RESOLVED_MANIFEST:-}" in
+              "ERROR "*|"")
+                ;;
+              *)
+                ARM64_MANIFEST_URL=$(printf '%s\n' "$RESOLVED_MANIFEST" | awk '{print $2}')
+                ;;
+            esac
+            if [[ "${ARM64_MANIFEST_URL:-}" == https://* ]]; then
               HTTP_CODE=$(curl -sS -o "$RUNNER_TEMP/manifest-arm64.json" -w "%{http_code}" -L "$ARM64_MANIFEST_URL" || echo "000")
               echo "URL: $ARM64_MANIFEST_URL -> HTTP $HTTP_CODE"
+              if [ "$HTTP_CODE" != "200" ]; then
+                echo "WARNING: Failed to download manifest.json (HTTP $HTTP_CODE); continuing APK verification."
+              fi
             else
-              echo "WARNING: No published release with manifest.json found."
+              echo "WARNING: No published release with manifest.json found; continuing APK verification."
             fi
             echo ""
             bash scripts/verify_apk_arm64.sh "$REL_ARM64" "$VERIFY_SIG" "arm64-v8a"

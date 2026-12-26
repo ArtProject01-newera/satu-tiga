@@ -33,6 +33,8 @@ data class UniversalInstalledApp(
     val versionName: String?,
     val supportsMultiWindow: Boolean,
     val supportsPip: Boolean,
+    val launcherActivity: String?,
+    val freeformHintSupported: Boolean,
     val iconDataUrl: String?,
 )
 
@@ -50,6 +52,9 @@ class UniversalAppCatalog(private val context: Context) {
     private val iconCache = LruCache<String, String>(MAX_CACHED_ICONS)
     private val pipFeatureAvailable: Boolean by lazy {
         pm.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+    private val freeformFeatureAvailable: Boolean by lazy {
+        pm.hasSystemFeature(PackageManager.FEATURE_FREEFORM_WINDOW_MANAGEMENT)
     }
 
     fun listInstalledLauncherApps(): List<UniversalInstalledApp> {
@@ -102,6 +107,8 @@ class UniversalAppCatalog(private val context: Context) {
                 versionName = versionName,
                 supportsMultiWindow = supportsMultiWindow,
                 supportsPip = pipFeatureAvailable && supportsMultiWindow,
+                launcherActivity = ai.name,
+                freeformHintSupported = freeformFeatureAvailable,
                 iconDataUrl = iconDataUrl,
             )
         }
@@ -122,6 +129,8 @@ class UniversalAppCatalog(private val context: Context) {
                     .put("versionName", app.versionName ?: JSONObject.NULL)
                     .put("supportsMultiWindow", app.supportsMultiWindow)
                     .put("supportsPip", app.supportsPip)
+                    .put("launcherActivity", app.launcherActivity ?: JSONObject.NULL)
+                    .put("freeformHintSupported", app.freeformHintSupported)
                     .put("iconDataUrl", app.iconDataUrl ?: JSONObject.NULL)
             )
         }
@@ -193,6 +202,7 @@ class UniversalAppCatalog(private val context: Context) {
     content: `package com.nexora.system.apps
 
 import android.app.ActivityOptions
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -206,7 +216,7 @@ import org.json.JSONObject
 data class TrackedAndroidSession(
     val packageName: String,
     val label: String,
-    val mode: String, // "freeform" | "fullscreen_fallback" | "fullscreen"
+    val mode: String, // "freeform" | "multi_window_fallback" | "fullscreen_fallback" | "fullscreen"
     var windowState: String = "normal", // "normal" | "minimized" | "maximized"
     var x: Int = 48,
     var y: Int = 48,
@@ -219,6 +229,9 @@ data class TrackedAndroidSession(
     var zIndex: Int = 1,
     val supportsMultiWindow: Boolean = false,
     val supportsPip: Boolean = false,
+    val launcherActivity: String? = null,
+    val fallbackReason: String? = null,
+    val windowControlCapability: String = "system_managed_only", // "freeform_bounds_hint" | "system_managed_only"
     val launchedAt: Long = System.currentTimeMillis(),
     var lastUpdatedAt: Long = System.currentTimeMillis(),
 )
@@ -275,6 +288,9 @@ class UniversalFloatingWindowEngine(private val context: Context) {
         val freeformAvailable = compat.supportsNativeFreeform()
         val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         val pipAvailable = pm.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        val targetInfo = compat.inspectTargetActivity(packageName)
+        val launcherActivity = targetInfo.launcherActivity ?: launchIntent.component?.className
+        val targetSupportsMultiWindow = targetInfo.supportsMultiWindowHost
 
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
@@ -285,10 +301,13 @@ class UniversalFloatingWindowEngine(private val context: Context) {
 
         var usedStatus = "fullscreen"
         var sessionMode = "fullscreen"
-        var message = "$label dibuka dalam mode fullscreen Android."
+        var fallbackReason: String? = null
+        var windowControlCapability = "system_managed_only"
+        var message = "$label dibuka dalam mode normal Android."
 
         if (requestedMode.equals("floating", ignoreCase = true) && freeformAvailable) {
-            val launchedFreeform = runCatching {
+            var freeformError: String? = null
+            val launchedFreeform = try {
                 val bounds = Rect(safeX, safeY, safeX + safeW, safeY + safeH)
                 val opts = ActivityOptions.makeBasic().apply {
                     setLaunchBounds(bounds)
@@ -298,39 +317,63 @@ class UniversalFloatingWindowEngine(private val context: Context) {
                 }
                 context.startActivity(launchIntent, opts.toBundle())
                 true
-            }.getOrDefault(false)
+            } catch (_: ActivityNotFoundException) {
+                return errorJson("failed", "Activity tujuan tidak ditemukan untuk $label ($packageName).")
+            } catch (_: SecurityException) {
+                freeformError = "freeform_denied_security"
+                false
+            } catch (_: Exception) {
+                freeformError = "freeform_launch_rejected"
+                false
+            }
 
             if (launchedFreeform) {
                 usedStatus = "freeform"
                 sessionMode = "freeform"
+                windowControlCapability = "freeform_bounds_hint"
                 message = if (compat.isMiuiOrHyperOs()) {
+                    fallbackReason = "oem_rom_may_override_freeform"
                     "$label dikirim dengan hint Android Freeform (ROM MIUI/HyperOS dapat tetap membuka fullscreen)."
                 } else {
                     "$label dibuka dengan Android Freeform Window."
                 }
             } else {
-                val fallbackOk = runCatching {
-                    context.startActivity(launchIntent)
-                    true
-                }.getOrDefault(false)
-                if (!fallbackOk) {
-                    return errorJson("failed", "Gagal menjalankan Activity Android untuk $label.")
+                val fallbackErr = launchStandardActivity(launchIntent, label, packageName)
+                if (fallbackErr != null) {
+                    return fallbackErr
                 }
-                usedStatus = "fullscreen"
-                sessionMode = "fullscreen_fallback"
-                message = "$label dibuka fullscreen karena mode freeform ditolak oleh sistem/aplikasi."
+                fallbackReason = freeformError ?: "freeform_launch_rejected"
+                if (multiWindow && targetSupportsMultiWindow) {
+                    usedStatus = "multi_window"
+                    sessionMode = "multi_window_fallback"
+                    message = "$label dialihkan ke mode Android Multi-Window karena sistem/aplikasi menolak Freeform (ukuran jendela diatur oleh sistem Android)."
+                } else {
+                    usedStatus = "fullscreen"
+                    sessionMode = "fullscreen_fallback"
+                    message = "$label dibuka fullscreen karena mode freeform ditolak oleh sistem/aplikasi."
+                }
             }
         } else {
-            val ok = runCatching {
-                context.startActivity(launchIntent)
-                true
-            }.getOrDefault(false)
-            if (!ok) {
-                return errorJson("failed", "Gagal menjalankan Activity Android untuk $label.")
+            val launchErr = launchStandardActivity(launchIntent, label, packageName)
+            if (launchErr != null) {
+                return launchErr
             }
             if (requestedMode.equals("floating", ignoreCase = true)) {
-                sessionMode = "fullscreen_fallback"
-                message = "$label dibuka fullscreen karena perangkat ini tidak mendeklarasikan FEATURE_FREEFORM_WINDOW_MANAGEMENT."
+                if (multiWindow && targetSupportsMultiWindow) {
+                    usedStatus = "multi_window"
+                    sessionMode = "multi_window_fallback"
+                    fallbackReason = "freeform_feature_unavailable"
+                    message = "$label dibuka dengan kompatibilitas Android Multi-Window karena perangkat tidak mendeklarasikan FEATURE_FREEFORM_WINDOW_MANAGEMENT. Anda dapat membuka split-screen/jendela dari menu sistem."
+                } else {
+                    usedStatus = "fullscreen"
+                    sessionMode = "fullscreen_fallback"
+                    fallbackReason = if (!multiWindow) {
+                        "multi_window_unsupported_api"
+                    } else {
+                        "target_excludes_multi_window"
+                    }
+                    message = "$label dibuka normal karena perangkat atau aplikasi tidak mendukung mode Freeform/Multi-Window."
+                }
             }
         }
 
@@ -342,17 +385,36 @@ class UniversalFloatingWindowEngine(private val context: Context) {
             y = safeY,
             width = safeW,
             height = safeH,
-            supportsMultiWindow = multiWindow,
+            supportsMultiWindow = multiWindow && targetSupportsMultiWindow,
             supportsPip = pipAvailable,
+            launcherActivity = launcherActivity,
+            fallbackReason = fallbackReason,
+            windowControlCapability = windowControlCapability,
         )
 
         return JSONObject()
             .put("status", usedStatus)
             .put("mode", sessionMode)
             .put("message", message)
-            .put("supportsMultiWindow", multiWindow)
+            .put("supportsMultiWindow", multiWindow && targetSupportsMultiWindow)
             .put("supportsFreeform", freeformAvailable)
+            .put("launcherActivity", launcherActivity ?: JSONObject.NULL)
+            .put("fallbackReason", fallbackReason ?: JSONObject.NULL)
+            .put("windowControlCapability", windowControlCapability)
             .toString()
+    }
+
+    private fun launchStandardActivity(intent: Intent, label: String, packageName: String): String? {
+        return try {
+            context.startActivity(intent)
+            null
+        } catch (_: ActivityNotFoundException) {
+            errorJson("failed", "Activity utama tidak ditemukan untuk $label ($packageName).")
+        } catch (_: SecurityException) {
+            errorJson("failed", "Sistem Android membatasi peluncuran langsung untuk $label ($packageName).")
+        } catch (err: Exception) {
+            errorJson("failed", err.message ?: "Gagal menjalankan Activity Android untuk $label.")
+        }
     }
 
     fun updateSession(
@@ -448,6 +510,9 @@ class UniversalFloatingWindowEngine(private val context: Context) {
                     .put("zIndex", s.zIndex)
                     .put("supportsMultiWindow", s.supportsMultiWindow)
                     .put("supportsPip", s.supportsPip)
+                    .put("launcherActivity", s.launcherActivity ?: JSONObject.NULL)
+                    .put("fallbackReason", s.fallbackReason ?: JSONObject.NULL)
+                    .put("windowControlCapability", s.windowControlCapability)
                     .put("launchedAt", s.launchedAt)
                     .put("lastUpdatedAt", s.lastUpdatedAt)
             )
@@ -477,6 +542,9 @@ class UniversalFloatingWindowEngine(private val context: Context) {
         height: Int,
         supportsMultiWindow: Boolean,
         supportsPip: Boolean,
+        launcherActivity: String?,
+        fallbackReason: String?,
+        windowControlCapability: String,
     ) {
         if (!sessions.containsKey(packageName) && sessions.size >= MAX_TRACKED_SESSIONS) {
             val oldest = sessions.keys.firstOrNull()
@@ -498,6 +566,9 @@ class UniversalFloatingWindowEngine(private val context: Context) {
             zIndex = nextZ++,
             supportsMultiWindow = supportsMultiWindow,
             supportsPip = supportsPip,
+            launcherActivity = launcherActivity,
+            fallbackReason = fallbackReason,
+            windowControlCapability = windowControlCapability,
             launchedAt = sessions[packageName]?.launchedAt ?: System.currentTimeMillis(),
             lastUpdatedAt = System.currentTimeMillis(),
         )

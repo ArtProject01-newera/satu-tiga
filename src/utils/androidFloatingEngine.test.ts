@@ -197,6 +197,35 @@ test('launchUniversalAndroidApp reports Web Preview honestly and handles native 
     );
     assert.equal(fallbackRes.ok, true);
     assert.equal(fallbackRes.mode, 'fullscreen_fallback');
+
+    // Native Android bridge returning multi_window fallback with metadata
+    (globalThis as { window?: unknown }).window = {
+      NexoraAndroidBridge: {
+        launchAndroidAppWithOptions: () =>
+          JSON.stringify({
+            status: 'multi_window',
+            mode: 'multi_window_fallback',
+            message: 'Fallback multi-window',
+            supportsMultiWindow: true,
+            supportsFreeform: false,
+            launcherActivity: 'com.whatsapp.Main',
+            fallbackReason: 'freeform_feature_unavailable',
+            windowControlCapability: 'system_managed_only',
+          }),
+      },
+    };
+    const multiWindowRes = launchUniversalAndroidApp(
+      sampleApps[0],
+      'floating',
+      computeCascadeBounds(0, 960, 540)
+    );
+    assert.equal(multiWindowRes.ok, true);
+    assert.equal(multiWindowRes.status, 'multi_window');
+    assert.equal(multiWindowRes.mode, 'multi_window_fallback');
+    assert.equal(multiWindowRes.fallbackReason, 'freeform_feature_unavailable');
+    assert.equal(multiWindowRes.windowControlCapability, 'system_managed_only');
+    assert.equal(multiWindowRes.session?.launcherActivity, 'com.whatsapp.Main');
+    assert.equal(multiWindowRes.session?.mode, 'multi_window_fallback');
   } finally {
     (globalThis as { window?: unknown }).window = originalWindow;
   }
