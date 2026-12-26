@@ -78,16 +78,17 @@ DISK_REPORT="$WORK_TMP/disk-usage.txt"
 
 {
   echo "=== Disk Space (df -h) ==="
-  df -h "$MESA_OUT" "$DIST_DIR" "${TMPDIR:-/tmp}"
+  df -h "$MESA_OUT" "$DIST_DIR" "$WORK_TMP" || echo "WARNING: non-critical df -h diagnostic unavailable"
   echo ""
   echo "=== Inodes (df -i) ==="
-  df -i "$MESA_OUT" "$DIST_DIR" "${TMPDIR:-/tmp}"
+  df -i "$MESA_OUT" "$DIST_DIR" "$WORK_TMP" || echo "WARNING: non-critical df -i diagnostic unavailable"
   echo ""
-  echo "=== Directory Sizes ==="
-  du -sh "$MESA_OUT" "$DIST_DIR" "${TMPDIR:-/tmp}"
-  if [ -n "$BUILD_DIR" ] && [ -d "$BUILD_DIR" ]; then
-    du -sh "$BUILD_DIR"
-  fi
+  echo "=== Directory Sizes (owned build/output dirs only; never scan /tmp) ==="
+  for d in "$MESA_OUT" "$DIST_DIR" "$WORK_TMP" "$BUILD_DIR"; do
+    if [ -n "$d" ] && [ -d "$d" ]; then
+      du -sh "$d" || echo "WARNING: non-critical du diagnostic skipped for $d"
+    fi
+  done
 } | tee "$DISK_REPORT"
 
 # Check available space in destination directory (>= 256 MB recommended for safe staging + xz)
@@ -209,6 +210,7 @@ TMP_ARCHIVE="$(mktemp "${DIST_DIR}/.tmp-${ARCHIVE_NAME}.XXXXXX")"
 
 echo "Creating archive atomically: $ARCHIVE_PATH"
 tar -cJf "$TMP_ARCHIVE" -C "$STAGE_DIR" .
+chmod 0644 "$TMP_ARCHIVE"
 mv -f "$TMP_ARCHIVE" "$ARCHIVE_PATH"
 TMP_ARCHIVE=""
 

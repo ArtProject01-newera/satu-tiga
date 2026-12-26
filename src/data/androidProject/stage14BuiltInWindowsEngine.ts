@@ -2098,6 +2098,7 @@ class RuntimePackageManager(
     companion object {
         const val DEFAULT_RUNTIME_RELEASES_API_URL =
             "https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=20"
+        val ALLOWED_COMPONENT_ABIS = setOf("arm64-v8a", "armeabi-v7a", "x64+x32-pe-dll")
     }
 
     /**
@@ -2227,10 +2228,6 @@ class RuntimePackageManager(
             throw IllegalStateException("Gagal memindahkan staging ke direktori runtime aktif (rollback dilakukan).")
         }
         backupDir.deleteRecursively()
-    }
-
-    companion object {
-        val ALLOWED_COMPONENT_ABIS = setOf("arm64-v8a", "armeabi-v7a", "x64+x32-pe-dll")
     }
 }
 `,

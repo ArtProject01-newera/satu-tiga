@@ -147,10 +147,12 @@ jobs:
             -DNO_LIB_INSTALL=ON \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
             -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/box64-out"
-          cmake --build "$RUNNER_TEMP/box64-build" --parallel "$JOBS"
+          cmake --build "$RUNNER_TEMP/box64-build" --parallel "$JOBS" 2>&1 | tee "$RUNNER_TEMP/box64-build.log"
           ccache -s || true
+          test -s "$RUNNER_TEMP/box64-build/box64"
           mkdir -p "$RUNNER_TEMP/box64-out/bin"
           cp "$RUNNER_TEMP/box64-build/box64" "$RUNNER_TEMP/box64-out/bin/box64"
+          chmod +x "$RUNNER_TEMP/box64-out/bin/box64"
 
       - name: Verify ELF64 AArch64, Bionic linkage & package Box64 (.tar.xz)
         shell: bash
@@ -158,8 +160,11 @@ jobs:
           set -euo pipefail
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           READELF="$LLVM_BIN/llvm-readelf"
-          BIN_FILE=$(find "$RUNNER_TEMP/box64-out" "$RUNNER_TEMP/box64-build" -maxdepth 4 -type f -name "box64" | head -n1 || true)
-          test -n "$BIN_FILE" && test -s "$BIN_FILE"
+          BIN_FILE=$(find "$RUNNER_TEMP/box64-out" "$RUNNER_TEMP/box64-build" -maxdepth 4 -type f -name "box64" -print -quit)
+          if [ -z "$BIN_FILE" ] || [ ! -f "$BIN_FILE" ] || [ ! -s "$BIN_FILE" ]; then
+            echo "ERROR: Compiled box64 ARM64 executable not found or empty." >&2
+            exit 1
+          fi
 
           "$READELF" -h "$BIN_FILE" | tee "$RUNNER_TEMP/box64-elf-header.txt"
           grep -q "ELF64" "$RUNNER_TEMP/box64-elf-header.txt"
@@ -169,8 +174,8 @@ jobs:
             exit 1
           fi
           "$READELF" -d "$BIN_FILE" | tee "$RUNNER_TEMP/box64-elf-dynamic.txt"
-          if grep -qE "libc\.so\.6|ld-linux" "$RUNNER_TEMP/box64-elf-dynamic.txt"; then
-            echo "ERROR: Box64 ARM64 tertaut ke glibc Linux, bukan Android Bionic."
+          if grep -qE "libc\.so\.6|ld-linux|/system/lib/" "$RUNNER_TEMP/box64-elf-dynamic.txt"; then
+            echo "ERROR: Box64 ARM64 tertaut ke glibc Linux atau /system/lib/ 32-bit, bukan Android Bionic 64-bit."
             exit 1
           fi
           "$READELF" -l "$BIN_FILE" | tee "$RUNNER_TEMP/box64-elf-segments.txt"
@@ -178,20 +183,27 @@ jobs:
           SAFE_VER="${BOX64_REF//\//-}"
           STAGE="$RUNNER_TEMP/stage-box64"
           mkdir -p "$STAGE/bin" "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime"
-          cp "$BIN_FILE" "$STAGE/bin/box64"
+          cp -a "$BIN_FILE" "$STAGE/bin/box64"
+          chmod +x "$STAGE/bin/box64"
           cp "$RUNNER_TEMP/box64-elf-header.txt" "$RUNNER_TEMP/box64-elf-dynamic.txt" "$RUNNER_TEMP/box64-elf-segments.txt" "$STAGE/meta/"
 
           ARCHIVE_NAME="box64-${SAFE_VER}-android-arm64-bionic.tar.xz"
           ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
-          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
+          TMP_ARCHIVE=$(mktemp "$GITHUB_WORKSPACE/dist-runtime/.tmp-${ARCHIVE_NAME}.XXXXXX")
+          trap 'rm -f "$TMP_ARCHIVE"' EXIT
+          tar -C "$STAGE" -cJf "$TMP_ARCHIVE" .
+          mv -f "$TMP_ARCHIVE" "$ARCHIVE_PATH"
           test -s "$ARCHIVE_PATH"
           xz -t "$ARCHIVE_PATH"
           tar -tJf "$ARCHIVE_PATH" > "$RUNNER_TEMP/box64-archive-list.txt"
           grep -q "bin/box64" "$RUNNER_TEMP/box64-archive-list.txt"
+          SHA256_HEX=$(sha256sum "$ARCHIVE_PATH" | tee "$GITHUB_WORKSPACE/dist-runtime/${ARCHIVE_NAME}.sha256" | awk '{print $1}')
+          FILE_SIZE_BYTES=$(wc -c < "$ARCHIVE_PATH" | tr -d '[:space:]')
 
-          ARCHIVE_NAME="$ARCHIVE_NAME" BOX64_REF="$BOX64_REF" SEG_PATH="$RUNNER_TEMP/box64-elf-segments.txt" \
+          ARCHIVE_NAME="$ARCHIVE_NAME" BOX64_REF="$BOX64_REF" SHA256_HEX="$SHA256_HEX" FILE_SIZE_BYTES="$FILE_SIZE_BYTES" \
+          DYN_PATH="$RUNNER_TEMP/box64-elf-dynamic.txt" SEG_PATH="$RUNNER_TEMP/box64-elf-segments.txt" \
           python3 - <<'PY'
-          import json, os
+          import json, os, re
           aligns = []
           with open(os.environ["SEG_PATH"], "r", encoding="utf-8") as sf:
               for line in sf:
@@ -199,6 +211,13 @@ jobs:
                       parts = line.split()
                       if parts and parts[-1].startswith("0x"):
                           aligns.append(int(parts[-1], 16))
+          deps = []
+          with open(os.environ["DYN_PATH"], "r", encoding="utf-8") as df:
+              for line in df:
+                  if "(NEEDED)" in line:
+                      m = re.search(r"\[([^\]]+)\]", line)
+                      if m and m.group(1) not in deps:
+                          deps.append(m.group(1))
           max_align = max(aligns) if aligns else None
           meta = {
               "id": "box64-dynarec",
@@ -209,6 +228,10 @@ jobs:
               "target": "android-bionic-api29",
               "license": "MIT",
               "fileName": os.environ["ARCHIVE_NAME"],
+              "fileSizeBytes": int(os.environ["FILE_SIZE_BYTES"]),
+              "sha256": os.environ["SHA256_HEX"],
+              "dependencies": deps,
+              "verificationStatus": "VERIFIED",
               "maxLoadAlignBytes": max_align,
               "pageSize16kAligned": all(a >= 16384 for a in aligns) if aligns else None,
           }
@@ -216,6 +239,18 @@ jobs:
           with open(out_path, "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
           PY
+
+      - name: Upload Box64 ARM64 diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: box64-arm64-diagnostics
+          path: |
+            ${{ runner.temp }}/box64-build.log
+            ${{ runner.temp }}/box64-elf-header.txt
+            ${{ runner.temp }}/box64-elf-dynamic.txt
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload Box64 ARM64 artifact
         uses: actions/upload-artifact@v6
@@ -552,8 +587,8 @@ jobs:
           PY
           mkdir -p "$RUNNER_TEMP/wine-android-build/nls"
           cp -f "$RUNNER_TEMP/wine-tools/nls/locale.nls" "$RUNNER_TEMP/wine-android-build/nls/locale.nls"
-          make -j"$JOBS"
-          make install
+          make -j"$JOBS" 2>&1 | tee "$RUNNER_TEMP/wine64-build.log"
+          make install 2>&1 | tee -a "$RUNNER_TEMP/wine64-build.log"
           ccache -s || true
 
       - name: Verify ELF64 AArch64, Bionic linkage & package Wine (.tar.xz)
@@ -562,8 +597,16 @@ jobs:
           set -euo pipefail
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           READELF="$LLVM_BIN/llvm-readelf"
-          WINE_BIN=$(find "$RUNNER_TEMP/wine-out" -type f \( -name "wine" -o -name "wine64" \) | head -n1 || true)
-          test -n "$WINE_BIN" && test -s "$WINE_BIN"
+          if [ ! -d "$RUNNER_TEMP/wine-out" ]; then
+            echo "ERROR: Wine ARM64 output directory missing: $RUNNER_TEMP/wine-out" >&2
+            exit 1
+          fi
+          WINE_BIN=$(find "$RUNNER_TEMP/wine-out" -type f \( -name "wine" -o -name "wine64" \) -print -quit)
+          if [ -z "$WINE_BIN" ] || [ ! -f "$WINE_BIN" ] || [ ! -s "$WINE_BIN" ]; then
+            echo "ERROR: Compiled Wine ARM64 executable not found under $RUNNER_TEMP/wine-out" >&2
+            find "$RUNNER_TEMP/wine-out" -maxdepth 4 >&2
+            exit 1
+          fi
 
           "$READELF" -h "$WINE_BIN" | tee "$RUNNER_TEMP/wine-elf-header.txt"
           grep -q "ELF64" "$RUNNER_TEMP/wine-elf-header.txt"
@@ -573,8 +616,8 @@ jobs:
             exit 1
           fi
           "$READELF" -d "$WINE_BIN" | tee "$RUNNER_TEMP/wine-elf-dynamic.txt"
-          if grep -qE "libc\.so\.6|ld-linux" "$RUNNER_TEMP/wine-elf-dynamic.txt"; then
-            echo "ERROR: Wine ARM64 tertaut ke glibc Linux, bukan Android Bionic."
+          if grep -qE "libc\.so\.6|ld-linux|/system/lib/" "$RUNNER_TEMP/wine-elf-dynamic.txt"; then
+            echo "ERROR: Wine ARM64 tertaut ke glibc Linux atau /system/lib/ 32-bit, bukan Android Bionic 64-bit."
             exit 1
           fi
           "$READELF" -l "$WINE_BIN" | tee "$RUNNER_TEMP/wine-elf-segments.txt"
@@ -584,15 +627,28 @@ jobs:
           cp "$RUNNER_TEMP/wine-elf-header.txt" "$RUNNER_TEMP/wine-elf-dynamic.txt" "$RUNNER_TEMP/wine-elf-segments.txt" "$RUNNER_TEMP/wine-out/meta/"
           ARCHIVE_NAME="wine-${SAFE_VER}-android-arm64-bionic.tar.xz"
           ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime/$ARCHIVE_NAME"
-          tar -C "$RUNNER_TEMP/wine-out" -cJf "$ARCHIVE_PATH" .
+          TMP_ARCHIVE=$(mktemp "$GITHUB_WORKSPACE/dist-runtime/.tmp-${ARCHIVE_NAME}.XXXXXX")
+          trap 'rm -f "$TMP_ARCHIVE"' EXIT
+          tar -C "$RUNNER_TEMP/wine-out" -cJf "$TMP_ARCHIVE" .
+          mv -f "$TMP_ARCHIVE" "$ARCHIVE_PATH"
           test -s "$ARCHIVE_PATH"
           xz -t "$ARCHIVE_PATH"
           tar -tJf "$ARCHIVE_PATH" > "$RUNNER_TEMP/wine-archive-list.txt"
           grep -qE "bin/wine(64)?$" "$RUNNER_TEMP/wine-archive-list.txt"
+          SHA256_HEX=$(sha256sum "$ARCHIVE_PATH" | tee "$GITHUB_WORKSPACE/dist-runtime/${ARCHIVE_NAME}.sha256" | awk '{print $1}')
+          FILE_SIZE_BYTES=$(wc -c < "$ARCHIVE_PATH" | tr -d '[:space:]')
 
-          ARCHIVE_NAME="$ARCHIVE_NAME" WINE_REF="$WINE_REF" \
+          ARCHIVE_NAME="$ARCHIVE_NAME" WINE_REF="$WINE_REF" SHA256_HEX="$SHA256_HEX" FILE_SIZE_BYTES="$FILE_SIZE_BYTES" \
+          DYN_PATH="$RUNNER_TEMP/wine-elf-dynamic.txt" \
           python3 - <<'PY'
-          import json, os
+          import json, os, re
+          deps = []
+          with open(os.environ["DYN_PATH"], "r", encoding="utf-8") as df:
+              for line in df:
+                  if "(NEEDED)" in line:
+                      m = re.search(r"\[([^\]]+)\]", line)
+                      if m and m.group(1) not in deps:
+                          deps.append(m.group(1))
           meta = {
               "id": "wine-arm64",
               "name": "Wine Runtime",
@@ -602,11 +658,27 @@ jobs:
               "target": "android-bionic-api29-arm64ec",
               "license": "LGPL-2.1-or-later",
               "fileName": os.environ["ARCHIVE_NAME"],
+              "fileSizeBytes": int(os.environ["FILE_SIZE_BYTES"]),
+              "sha256": os.environ["SHA256_HEX"],
+              "dependencies": deps,
+              "verificationStatus": "VERIFIED",
           }
           out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime", "wine.meta.json")
           with open(out_path, "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
           PY
+
+      - name: Upload Wine ARM64 diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: wine-arm64-diagnostics
+          path: |
+            ${{ runner.temp }}/wine64-build.log
+            ${{ runner.temp }}/wine-elf-header.txt
+            ${{ runner.temp }}/wine-elf-dynamic.txt
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload Wine ARM64 artifact
         uses: actions/upload-artifact@v6
@@ -682,7 +754,7 @@ jobs:
           endian = 'little'
           EOF
 
-      - name: Compile Mesa/Turnip ARM64 & package (.tar.xz)
+      - name: Compile Mesa/Turnip ARM64 (Meson & Ninja)
         shell: bash
         run: |
           set -euo pipefail
@@ -708,11 +780,15 @@ jobs:
             -Dglx=disabled \
             -Dllvm=disabled \
             -Dshared-glapi=disabled \
-            -Dzstd=disabled
-          ninja -C "$RUNNER_TEMP/mesa-build" -j"$JOBS"
-          ninja -C "$RUNNER_TEMP/mesa-build" install
+            -Dzstd=disabled 2>&1 | tee "$RUNNER_TEMP/mesa-turnip64-compile.log"
+          ninja -C "$RUNNER_TEMP/mesa-build" -j"$JOBS" 2>&1 | tee -a "$RUNNER_TEMP/mesa-turnip64-compile.log"
+          ninja -C "$RUNNER_TEMP/mesa-build" install 2>&1 | tee -a "$RUNNER_TEMP/mesa-turnip64-compile.log"
           ccache -s || true
 
+      - name: Validate ELF64 AArch64 & package Mesa/Turnip ARM64 (.tar.xz)
+        shell: bash
+        run: |
+          set -euo pipefail
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           chmod +x scripts/package_mesa_turnip.sh
           bash scripts/package_mesa_turnip.sh \
@@ -730,6 +806,7 @@ jobs:
         with:
           name: mesa-turnip-arm64-diagnostics
           path: |
+            ${{ runner.temp }}/mesa-turnip64-compile.log
             ${{ runner.temp }}/mesa-turnip64-package.log
             dist-runtime/mesa-turnip-build-report.txt
           if-no-files-found: warn
@@ -1042,6 +1119,7 @@ jobs:
             echo "ERROR: Diharapkan tepat 4 arsip ARM64/PE, ditemukan: ${#ARCHIVES[@]} (${ARCHIVES[*]:-none})"
             exit 1
           fi
+          xz -t "${ARCHIVES[@]}"
           sha256sum "${ARCHIVES[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
@@ -1062,6 +1140,9 @@ jobs:
               abi = meta.get("androidAbi") or meta.get("architecture")
               if abi in {"armeabi-v7a", "armv7"}:
                   raise SystemExit(f"ERROR: Kontaminasi ARMv7 terdeteksi pada manifest ARM64: {cid} ({abi})")
+              status = meta.get("verificationStatus")
+              if status is not None and status != "VERIFIED":
+                  raise SystemExit(f"ERROR: Komponen ARM64 belum terverifikasi: {cid} ({status})")
               fname = meta["fileName"]
               if not os.path.isfile(fname):
                   raise SystemExit(f"ERROR: File arsip tidak ditemukan: {fname}")
@@ -1072,6 +1153,10 @@ jobs:
               with open(fname, "rb") as af:
                   for chunk in iter(lambda: af.read(1024 * 1024), b""):
                       h.update(chunk)
+              actual_sha = h.hexdigest()
+              meta_sha = meta.get("sha256")
+              if meta_sha and meta_sha.lower() != actual_sha.lower():
+                  raise SystemExit(f"ERROR: SHA-256 mismatch untuk {cid} ({fname}): meta={meta_sha}, actual={actual_sha}")
               found_ids.add(cid)
               components.append({
                   "id": cid,
@@ -1084,7 +1169,7 @@ jobs:
                   "fileName": fname,
                   "fileSizeBytes": size_bytes,
                   "downloadUrl": f"{base_url}/{urllib.parse.quote(fname, safe='')}",
-                  "sha256": h.hexdigest(),
+                  "sha256": actual_sha,
               })
 
           missing = expected_ids - found_ids
@@ -1232,8 +1317,11 @@ jobs:
           set -euo pipefail
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           READELF="$LLVM_BIN/llvm-readelf"
-          BIN_FILE=$(find "$RUNNER_TEMP/box86-out" "$RUNNER_TEMP/box86-build" -maxdepth 4 -type f -name "box86" | head -n1 || true)
-          test -n "$BIN_FILE" && test -s "$BIN_FILE"
+          BIN_FILE=$(find "$RUNNER_TEMP/box86-out" "$RUNNER_TEMP/box86-build" -maxdepth 4 -type f -name "box86" -print -quit)
+          if [ -z "$BIN_FILE" ] || [ ! -f "$BIN_FILE" ] || [ ! -s "$BIN_FILE" ]; then
+            echo "ERROR: Compiled box86 ARMv7 executable not found or empty." >&2
+            exit 1
+          fi
           "$READELF" -h "$BIN_FILE" | tee "$RUNNER_TEMP/box86-elf-header.txt"
           grep -q "ELF32" "$RUNNER_TEMP/box86-elf-header.txt"
           grep -qE "Machine:[[:space:]]+ARM$" "$RUNNER_TEMP/box86-elf-header.txt"
@@ -1251,19 +1339,27 @@ jobs:
           SAFE_VER="${BOX86_REF//\//-}"
           STAGE="$RUNNER_TEMP/stage-box86"
           mkdir -p "$STAGE/bin" "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime-armv7"
-          cp "$BIN_FILE" "$STAGE/bin/box86"
+          cp -a "$BIN_FILE" "$STAGE/bin/box86"
+          chmod +x "$STAGE/bin/box86"
           cp "$RUNNER_TEMP/box86-elf-header.txt" "$RUNNER_TEMP/box86-elf-dynamic.txt" "$RUNNER_TEMP/box86-elf-segments.txt" "$STAGE/meta/"
           ARCHIVE_NAME="box86-${SAFE_VER}-android-armv7-bionic.tar.xz"
           ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME"
-          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
+          TMP_ARCHIVE=$(mktemp "$GITHUB_WORKSPACE/dist-runtime-armv7/.tmp-${ARCHIVE_NAME}.XXXXXX")
+          trap 'rm -f "$TMP_ARCHIVE"' EXIT
+          tar -C "$STAGE" -cJf "$TMP_ARCHIVE" .
+          chmod 0644 "$TMP_ARCHIVE"
+          mv -f "$TMP_ARCHIVE" "$ARCHIVE_PATH"
           test -s "$ARCHIVE_PATH"
           xz -t "$ARCHIVE_PATH"
           tar -tJf "$ARCHIVE_PATH" > "$RUNNER_TEMP/box86-archive-list.txt"
           grep -q "bin/box86" "$RUNNER_TEMP/box86-archive-list.txt"
+          SHA256_HEX=$(sha256sum "$ARCHIVE_PATH" | tee "$GITHUB_WORKSPACE/dist-runtime-armv7/${ARCHIVE_NAME}.sha256" | awk '{print $1}')
+          FILE_SIZE_BYTES=$(wc -c < "$ARCHIVE_PATH" | tr -d '[:space:]')
 
-          ARCHIVE_NAME="$ARCHIVE_NAME" BOX86_REF="$BOX86_REF" SEG_PATH="$RUNNER_TEMP/box86-elf-segments.txt" \
+          ARCHIVE_NAME="$ARCHIVE_NAME" BOX86_REF="$BOX86_REF" SHA256_HEX="$SHA256_HEX" FILE_SIZE_BYTES="$FILE_SIZE_BYTES" \
+          DYN_PATH="$RUNNER_TEMP/box86-elf-dynamic.txt" SEG_PATH="$RUNNER_TEMP/box86-elf-segments.txt" \
           python3 - <<'PY'
-          import json, os
+          import json, os, re
           aligns = []
           with open(os.environ["SEG_PATH"], "r", encoding="utf-8") as sf:
               for line in sf:
@@ -1271,6 +1367,13 @@ jobs:
                       parts = line.split()
                       if parts and parts[-1].startswith("0x"):
                           aligns.append(int(parts[-1], 16))
+          deps = []
+          with open(os.environ["DYN_PATH"], "r", encoding="utf-8") as df:
+              for line in df:
+                  if "(NEEDED)" in line:
+                      m = re.search(r"\[([^\]]+)\]", line)
+                      if m and m.group(1) not in deps:
+                          deps.append(m.group(1))
           max_align = max(aligns) if aligns else None
           meta = {
               "id": "box86-dynarec",
@@ -1281,8 +1384,12 @@ jobs:
               "target": "x86",
               "license": "MIT",
               "fileName": os.environ["ARCHIVE_NAME"],
+              "fileSizeBytes": int(os.environ["FILE_SIZE_BYTES"]),
+              "sha256": os.environ["SHA256_HEX"],
+              "dependencies": deps,
               "maxLoadAlignBytes": max_align,
               "pageSize4kAligned": all(a >= 4096 for a in aligns) if aligns else None,
+              "verificationStatus": "VERIFIED",
           }
           out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime-armv7", "box86.meta.json")
           with open(out_path, "w", encoding="utf-8") as f:
@@ -1520,7 +1627,8 @@ jobs:
             --without-x --without-wayland --without-freetype --without-alsa --without-pulse --without-oss \
             --without-udev --without-dbus --without-cups --without-sane --without-gphoto \
             --without-gstreamer --without-krb5 --without-ldap \
-            --prefix="$RUNNER_TEMP/wine32-out"
+            --prefix="$RUNNER_TEMP/wine32-out" \
+            --exec-prefix="$RUNNER_TEMP/wine32-out" 2>&1 | tee "$RUNNER_TEMP/wine32-build.log"
           # Lewati target opsional dlls/wineandroid.drv/wine-debug.apk (AGP 2.2.1 lawas).
           python3 - "$RUNNER_TEMP/wine32-build/Makefile" <<'PY'
           import pathlib, re, sys
@@ -1566,9 +1674,38 @@ jobs:
           PY
           mkdir -p "$RUNNER_TEMP/wine32-build/nls"
           cp -f "$RUNNER_TEMP/wine-tools-build/nls/locale.nls" "$RUNNER_TEMP/wine32-build/nls/locale.nls"
-          make -j"$JOBS"
-          make install
+          make -j"$JOBS" 2>&1 | tee -a "$RUNNER_TEMP/wine32-build.log"
+          make install 2>&1 | tee -a "$RUNNER_TEMP/wine32-build.log"
           ccache -s || true
+
+          # Record exact install layout (note: Wine Android defaults exec_prefix to ${prefix}/armeabi-v7a unless --exec-prefix is passed).
+          {
+            echo "=== wine32-out layout ==="
+            if [ -d "$RUNNER_TEMP/wine32-out" ]; then
+              find "$RUNNER_TEMP/wine32-out" -maxdepth 4 | head -n 160
+            else
+              echo "MISSING: $RUNNER_TEMP/wine32-out"
+            fi
+            echo "=== wine32-build/loader layout ==="
+            if [ -d "$RUNNER_TEMP/wine32-build/loader" ]; then
+              ls -la "$RUNNER_TEMP/wine32-build/loader"
+            else
+              echo "MISSING: $RUNNER_TEMP/wine32-build/loader"
+            fi
+            echo "=== Key Makefile variables ==="
+            grep -E '^(WINELOADER_PROGRAMS|prefix|exec_prefix|bindir|libdir|HOST_ARCH|PE_ARCHS|enable_loader)[[:space:]]*=' "$RUNNER_TEMP/wine32-build/Makefile" || true
+          } | tee "$RUNNER_TEMP/wine32-layout.txt"
+
+          # Verify Wine was genuinely installed by `make install` (never create bin/ or dummy executables).
+          if [ ! -s "$RUNNER_TEMP/wine32-out/bin/wine" ]; then
+            echo "ERROR: Expected Wine 32-bit executable not found at $RUNNER_TEMP/wine32-out/bin/wine after make install." >&2
+            if [ -s "$RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wine" ]; then
+              echo "DIAGNOSTIC: Wine installed under Android ABI exec_prefix at $RUNNER_TEMP/wine32-out/armeabi-v7a/bin/wine" >&2
+            fi
+            echo "=== Tail of wine32-build.log ===" >&2
+            tail -n 80 "$RUNNER_TEMP/wine32-build.log" >&2
+            exit 1
+          fi
 
       - name: Verify ELF32 ARM Wine 32-bit, Bionic linkage & package (.tar.xz)
         shell: bash
@@ -1576,8 +1713,22 @@ jobs:
           set -euo pipefail
           LLVM_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           READELF="$LLVM_BIN/llvm-readelf"
-          WINE_BIN=$(find "$RUNNER_TEMP/wine32-out/bin" -type f -name "wine" | head -n1 || true)
-          test -n "$WINE_BIN" && test -s "$WINE_BIN"
+          WINE_BIN="$RUNNER_TEMP/wine32-out/bin/wine"
+          WINESERVER_BIN="$RUNNER_TEMP/wine32-out/bin/wineserver"
+          if [ ! -d "$RUNNER_TEMP/wine32-out/bin" ]; then
+            echo "ERROR: $RUNNER_TEMP/wine32-out/bin does not exist; aborting before ELF validation." >&2
+            exit 1
+          fi
+          if [ ! -f "$WINE_BIN" ] || [ ! -s "$WINE_BIN" ]; then
+            echo "ERROR: Wine 32-bit executable missing or empty at $WINE_BIN." >&2
+            ls -la "$RUNNER_TEMP/wine32-out/bin" >&2
+            exit 1
+          fi
+          if [ ! -f "$WINESERVER_BIN" ] || [ ! -s "$WINESERVER_BIN" ]; then
+            echo "ERROR: wineserver executable missing or empty at $WINESERVER_BIN." >&2
+            ls -la "$RUNNER_TEMP/wine32-out/bin" >&2
+            exit 1
+          fi
           "$READELF" -h "$WINE_BIN" | tee "$RUNNER_TEMP/wine32-elf-header.txt"
           grep -q "ELF32" "$RUNNER_TEMP/wine32-elf-header.txt"
           grep -qE "Machine:[[:space:]]+ARM$" "$RUNNER_TEMP/wine32-elf-header.txt"
@@ -1592,6 +1743,53 @@ jobs:
           fi
           "$READELF" -l "$WINE_BIN" | tee "$RUNNER_TEMP/wine32-elf-segments.txt"
 
+          # Audit every ELF file installed under wine32-out (skip Windows PE .dll/.exe files, but count them)
+          WINE_OUT="$RUNNER_TEMP/wine32-out" READELF="$READELF" STATS_OUT="$RUNNER_TEMP/wine32-elf-stats.json" \
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          root = os.environ["WINE_OUT"]
+          readelf = os.environ["READELF"]
+          elf_checked = 0
+          pe_count = 0
+          bad = []
+          for dirpath, _, filenames in os.walk(root):
+              for fn in sorted(filenames):
+                  full = os.path.join(dirpath, fn)
+                  if os.path.islink(full) or not os.path.isfile(full):
+                      continue
+                  try:
+                      with open(full, "rb") as f:
+                          magic = f.read(4)
+                  except OSError:
+                      continue
+                  if magic[:2] == b"MZ" and fn.lower().endswith((".dll", ".exe", ".drv", ".sys", ".cpl", ".ocx", ".acm")):
+                      pe_count += 1
+                      continue
+                  if magic != b"\x7fELF":
+                      continue
+                  elf_checked += 1
+                  hdr = subprocess.check_output([readelf, "-h", full], text=True)
+                  if "ELF64" in hdr or "AArch64" in hdr:
+                      bad.append(f"{full}: ELF64/AArch64 contamination")
+                      continue
+                  if "ELF32" not in hdr or "ARM" not in hdr:
+                      bad.append(f"{full}: unexpected ELF class/machine")
+                      continue
+                  dyn = subprocess.check_output([readelf, "-d", full], text=True)
+                  for forbidden in ("libc.so.6", "ld-linux", "/system/lib64"):
+                      if forbidden in dyn:
+                          bad.append(f"{full}: forbidden dynamic reference '{forbidden}'")
+          print(f"Verified {elf_checked} ELF32 ARM Bionic file(s) and detected {pe_count} PE module(s) under {root}")
+          if elf_checked == 0:
+              sys.exit("ERROR: No ELF32 ARM binaries found under wine32-out")
+          if bad:
+              for line in bad:
+                  print(f"ERROR: {line}", file=sys.stderr)
+              sys.exit(1)
+          with open(os.environ["STATS_OUT"], "w", encoding="utf-8") as sf:
+              json.dump({"elf32FileCount": elf_checked, "peModuleCount": pe_count}, sf)
+          PY
+
           SAFE_VER="${WINE_REF//\//-}"
           STAGE="$RUNNER_TEMP/stage-wine32"
           mkdir -p "$STAGE/meta" "$GITHUB_WORKSPACE/dist-runtime-armv7"
@@ -1599,15 +1797,31 @@ jobs:
           cp "$RUNNER_TEMP/wine32-elf-header.txt" "$RUNNER_TEMP/wine32-elf-dynamic.txt" "$RUNNER_TEMP/wine32-elf-segments.txt" "$STAGE/meta/"
           ARCHIVE_NAME="wine32-${SAFE_VER}-android-armv7-bionic.tar.xz"
           ARCHIVE_PATH="$GITHUB_WORKSPACE/dist-runtime-armv7/$ARCHIVE_NAME"
-          tar -C "$STAGE" -cJf "$ARCHIVE_PATH" .
+          TMP_ARCHIVE=$(mktemp "$GITHUB_WORKSPACE/dist-runtime-armv7/.tmp-${ARCHIVE_NAME}.XXXXXX")
+          trap 'rm -f "$TMP_ARCHIVE"' EXIT
+          tar -C "$STAGE" -cJf "$TMP_ARCHIVE" .
+          chmod 0644 "$TMP_ARCHIVE"
+          mv -f "$TMP_ARCHIVE" "$ARCHIVE_PATH"
           test -s "$ARCHIVE_PATH"
           xz -t "$ARCHIVE_PATH"
           tar -tJf "$ARCHIVE_PATH" > "$RUNNER_TEMP/wine32-archive-list.txt"
           grep -qE "bin/wine$" "$RUNNER_TEMP/wine32-archive-list.txt"
+          SHA256_HEX=$(sha256sum "$ARCHIVE_PATH" | tee "$GITHUB_WORKSPACE/dist-runtime-armv7/${ARCHIVE_NAME}.sha256" | awk '{print $1}')
+          FILE_SIZE_BYTES=$(wc -c < "$ARCHIVE_PATH" | tr -d '[:space:]')
 
-          ARCHIVE_NAME="$ARCHIVE_NAME" WINE_REF="$WINE_REF" \
+          ARCHIVE_NAME="$ARCHIVE_NAME" WINE_REF="$WINE_REF" SHA256_HEX="$SHA256_HEX" FILE_SIZE_BYTES="$FILE_SIZE_BYTES" \
+          DYN_PATH="$RUNNER_TEMP/wine32-elf-dynamic.txt" STATS_PATH="$RUNNER_TEMP/wine32-elf-stats.json" \
           python3 - <<'PY'
-          import json, os
+          import json, os, re
+          deps = []
+          with open(os.environ["DYN_PATH"], "r", encoding="utf-8") as df:
+              for line in df:
+                  if "(NEEDED)" in line:
+                      m = re.search(r"\[([^\]]+)\]", line)
+                      if m and m.group(1) not in deps:
+                          deps.append(m.group(1))
+          with open(os.environ["STATS_PATH"], "r", encoding="utf-8") as sf:
+              stats = json.load(sf)
           meta = {
               "id": "wine-arm32",
               "name": "Wine 32-bit (Android ARMv7)",
@@ -1616,12 +1830,36 @@ jobs:
               "androidAbi": "armeabi-v7a",
               "target": "x86",
               "license": "LGPL-2.1",
+              "installLayout": "standard_prefix",
+              "wineBinaryRelPath": "bin/wine",
+              "wineserverPresent": True,
+              "elf32FileCount": stats["elf32FileCount"],
+              "peModuleCount": stats["peModuleCount"],
               "fileName": os.environ["ARCHIVE_NAME"],
+              "fileSizeBytes": int(os.environ["FILE_SIZE_BYTES"]),
+              "sha256": os.environ["SHA256_HEX"],
+              "dependencies": deps,
+              "verificationStatus": "VERIFIED",
           }
           out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "dist-runtime-armv7", "wine32.meta.json")
           with open(out_path, "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
           PY
+
+      - name: Upload Wine 32-bit ARMv7 diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: wine32-armv7-diagnostics
+          path: |
+            ${{ runner.temp }}/wine32-build.log
+            ${{ runner.temp }}/wine32-layout.txt
+            ${{ runner.temp }}/wine32-build/config.log
+            ${{ runner.temp }}/wine32-elf-header.txt
+            ${{ runner.temp }}/wine32-elf-dynamic.txt
+            ${{ runner.temp }}/wine32-elf-segments.txt
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload Wine 32-bit ARMv7 artifact
         uses: actions/upload-artifact@v6
@@ -1718,9 +1956,9 @@ jobs:
             -Dglx=disabled \
             -Dllvm=disabled \
             -Dshared-glapi=disabled \
-            -Dzstd=disabled
-          ninja -C "$RUNNER_TEMP/mesa-armv7-build" -j"$JOBS"
-          ninja -C "$RUNNER_TEMP/mesa-armv7-build" install
+            -Dzstd=disabled 2>&1 | tee "$RUNNER_TEMP/mesa-turnip32-compile.log"
+          ninja -C "$RUNNER_TEMP/mesa-armv7-build" -j"$JOBS" 2>&1 | tee -a "$RUNNER_TEMP/mesa-turnip32-compile.log"
+          ninja -C "$RUNNER_TEMP/mesa-armv7-build" install 2>&1 | tee -a "$RUNNER_TEMP/mesa-turnip32-compile.log"
           ccache -s || true
 
       - name: Verify ELF32 ARM libvulkan_freedreno.so, Bionic linkage & package (.tar.xz)
@@ -1744,6 +1982,7 @@ jobs:
         with:
           name: mesa-turnip-armv7-diagnostics
           path: |
+            ${{ runner.temp }}/mesa-turnip32-compile.log
             ${{ runner.temp }}/mesa-turnip32-package.log
             dist-runtime-armv7/mesa-turnip-build-report.txt
           if-no-files-found: warn
@@ -1803,6 +2042,7 @@ jobs:
             echo "ERROR: Diharapkan tepat 3 arsip ARMv7, ditemukan: ${#ARCHIVES[@]} (${ARCHIVES[*]:-none})"
             exit 1
           fi
+          xz -t "${ARCHIVES[@]}"
           sha256sum "${ARCHIVES[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           python3 - <<'PY'
@@ -1820,6 +2060,8 @@ jobs:
               abi = meta.get("androidAbi") or meta.get("architecture")
               if abi != "armeabi-v7a":
                   raise SystemExit(f"ERROR: Kontaminasi non-ARMv7 terdeteksi pada manifest ARMv7: {cid} ({abi})")
+              if meta.get("verificationStatus") != "VERIFIED":
+                  raise SystemExit(f"ERROR: Komponen ARMv7 belum terverifikasi: {cid} ({meta.get('verificationStatus')})")
               fname = meta["fileName"]
               if not os.path.isfile(fname) or os.path.getsize(fname) <= 0:
                   raise SystemExit(f"ERROR: Arsip ARMv7 hilang/kosong: {fname}")
@@ -1827,6 +2069,10 @@ jobs:
               with open(fname, "rb") as af:
                   for chunk in iter(lambda: af.read(1024 * 1024), b""):
                       h.update(chunk)
+              actual_sha = h.hexdigest()
+              meta_sha = meta.get("sha256")
+              if not meta_sha or meta_sha.lower() != actual_sha.lower():
+                  raise SystemExit(f"ERROR: SHA-256 mismatch/missing untuk ARMv7 {cid} ({fname}): meta={meta_sha}, actual={actual_sha}")
               found_ids.add(cid)
               components.append({
                   "id": cid,
@@ -1839,7 +2085,7 @@ jobs:
                   "fileName": fname,
                   "fileSizeBytes": os.path.getsize(fname),
                   "downloadUrl": f"{base_url}/{urllib.parse.quote(fname, safe='')}",
-                  "sha256": h.hexdigest(),
+                  "sha256": actual_sha,
               })
           missing = expected_ids - found_ids
           if missing:
@@ -1889,34 +2135,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          SUMMARY_FAILED=""
+          check_job() {
+            local label="$1"
+            local status="$2"
+            local diag="$3"
+            echo "| $label | $status | $diag |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$status" = "failure" ] || [ "$status" = "cancelled" ]; then
+              SUMMARY_FAILED="${SUMMARY_FAILED}  - ${label}: ${status} (check artifact: ${diag})\n"
+            fi
+          }
           {
             echo "## NEXORA Runtime Components Build Summary"
             echo ""
-            echo "| Job | Status |"
-            echo "| --- | --- |"
-            echo "| build-box64 (ARM64) | ${{ needs.build-box64.result }} |"
-            echo "| build-wine (ARM64) | ${{ needs.build-wine.result }} |"
-            echo "| build-mesa-turnip (ARM64) | ${{ needs.build-mesa-turnip.result }} |"
-            echo "| build-dxvk (x64+x32 PE) | ${{ needs.build-dxvk.result }} |"
-            echo "| publish-release (ARM64) | ${{ needs.publish-release.result }} |"
-            echo "| build-box86-armv7 (ARMv7) | ${{ needs.build-box86-armv7.result }} |"
-            echo "| build-wine32-armv7 (ARMv7) | ${{ needs.build-wine32-armv7.result }} |"
-            echo "| build-mesa-turnip-armv7 (ARMv7) | ${{ needs.build-mesa-turnip-armv7.result }} |"
-            echo "| publish-armv7-manifest (ARMv7) | ${{ needs.publish-armv7-manifest.result }} |"
+            echo "| Component / Job | Status | Diagnostics / Artifact |"
+            echo "| --- | --- | --- |"
           } >> "$GITHUB_STEP_SUMMARY"
+          check_job "build-box64 (ARM64 arm64-v8a)" "${{ needs.build-box64.result }}" "runtime-box64 / box64-arm64-diagnostics"
+          check_job "build-wine (ARM64 arm64-v8a)" "${{ needs.build-wine.result }}" "runtime-wine / wine-arm64-diagnostics"
+          check_job "build-mesa-turnip (ARM64 arm64-v8a)" "${{ needs.build-mesa-turnip.result }}" "runtime-mesa-turnip / mesa-turnip-arm64-diagnostics"
+          check_job "build-dxvk (x64+x32 PE)" "${{ needs.build-dxvk.result }}" "runtime-dxvk"
+          check_job "publish-release (ARM64)" "${{ needs.publish-release.result }}" "GitHub Release (ARM64 manifest.json)"
+          check_job "build-box86-armv7 (ARMv7 armeabi-v7a)" "${{ needs.build-box86-armv7.result }}" "runtime-box86-armv7 / box86-armv7-diagnostics"
+          check_job "build-wine32-armv7 (ARMv7 armeabi-v7a)" "${{ needs.build-wine32-armv7.result }}" "runtime-wine32-armv7 / wine32-armv7-diagnostics"
+          check_job "build-mesa-turnip-armv7 (ARMv7 armeabi-v7a)" "${{ needs.build-mesa-turnip-armv7.result }}" "runtime-turnip-armv7 / mesa-turnip-armv7-diagnostics"
+          check_job "publish-armv7-manifest (ARMv7)" "${{ needs.publish-armv7-manifest.result }}" "runtime-armv7-bundle (manifest-armv7.json)"
           cat "$GITHUB_STEP_SUMMARY"
-          for res in \
-            "${{ needs.build-box64.result }}" \
-            "${{ needs.build-wine.result }}" \
-            "${{ needs.build-mesa-turnip.result }}" \
-            "${{ needs.build-dxvk.result }}" \
-            "${{ needs.publish-release.result }}" \
-            "${{ needs.build-box86-armv7.result }}" \
-            "${{ needs.build-wine32-armv7.result }}" \
-            "${{ needs.build-mesa-turnip-armv7.result }}" \
-            "${{ needs.publish-armv7-manifest.result }}"; do
-            if [ "$res" = "failure" ] || [ "$res" = "cancelled" ]; then
-              echo "ERROR: Satu atau lebih job runtime gagal/dibatalkan ($res)."
-              exit 1
-            fi
-          done
+          if [ -n "$SUMMARY_FAILED" ]; then
+            echo ""
+            echo "ERROR: Satu atau lebih job runtime gagal/dibatalkan:"
+            printf "%b" "$SUMMARY_FAILED"
+            exit 1
+          fi

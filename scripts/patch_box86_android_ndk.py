@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Minimal, idempotent Android NDK Clang C99 patcher for upstream ptitSeb/box86 (v0.3.8).
+"""Minimal, idempotent Android NDK Clang C99 & ELF compatibility patcher for ptitSeb/box86 (v0.3.8).
 
 Fixes verified compile errors & UB diagnostics on Android NDK r27c (Clang, target
-armv7a-none-linux-androideabi29) without suppressing compiler warnings or altering
-x86 emulation semantics:
+armv7a-none-linux-androideabi29) without suppressing compiler warnings, disabling
+ELF parser functionality, or altering x86 emulation semantics:
 
 1. C99 float classification macros in src/emu/{x86run0f.c,x86run660f.c,x86runf30f.c}:
    - Upstream v0.3.8 uses non-standard `isnanf()` / `isinff()` and only declares
      them under `#ifdef TERMUX`, not `#ifdef ANDROID`.
-   - Replaces call sites with standard C99 `<math.h>` type-generic macros
-     `isnan()` / `isinf()` (preserving exact IEEE-754 behavior for float operands,
-     matching existing calls in the same files).
+   - Replaces call sites (never `#ifdef TERMUX` prototypes) with standard C99
+     `<math.h>` type-generic macros `isnan()` / `isinf()`.
 
 2. Out-of-bounds `ED->word[2]` (-Warray-bounds) in src/emu/x86run0f.c (SGDT / SIDT):
    - `reg32_t` defines `uint16_t word[2]` (4 bytes), while x86 SGDT/SIDT write a
@@ -19,7 +18,14 @@ x86 emulation semantics:
      6-byte `memcpy((void*)(uintptr_t)ED, ...)` (test->mem is 16 bytes under
      TEST_INTERPRETER), leaving `reg32_t` size and modrm.h untouched.
 
-3. Verifies `<math.h>` / `<string.h>` includes and `libm` (`m`) linkage in CMakeLists.txt.
+3. Missing `SHT_CHECKSUM` macro in src/elfs/elfload_dump.c:
+   - Android NDK Bionic `<elf.h>` defines `SHT_GNU_versym` and `SHT_GNU_ATTRIBUTES`
+     but omits `SHT_CHECKSUM`, and upstream only guards it with `#ifndef TERMUX`.
+   - Adds the standard GNU/SysV ELF fallback definition `#define SHT_CHECKSUM 0x6ffffff8`
+     (matching glibc `<elf.h>` and LLVM ELF constants) so the ELF section dumper
+     retains full `SHT_CHECKSUM` support instead of removing it.
+
+4. Verifies `<math.h>` / `<string.h>` includes and `libm` (`m`) linkage in CMakeLists.txt.
 """
 
 from __future__ import annotations
@@ -32,6 +38,16 @@ EMU_FILES = (
     "src/emu/x86run0f.c",
     "src/emu/x86run660f.c",
     "src/emu/x86runf30f.c",
+)
+
+ELF_DUMP_FILE = "src/elfs/elfload_dump.c"
+SHT_CHECKSUM_FALLBACK = (
+    "#include <elf.h>\n"
+    "\n"
+    "/* Android NDK Bionic <elf.h> omits SHT_CHECKSUM; standard SysV/GNU value is 0x6ffffff8. */\n"
+    "#ifndef SHT_CHECKSUM\n"
+    "#define SHT_CHECKSUM 0x6ffffff8\n"
+    "#endif\n"
 )
 
 SGDT_OLD = (
@@ -111,6 +127,27 @@ def patch_emu_file(root: pathlib.Path, rel_path: str) -> dict[str, int]:
     }
 
 
+def patch_elf_dump(root: pathlib.Path) -> int:
+    path = root / ELF_DUMP_FILE
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing expected Box86 file: {path}")
+
+    text = path.read_text(encoding="utf-8")
+    if "#include <elf.h>" not in text:
+        raise RuntimeError(f"{ELF_DUMP_FILE} does not include <elf.h>")
+    if "#define SHT_CHECKSUM 0x6ffffff8" in text:
+        return 0
+    if "GO(SHT_CHECKSUM)" not in text:
+        raise RuntimeError(f"Expected GO(SHT_CHECKSUM) not found in {ELF_DUMP_FILE}")
+
+    new_text = text.replace("#include <elf.h>\n", SHT_CHECKSUM_FALLBACK, 1)
+    if new_text == text:
+        raise RuntimeError(f"Failed to insert SHT_CHECKSUM fallback into {ELF_DUMP_FILE}")
+
+    path.write_text(new_text, encoding="utf-8")
+    return 1
+
+
 def verify_libm_linkage(root: pathlib.Path) -> None:
     cmake_path = root / "CMakeLists.txt"
     if not cmake_path.is_file():
@@ -132,7 +169,7 @@ def main(argv: list[str]) -> int:
         print(f"ERROR: Box86 source directory not found: {root}", file=sys.stderr)
         return 1
 
-    print(f"Patching Box86 Android NDK C99 compatibility in: {root}")
+    print(f"Patching Box86 Android NDK C99/ELF compatibility in: {root}")
     for rel in EMU_FILES:
         stats = patch_emu_file(root, rel)
         print(
@@ -140,6 +177,9 @@ def main(argv: list[str]) -> int:
             f"isnanf->{stats['isnanf_calls_fixed']}, "
             f"sgdt={stats['sgdt_fixed']}, sidt={stats['sidt_fixed']}"
         )
+
+    sht_fixed = patch_elf_dump(root)
+    print(f"  {ELF_DUMP_FILE}: sht_checksum_fallback={sht_fixed}")
 
     verify_libm_linkage(root)
     print("  CMakeLists.txt: verified Android libm (m) linkage")
