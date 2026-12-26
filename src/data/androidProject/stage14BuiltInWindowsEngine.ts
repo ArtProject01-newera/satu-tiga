@@ -2631,7 +2631,7 @@ class RuntimeBootstrapper(
      * Synchronously hydrates the in-memory snapshot from durable installation-state.json /
      * SharedPreferences before WebView renders its first frame. Performs real offline verification
      * (cached manifest, component directories, non-empty files, SHA-256 markers matching catalog,
-     * ELF64/ELF32 headers per ABI, executable bits on bin/*, Wine prefix, and strict ABI
+     * ELF64/ELF32 headers per ABI, executable bits on bin/ executables, Wine prefix, and strict ABI
      * separation) without touching the network or starting downloads. Emits READY ONLY when every
      * required component passes all checks; otherwise fails closed with canOpenRuntime = false.
      */
