@@ -316,3 +316,85 @@ test('fetchGitHubReleaseManifest dynamically skips drafts and releases without m
   assert.equal(noManifest.validationStatus, 'UNAVAILABLE');
 });
 
+test('ARMv7 manifest validation rejects ARM64 URLs, Box64, and wine-arm64, while accepting clean armeabi-v7a manifests', async () => {
+  const arm64ManifestUrl =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-runtime/runtime-arm64.json';
+  const legacyManifestUrl =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-runtime/manifest.json';
+  const armv7ManifestUrl =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-runtime/runtime-armv7.json';
+
+  const blockedArm64Url = await fetchGitHubReleaseManifest(
+    arm64ManifestUrl,
+    async () => new Response(JSON.stringify(SAMPLE_MANIFEST), { status: 200 }),
+    'armeabi-v7a'
+  );
+  assert.equal(blockedArm64Url.ok, false);
+
+  const blockedLegacyUrl = await fetchGitHubReleaseManifest(
+    legacyManifestUrl,
+    async () => new Response(JSON.stringify(SAMPLE_MANIFEST), { status: 200 }),
+    'armeabi-v7a'
+  );
+  assert.equal(blockedLegacyUrl.ok, false);
+
+  const blockedArm64Components = parseAndValidateReleaseManifest(
+    SAMPLE_MANIFEST,
+    armv7ManifestUrl,
+    'armeabi-v7a'
+  );
+  assert.equal(blockedArm64Components.ok, false);
+
+  const cleanArmv7Manifest = {
+    schemaVersion: 1,
+    architecture: 'armeabi-v7a',
+    repository: 'ArtProject01-newera/satu-tiga',
+    releaseTag: 'v0.1.0-armv7',
+    publishedAt: '2026-12-26T00:00:00Z',
+    components: [
+      {
+        id: 'wine-arm32',
+        name: 'Wine 32-bit Runtime',
+        version: 'wine-9.22-arm32',
+        architecture: 'armeabi-v7a',
+        target: 'android-bionic-api29-arm32',
+        license: 'LGPL-2.1-or-later',
+        fileName: 'wine-9.22-android-armv7.tar.xz',
+        fileSizeBytes: 64_000_000,
+        downloadUrl:
+          'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-armv7/wine-9.22-android-armv7.tar.xz',
+        sha256: VALID_SHA,
+      },
+      {
+        id: 'box86-dynarec',
+        name: 'Box86 Runtime',
+        version: 'v0.3.8',
+        architecture: 'armeabi-v7a',
+        target: 'android-bionic-api29-arm32',
+        license: 'MIT',
+        fileName: 'box86-v0.3.8-android-armv7.tar.xz',
+        fileSizeBytes: 5_200_000,
+        downloadUrl:
+          'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.0-armv7/box86-v0.3.8-android-armv7.tar.xz',
+        sha256: VALID_SHA,
+      },
+    ],
+  };
+
+  const acceptedArmv7 = parseAndValidateReleaseManifest(
+    cleanArmv7Manifest,
+    armv7ManifestUrl,
+    'armeabi-v7a'
+  );
+  assert.equal(acceptedArmv7.ok, true);
+  assert.equal(acceptedArmv7.manifest?.components.length, 2);
+
+  const rejectedArmv7OnArm64 = parseAndValidateReleaseManifest(
+    cleanArmv7Manifest,
+    armv7ManifestUrl,
+    'arm64-v8a'
+  );
+  assert.equal(rejectedArmv7OnArm64.ok, false);
+});
+
+

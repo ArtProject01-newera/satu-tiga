@@ -22,6 +22,9 @@ export interface ElfInspectionResult {
   machineName: ElfMachineName;
   elfTypeLabel: 'ET_EXEC' | 'ET_DYN (Shared Lib / PIE)' | 'ET_REL' | 'OTHER' | 'INVALID';
   isArm64V8aCompatible: boolean;
+  isArmv7Compatible?: boolean;
+  isTargetAbiCompatible?: boolean;
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a';
   isForbiddenX86Or32Bit: boolean;
   /** ELF program interpreter (PT_INTERP), e.g. /system/bin/linker64 or /lib/ld-linux-aarch64.so.1 */
   interpreter: string | null;
@@ -51,13 +54,16 @@ export interface RuntimeBundleInspectionReport {
   fileName: string;
   sizeBytes: number;
   sha256: string;
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a';
   isValidZip: boolean;
   entryCount: number;
   unsafeEntries: string[];
   elfEntries: RuntimeBundleElfEntry[];
   arm64ElfCount: number;
+  armv7ElfCount?: number;
+  targetElfCount?: number;
   forbiddenElfEntries: string[];
-  /** Deduplicated DT_NEEDED shared libraries across all inspected ELF64 binaries */
+  /** Deduplicated DT_NEEDED shared libraries across all inspected ELF binaries */
   allNeededLibraries: string[];
   /** Vulkan / EGL / OpenGL ES dependencies detected in embedded binaries */
   graphicsDependencies: string[];
@@ -237,11 +243,15 @@ function parseElf64DynamicInfo(bytes: Uint8Array, isLE: boolean): ParsedElf64Dyn
 }
 
 /**
- * Real ELF header & dynamic-section parser (no fake checks). Strictly validates 64-bit
- * little-endian AArch64 (EM_AARCH64 = 183) for Android ARM64-v8a and rejects x86, x86_64,
- * and ARM 32-bit. Also parses PT_INTERP, DT_NEEDED, DT_SONAME, and PT_LOAD 16KB alignment.
+ * Real ELF header & dynamic-section parser (no fake checks).
+ * - targetAbi === 'arm64-v8a': strictly validates ELF64 LE EM_AARCH64 (183).
+ * - targetAbi === 'armeabi-v7a': strictly validates ELF32 LE EM_ARM (40).
  */
-export function inspectElfBytes(bytes: Uint8Array, fileName: string): ElfInspectionResult {
+export function inspectElfBytes(
+  bytes: Uint8Array,
+  fileName: string,
+  targetAbi: 'arm64-v8a' | 'armeabi-v7a' = 'arm64-v8a'
+): ElfInspectionResult {
   const invalid = (errorMessage: string): ElfInspectionResult => ({
     fileName,
     sizeBytes: bytes.byteLength,
@@ -253,6 +263,9 @@ export function inspectElfBytes(bytes: Uint8Array, fileName: string): ElfInspect
     machineName: 'UNKNOWN',
     elfTypeLabel: 'INVALID',
     isArm64V8aCompatible: false,
+    isArmv7Compatible: false,
+    isTargetAbiCompatible: false,
+    targetAbi,
     isForbiddenX86Or32Bit: false,
     interpreter: null,
     soname: null,
@@ -309,16 +322,32 @@ export function inspectElfBytes(bytes: Uint8Array, fileName: string): ElfInspect
     machineCode === EM_AARCH64 &&
     (eType === 2 || eType === 3);
 
+  const isArmv7Compatible =
+    elfClass === 'ELF32' &&
+    endian === 'LE' &&
+    machineCode === EM_ARM &&
+    (eType === 2 || eType === 3);
+
+  const isTargetAbiCompatible =
+    targetAbi === 'armeabi-v7a' ? isArmv7Compatible : isArm64V8aCompatible;
+
   const isForbiddenX86Or32Bit =
     machineCode === EM_386 ||
     machineCode === EM_X86_64 ||
-    machineCode === EM_ARM ||
-    elfClass === 'ELF32';
+    (targetAbi === 'arm64-v8a' && (machineCode === EM_ARM || elfClass === 'ELF32'));
 
   let errorMessage: string | undefined;
-  if (!isArm64V8aCompatible) {
+  if (!isTargetAbiCompatible) {
     if (machineCode === EM_X86_64 || machineCode === EM_386) {
-      errorMessage = `Ditolak: binary ${machineName} tidak boleh dimasukkan ke runtime Android arm64-v8a.`;
+      errorMessage = `Ditolak: binary ${machineName} tidak boleh dimasukkan ke runtime Android ${targetAbi}.`;
+    } else if (targetAbi === 'armeabi-v7a') {
+      if (machineCode === EM_AARCH64 || elfClass === 'ELF64') {
+        errorMessage = `Ditolak: binary 64-bit (${elfClass} / ${machineName}) tidak dapat dijalankan pada perangkat ARMv7 32-bit (wajib ELF32 EM_ARM=40).`;
+      } else if (machineCode !== EM_ARM) {
+        errorMessage = `Ditolak: arsitektur ELF ${machineHex} bukan ARM EABI (0x0028 / armeabi-v7a).`;
+      } else {
+        errorMessage = `Ditolak: tipe/endianness ELF (${elfClass}, ${endian}, ${elfTypeLabel}) bukan executable/shared lib ARMv7 Android valid.`;
+      }
     } else if (machineCode === EM_ARM || elfClass === 'ELF32') {
       errorMessage = `Ditolak: binary 32-bit (${elfClass} / ${machineName}) tidak kompatibel dengan arm64-v8a only.`;
     } else if (machineCode !== EM_AARCH64) {
@@ -373,6 +402,9 @@ export function inspectElfBytes(bytes: Uint8Array, fileName: string): ElfInspect
     machineName,
     elfTypeLabel,
     isArm64V8aCompatible,
+    isArmv7Compatible,
+    isTargetAbiCompatible,
+    targetAbi,
     isForbiddenX86Or32Bit,
     interpreter: dynInfo.interpreter,
     soname: dynInfo.soname,
@@ -390,11 +422,12 @@ export function inspectElfBytes(bytes: Uint8Array, fileName: string): ElfInspect
  * Inspects a real runtime component ZIP archive in-memory:
  * - Real file size & SHA-256 (Web Crypto)
  * - Zip Slip / path traversal check
- * - Scans every embedded ELF binary to enforce ELF64 LE EM_AARCH64 (183)
+ * - Scans every embedded ELF binary to enforce ELF64 EM_AARCH64 (arm64-v8a) or ELF32 EM_ARM (armeabi-v7a)
  */
 export async function inspectRuntimeBundleZip(
   buffer: ArrayBuffer | Uint8Array,
-  fileName: string
+  fileName: string,
+  targetAbi: 'arm64-v8a' | 'armeabi-v7a' = 'arm64-v8a'
 ): Promise<RuntimeBundleInspectionReport> {
   const raw = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   const copy = new Uint8Array(raw.byteLength);
@@ -448,6 +481,8 @@ export async function inspectRuntimeBundleZip(
   const forbiddenElfEntries: string[] = [];
   let entryCount = 0;
   let arm64ElfCount = 0;
+  let armv7ElfCount = 0;
+  let targetElfCount = 0;
 
   const files: Array<[string, JSZip.JSZipObject]> = [];
   zip.forEach((relPath, entry) => {
@@ -478,10 +513,12 @@ export async function inspectRuntimeBundleZip(
         data[3] === 0x46;
 
       if (hasElfMagic || lower.endsWith('.so')) {
-        const inspection = inspectElfBytes(data, relPath);
+        const inspection = inspectElfBytes(data, relPath, targetAbi);
         elfEntries.push({ path: relPath, inspection });
-        if (inspection.isArm64V8aCompatible) {
-          arm64ElfCount += 1;
+        if (inspection.isArm64V8aCompatible) arm64ElfCount += 1;
+        if (inspection.isArmv7Compatible) armv7ElfCount += 1;
+        if (inspection.isTargetAbiCompatible) {
+          targetElfCount += 1;
         } else {
           forbiddenElfEntries.push(relPath);
         }
@@ -497,7 +534,7 @@ export async function inspectRuntimeBundleZip(
   }
   if (forbiddenElfEntries.length > 0) {
     failureReasons.push(
-      `Ditemukan ${forbiddenElfEntries.length} binary ELF non-ARM64-v8a / tidak valid: ${forbiddenElfEntries.slice(0, 3).join(', ')}.`
+      `Ditemukan ${forbiddenElfEntries.length} binary ELF non-${targetAbi} / tidak valid: ${forbiddenElfEntries.slice(0, 3).join(', ')}.`
     );
   }
   if (elfEntries.length === 0) {
@@ -520,11 +557,14 @@ export async function inspectRuntimeBundleZip(
     fileName,
     sizeBytes: raw.byteLength,
     sha256,
+    targetAbi,
     isValidZip: true,
     entryCount,
     unsafeEntries,
     elfEntries,
     arm64ElfCount,
+    armv7ElfCount,
+    targetElfCount,
     forbiddenElfEntries,
     allNeededLibraries,
     graphicsDependencies,

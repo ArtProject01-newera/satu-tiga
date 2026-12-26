@@ -119,6 +119,9 @@ export interface RawRuntimeBridgePayload {
   appProcessIs64Bit?: boolean;
   processIs64Bit?: boolean;
   appProcessAbi?: string;
+  nativeCompiledAbi?: string;
+  nativePointerSizeBytes?: number;
+  nativeArm32Probe?: boolean;
   nativeRuntimeArch?: string;
   sdkInt?: number;
   androidApiLevel?: number;
@@ -523,8 +526,15 @@ export function resolveActualRuntimeArchitecture(
         ? '64-bit'
         : '32-bit';
 
-  const explicitProcess64 =
-    typeof payload?.appProcessIs64Bit === 'boolean'
+  const compiledAbiLower = String(payload?.nativeCompiledAbi ?? '').trim().toLowerCase();
+  const isCompiledArm32 =
+    compiledAbiLower === 'armeabi-v7a' ||
+    compiledAbiLower === 'armeabi' ||
+    payload?.nativePointerSizeBytes === 4;
+
+  const explicitProcess64 = isCompiledArm32
+    ? false
+    : typeof payload?.appProcessIs64Bit === 'boolean'
       ? payload.appProcessIs64Bit
       : typeof payload?.processIs64Bit === 'boolean'
         ? payload.processIs64Bit
@@ -543,9 +553,12 @@ export function resolveActualRuntimeArchitecture(
               ? '64-bit'
               : '32-bit';
 
-  const lowerNativeHint = String(payload?.nativeRuntimeArch ?? payload?.appProcessAbi ?? '').toLowerCase();
+  const lowerNativeHint = String(
+    payload?.nativeRuntimeArch ?? payload?.appProcessAbi ?? payload?.nativeCompiledAbi ?? ''
+  ).toLowerCase();
   const lowerHw = hardwareAbi.toLowerCase();
   const supportsArmv7 =
+    Boolean(payload?.nativeArm32Probe) ||
     hasAbi(supportedAbis, 'armeabi-v7a') ||
     hasAbi(supported32BitAbis, 'armeabi-v7a') ||
     lowerNativeHint.includes('armeabi-v7a') ||
@@ -555,7 +568,7 @@ export function resolveActualRuntimeArchitecture(
 
   let nativeRuntimeArch: DynamicRuntimeAbi | 'unsupported';
   if (source === 'android_native_bridge') {
-    if (lowerNativeHint === 'armeabi-v7a' || applicationProcessBitness === '32-bit') {
+    if (isCompiledArm32 || lowerNativeHint === 'armeabi-v7a' || applicationProcessBitness === '32-bit') {
       nativeRuntimeArch = supportsArmv7 ? 'armeabi-v7a' : 'unsupported';
     } else if (osSupports64Bit && applicationProcessBitness === '64-bit') {
       nativeRuntimeArch = 'arm64-v8a';

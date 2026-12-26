@@ -194,8 +194,13 @@ export interface NativeRuntimeDeviceReport {
   cpuIs64Bit?: boolean;
   osIs64Bit?: boolean;
   appProcessIs64Bit?: boolean;
+  appProcessAbi?: string;
+  nativeCompiledAbi?: string;
+  nativePointerSizeBytes?: number;
+  nativeRuntimeArch?: 'arm64-v8a' | 'armeabi-v7a' | 'unsupported';
   deviceStatus?: 'DEVICE_SUPPORTED' | 'DEVICE_UNSUPPORTED';
   nativeArm64Probe: boolean;
+  nativeArm32Probe?: boolean;
   hasVulkanLoader: boolean;
   gpuVendor: string;
   gpuRenderer: string;

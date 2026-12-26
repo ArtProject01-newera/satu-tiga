@@ -116,7 +116,7 @@ export function SystemInfoApp({ onOpenSourceFile }: SystemInfoAppProps) {
             System Information &amp; Compatibility Gate
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Diagnostik jujur perangkat host browser dan kontrak verifikasi Android 10+ ARM64 (CPU ABI, RAM, storage StatFs, GPU).
+            Diagnostik jujur perangkat host browser dan kontrak verifikasi Android {runtimeArch.shortLabel} (CPU ABI, RAM, storage StatFs, GPU).
           </p>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">

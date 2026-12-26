@@ -1619,6 +1619,21 @@ class MainActivity : ComponentActivity() {
         val decision = appContainer?.runtimeCompatibilityManager?.evaluateDevice(profile)
         val hasVulkanLoader = runCatching { NativeEngineProbe.checkHasVulkanLoader() }.getOrDefault(false)
         val nativeArm64 = runCatching { NativeEngineProbe.checkIsArm64Abi() }.getOrDefault(false)
+        val nativeArm32 = runCatching { NativeEngineProbe.checkIsArm32Abi() }.getOrDefault(false)
+        val nativeCompiledAbi = runCatching { NativeEngineProbe.checkCompiledAbi() }.getOrDefault("")
+        val nativePointerBytes = runCatching { NativeEngineProbe.checkPointerSizeBytes() }.getOrDefault(0)
+        val effectiveProcessIs64 = profile.appProcessIs64Bit &&
+            !nativeCompiledAbi.equals("armeabi-v7a", ignoreCase = true) &&
+            nativePointerBytes != 4
+        val appProcessAbi = if (effectiveProcessIs64) "arm64-v8a" else if (nativeCompiledAbi.isNotBlank()) nativeCompiledAbi else "armeabi-v7a"
+        val hasArm32Supported = profile.supportedAbis.any {
+            it.equals("armeabi-v7a", ignoreCase = true) || it.equals("armeabi", ignoreCase = true)
+        } || nativeArm32
+        val nativeRuntimeArch = when {
+            profile.osIs64Bit && profile.supported64BitAbis.contains("arm64-v8a") && effectiveProcessIs64 -> "arm64-v8a"
+            hasArm32Supported -> "armeabi-v7a"
+            else -> "unsupported"
+        }
         return JSONObject().apply {
             put("sdkInt", profile.sdkInt)
             put("primaryAbi", profile.primaryAbi)
@@ -1629,8 +1644,13 @@ class MainActivity : ComponentActivity() {
             put("legacyCpuAbi2", profile.legacyCpuAbi2)
             put("cpuIs64Bit", profile.cpuIs64Bit)
             put("osIs64Bit", profile.osIs64Bit)
-            put("appProcessIs64Bit", profile.appProcessIs64Bit)
+            put("appProcessIs64Bit", effectiveProcessIs64)
+            put("appProcessAbi", appProcessAbi)
             put("nativeArm64Probe", nativeArm64)
+            put("nativeArm32Probe", nativeArm32)
+            put("nativeCompiledAbi", nativeCompiledAbi)
+            put("nativePointerSizeBytes", nativePointerBytes)
+            put("nativeRuntimeArch", nativeRuntimeArch)
             put("hasVulkanLoader", hasVulkanLoader)
             put("gpuVendor", profile.gpuVendor)
             put("gpuRenderer", profile.gpuRenderer)

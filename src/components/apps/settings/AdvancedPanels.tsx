@@ -886,6 +886,7 @@ export function SecurityPanel({
 export function AboutPanel({ settings, onLaunchApp, onExportZip }: AdvancedProps) {
   const isId = settings.language === 'id';
   const stats = useMemo(() => getSourceProjectStats(), []);
+  const runtimeArch = useMemo(() => detectActualRuntimeArchitecture(), []);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
   const [showLicenses, setShowLicenses] = useState(false);
 
@@ -907,7 +908,7 @@ export function AboutPanel({ settings, onLaunchApp, onExportZip }: AdvancedProps
           <dl className="divide-y divide-slate-200/70 dark:divide-blue-400/15 text-xs">
             <Row label={isId ? 'Versi' : 'Version'} value="v1.0.0" />
             <Row label={isId ? 'Target Android' : 'Android Target'} value="Android 10+ (API 29 · Target 35)" />
-            <Row label="ABI" value="arm64-v8a only" />
+            <Row label="ABI" value={`${runtimeArch.activeAbi} (${runtimeArch.shortLabel})`} />
             <Row label="UI Stack" value="Kotlin 2.0 · Jetpack Compose · Material 3" />
             <Row label="Persistence" value="DataStore Preferences · Room v3" />
             <Row
@@ -945,8 +946,8 @@ export function AboutPanel({ settings, onLaunchApp, onExportZip }: AdvancedProps
           <div className="space-y-3 text-xs">
             <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
               {isId
-                ? 'NEXORA dirancang sebagai lingkungan desktop ARM64 ringan untuk Android 10+ dengan fokus kejujuran teknis, transparansi runtime, dan performa halus pada perangkat RAM 3 GB.'
-                : 'NEXORA is designed as a lightweight ARM64 desktop environment for Android 10+ focused on technical honesty, runtime transparency, and smooth responsiveness on 3 GB RAM devices.'}
+                ? `NEXORA dirancang sebagai lingkungan desktop ${runtimeArch.shortLabel} ringan untuk Android 10+ dengan fokus kejujuran teknis, transparansi runtime, dan performa halus pada perangkat RAM 3 GB.`
+                : `NEXORA is designed as a lightweight ${runtimeArch.shortLabel} desktop environment for Android 10+ focused on technical honesty, runtime transparency, and smooth responsiveness on 3 GB RAM devices.`}
             </p>
             <div className="flex flex-wrap gap-2">
               <button

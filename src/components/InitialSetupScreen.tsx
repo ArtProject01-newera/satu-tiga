@@ -39,11 +39,11 @@ import {
   selectAutoGraphicsBackend,
 } from '../utils/builtInRuntimeCatalog';
 import {
-  INITIAL_SETUP_STAGES,
   buildSetupComponentRows,
   categorizeSetupError,
   evaluateArchitectureBreakdown,
   formatDownloadSpeed,
+  getSetupStagesForAbi,
   mapNativeStateToFirstLaunchStatus,
   saveFirstLaunchMemory,
   type FirstLaunchMemory,
@@ -193,7 +193,7 @@ export function InitialSetupScreen({
   const [deviceReport, setDeviceReport] = useState<NativeRuntimeDeviceReport | null>(null);
   const [snapshot, setSnapshot] = useState<NativeRuntimeSnapshot | null>(null);
   const [stages, setStages] = useState<SetupStageItem[]>(() =>
-    INITIAL_SETUP_STAGES.map((s) => ({ ...s }))
+    getSetupStagesForAbi('arm64-v8a')
   );
   const [busy, setBusy] = useState(false);
   const [errorInfo, setErrorInfo] = useState<SetupErrorInfo | null>(memory.lastError);
@@ -306,7 +306,9 @@ export function InitialSetupScreen({
         setErrorInfo(null);
         setFailedIds([]);
         setStages(
-          INITIAL_SETUP_STAGES.map((s) => ({ ...s, status: 'completed', detail: 'Terverifikasi' }))
+          getSetupStagesForAbi(
+            snap.detectedAbis?.includes('arm64-v8a') ? 'arm64-v8a' : 'armeabi-v7a'
+          ).map((s) => ({ ...s, status: 'completed', detail: 'Terverifikasi' }))
         );
         commitMemory({
           status: 'INSTALLED',
@@ -422,9 +424,10 @@ export function InitialSetupScreen({
     if (!forceRefresh && remoteManifest && remoteManifest.sourceUrl === targetUrl) {
       return remoteManifest;
     }
-    setLocalActiveLabel('Mengambil manifest.json dari GitHub Releases…');
-    appendLog('INFO', `[Check Updates] Target URL: ${targetUrl}`);
-    const res = await fetchGitHubReleaseManifest(targetUrl);
+    const manifestLabel = isArmv7 ? 'runtime-armv7.json' : 'runtime-arm64.json';
+    setLocalActiveLabel(`Mengambil ${manifestLabel} dari GitHub Releases…`);
+    appendLog('INFO', `[Check Updates] Target URL: ${targetUrl} (ABI: ${activeAbi})`);
+    const res = await fetchGitHubReleaseManifest(targetUrl, fetch, activeAbi);
     for (const line of res.diagnostics ?? []) {
       const isErrLine =
         !res.ok && (line.includes('HTTP 4') || line.includes('HTTP 5') || line.includes('Parse error') || line.includes('Exception') || line.includes('ditolak') || line.includes('gagal'));
@@ -432,7 +435,7 @@ export function InitialSetupScreen({
     }
     if (!res.ok || !res.manifest) {
       const statusTag = typeof res.httpStatus === 'number' ? ` [HTTP ${res.httpStatus}]` : '';
-      const msg = res.errorMessage || 'Gagal mengambil manifest.json dari GitHub Releases.';
+      const msg = res.errorMessage || `Gagal mengambil ${manifestLabel} dari GitHub Releases.`;
       setRemoteManifest(null);
       setLocalActiveLabel(null);
       const code =
@@ -445,24 +448,26 @@ export function InitialSetupScreen({
         res.errorCode === 'REPO_PRIVATE'
           ? `Repositori GitHub masih Private / akses ditolak${statusTag}`
           : res.errorCode === 'NOT_FOUND'
-            ? `Manifest rilis belum terbit atau repo masih Private${statusTag}`
+            ? `Manifest ${manifestLabel} belum tersedia / rilis belum terbit${statusTag}`
             : res.errorCode === 'CHECKSUM_INVALID'
               ? 'Checksum SHA-256 manifest tidak valid'
               : res.errorCode === 'INVALID_MANIFEST'
-                ? 'Format/JSON manifest.json tidak valid'
+                ? `Format/JSON ${manifestLabel} tidak valid`
                 : res.errorCode === 'NETWORK_ERROR'
                   ? 'Koneksi ke GitHub Releases gagal'
-                  : 'Gagal memuat manifest.json';
+                  : `Gagal memuat ${manifestLabel}`;
       const solution =
         res.errorCode === 'REPO_PRIVATE'
-          ? 'Ubah visibility repositori ArtProject01-newera/satu-tiga menjadi Public di GitHub Settings agar aplikasi dapat mengunduh manifest.json dan arsip rilis tanpa token.'
+          ? `Ubah visibility repositori ArtProject01-newera/satu-tiga menjadi Public di GitHub Settings agar aplikasi dapat mengunduh ${manifestLabel} dan arsip rilis tanpa token.`
           : res.errorCode === 'NOT_FOUND'
-            ? 'Pastikan workflow build-runtime.yml sudah menerbitkan rilis GitHub (non-draft) beserta asset manifest.json, dan pastikan repositori bersifat Public (bukan Private).'
+            ? isArmv7
+              ? 'Build runtime 32-bit ARMv7 (Wine 32-bit / Box86 opsional, ELF32 EM_ARM=40) belum tersedia di rilis GitHub. Box64 & Wine ARM64 tidak pernah digunakan sebagai fallback.'
+              : 'Pastikan workflow build-runtime.yml sudah menerbitkan rilis GitHub (non-draft) beserta asset runtime-arm64.json / manifest.json, dan pastikan repositori bersifat Public.'
             : res.errorCode === 'INVALID_MANIFEST'
-              ? 'Periksa tab Logs untuk melihat detail error parsing JSON dan cuplikan isi respons server.'
+              ? 'Periksa tab Logs untuk melihat detail error parsing JSON dan validasi arsitektur.'
               : res.errorCode === 'NETWORK_ERROR'
                 ? 'Periksa koneksi internet Anda. Jika menguji lewat browser, pastikan GitHub Releases tidak terblokir CORS/firewall lalu tekan Repair untuk mencoba ulang.'
-                : 'Periksa URL HTTPS manifest.json atau tekan Repair untuk mencoba ulang.';
+                : `Periksa URL HTTPS ${manifestLabel} atau tekan Repair untuk mencoba ulang.`;
       const info: SetupErrorInfo = {
         code,
         title,
@@ -488,22 +493,28 @@ export function InitialSetupScreen({
     const httpLabel = typeof res.httpStatus === 'number' ? ` [HTTP ${res.httpStatus}]` : '';
     appendLog(
       'INFO',
-      `manifest.json valid${tagLabel}${httpLabel}: ${res.manifest.components.length} komponen siap unduh (${res.manifest.components.map((c) => c.id).join(', ')}).`
+      `${manifestLabel} valid${tagLabel}${httpLabel}: ${res.manifest.components.length} komponen siap unduh (${res.manifest.components.map((c) => c.id).join(', ')}).`
     );
 
-    const wine = res.manifest.components.find((c) => c.id === 'wine-arm64');
-    const box64 = res.manifest.components.find((c) => c.id === 'box64-dynarec');
-    const mesa = res.manifest.components.find((c) => c.id === 'mesa-turnip-adreno');
-    const dxvk = res.manifest.components.find((c) => c.id === 'dxvk-vulkan');
+    const wine = res.manifest.components.find((c) =>
+      isArmv7 ? c.id === 'wine-arm32' : c.id === 'wine-arm64'
+    );
+    const boxTranslator = res.manifest.components.find((c) =>
+      isArmv7 ? c.id === 'box86-dynarec' : c.id === 'box64-dynarec'
+    );
+    const mesa = res.manifest.components.find((c) =>
+      isArmv7 ? c.id === 'mesa-fallback-armv7' : c.id === 'mesa-turnip-adreno'
+    );
+    const dxvk = isArmv7 ? undefined : res.manifest.components.find((c) => c.id === 'dxvk-vulkan');
     if (wine) {
       setStage(2, 'pending', `Siap unduh: ${fmtVer(wine.version)} (${formatBytes(wine.fileSizeBytes)})`);
     }
-    if (box64) {
-      setStage(3, 'pending', `Siap unduh: ${fmtVer(box64.version)} (${formatBytes(box64.fileSizeBytes)})`);
+    if (boxTranslator) {
+      setStage(3, 'pending', `Siap unduh: ${fmtVer(boxTranslator.version)} (${formatBytes(boxTranslator.fileSizeBytes)})`);
     }
     if (mesa || dxvk) {
       const parts: string[] = [];
-      if (mesa) parts.push(`Mesa ${fmtVer(mesa.version)} (${formatBytes(mesa.fileSizeBytes)})`);
+      if (mesa) parts.push(`${isArmv7 ? 'Graphics' : 'Mesa'} ${fmtVer(mesa.version)} (${formatBytes(mesa.fileSizeBytes)})`);
       if (dxvk) parts.push(`DXVK ${fmtVer(dxvk.version)} (${formatBytes(dxvk.fileSizeBytes)})`);
       setStage(4, 'pending', `Siap unduh: ${parts.join(' · ')}`);
     }
@@ -524,15 +535,15 @@ export function InitialSetupScreen({
       setManifestVerifiedIds([]);
       setLocalProgressPercent(0);
     }
-    setStages(INITIAL_SETUP_STAGES.map((s) => ({ ...s })));
+    setStages(getSetupStagesForAbi(activeAbi));
     setBusy(true);
     appendLog(
       'INFO',
       mode === 'repair'
-        ? 'Memulai pemeriksaan & perbaikan runtime (Repair)...'
+        ? `Memulai pemeriksaan & perbaikan runtime (${activeAbi})...`
         : mode === 'update'
-          ? 'Memeriksa pembaruan runtime resmi (Check Updates)...'
-          : 'Memulai deteksi & instalasi runtime NEXORA...'
+          ? `Memeriksa pembaruan runtime resmi (${activeAbi})...`
+          : `Memulai deteksi & instalasi runtime NEXORA (${activeAbi})...`
     );
 
     const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
@@ -569,12 +580,19 @@ export function InitialSetupScreen({
         `Backend host: ${autoGpu.selectedBackend}`
       );
 
-      // Step 2: Check Updates & Repair always refresh manifest.json from GitHub Releases.
+      // Step 2: Check Updates & Repair always refresh the ABI-specific manifest from GitHub Releases.
       const manifest = await fetchAndApplyManifest(mode === 'update' || mode === 'repair');
+      const manifestLabel = isArmv7 ? 'runtime-armv7.json' : 'runtime-arm64.json';
       if (!manifest) {
         if (!readiness.allRequiredBundled) {
-          setStage(2, 'blocked', 'Menunggu manifest.json rilis resmi (Belum dirilis).');
-          setStage(3, 'blocked', 'Menunggu manifest.json rilis resmi (Belum dirilis).');
+          setStage(2, 'blocked', `Menunggu ${manifestLabel} rilis resmi (Belum dirilis).`);
+          setStage(
+            3,
+            'blocked',
+            isArmv7
+              ? 'Box86 opsional belum tersedia (Box64 tidak digunakan pada ARMv7).'
+              : `Menunggu ${manifestLabel} rilis resmi (Belum dirilis).`
+          );
           setStage(8, 'blocked', 'Status RUNTIME_MISSING dipertahankan secara jujur.');
         }
         return;
@@ -587,11 +605,14 @@ export function InitialSetupScreen({
         return;
       }
 
-      // Step 3: Stream-download every archive in manifest.json and verify real SHA-256.
+      // Step 3: Stream-download every archive in manifest and verify real SHA-256.
       const totalManifestBytes = manifest.components.reduce((acc, c) => acc + c.fileSizeBytes, 0);
       let completedBytes = 0;
       const newFailed: string[] = [];
       const newVerified: string[] = [];
+
+      const isWineId = (id: string) => (isArmv7 ? id === 'wine-arm32' : id === 'wine-arm64');
+      const isBoxId = (id: string) => (isArmv7 ? id === 'box86-dynarec' : id === 'box64-dynarec');
 
       for (const comp of manifest.components) {
         appendLog(
@@ -599,8 +620,8 @@ export function InitialSetupScreen({
           `[Download] ${comp.id} (${comp.version}, ${formatBytes(comp.fileSizeBytes)}) -> GET ${comp.downloadUrl} (SHA-256: ${comp.sha256.slice(0, 12)}…)`
         );
         setLocalActiveLabel(`Mengunduh ${comp.name} (${comp.version})…`);
-        if (comp.id === 'wine-arm64') setStage(2, 'running', `Mengunduh ${comp.fileName}…`);
-        if (comp.id === 'box64-dynarec') setStage(3, 'running', `Mengunduh ${comp.fileName}…`);
+        if (isWineId(comp.id)) setStage(2, 'running', `Mengunduh ${comp.fileName}…`);
+        if (isBoxId(comp.id)) setStage(3, 'running', `Mengunduh ${comp.fileName}…`);
 
         const result = await downloadAndVerifyArchiveWeb(comp, (prog) => {
           const aggregate = completedBytes + prog.downloadedBytes;
@@ -619,10 +640,13 @@ export function InitialSetupScreen({
         if (!result.ok) {
           newFailed.push(comp.id);
           setFailedIds([...newFailed]);
-          const categorized = categorizeSetupError(result.errorMessage || `Gagal memproses ${comp.id}.`);
+          const categorized = categorizeSetupError(
+            result.errorMessage || `Gagal memproses ${comp.id}.`,
+            activeAbi
+          );
           setErrorInfo(categorized);
-          if (comp.id === 'wine-arm64') setStage(2, 'failed', result.errorMessage || 'Gagal mengunduh.');
-          if (comp.id === 'box64-dynarec') setStage(3, 'failed', result.errorMessage || 'Gagal mengunduh.');
+          if (isWineId(comp.id)) setStage(2, 'failed', result.errorMessage || 'Gagal mengunduh.');
+          if (isBoxId(comp.id)) setStage(3, 'failed', result.errorMessage || 'Gagal mengunduh.');
           if (result.errorCode === 'CHECKSUM_FAILED') setStage(6, 'failed', 'SHA-256 tidak cocok — file ditolak.');
           appendLog('ERROR', result.errorMessage || `Gagal: ${comp.id}`);
           commitMemory({
@@ -637,22 +661,22 @@ export function InitialSetupScreen({
         completedBytes += comp.fileSizeBytes;
         newVerified.push(comp.id);
         setManifestVerifiedIds([...newVerified]);
-        if (comp.id === 'wine-arm64') setStage(2, 'completed', `Terunduh & SHA-256 valid (${formatBytes(result.downloadedBytes)})`);
-        if (comp.id === 'box64-dynarec') setStage(3, 'completed', `Terunduh & SHA-256 valid (${formatBytes(result.downloadedBytes)})`);
+        if (isWineId(comp.id)) setStage(2, 'completed', `Terunduh & SHA-256 valid (${formatBytes(result.downloadedBytes)})`);
+        if (isBoxId(comp.id)) setStage(3, 'completed', `Terunduh & SHA-256 valid (${formatBytes(result.downloadedBytes)})`);
         appendLog('INFO', `SHA-256 terverifikasi untuk ${comp.fileName} (${formatBytes(result.downloadedBytes)}).`);
       }
 
       setLocalProgressPercent(100);
       setDownloadSpeedBps(0);
       setLocalActiveLabel(null);
-      setStage(6, 'completed', `Semua ${newVerified.length} arsip lolos verifikasi SHA-256.`);
+      setStage(6, 'completed', `Semua ${newVerified.length} arsip lolos verifikasi SHA-256 (${archBreakdown.elfRequirement}).`);
       setStage(5, 'blocked', 'Ekstraksi .tar.xz ke filesDir privat hanya berjalan pada APK Android 10+ native.');
       setStage(8, 'blocked', 'Status Terpasang tidak dipalsukan pada pratinjau web.');
       const nativeOnlyInfo: SetupErrorInfo = {
         code: 'INIT_FAILED',
         title: 'Arsip terverifikasi — memerlukan APK Android native untuk instalasi',
-        message: `${newVerified.length} arsip dari manifest.json berhasil diunduh dan lolos verifikasi SHA-256 di browser. Ekstraksi ke filesDir internal Android dan aktivasi runtime hanya tersedia pada APK Android 10+ arm64-v8a.`,
-        solution: 'Pasang dan jalankan NEXORA APK pada perangkat Android 10+ ARM64 untuk menyelesaikan ekstraksi dan instalasi.',
+        message: `${newVerified.length} arsip dari ${manifestLabel} berhasil diunduh dan lolos verifikasi SHA-256 di browser. Ekstraksi ke filesDir internal Android dan aktivasi runtime (${activeAbi}) hanya tersedia pada APK Android 10+ ${activeAbi}.`,
+        solution: `Pasang dan jalankan NEXORA APK (${activeAbi}) pada perangkat Android 10+ yang sesuai untuk menyelesaikan ekstraksi dan instalasi.`,
       };
       setErrorInfo(nativeOnlyInfo);
       commitMemory({
@@ -662,7 +686,7 @@ export function InitialSetupScreen({
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal menjalankan pemeriksaan instalasi.';
-      const categorized = categorizeSetupError(msg);
+      const categorized = categorizeSetupError(msg, activeAbi);
       setErrorInfo(categorized);
       appendLog('ERROR', msg);
       commitMemory({ status: 'FAILED', setupCompleted: false, lastError: categorized });
@@ -672,32 +696,6 @@ export function InitialSetupScreen({
       setBusy(false);
     }
   };
-
-  const selectedGraphicsLabel =
-    snapshot?.selectedGraphics || deviceReport?.selectedGraphics || autoGpu.selectedBackend;
-  const dxvkSupported = Boolean(deviceReport?.dxvkAllowed ?? autoGpu.dxvkEligible);
-
-  const componentRows = useMemo(
-    () =>
-      buildSetupComponentRows({
-        verifiedIds: snapshot?.verifiedComponentIds ?? memory.verifiedComponentIds,
-        failedIds: snapshot?.failedComponentIds?.length ? snapshot.failedComponentIds : failedIds,
-        activeComponentId: snapshot?.activeComponentId,
-        activePhase: snapshot?.activePhase,
-        dxvkSupported,
-        selectedGraphicsLabel,
-        manifestComponents: remoteManifest?.components,
-      }),
-    [snapshot, memory.verifiedComponentIds, failedIds, dxvkSupported, selectedGraphicsLabel, remoteManifest]
-  );
-
-  const effectiveStatus: FirstLaunchStatus = snapshot
-    ? mapNativeStateToFirstLaunchStatus(snapshot.state, snapshot.verifiedComponentIds?.length ?? 0)
-    : memory.status;
-  const statusMeta = STATUS_BADGE[effectiveStatus];
-  const progressPercent = snapshot
-    ? Math.max(0, Math.min(100, Number(snapshot.progressPercent) || 0))
-    : localProgressPercent;
 
   const archBreakdown = useMemo(
     () =>
@@ -714,6 +712,45 @@ export function InitialSetupScreen({
       }),
     [deviceReport, preflight]
   );
+  const activeAbi = archBreakdown.activeAbi;
+  const isArmv7 = activeAbi === 'armeabi-v7a';
+  const archShortLabel = isArmv7 ? 'ARMv7 32-bit' : 'ARM64 64-bit';
+
+  const selectedGraphicsLabel =
+    snapshot?.selectedGraphics || deviceReport?.selectedGraphics || autoGpu.selectedBackend;
+  const dxvkSupported = !isArmv7 && Boolean(deviceReport?.dxvkAllowed ?? autoGpu.dxvkEligible);
+
+  useEffect(() => {
+    setStages((prev) => {
+      if (prev.some((s) => s.status === 'running' || s.status === 'completed')) {
+        return prev;
+      }
+      return getSetupStagesForAbi(activeAbi);
+    });
+  }, [activeAbi]);
+
+  const componentRows = useMemo(
+    () =>
+      buildSetupComponentRows({
+        verifiedIds: snapshot?.verifiedComponentIds ?? memory.verifiedComponentIds,
+        failedIds: snapshot?.failedComponentIds?.length ? snapshot.failedComponentIds : failedIds,
+        activeComponentId: snapshot?.activeComponentId,
+        activePhase: snapshot?.activePhase,
+        dxvkSupported,
+        selectedGraphicsLabel,
+        targetAbi: activeAbi,
+        manifestComponents: remoteManifest?.components,
+      }),
+    [snapshot, memory.verifiedComponentIds, failedIds, dxvkSupported, selectedGraphicsLabel, activeAbi, remoteManifest]
+  );
+
+  const effectiveStatus: FirstLaunchStatus = snapshot
+    ? mapNativeStateToFirstLaunchStatus(snapshot.state, snapshot.verifiedComponentIds?.length ?? 0)
+    : memory.status;
+  const statusMeta = STATUS_BADGE[effectiveStatus];
+  const progressPercent = snapshot
+    ? Math.max(0, Math.min(100, Number(snapshot.progressPercent) || 0))
+    : localProgressPercent;
 
   const combinedLogs = useMemo<SetupLogEntry[]>(() => {
     const nativeEntries: SetupLogEntry[] = (snapshot?.logs ?? []).map((entry, idx) => ({
@@ -764,15 +801,17 @@ export function InitialSetupScreen({
           : 'Host-managed',
     },
     {
-      label: 'Status 64-bit',
+      label: 'Arsitektur (CPU/OS/App)',
       icon: ShieldCheck,
       tint: 'bg-violet-500/20 text-violet-200 border-violet-400/30',
       value:
         archBreakdown.source === 'android_native_jni'
           ? `CPU ${archBreakdown.cpuIs64Bit ? '64' : '32'} · OS ${archBreakdown.osIs64Bit ? '64' : '32'} · App ${archBreakdown.appProcessIs64Bit ? '64' : '32'}`
-          : archBreakdown.cpuIs64Bit
+          : archBreakdown.cpuIs64Bit === true
             ? 'Hint 64-bit (perlu JNI)'
-            : 'Perlu JNI',
+            : archBreakdown.cpuIs64Bit === false
+              ? 'Hint 32-bit (perlu JNI)'
+              : 'Perlu JNI',
     },
     {
       label: 'Storage Kosong',
@@ -1032,7 +1071,7 @@ export function InitialSetupScreen({
                     Windows Environment
                   </div>
                   <div className="text-[10.5px] font-mono text-indigo-200/75 pt-0.5">
-                    Android 10+ · ARM64
+                    Android 10+ · {archShortLabel}
                   </div>
                 </div>
                 <div
@@ -1332,9 +1371,9 @@ export function InitialSetupScreen({
                     <section className="nexora-setup-panel rounded-2xl overflow-hidden">
                       <div className="px-5 py-4 border-b border-indigo-300/15 flex flex-wrap items-center justify-between gap-2">
                         <div>
-                          <h2 className="text-base font-bold text-white">Komponen NEXORA Windows Engine</h2>
+                          <h2 className="text-base font-bold text-white">Komponen NEXORA Windows Engine ({activeAbi})</h2>
                           <p className="text-xs text-slate-300/80 mt-0.5">
-                            Tidak ada komponen yang ditandai Terpasang sebelum binary arm64-v8a nyata lolos verifikasi SHA-256.
+                            Tidak ada komponen yang ditandai Terpasang sebelum binary {activeAbi} ({archBreakdown.elfRequirement}) nyata lolos verifikasi SHA-256.
                           </p>
                         </div>
                         <span className="text-[11px] font-mono text-sky-200/80 tabular-nums">
@@ -1538,19 +1577,27 @@ export function InitialSetupScreen({
                       </div>
                       <div>
                         <h2 className="text-base font-bold text-white">NEXORA Windows Environment</h2>
-                        <p className="text-slate-300/80">Target: Android 10+ (API 29) · ARM64-v8a · Non-Root</p>
+                        <p className="text-slate-300/80">Target Aktif: Android 10+ (API 29) · {activeAbi} · Non-Root</p>
                       </div>
                     </div>
                     <p className="leading-relaxed">
                       NEXORA Initial Setup membedakan dengan tegas antara kompatibilitas perangkat (<span className="font-mono text-emerald-200">DEVICE_SUPPORTED</span> / <span className="font-mono text-rose-200">DEVICE_UNSUPPORTED</span>) dan ketersediaan binary runtime (<span className="font-mono text-amber-200">RUNTIME_MISSING</span> / <span className="font-mono text-emerald-200">INSTALLED</span>).
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {[
-                        ['Wine Runtime', 'LGPL-2.1-or-later · Menunggu artefak Android ARM64 resmi'],
-                        ['Box64 Runtime', 'MIT License · Validasi Bionic/seccomp wajib sebelum aktif'],
-                        ['Mesa / Turnip', 'MIT License · Vulkan/OpenGL ES fallback per GPU'],
-                        ['DXVK', 'zlib License · Opsional hanya jika driver Vulkan didukung'],
-                      ].map(([name, desc]) => (
+                      {(isArmv7
+                        ? [
+                            ['Wine 32-bit Runtime', 'LGPL-2.1-or-later · Target ELF32 ARM (EM_ARM=40), menunggu build Bionic ARMv7'],
+                            ['Box86 Runtime (Opsional)', 'MIT License · Hanya jika translasi x86 32-bit diperlukan; Box64 diblokir'],
+                            ['System Vulkan / GLES', 'Driver bawaan perangkat ARMv7 (Turnip dinonaktifkan)'],
+                            ['Validasi ELF', 'ELF32 ARM EABI (EM_ARM=40) — tidak pernah memaksakan ELF64'],
+                          ]
+                        : [
+                            ['Wine Runtime', 'LGPL-2.1-or-later · Menunggu artefak Android ARM64 resmi'],
+                            ['Box64 Runtime', 'MIT License · Validasi Bionic/seccomp wajib sebelum aktif'],
+                            ['Mesa / Turnip', 'MIT License · Vulkan/OpenGL ES fallback per GPU'],
+                            ['DXVK', 'zlib License · Opsional hanya jika driver Vulkan didukung'],
+                          ]
+                      ).map(([name, desc]) => (
                         <div key={name} className="nexora-setup-tile rounded-xl p-3">
                           <div className="font-semibold text-white">{name}</div>
                           <div className="text-[11px] text-slate-300/80 mt-0.5 leading-snug">{desc}</div>
@@ -1617,7 +1664,7 @@ export function InitialSetupScreen({
                   )}
                   <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] whitespace-nowrap">
                     <Info className="w-3.5 h-3.5 text-sky-300/80 shrink-0" />
-                    NEXORA · Android 10+ ARM64
+                    NEXORA · Android 10+ {archShortLabel}
                   </span>
                 </div>
               </footer>

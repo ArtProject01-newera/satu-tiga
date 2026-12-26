@@ -60,9 +60,12 @@ import {
   type ContainerWindowsVersion,
   type WindowsContainerConfig,
 } from '../../../utils/windowsContainer';
+import { detectActualRuntimeArchitecture } from '../../../utils/dynamicRuntimeManifest';
 
 export function ComponentsAndGraphicsTab({ gpu }: { gpu: GpuProbeResult }) {
   const [gfxPref, setGfxPref] = useState<GraphicsPreference>(() => loadGraphicsPreference());
+  const runtimeArch = useMemo(() => detectActualRuntimeArchitecture(), []);
+  const isArmv7 = runtimeArch.activeAbi === 'armeabi-v7a';
 
   const handlePref = (pref: GraphicsPreference) => {
     setGfxPref(pref);
@@ -72,8 +75,8 @@ export function ComponentsAndGraphicsTab({ gpu }: { gpu: GpuProbeResult }) {
   const selectedLabel =
     gfxPref === 'auto'
       ? gpu.apiDetected !== 'Unavailable'
-        ? `Auto (Host: ${gpu.apiDetected} · Android: Vulkan → OpenGL ES)`
-        : 'Auto (Menunggu perangkat arm64-v8a)'
+        ? `Auto (Host: ${gpu.apiDetected} · Android: ${isArmv7 ? 'OpenGL ES 3.0 / EGL' : 'Vulkan → OpenGL ES'})`
+        : `Auto (Menunggu perangkat ${runtimeArch.activeAbi})`
       : gfxPref === 'vulkan'
         ? 'Vulkan 1.1+ (Fallback EGL jika driver gagal)'
         : 'OpenGL ES 3.0 / 3.2 (EGL)';
@@ -139,7 +142,7 @@ export function ComponentsAndGraphicsTab({ gpu }: { gpu: GpuProbeResult }) {
               Arsitektur Modular Backend Runtime &amp; CPU Translation
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Target Android 10+ (API 29) · ABI arm64-v8a only · non-root · tanpa binary palsu.
+              Target Android 10+ (API 29) · ABI {runtimeArch.activeAbi} ({runtimeArch.shortLabel}) · non-root · tanpa binary palsu.
             </p>
           </div>
           <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
@@ -191,7 +194,7 @@ export function ComponentsAndGraphicsTab({ gpu }: { gpu: GpuProbeResult }) {
                   WoW64 / x86 (32-bit) Compatibility Adapter
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  PE32 i386 Layer · arm64-v8a · Tidak tersedia
+                  PE32 i386 Layer · {runtimeArch.activeAbi} · Tidak tersedia
                 </div>
               </div>
               <span className="text-[11px] font-mono font-semibold text-rose-600 dark:text-rose-400 whitespace-nowrap">
@@ -205,51 +208,62 @@ export function ComponentsAndGraphicsTab({ gpu }: { gpu: GpuProbeResult }) {
         </div>
       </section>
 
-      {/* Box64 5-point table */}
-      <section className="nexora-settings-card rounded-2xl overflow-hidden">
-        <div className="p-4 sm:px-5 border-b border-slate-200 dark:border-blue-400/15">
+      {isArmv7 ? (
+        <section className="nexora-settings-card rounded-2xl p-4 sm:p-5 space-y-2 text-xs">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-            Validasi Kompatibilitas Box64 vs Wine Android
+            Profil Translasi ARMv7 32-bit (Box86 / Wine 32-bit)
           </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Box64 tidak diasumsikan langsung kompatibel dengan Wine Android sebelum seluruh poin ini lulus uji perangkat nyata.
+          <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+            Perangkat terdeteksi sebagai <span className="font-mono">armeabi-v7a</span> (32-bit). Box64 dan Wine ARM64 dinonaktifkan otomatis tanpa fallback ARM64. Runtime <span className="font-mono">wine-arm32</span> dan <span className="font-mono">box86-dynarec</span> (ELF32 <span className="font-mono">EM_ARM=40</span>) masih berstatus <span className="font-semibold text-amber-600 dark:text-amber-300">UNSUPPORTED / belum tersedia</span> sampai artefak 32-bit resmi dibangun via <span className="font-mono">build-armv7.yml</span> dan lolos uji perangkat nyata.
           </p>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs border-collapse min-w-[520px]">
-            <thead className="bg-slate-100/80 dark:bg-[#070f2b]/70 border-b border-slate-200 dark:border-blue-400/15 text-slate-600 dark:text-slate-400">
-              <tr>
-                <th className="py-2.5 px-4 font-semibold">Aspek Validasi</th>
-                <th className="py-2.5 px-4 font-semibold w-44">Status</th>
-                <th className="py-2.5 px-4 font-semibold">Catatan Teknis</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-blue-400/15">
-              {BOX64_ANDROID_CHECKS.map((check) => (
-                <tr key={check.id}>
-                  <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                    {check.label}
-                  </td>
-                  <td className="py-2.5 px-4 whitespace-nowrap font-mono text-[11px]">
-                    <span
-                      className={
-                        check.status === 'UNSUPPORTED'
-                          ? 'text-rose-600 dark:text-rose-400 font-semibold'
-                          : 'text-amber-700 dark:text-amber-300'
-                      }
-                    >
-                      {check.status === 'UNSUPPORTED' ? 'UNSUPPORTED' : 'Perlu Uji Perangkat'}
-                    </span>
-                  </td>
-                  <td className="py-2.5 px-4 text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                    {check.note}
-                  </td>
+        </section>
+      ) : (
+        /* Box64 5-point table */
+        <section className="nexora-settings-card rounded-2xl overflow-hidden">
+          <div className="p-4 sm:px-5 border-b border-slate-200 dark:border-blue-400/15">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Validasi Kompatibilitas Box64 vs Wine Android
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Box64 tidak diasumsikan langsung kompatibel dengan Wine Android sebelum seluruh poin ini lulus uji perangkat nyata.
+            </p>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border-collapse min-w-[520px]">
+              <thead className="bg-slate-100/80 dark:bg-[#070f2b]/70 border-b border-slate-200 dark:border-blue-400/15 text-slate-600 dark:text-slate-400">
+                <tr>
+                  <th className="py-2.5 px-4 font-semibold">Aspek Validasi</th>
+                  <th className="py-2.5 px-4 font-semibold w-44">Status</th>
+                  <th className="py-2.5 px-4 font-semibold">Catatan Teknis</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-blue-400/15">
+                {BOX64_ANDROID_CHECKS.map((check) => (
+                  <tr key={check.id}>
+                    <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                      {check.label}
+                    </td>
+                    <td className="py-2.5 px-4 whitespace-nowrap font-mono text-[11px]">
+                      <span
+                        className={
+                          check.status === 'UNSUPPORTED'
+                            ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                            : 'text-amber-700 dark:text-amber-300'
+                        }
+                      >
+                        {check.status === 'UNSUPPORTED' ? 'UNSUPPORTED' : 'Perlu Uji Perangkat'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4 text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {check.note}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

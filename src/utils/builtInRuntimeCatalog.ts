@@ -563,18 +563,63 @@ export function getComponentsForAbi(
   return components.filter((c) => c.androidAbi === 'arm64-v8a');
 }
 
-export const ZERO_CONFIG_PIPELINE_STEPS = [
-  { id: 1, label: 'Deteksi perangkat', detail: 'Memeriksa host OS & lingkungan runtime' },
-  { id: 2, label: 'Deteksi ABI perangkat', detail: 'App mendukung arm64-v8a & armeabi-v7a; Wine/Box64 khusus arm64-v8a' },
-  { id: 3, label: 'Deteksi GPU otomatis', detail: 'Memilih Vulkan/OpenGL ES & menolak Turnip di non-Adreno' },
-  { id: 4, label: 'Periksa ruang penyimpanan', detail: 'Minimal 2 GB ruang kosong direkomendasikan' },
-  { id: 5, label: 'Muat katalog bawaan developer', detail: 'BuiltInRuntimeRepository tanpa input URL manual' },
-  { id: 6, label: 'Periksa komponen yang dibundel', detail: 'Wine, Box64, Mesa, DXVK, VKD3D' },
-  { id: 7, label: 'Unduh komponen yang kurang otomatis', detail: 'Hanya dari rilis resmi developer yang terverifikasi' },
-  { id: 8, label: 'Verifikasi integritas SHA-256 & ukuran', detail: 'Menolak paket korup, 0 byte, atau tanpa checksum asli' },
-  { id: 9, label: 'Validasi ELF64 AArch64 & Zip Slip', detail: 'Menolak binary x86/x86_64/ARM32 & path traversal' },
-  { id: 10, label: 'Konfigurasi Wine & translator (staging)', detail: 'Konfigurasi atomik dengan backup & rollback otomatis' },
-  { id: 11, label: 'Inisialisasi lingkungan & prefix', detail: 'Prefix terisolasi non-root di filesDir' },
-  { id: 12, label: 'Runtime health check', detail: 'Memastikan binary benar-benar valid & executable sebelum READY' },
-  { id: 13, label: 'Simpan status instalasi', detail: 'Persistensi lokal, DataStore & Room DB' },
-] as const;
+export function getZeroConfigPipelineStepsForAbi(
+  abi: 'arm64-v8a' | 'armeabi-v7a' = 'arm64-v8a'
+) {
+  const isArmv7 = abi === 'armeabi-v7a';
+  return [
+    { id: 1, label: 'Deteksi perangkat', detail: 'Memeriksa host OS & lingkungan runtime' },
+    {
+      id: 2,
+      label: 'Deteksi ABI perangkat',
+      detail: isArmv7
+        ? 'CPU/OS/Proses 32-bit (armeabi-v7a); Box64 & Wine ARM64 diblokir'
+        : 'Membedakan CPU, OS, & Process ABI (arm64-v8a / armeabi-v7a)',
+    },
+    {
+      id: 3,
+      label: 'Deteksi GPU otomatis',
+      detail: isArmv7
+        ? 'Memilih Vulkan sistem / OpenGL ES 3.0+ (Turnip dinonaktifkan)'
+        : 'Memilih Vulkan/OpenGL ES & menolak Turnip di non-Adreno',
+    },
+    { id: 4, label: 'Periksa ruang penyimpanan', detail: 'Minimal 2 GB ruang kosong direkomendasikan' },
+    {
+      id: 5,
+      label: 'Muat katalog runtime sesuai ABI',
+      detail: isArmv7 ? 'Profil ARMv7 (runtime-armv7.json)' : 'Profil ARM64 (runtime-arm64.json)',
+    },
+    {
+      id: 6,
+      label: 'Periksa komponen yang dibundel',
+      detail: isArmv7
+        ? 'Wine 32-bit, Box86 (opsional), System Vulkan / OpenGL ES'
+        : 'Wine ARM64, Box64, Mesa, DXVK, VKD3D',
+    },
+    { id: 7, label: 'Unduh komponen yang kurang otomatis', detail: 'Hanya dari rilis resmi developer yang terverifikasi' },
+    { id: 8, label: 'Verifikasi integritas SHA-256 & ukuran', detail: 'Menolak paket korup, 0 byte, atau tanpa checksum asli' },
+    {
+      id: 9,
+      label: isArmv7 ? 'Validasi ELF32 ARM (EM_ARM=40) & Zip Slip' : 'Validasi ELF64 AArch64 (EM_AARCH64=183) & Zip Slip',
+      detail: isArmv7
+        ? 'Menolak binary ELF64 ARM64, x86/x86_64, & path traversal'
+        : 'Menolak binary x86/x86_64/ARM32 & path traversal',
+    },
+    {
+      id: 10,
+      label: isArmv7
+        ? 'Konfigurasi Wine 32-bit & translator opsional (staging)'
+        : 'Konfigurasi Wine & translator (staging)',
+      detail: 'Konfigurasi atomik dengan backup & rollback otomatis',
+    },
+    {
+      id: 11,
+      label: isArmv7 ? 'Inisialisasi lingkungan & prefix Win32' : 'Inisialisasi lingkungan & prefix',
+      detail: 'Prefix terisolasi non-root di filesDir',
+    },
+    { id: 12, label: 'Runtime health check', detail: 'Memastikan binary benar-benar valid & executable sebelum READY' },
+    { id: 13, label: 'Simpan status instalasi', detail: 'Persistensi lokal, DataStore & Room DB' },
+  ] as const;
+}
+
+export const ZERO_CONFIG_PIPELINE_STEPS = getZeroConfigPipelineStepsForAbi('arm64-v8a');

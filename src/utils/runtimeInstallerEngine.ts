@@ -124,28 +124,64 @@ const BLOCKED_PLACEHOLDER_HOSTS = new Set([
   '0.0.0.0',
 ]);
 
-export const INITIAL_INSTALLER_STEPS: InstallerStep[] = [
-  { id: 1, label: 'Deteksi perangkat Android', status: 'pending', detail: 'Menunggu pemeriksaan host' },
-  { id: 2, label: 'Periksa ABI ARM64-v8a', status: 'pending', detail: 'Hanya arm64-v8a yang diizinkan' },
-  { id: 3, label: 'Periksa RAM & kapasitas storage', status: 'pending', detail: 'Minimal 3 GB RAM / 2 GB ruang kosong direkomendasikan' },
-  { id: 4, label: 'Deteksi Vulkan & OpenGL ES', status: 'pending', detail: 'Probe API grafis host' },
-  { id: 5, label: 'Periksa kompatibilitas Android', status: 'pending', detail: 'Target Android 10+ (API 29) non-root' },
-  { id: 6, label: 'Ambil manifest runtime resmi', status: 'pending', detail: 'Wajib HTTPS tepercaya tanpa placeholder' },
-  { id: 7, label: 'Download komponen yang diperlukan', status: 'pending', detail: 'Antrean unduhan HTTPS dengan Resume/Cancel' },
-  { id: 8, label: 'Verifikasi integritas SHA-256', status: 'pending', detail: 'Web Crypto SHA-256 wajib cocok' },
-  { id: 9, label: 'Ekstrak paket dengan aman', status: 'pending', detail: 'Proteksi path traversal & symlink' },
-  { id: 10, label: 'Konfigurasi runtime modular', status: 'pending', detail: 'Adapter Wine, CPU translation, & GPU' },
-  { id: 11, label: 'Inisialisasi Wine Prefix', status: 'pending', detail: 'Direktori privat aplikasi terisolasi' },
-  { id: 12, label: 'Jalankan pemeriksaan kesehatan runtime', status: 'pending', detail: 'Verifikasi binary nyata & izin eksekusi' },
-  { id: 13, label: 'Simpan status instalasi', status: 'pending', detail: 'Persistensi DataStore / localStorage' },
-];
+export function getInitialInstallerStepsForAbi(
+  abi: 'arm64-v8a' | 'armeabi-v7a' = 'arm64-v8a'
+): InstallerStep[] {
+  const isArmv7 = abi === 'armeabi-v7a';
+  return [
+    { id: 1, label: 'Deteksi perangkat Android', status: 'pending', detail: 'Menunggu pemeriksaan host' },
+    {
+      id: 2,
+      label: isArmv7 ? 'Periksa ABI armeabi-v7a (32-bit)' : 'Periksa ABI ARM64-v8a',
+      status: 'pending',
+      detail: isArmv7
+        ? 'Mode 32-bit (ELF32 EM_ARM=40); Box64 & Wine ARM64 diblokir'
+        : 'Hanya arm64-v8a (ELF64 EM_AARCH64=183) untuk runtime 64-bit',
+    },
+    { id: 3, label: 'Periksa RAM & kapasitas storage', status: 'pending', detail: 'Minimal 3 GB RAM / 2 GB ruang kosong direkomendasikan' },
+    { id: 4, label: 'Deteksi Vulkan & OpenGL ES', status: 'pending', detail: 'Probe API grafis host' },
+    { id: 5, label: 'Periksa kompatibilitas Android', status: 'pending', detail: 'Target Android 10+ (API 29) non-root' },
+    {
+      id: 6,
+      label: 'Ambil manifest runtime resmi',
+      status: 'pending',
+      detail: isArmv7 ? 'runtime-armv7.json via HTTPS tepercaya' : 'runtime-arm64.json via HTTPS tepercaya',
+    },
+    { id: 7, label: 'Download komponen yang diperlukan', status: 'pending', detail: 'Antrean unduhan HTTPS dengan Resume/Cancel' },
+    { id: 8, label: 'Verifikasi integritas SHA-256', status: 'pending', detail: 'Web Crypto SHA-256 wajib cocok' },
+    { id: 9, label: 'Ekstrak paket dengan aman', status: 'pending', detail: 'Proteksi path traversal & symlink' },
+    {
+      id: 10,
+      label: 'Konfigurasi runtime modular',
+      status: 'pending',
+      detail: isArmv7 ? 'Adapter Wine 32-bit, Box86 (opsional), & GPU' : 'Adapter Wine, CPU translation, & GPU',
+    },
+    {
+      id: 11,
+      label: isArmv7 ? 'Inisialisasi Wine Prefix (win32)' : 'Inisialisasi Wine Prefix',
+      status: 'pending',
+      detail: 'Direktori privat aplikasi terisolasi',
+    },
+    {
+      id: 12,
+      label: 'Jalankan pemeriksaan kesehatan runtime',
+      status: 'pending',
+      detail: isArmv7
+        ? 'Verifikasi binary ELF32 EM_ARM (40) & izin eksekusi'
+        : 'Verifikasi binary ELF64 EM_AARCH64 (183) & izin eksekusi',
+    },
+    { id: 13, label: 'Simpan status instalasi', status: 'pending', detail: 'Persistensi DataStore / localStorage' },
+  ];
+}
+
+export const INITIAL_INSTALLER_STEPS: InstallerStep[] = getInitialInstallerStepsForAbi('arm64-v8a');
 
 export const EMPTY_OFFICIAL_MANIFEST: RuntimeManifest = {
   schemaVersion: 1,
   manifestId: 'nexora-official-empty',
   publishedAt: null,
   trustedSourceNote:
-    'Belum ada rilis binary Wine Android ARM64 resmi yang dibundel di repositori ini. Muat file RuntimeManifest.json terverifikasi atau URL HTTPS resmi untuk validasi.',
+    'Belum ada rilis binary Wine Android resmi yang dibundel di repositori ini. Muat file manifest runtime (runtime-arm64.json / runtime-armv7.json) terverifikasi atau URL HTTPS resmi untuk validasi.',
   components: [],
 };
 
@@ -281,7 +317,7 @@ export function validateRuntimeManifest(
     return {
       valid: false,
       errors: [
-        'Manifest tidak berisi komponen runtime terverifikasi (components kosong). Tidak ada rilis resmi Wine Android ARM64 yang dikonfigurasi.',
+        `Manifest tidak berisi komponen runtime terverifikasi untuk ${targetAbi} (components kosong).`,
       ],
       warnings,
       orderedComponents: [],
@@ -309,6 +345,14 @@ export function validateRuntimeManifest(
     }
     if (c.architecture !== targetAbi) {
       errors.push(`${label}: architecture '${c.architecture}' ditolak (wajib ${targetAbi}).`);
+    }
+    if (
+      targetAbi === 'armeabi-v7a' &&
+      ((c.componentId && c.componentId.toLowerCase().includes('box64')) ||
+        (c.componentId && c.componentId.toLowerCase().includes('arm64')) ||
+        c.involvesBox64)
+    ) {
+      errors.push(`${label}: Box64/ARM64 dilarang keras pada profil runtime armeabi-v7a (32-bit).`);
     }
     const urlRes = validateOfficialRuntimeUrl(c.officialDownloadUrl || '');
     if (!urlRes.valid) {

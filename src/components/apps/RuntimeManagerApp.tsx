@@ -381,6 +381,10 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
           setSelfTestSuite({
             executedAtIso: parsed.executedAtIso || new Date().toISOString(),
             environment: 'android_native',
+            targetAbi:
+              parsed.targetAbi === 'armeabi-v7a' || parsed.targetAbi === 'arm64-v8a'
+                ? parsed.targetAbi
+                : activeRuntimeArch.activeAbi,
             passedCount: Number(parsed.passedCount) || 0,
             failedCount: Number(parsed.failedCount) || 0,
             unsupportedCount: Number(parsed.unsupportedCount) || 0,
@@ -397,7 +401,8 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
       runBrowserComponentTests(
         reportOverride ?? preflight,
         gpu,
-        verifiedOverride ?? (nativeSnapshot?.verifiedComponentIds ?? persisted.componentsInstalled)
+        verifiedOverride ?? (nativeSnapshot?.verifiedComponentIds ?? persisted.componentsInstalled),
+        activeRuntimeArch.activeAbi
       )
     );
   };
@@ -614,17 +619,20 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
           ? `Android ${report.androidVersion ?? '?'} (${report.platform})`
           : `Host Preview Browser (${report.platform}) — bukan APK Android native`
       );
+      const abiMatched = isArmv7Mode ? !report.isArm64 : report.isArm64;
       setStepState(
         2,
-        report.isArm64 ? 'passed' : 'blocked',
-        report.isArm64
-          ? `${report.abiDetected} (${report.cpuCores} thread)`
-          : `${report.abiDetected} — binary native Android wajib arm64-v8a`
+        abiMatched ? 'passed' : 'blocked',
+        isArmv7Mode
+          ? `${report.abiDetected} — profil ARMv7 32-bit aktif (Box64 & Wine ARM64 diblokir)`
+          : report.isArm64
+            ? `${report.abiDetected} (${report.cpuCores} thread)`
+            : `${report.abiDetected} — profil arm64-v8a memerlukan perangkat 64-bit`
       );
       setStepState(
         3,
         report.graphicsAvailable ? 'passed' : 'failed',
-        `${autoGpu.vendorDetected} → ${autoGpu.selectedBackend}`
+        `${autoGpu.vendorDetected} → ${isArmv7Mode ? 'System Vulkan / OpenGL ES (ARMv7)' : autoGpu.selectedBackend}`
       );
       setStepState(
         4,
@@ -636,10 +644,14 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
           : 'Ruang penyimpanan dikelola oleh host browser'
       );
 
-      // Step 5–6: Built-In Developer Repository (Zero Manual Input)
+      // Step 5–6: Built-In ABI-scoped Repository (Zero Manual Input)
       persistState({ state: 'VERIFYING' });
-      setStepState(5, 'passed', 'Katalog internal NEXORA dimuat (7 komponen referensi Winlator).');
-      const catalogReport = evaluateBuiltInCatalogReadiness();
+      setStepState(
+        5,
+        'passed',
+        `Katalog ${activeRuntimeArch.manifestFileName} dimuat (${activeEngineComponents.length} komponen ${activeRuntimeArch.activeAbi}).`
+      );
+      const catalogReport = evaluateBuiltInCatalogReadiness(activeEngineComponents);
       const realVerifiedPercent =
         catalogReport.requiredCount > 0
           ? Math.round(
@@ -663,9 +675,21 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
             : 'Tidak ada URL unduhan palsu yang dijalankan.'
         );
         setStepState(8, 'blocked', 'Menunggu artefak biner resmi dengan ukuran file & checksum SHA-256 asli dari CI.');
-        setStepState(9, 'blocked', 'Validasi ELF64 EM_AARCH64 & anti Zip Slip tersedia via verifier lokal & APK Android 10+.');
+        setStepState(
+          9,
+          'blocked',
+          isArmv7Mode
+            ? 'Validasi ELF32 ARM (EM_ARM=40) & anti Zip Slip tersedia via verifier lokal & APK Android 10+ ARMv7.'
+            : 'Validasi ELF64 EM_AARCH64 (183) & anti Zip Slip tersedia via verifier lokal & APK Android 10+.'
+        );
         setStepState(10, 'blocked', 'Konfigurasi atomik staging/backup/rollback menunggu binary nyata.');
-        setStepState(11, 'blocked', 'Prefix terisolasi diinisialisasi setelah komponen tersedia.');
+        setStepState(
+          11,
+          'blocked',
+          isArmv7Mode
+            ? 'Prefix Win32 terisolasi diinisialisasi setelah komponen tersedia.'
+            : 'Prefix terisolasi diinisialisasi setelah komponen tersedia.'
+        );
         setStepState(12, 'blocked', 'Health check ditahan — status READY tidak pernah dipalsukan.');
         setStepState(13, 'passed', 'Status RUNTIME_MISSING disimpan secara jujur.');
         setProgressPercent(realVerifiedPercent);
@@ -685,18 +709,25 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
         return;
       }
 
-      // Real signed binaries bundled, but web browser preview cannot execute ARM64 ELF directly.
+      // Real signed binaries bundled, but web browser preview cannot execute native ELF directly.
       setStepState(6, 'passed', 'Semua komponen inti tersedia di repositori bawaan.');
-      setStepState(12, 'blocked', 'Eksekusi runtime & health check native berjalan di APK Android 10+ arm64-v8a.');
+      setStepState(
+        12,
+        'blocked',
+        `Eksekusi runtime & health check native berjalan di APK Android 10+ ${activeRuntimeArch.activeAbi}.`
+      );
       setStepState(13, 'passed', 'Pemeriksaan selesai.');
       setProgressPercent(realVerifiedPercent);
       executeComponentTests(report, []);
-      appendLog('WARN', 'Web browser preview tidak dapat mengeksekusi ELF64 ARM64 secara native.');
+      appendLog(
+        'WARN',
+        `Web browser preview tidak dapat mengeksekusi ${isArmv7Mode ? 'ELF32 ARM' : 'ELF64 ARM64'} secara native.`
+      );
       persistState({
         state: 'UNSUPPORTED',
         installedVersion: null,
         storageUsedBytes: catalogReport.verifiedStorageBytes,
-        lastError: 'Eksekusi ELF ARM64 hanya tersedia pada perangkat Android 10+ arm64-v8a.',
+        lastError: `Eksekusi ELF ${activeRuntimeArch.activeAbi} hanya tersedia pada perangkat Android 10+ ${activeRuntimeArch.activeAbi}.`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal menjalankan pemeriksaan runtime.';

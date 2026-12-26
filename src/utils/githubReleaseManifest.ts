@@ -162,24 +162,41 @@ function isRepeatedHexChar(hex: string): boolean {
  */
 export function parseAndValidateReleaseManifest(
   raw: unknown,
-  sourceUrl: string
+  sourceUrl: string,
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a'
 ): ManifestFetchResult {
+  const manifestLabel =
+    targetAbi === 'armeabi-v7a'
+      ? 'runtime-armv7.json'
+      : targetAbi === 'arm64-v8a'
+        ? 'runtime-arm64.json'
+        : 'manifest.json';
+
   if (!raw || typeof raw !== 'object') {
     return {
       ok: false,
       manifest: null,
       errorCode: 'INVALID_MANIFEST',
-      errorMessage: 'Isi manifest.json bukan objek JSON yang valid.',
+      errorMessage: `Isi ${manifestLabel} bukan objek JSON yang valid.`,
     };
   }
   const obj = raw as Record<string, unknown>;
+  const rootArch = typeof obj.architecture === 'string' ? obj.architecture.trim().toLowerCase() : '';
+  if (targetAbi && rootArch && rootArch !== targetAbi) {
+    return {
+      ok: false,
+      manifest: null,
+      errorCode: 'INVALID_MANIFEST',
+      errorMessage: `Manifest ditolak: arsitektur manifest "${rootArch}" tidak sesuai perangkat "${targetAbi}". Fallback lintas-arsitektur dilarang.`,
+    };
+  }
   const list = Array.isArray(obj.components) ? obj.components : null;
   if (!list || list.length === 0) {
     return {
       ok: false,
       manifest: null,
       errorCode: 'INVALID_MANIFEST',
-      errorMessage: 'manifest.json tidak memiliki daftar komponen.',
+      errorMessage: `${manifestLabel} tidak memiliki daftar komponen.`,
     };
   }
 
@@ -271,6 +288,44 @@ export function parseAndValidateReleaseManifest(
     const androidAbi = typeof c.androidAbi === 'string' && c.androidAbi.trim()
       ? c.androidAbi.trim()
       : architecture || 'unknown';
+    const lowerId = id.toLowerCase();
+    const lowerAbi = androidAbi.toLowerCase();
+    const lowerArch = architecture.toLowerCase();
+    if (targetAbi === 'armeabi-v7a') {
+      const isBox64OrArm64 =
+        lowerId.includes('box64') ||
+        lowerId.includes('wine-arm64') ||
+        lowerId.includes('arm64') ||
+        lowerAbi === 'arm64-v8a' ||
+        lowerArch === 'arm64-v8a' ||
+        lowerArch === 'aarch64' ||
+        lowerArch === 'x86_64';
+      if (isBox64OrArm64) {
+        return {
+          ok: false,
+          manifest: null,
+          errorCode: 'INVALID_MANIFEST',
+          errorMessage: `Komponen "${id}" (${androidAbi}) ditolak: perangkat ARMv7 32-bit tidak boleh mengunduh Box64 atau Wine ARM64.`,
+        };
+      }
+      if (lowerAbi !== 'unknown' && lowerAbi !== 'armeabi-v7a') {
+        return {
+          ok: false,
+          manifest: null,
+          errorCode: 'INVALID_MANIFEST',
+          errorMessage: `Komponen "${id}" memiliki ABI "${androidAbi}" yang tidak cocok dengan target "armeabi-v7a".`,
+        };
+      }
+    } else if (targetAbi === 'arm64-v8a') {
+      if (lowerAbi === 'armeabi-v7a' || lowerAbi === 'armeabi' || lowerArch === 'armeabi-v7a') {
+        return {
+          ok: false,
+          manifest: null,
+          errorCode: 'INVALID_MANIFEST',
+          errorMessage: `Komponen "${id}" (${androidAbi}) ditolak: perangkat ARM64 membutuhkan artefak "arm64-v8a".`,
+        };
+      }
+    }
     const dependencies = Array.isArray(c.dependencies)
       ? c.dependencies.filter((d): d is string => typeof d === 'string' && d.trim().length > 0).map((d) => d.trim())
       : [];
@@ -371,6 +426,43 @@ export async function fetchGitHubReleaseManifest(
   }
 
   const targetUrl = urlCheck.url.toString();
+  const targetPathLower = urlCheck.url.pathname.toLowerCase();
+  const expectedAssetLabel =
+    targetAbi === 'armeabi-v7a'
+      ? 'runtime-armv7.json'
+      : targetAbi === 'arm64-v8a'
+        ? 'runtime-arm64.json / manifest.json'
+        : 'manifest.json';
+
+  if (
+    targetAbi === 'armeabi-v7a' &&
+    (targetPathLower.endsWith('/runtime-arm64.json') || targetPathLower.endsWith('/manifest.json'))
+  ) {
+    const msg = `URL manifest "${targetUrl}" ditolak untuk perangkat armeabi-v7a: hanya runtime-armv7.json yang diizinkan (tanpa fallback ARM64).`;
+    diagnostics.push(msg);
+    return {
+      ok: false,
+      manifest: null,
+      lastCheckedAt,
+      validationStatus: 'INVALID',
+      diagnostics,
+      errorCode: 'INVALID_URL',
+      errorMessage: msg,
+    };
+  }
+  if (targetAbi === 'arm64-v8a' && targetPathLower.endsWith('/runtime-armv7.json')) {
+    const msg = `URL manifest "${targetUrl}" ditolak untuk perangkat arm64-v8a: gunakan runtime-arm64.json.`;
+    diagnostics.push(msg);
+    return {
+      ok: false,
+      manifest: null,
+      lastCheckedAt,
+      validationStatus: 'INVALID',
+      diagnostics,
+      errorCode: 'INVALID_URL',
+      errorMessage: msg,
+    };
+  }
   diagnostics.push(`GET ${targetUrl}`);
 
   const parseJsonAny = (
@@ -394,7 +486,7 @@ export async function fetchGitHubReleaseManifest(
     resolvedTag: string | null
   ): Promise<ManifestFetchResult> => {
     diagnostics.push(
-      `Asset manifest.json ditemukan${resolvedTag ? ` (release ${resolvedTag})` : ''}: GET ${assetUrl}`
+      `Asset ${expectedAssetLabel} ditemukan${resolvedTag ? ` (release ${resolvedTag})` : ''}: GET ${assetUrl}`
     );
     const assetCheck = validateManifestHttpsUrl(assetUrl);
     if (!assetCheck.valid) {
@@ -424,7 +516,7 @@ export async function fetchGitHubReleaseManifest(
         validationStatus: 'UNAVAILABLE',
         diagnostics,
         errorCode: 'REPO_PRIVATE',
-        errorMessage: `Akses ke asset manifest.json ditolak (HTTP ${manifestRes.status}). Pastikan repositori bersifat Public.`,
+        errorMessage: `Akses ke asset ${expectedAssetLabel} ditolak (HTTP ${manifestRes.status}). Pastikan repositori bersifat Public.`,
       };
     }
     if (!manifestRes.ok) {
@@ -436,15 +528,15 @@ export async function fetchGitHubReleaseManifest(
         validationStatus: 'UNAVAILABLE',
         diagnostics,
         errorCode: 'NETWORK_ERROR',
-        errorMessage: `Gagal mengunduh asset manifest.json (HTTP ${manifestRes.status}).`,
+        errorMessage: `Gagal mengunduh asset ${expectedAssetLabel} (HTTP ${manifestRes.status}).`,
       };
     }
     const assetText = await manifestRes.text();
-    const parsedAsset = parseJsonAny(assetText, 'asset manifest.json');
+    const parsedAsset = parseJsonAny(assetText, `asset ${expectedAssetLabel}`);
     if (!parsedAsset.ok || !parsedAsset.data || typeof parsedAsset.data !== 'object' || Array.isArray(parsedAsset.data)) {
       const errMsg = !parsedAsset.ok
         ? parsedAsset.error
-        : 'Isi asset manifest.json bukan objek JSON yang valid.';
+        : `Isi asset ${expectedAssetLabel} bukan objek JSON yang valid.`;
       diagnostics.push(`Parse error: ${errMsg}`);
       return {
         ok: false,
@@ -457,7 +549,7 @@ export async function fetchGitHubReleaseManifest(
         errorMessage: errMsg,
       };
     }
-    const result = parseAndValidateReleaseManifest(parsedAsset.data, assetUrl);
+    const result = parseAndValidateReleaseManifest(parsedAsset.data, assetUrl, targetAbi);
     if (result.ok && result.manifest) {
       if (!result.manifest.releaseTag && resolvedTag) {
         result.manifest.releaseTag = resolvedTag;
@@ -506,7 +598,7 @@ export async function fetchGitHubReleaseManifest(
         validationStatus: 'UNAVAILABLE',
         diagnostics,
         errorCode: 'NOT_FOUND',
-        errorMessage: `File manifest.json belum ditemukan (HTTP 404). Pastikan ada rilis GitHub (non-draft) dengan asset manifest.json pada repositori ${RUNTIME_MANIFEST_CONFIG.repository} dan repositori bersifat Public (bukan Private).`,
+        errorMessage: `File ${expectedAssetLabel} belum ditemukan (HTTP 404). Pastikan ada rilis GitHub (non-draft) dengan asset ${expectedAssetLabel} pada repositori ${RUNTIME_MANIFEST_CONFIG.repository} dan repositori bersifat Public (bukan Private).`,
       };
     }
     if (!res.ok) {
@@ -524,7 +616,7 @@ export async function fetchGitHubReleaseManifest(
 
     const rawText = await res.text();
     diagnostics.push(`Ukuran respons: ${rawText.length} karakter`);
-    const parsedTop = parseJsonAny(rawText, 'manifest.json');
+    const parsedTop = parseJsonAny(rawText, expectedAssetLabel);
     if (!parsedTop.ok) {
       diagnostics.push(`Parse error: ${parsedTop.error}`);
       return {
@@ -539,7 +631,7 @@ export async function fetchGitHubReleaseManifest(
       };
     }
 
-    // Dynamic GitHub Releases list API: pick newest non-draft release containing manifest.json
+    // Dynamic GitHub Releases list API: pick newest non-draft release containing matching manifest asset
     if (Array.isArray(parsedTop.data)) {
       let skippedDrafts = 0;
       let skippedWithoutManifest = 0;
@@ -557,7 +649,7 @@ export async function fetchGitHubReleaseManifest(
         skippedWithoutManifest += 1;
       }
       diagnostics.push(
-        `Dipindai ${parsedTop.data.length} rilis (draft dilewati: ${skippedDrafts}, tanpa manifest.json: ${skippedWithoutManifest}).`
+        `Dipindai ${parsedTop.data.length} rilis (draft dilewati: ${skippedDrafts}, tanpa ${expectedAssetLabel}: ${skippedWithoutManifest}).`
       );
       return {
         ok: false,
@@ -568,7 +660,7 @@ export async function fetchGitHubReleaseManifest(
         diagnostics,
         errorCode: 'NOT_FOUND',
         errorMessage:
-          'Tidak ditemukan rilis GitHub terpublikasi (non-draft) yang menyertakan asset manifest.json.',
+          `Tidak ditemukan rilis GitHub terpublikasi (non-draft) yang menyertakan asset ${expectedAssetLabel}.`,
       };
     }
 
@@ -581,7 +673,7 @@ export async function fetchGitHubReleaseManifest(
         validationStatus: 'INVALID',
         diagnostics,
         errorCode: 'INVALID_MANIFEST',
-        errorMessage: 'Isi manifest.json bukan objek JSON atau daftar rilis GitHub.',
+        errorMessage: `Isi ${expectedAssetLabel} bukan objek JSON atau daftar rilis GitHub.`,
       };
     }
 
@@ -592,7 +684,7 @@ export async function fetchGitHubReleaseManifest(
       const found = findManifestAssetInRelease(payload, targetAbi);
       if (!found) {
         diagnostics.push(
-          `Asset manifest.json tidak ada (ditemukan ${payload.assets.length} asset lain).`
+          `Asset ${expectedAssetLabel} tidak ada (ditemukan ${payload.assets.length} asset lain).`
         );
         return {
           ok: false,
@@ -603,13 +695,13 @@ export async function fetchGitHubReleaseManifest(
           diagnostics,
           errorCode: 'NOT_FOUND',
           errorMessage:
-            'Rilis GitHub ditemukan, tetapi tidak menyertakan asset manifest.json (atau masih berstatus draft).',
+            `Rilis GitHub ditemukan, tetapi tidak menyertakan asset ${expectedAssetLabel} (atau masih berstatus draft).`,
         };
       }
       return await fetchAndValidateAsset(found.assetUrl, found.tagName);
     }
 
-    const result = parseAndValidateReleaseManifest(payload, targetUrl);
+    const result = parseAndValidateReleaseManifest(payload, targetUrl, targetAbi);
     if (result.ok && result.manifest) {
       diagnostics.push(
         `Validasi OK: [${result.manifest.components.map((c) => `${c.id}@${c.version}`).join(', ')}]`

@@ -309,8 +309,8 @@ export function BuiltInComponentsPanel({
           </span>
         </summary>
         <div className="p-4 sm:p-5 pt-0 space-y-4 border-t border-slate-200 dark:border-blue-400/15">
-          <LocalElfAndBundleVerifierPanel />
-          <ManifestValidatorPanel />
+          <LocalElfAndBundleVerifierPanel targetAbi={resolvedArch.activeAbi} />
+          <ManifestValidatorPanel targetAbi={resolvedArch.activeAbi} />
         </div>
       </details>
       <div className="px-1 pt-1 text-[11px] font-mono text-slate-500 dark:text-slate-400 text-center">
@@ -379,7 +379,18 @@ export function AndroidRuntimeAuditPanel() {
   );
 }
 
-export function LocalElfAndBundleVerifierPanel() {
+export function LocalElfAndBundleVerifierPanel({
+  targetAbi,
+}: {
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a';
+} = {}) {
+  const effectiveAbi = useMemo(
+    () => targetAbi ?? detectActualRuntimeArchitecture().activeAbi,
+    [targetAbi]
+  );
+  const isArmv7Target = effectiveAbi === 'armeabi-v7a';
+  const elfSpecLabel = isArmv7Target ? 'ELF32 ARM (EM_ARM=40)' : 'ELF64 AArch64 (EM_AARCH64=183)';
+  const rejectedArchLabel = isArmv7Target ? 'x86 / x86_64 / ELF64 AArch64' : 'x86 / x86_64 / ARM32';
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const [elfReport, setElfReport] = useState<ElfInspectionResult | null>(null);
@@ -394,9 +405,9 @@ export function LocalElfAndBundleVerifierPanel() {
       const buf = await file.arrayBuffer();
       const lower = file.name.toLowerCase();
       if (lower.endsWith('.zip')) {
-        setZipReport(await inspectRuntimeBundleZip(buf, file.name));
+        setZipReport(await inspectRuntimeBundleZip(buf, file.name, effectiveAbi));
       } else {
-        setElfReport(inspectElfBytes(new Uint8Array(buf), file.name));
+        setElfReport(inspectElfBytes(new Uint8Array(buf), file.name, effectiveAbi));
       }
     } finally {
       setInspecting(false);
@@ -410,10 +421,10 @@ export function LocalElfAndBundleVerifierPanel() {
         <div>
           <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
             <FileSearch className="w-4 h-4 text-sky-400" />
-            Verifier Lokal ELF64 AArch64 &amp; Paket ZIP Runtime
+            Verifier Lokal {elfSpecLabel} &amp; Paket ZIP Runtime
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Inspeksi binary <span className="font-mono">.so</span> / ELF atau arsip <span className="font-mono">.zip</span> secara lokal: menghitung ukuran, SHA-256 asli, Zip Slip, dan menolak <span className="font-mono">x86 / x86_64 / ARM32</span>.
+            Inspeksi binary <span className="font-mono">.so</span> / ELF atau arsip <span className="font-mono">.zip</span> secara lokal untuk ABI <span className="font-mono">{effectiveAbi}</span>: menghitung ukuran, SHA-256 asli, Zip Slip, dan menolak <span className="font-mono">{rejectedArchLabel}</span>.
           </p>
         </div>
         <button
@@ -434,16 +445,18 @@ export function LocalElfAndBundleVerifierPanel() {
         />
       </div>
 
-      {elfReport && (
+      {elfReport && (() => {
+        const isCompatible = elfReport.isTargetAbiCompatible ?? (isArmv7Target ? Boolean(elfReport.isArmv7Compatible) : elfReport.isArm64V8aCompatible);
+        return (
         <div
           className={`p-3 rounded-xl border space-y-1.5 ${
-            elfReport.isArm64V8aCompatible
+            isCompatible
               ? 'bg-emerald-500/10 border-emerald-400/35 text-emerald-950 dark:text-emerald-100'
               : 'bg-rose-500/10 border-rose-400/35 text-rose-950 dark:text-rose-100'
           }`}
         >
           <div className="flex items-center gap-2 font-semibold">
-            {elfReport.isArm64V8aCompatible ? (
+            {isCompatible ? (
               <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
             ) : (
               <XCircle className="w-4 h-4 text-rose-500 shrink-0" />
@@ -491,7 +504,8 @@ export function LocalElfAndBundleVerifierPanel() {
             <div className="text-[11px] leading-relaxed">{elfReport.errorMessage}</div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {zipReport && (
         <div
@@ -516,8 +530,9 @@ export function LocalElfAndBundleVerifierPanel() {
             SHA-256: {zipReport.sha256}
           </div>
           <div className="font-mono text-[11px] opacity-90">
-            ELF ARM64 valid: {zipReport.arm64ElfCount}/{zipReport.elfEntries.length} · Zip Slip:{' '}
-            {zipReport.unsafeEntries.length}
+            ELF {isArmv7Target ? 'ARMv7 (ELF32)' : 'ARM64 (ELF64)'} valid:{' '}
+            {zipReport.targetElfCount ?? (isArmv7Target ? (zipReport.armv7ElfCount ?? 0) : zipReport.arm64ElfCount)}
+            /{zipReport.elfEntries.length} · Zip Slip: {zipReport.unsafeEntries.length}
           </div>
           {zipReport.allNeededLibraries.length > 0 && (
             <div className="font-mono text-[10.5px] opacity-85 break-all">
@@ -550,7 +565,15 @@ export function LocalElfAndBundleVerifierPanel() {
   );
 }
 
-export function ManifestValidatorPanel() {
+export function ManifestValidatorPanel({
+  targetAbi,
+}: {
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a';
+} = {}) {
+  const effectiveAbi = useMemo(
+    () => targetAbi ?? detectActualRuntimeArchitecture().activeAbi,
+    [targetAbi]
+  );
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [rawText, setRawText] = useState('');
   const [validation, setValidation] = useState<ManifestValidationResult | null>(null);
@@ -566,7 +589,7 @@ export function ManifestValidatorPanel() {
     }
     try {
       const parsed = JSON.parse(trimmed) as unknown;
-      setValidation(validateRuntimeManifest(parsed));
+      setValidation(validateRuntimeManifest(parsed, effectiveAbi));
     } catch {
       setParseError('File atau teks bukan JSON yang valid.');
     }
@@ -589,7 +612,7 @@ export function ManifestValidatorPanel() {
             Validator Manifest Resmi (Opsional — Lokal)
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Uji file <span className="font-mono">RuntimeManifest.json</span> dari rilis GitHub Actions sebelum di-bundle: memeriksa HTTPS, host non-placeholder, ABI <span className="font-mono">arm64-v8a</span>, ukuran &gt; 0, dan format SHA-256.
+            Uji file <span className="font-mono">{effectiveAbi === 'armeabi-v7a' ? 'runtime-armv7.json' : 'runtime-arm64.json'}</span> dari rilis GitHub Actions sebelum di-bundle: memeriksa HTTPS, host non-placeholder, ABI <span className="font-mono">{effectiveAbi}</span>, ukuran &gt; 0, dan format SHA-256.
           </p>
         </div>
         <button

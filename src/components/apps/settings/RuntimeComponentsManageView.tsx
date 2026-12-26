@@ -9,6 +9,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ManagedRuntimeComponent } from '../../../utils/smartSetupAction';
+import { detectActualRuntimeArchitecture } from '../../../utils/dynamicRuntimeManifest';
 import { SettingsCard } from './SettingsPrimitives';
 
 interface RuntimeComponentsManageViewProps {
@@ -89,13 +90,14 @@ export function RuntimeComponentsManageView({
   isId,
   components,
   bridgeAvailable,
-  archLabel = 'ARM64 64-bit',
+  archLabel,
   manifestFileName,
   actionFeedback,
   onBack,
   onValidateRuntime,
   onRepairComponent,
 }: RuntimeComponentsManageViewProps) {
+  const effectiveArchLabel = archLabel ?? detectActualRuntimeArchitecture().shortLabel;
   return (
     <div className="space-y-4">
       <SettingsCard
@@ -124,8 +126,8 @@ export function RuntimeComponentsManageView({
       >
         <p className="text-xs text-slate-600 dark:text-slate-300 mb-3 leading-relaxed">
           {isId
-            ? `Ringkasan status instalasi, versi, arsitektur (${archLabel}), dan validasi nyata${manifestFileName ? ` dari ${manifestFileName}` : ''}.`
-            : `Real installation, version, architecture (${archLabel}), and validation status${manifestFileName ? ` from ${manifestFileName}` : ''}.`}
+            ? `Ringkasan status instalasi, versi, arsitektur (${effectiveArchLabel}), dan validasi nyata${manifestFileName ? ` dari ${manifestFileName}` : ''}.`
+            : `Real installation, version, architecture (${effectiveArchLabel}), and validation status${manifestFileName ? ` from ${manifestFileName}` : ''}.`}
         </p>
 
         {actionFeedback && (
@@ -201,8 +203,8 @@ export function RuntimeComponentsManageView({
                     {!bridgeAvailable && (
                       <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
                         {isId
-                          ? `Tersedia penuh di APK Android 10+ ${archLabel}`
-                          : `Full native control in Android 10+ ${archLabel} APK`}
+                          ? `Tersedia penuh di APK Android 10+ ${effectiveArchLabel}`
+                          : `Full native control in Android 10+ ${effectiveArchLabel} APK`}
                       </span>
                     )}
                   </div>

@@ -121,3 +121,31 @@ test('inspectElfBytes parses ELF64 PT_INTERP, DT_NEEDED, DT_SONAME, graphics dep
   assert.ok(report.linkWarnings.length >= 2);
 });
 
+test('inspectElfBytes and inspectRuntimeBundleZip enforce ELF32 EM_ARM for armeabi-v7a and reject ELF64 AArch64', async () => {
+  const arm32Elf = inspectElfBytes(buildSyntheticElfHeaderForTest(40, 1, 3), 'libwine_arm32.so', 'armeabi-v7a');
+  assert.equal(arm32Elf.isValidElf, true);
+  assert.equal(arm32Elf.isArmv7Compatible, true);
+  assert.equal(arm32Elf.isTargetAbiCompatible, true);
+  assert.equal(arm32Elf.machineHex, '0x0028');
+
+  const arm64OnArmv7 = inspectElfBytes(buildSyntheticElfHeaderForTest(183, 2, 3), 'libwine_arm64.so', 'armeabi-v7a');
+  assert.equal(arm64OnArmv7.isArmv7Compatible, false);
+  assert.equal(arm64OnArmv7.isTargetAbiCompatible, false);
+
+  const armv7Zip = new JSZip();
+  armv7Zip.file('lib/armeabi-v7a/libprobe.so', buildSyntheticElfHeaderForTest(40, 1, 3));
+  armv7Zip.file('bin/box86', buildSyntheticElfHeaderForTest(40, 1, 2));
+  const armv7Buf = await armv7Zip.generateAsync({ type: 'uint8array' });
+  const armv7Report = await inspectRuntimeBundleZip(armv7Buf, 'runtime-armv7.zip', 'armeabi-v7a');
+  assert.equal(armv7Report.passed, true);
+  assert.equal(armv7Report.armv7ElfCount, 2);
+  assert.equal(armv7Report.targetElfCount, 2);
+
+  const wrongArchZip = new JSZip();
+  wrongArchZip.file('lib/arm64-v8a/libwine.so', buildSyntheticElfHeaderForTest(183, 2, 3));
+  const wrongArchBuf = await wrongArchZip.generateAsync({ type: 'uint8array' });
+  const wrongArchReport = await inspectRuntimeBundleZip(wrongArchBuf, 'wrong-arm64.zip', 'armeabi-v7a');
+  assert.equal(wrongArchReport.passed, false);
+});
+
+

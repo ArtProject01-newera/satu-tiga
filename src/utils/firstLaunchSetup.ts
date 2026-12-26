@@ -46,6 +46,9 @@ export interface ArchitectureDetectionBreakdown {
   osIs64Bit: boolean | null;
   appProcessIs64Bit: boolean | null;
   hasArm64Abi: boolean;
+  activeAbi: 'arm64-v8a' | 'armeabi-v7a';
+  nativeRuntimeArch: 'arm64-v8a' | 'armeabi-v7a' | 'unsupported';
+  elfRequirement: string;
   deviceStatus: DeviceCompatibilityState;
   warnings: string[];
   reason: string;
@@ -112,16 +115,32 @@ export interface FirstLaunchMemory {
 
 export const FIRST_LAUNCH_STORAGE_KEY = 'nexora.initial.setup.v1';
 
-export const INITIAL_SETUP_STAGES: SetupStageItem[] = [
-  { id: 1, label: 'Device Detection', status: 'pending', detail: 'Memeriksa Android, ABI, RAM, GPU, Vulkan & OpenGL ES' },
-  { id: 2, label: 'Download Wine Runtime', status: 'pending', detail: 'Menunggu artefak Wine ARM64 resmi' },
-  { id: 3, label: 'Download Box64 Runtime', status: 'pending', detail: 'Menunggu artefak Box64 ARM64 resmi' },
-  { id: 4, label: 'Setup Graphics Backend', status: 'pending', detail: 'Mesa, Vulkan / OpenGL ES, dan DXVK (jika didukung)' },
-  { id: 5, label: 'Configure Environment', status: 'pending', detail: 'Menyiapkan prefix terisolasi & variabel lingkungan' },
-  { id: 6, label: 'Verify Components', status: 'pending', detail: 'Validasi integritas SHA-256 & ELF64 ARM64' },
-  { id: 7, label: 'Initialize NEXORA', status: 'pending', detail: 'Memuat konfigurasi runtime & uji integrasi' },
-  { id: 8, label: 'Installation Complete', status: 'pending', detail: 'Menunggu seluruh komponen inti terverifikasi' },
-];
+export function getSetupStagesForAbi(abi: 'arm64-v8a' | 'armeabi-v7a'): SetupStageItem[] {
+  if (abi === 'armeabi-v7a') {
+    return [
+      { id: 1, label: 'Device Detection', status: 'pending', detail: 'Memeriksa CPU, OS, proses (32-bit/64-bit), ABI, GPU, Vulkan & OpenGL ES' },
+      { id: 2, label: 'Download Wine Runtime', status: 'pending', detail: 'Menunggu artefak Wine 32-bit (armeabi-v7a) resmi' },
+      { id: 3, label: 'Download Box Runtime', status: 'pending', detail: 'Menunggu artefak Box86 32-bit (opsional — hanya jika perlu x86)' },
+      { id: 4, label: 'Setup Graphics Backend', status: 'pending', detail: 'Vulkan sistem / OpenGL ES 3.0+ (ARMv7)' },
+      { id: 5, label: 'Configure Environment', status: 'pending', detail: 'Menyiapkan prefix Win32 terisolasi & variabel lingkungan ARMv7' },
+      { id: 6, label: 'Verify Components', status: 'pending', detail: 'Validasi integritas SHA-256 & ELF32 ARM (EM_ARM=40)' },
+      { id: 7, label: 'Initialize NEXORA', status: 'pending', detail: 'Memuat konfigurasi runtime ARMv7 & uji integrasi' },
+      { id: 8, label: 'Installation Complete', status: 'pending', detail: 'Menunggu artefak ARMv7 32-bit resmi terverifikasi' },
+    ];
+  }
+  return [
+    { id: 1, label: 'Device Detection', status: 'pending', detail: 'Memeriksa CPU, OS, proses, ABI, RAM, GPU, Vulkan & OpenGL ES' },
+    { id: 2, label: 'Download Wine Runtime', status: 'pending', detail: 'Menunggu artefak Wine ARM64 resmi' },
+    { id: 3, label: 'Download Box Runtime', status: 'pending', detail: 'Menunggu artefak Box64 ARM64 resmi' },
+    { id: 4, label: 'Setup Graphics Backend', status: 'pending', detail: 'Mesa, Vulkan / OpenGL ES, dan DXVK (jika didukung)' },
+    { id: 5, label: 'Configure Environment', status: 'pending', detail: 'Menyiapkan prefix terisolasi & variabel lingkungan' },
+    { id: 6, label: 'Verify Components', status: 'pending', detail: 'Validasi integritas SHA-256 & ELF64 AArch64 (EM_AARCH64=183)' },
+    { id: 7, label: 'Initialize NEXORA', status: 'pending', detail: 'Memuat konfigurasi runtime & uji integrasi' },
+    { id: 8, label: 'Installation Complete', status: 'pending', detail: 'Menunggu seluruh komponen inti terverifikasi' },
+  ];
+}
+
+export const INITIAL_SETUP_STAGES: SetupStageItem[] = getSetupStagesForAbi('arm64-v8a');
 
 export const DEFAULT_FIRST_LAUNCH_MEMORY: FirstLaunchMemory = {
   status: 'NOT_INSTALLED',
@@ -282,6 +301,29 @@ export function evaluateArchitectureBreakdown(params: {
     } else if (report.deviceStatus === 'DEVICE_UNSUPPORTED') {
       reason = 'Perangkat dilaporkan tidak kompatibel oleh pemeriksaan native Android.';
     }
+    const hasArm32InSupported =
+      authLower.includes('armeabi-v7a') || authLower.includes('armeabi');
+    const compiledAbiLower = (report.nativeCompiledAbi || '').trim().toLowerCase();
+    const isCompiledArm32 =
+      compiledAbiLower === 'armeabi-v7a' ||
+      compiledAbiLower === 'armeabi' ||
+      report.nativePointerSizeBytes === 4;
+    const isProcessArm32 = appProcessIs64Bit === false || isCompiledArm32;
+    const nativeRuntimeArch: 'arm64-v8a' | 'armeabi-v7a' | 'unsupported' =
+      report.nativeRuntimeArch === 'armeabi-v7a' || report.nativeRuntimeArch === 'arm64-v8a' || report.nativeRuntimeArch === 'unsupported'
+        ? report.nativeRuntimeArch
+        : hasArm64Abi && osIs64Bit !== false && !isProcessArm32
+          ? 'arm64-v8a'
+          : hasArm32InSupported
+            ? 'armeabi-v7a'
+            : 'unsupported';
+    const activeAbi: 'arm64-v8a' | 'armeabi-v7a' =
+      nativeRuntimeArch === 'armeabi-v7a' || (!hasArm64Abi && hasArm32InSupported) || isProcessArm32
+        ? 'armeabi-v7a'
+        : 'arm64-v8a';
+    const elfRequirement =
+      activeAbi === 'armeabi-v7a' ? 'ELF32 ARM (EM_ARM=40)' : 'ELF64 AArch64 (EM_AARCH64=183)';
+
     return {
       source: 'android_native_jni',
       sdkInt: report.sdkInt,
@@ -295,6 +337,9 @@ export function evaluateArchitectureBreakdown(params: {
       osIs64Bit,
       appProcessIs64Bit,
       hasArm64Abi,
+      activeAbi,
+      nativeRuntimeArch,
+      elfRequirement,
       deviceStatus: supported ? 'DEVICE_SUPPORTED' : 'DEVICE_UNSUPPORTED',
       warnings,
       reason,
@@ -303,7 +348,10 @@ export function evaluateArchitectureBreakdown(params: {
 
   const hint = params.browserHint;
   const abi = hint?.abiDetected || 'unknown';
-  const isArm64Hint = Boolean(hint?.isArm64);
+  const abiLower = abi.toLowerCase();
+  const isArm32Hint = /\b(armv7l?|armv8l|armeabi(-v7a)?)\b/.test(abiLower);
+  const isArm64Hint = !isArm32Hint && Boolean(hint?.isArm64);
+  const activeAbi: 'arm64-v8a' | 'armeabi-v7a' = isArm32Hint ? 'armeabi-v7a' : 'arm64-v8a';
   const warnings = [
     'Mode preview browser tidak memiliki akses Build.SUPPORTED_ABIS / Process.is64Bit(). Gunakan APK Android native untuk deteksi akurat.',
   ];
@@ -321,10 +369,14 @@ export function evaluateArchitectureBreakdown(params: {
     supported32BitAbis: [],
     legacyCpuAbi: '',
     legacyCpuAbi2: '',
-    cpuIs64Bit: isArm64Hint ? true : null,
+    cpuIs64Bit: isArm64Hint ? true : isArm32Hint ? false : null,
     osIs64Bit: null,
     appProcessIs64Bit: null,
     hasArm64Abi: isArm64Hint,
+    activeAbi,
+    nativeRuntimeArch: isArm64Hint ? 'arm64-v8a' : isArm32Hint ? 'armeabi-v7a' : 'unsupported',
+    elfRequirement:
+      activeAbi === 'armeabi-v7a' ? 'ELF32 ARM (EM_ARM=40)' : 'ELF64 AArch64 (EM_AARCH64=183)',
     deviceStatus: browserCanClaimSupported ? 'DEVICE_SUPPORTED' : 'DEVICE_UNSUPPORTED',
     warnings,
     reason: androidBelow10
@@ -332,8 +384,10 @@ export function evaluateArchitectureBreakdown(params: {
       : hint?.isAndroid
         ? isArm64Hint
           ? 'Hint User-Agent menunjukkan ARM64 (belum dikonfirmasi JNI); verifikasi akhir wajib via Build.SUPPORTED_ABIS.'
-          : 'INCOMPATIBLE / Belum terkonfirmasi: Android 10+ tidak otomatis mendukung ARM64. Verifikasi akhir wajib via Build.SUPPORTED_ABIS di APK native.'
-        : 'Preview browser non-Android — kompatibilitas ARM64 hanya dapat dipastikan pada APK Android 10+ native.',
+          : isArm32Hint
+            ? 'Hint User-Agent menunjukkan ARMv7 32-bit (armeabi-v7a). Box64 & Wine ARM64 dinonaktifkan; verifikasi akhir wajib via JNI.'
+            : 'INCOMPATIBLE / Belum terkonfirmasi: Android 10+ tidak otomatis mendukung ARM64. Verifikasi akhir wajib via Build.SUPPORTED_ABIS di APK native.'
+        : 'Preview browser non-Android — kompatibilitas ABI hanya dapat dipastikan pada APK Android 10+ native.',
   };
 }
 
@@ -407,8 +461,12 @@ export function shouldShowFirstLaunchSetup(
   return !memory.previewBypassed;
 }
 
-export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
+export function categorizeSetupError(
+  rawMessage: string,
+  targetAbi: 'arm64-v8a' | 'armeabi-v7a' = 'arm64-v8a'
+): SetupErrorInfo {
   const lower = rawMessage.toLowerCase();
+  const isArmv7 = targetAbi === 'armeabi-v7a';
   const isExtractionFailure =
     lower.includes('ekstrak') ||
     lower.includes('extract') ||
@@ -449,12 +507,14 @@ export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
     };
   }
   // Check missing runtime artifacts BEFORE architecture keywords so strings like
-  // "wine-arm64 belum dibundel" are never misclassified as UNSUPPORTED_ARCHITECTURE.
+  // "wine-arm64 belum dibundel" or "wine-arm32 belum tersedia" are never misclassified as UNSUPPORTED_ARCHITECTURE.
   if (
     lower.includes('runtime_missing') ||
     lower.includes('belum dibundel') ||
     lower.includes('wine-arm64') ||
     lower.includes('box64-dynarec') ||
+    lower.includes('wine-arm32') ||
+    lower.includes('box86-dynarec') ||
     lower.includes('mesa-turnip-adreno') ||
     lower.includes('mesa-fallback') ||
     lower.includes('dxvk-vulkan') ||
@@ -463,9 +523,13 @@ export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
   ) {
     return {
       code: 'RUNTIME_MISSING',
-      title: 'Runtime belum tersedia di perangkat',
+      title: isArmv7
+        ? 'Runtime ARMv7 32-bit belum tersedia'
+        : 'Runtime belum tersedia di perangkat',
       message: rawMessage,
-      solution: 'Perangkat Anda mungkin mendukung ARM64 (DEVICE_SUPPORTED), namun artefak runtime (Wine/Box64/Mesa) dengan URL HTTPS & SHA-256 resmi belum tersedia atau belum terpasang.',
+      solution: isArmv7
+        ? 'Perangkat terdeteksi sebagai armeabi-v7a (32-bit). Artefak runtime ARMv7 (Wine 32-bit / Box86, ELF32 EM_ARM=40) dengan URL HTTPS & SHA-256 resmi belum tersedia atau belum terpasang. Box64 dan Wine ARM64 tidak digunakan.'
+        : 'Perangkat Anda mungkin mendukung ARM64 (DEVICE_SUPPORTED), namun artefak runtime (Wine/Box64/Mesa) dengan URL HTTPS & SHA-256 resmi belum tersedia atau belum terpasang.',
     };
   }
   if (
@@ -478,14 +542,18 @@ export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
     lower.includes('hanya 32-bit') ||
     lower.includes('32-bit only') ||
     lower.includes('di bawah api 29') ||
-    (lower.includes('x86') && !lower.includes('box64')) ||
+    (lower.includes('x86') && !lower.includes('box64') && !lower.includes('box86')) ||
     (lower.includes('abi') && (lower.includes('tidak didukung') || lower.includes('unsupported')))
   ) {
     return {
       code: 'UNSUPPORTED_ARCHITECTURE',
-      title: 'Arsitektur perangkat tidak didukung',
+      title: isArmv7
+        ? 'Runtime Windows 32-bit belum didukung pada perangkat ini'
+        : 'Arsitektur perangkat tidak didukung',
       message: rawMessage,
-      solution: 'NEXORA Windows Engine memerlukan perangkat Android 10+ (API 29) dengan dukungan CPU arm64-v8a.',
+      solution: isArmv7
+        ? 'Perangkat ini berjalan pada mode 32-bit (armeabi-v7a). Aplikasi desktop shell NEXORA tetap berjalan native, namun runtime Wine 32-bit + Box86 (ELF32 EM_ARM=40) belum tersedia/teruji. Box64 & Wine ARM64 tidak pernah digunakan pada ARMv7.'
+        : 'NEXORA Windows Engine memerlukan perangkat Android 10+ (API 29) dengan dukungan CPU arm64-v8a.',
     };
   }
   if (lower.includes('vulkan') || lower.includes('opengl') || lower.includes('gpu') || lower.includes('grafis')) {
@@ -527,9 +595,13 @@ export function categorizeSetupError(rawMessage: string): SetupErrorInfo {
   if (lower.includes('belum tersedia') || lower.includes('missing') || lower.includes('tidak ditemukan') || lower.includes('manifest')) {
     return {
       code: 'MISSING_DEPENDENCIES',
-      title: 'Komponen runtime resmi belum tersedia',
+      title: isArmv7
+        ? 'Komponen runtime ARMv7 resmi belum tersedia'
+        : 'Komponen runtime resmi belum tersedia',
       message: rawMessage,
-      solution: 'Pastikan rilis binary standalone arm64-v8a (Wine, Box64, Mesa/Vulkan) dengan checksum SHA-256 resmi telah dipublikasikan melalui CI.',
+      solution: isArmv7
+        ? 'Pastikan rilis binary standalone armeabi-v7a (Wine 32-bit, Box86 opsional, ELF32 EM_ARM=40) dengan checksum SHA-256 resmi (runtime-armv7.json) telah dipublikasikan melalui CI.'
+        : 'Pastikan rilis binary standalone arm64-v8a (Wine, Box64, Mesa/Vulkan) dengan checksum SHA-256 resmi telah dipublikasikan melalui CI.',
     };
   }
   return {
@@ -554,6 +626,7 @@ export function buildSetupComponentRows(params: {
   activePhase?: string;
   dxvkSupported: boolean;
   selectedGraphicsLabel: string;
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a';
   manifestComponents?: ReadonlyArray<{
     id: string;
     name: string;
@@ -565,6 +638,8 @@ export function buildSetupComponentRows(params: {
     license?: string | null;
   }>;
 }): SetupComponentRow[] {
+  const effectiveAbi = params.targetAbi ?? 'arm64-v8a';
+  const isArmv7 = effectiveAbi === 'armeabi-v7a';
   const verified = new Set(params.verifiedIds);
   const failed = new Set(params.failedIds);
   const manifestMap = new Map(
@@ -618,9 +693,48 @@ export function buildSetupComponentRows(params: {
             : 'Belum Terpasang',
       note: remote
         ? `Rilis siap unduh (${remote.fileName ?? id}) · SHA-256 ${remote.sha256.slice(0, 12)}…`
-        : noteOverride ?? spec?.upstreamLatestRef ?? spec?.availabilityLabel ?? 'Menunggu artefak arm64-v8a resmi',
+        : noteOverride ??
+          spec?.upstreamLatestRef ??
+          spec?.availabilityLabel ??
+          (isArmv7
+            ? 'Menunggu artefak armeabi-v7a (ELF32 EM_ARM=40) resmi'
+            : 'Menunggu artefak arm64-v8a resmi'),
     };
   };
+
+  if (isArmv7) {
+    return [
+      toRow(
+        'wine-arm32',
+        'Wine 32-bit Runtime',
+        'Wine 32-bit (i386 PE, ELF32 EM_ARM=40). Belum tersedia sampai build Android Bionic ARMv7 lolos uji perangkat.',
+        true
+      ),
+      toRow(
+        'box86-dynarec',
+        'Box86 Runtime (Opsional)',
+        'Hanya untuk translasi x86 32-bit ke ARMv7 (ELF32 EM_ARM=40). Box64 diblokir pada perangkat 32-bit.',
+        false
+      ),
+      toRow(
+        'mesa-fallback-armv7',
+        'System Vulkan / OpenGL ES (ARMv7)',
+        'Menggunakan driver Vulkan sistem atau OpenGL ES 3.0+ perangkat ARMv7 (Turnip dinonaktifkan).',
+        true
+      ),
+      {
+        id: 'graphics-backend',
+        displayName: 'Vulkan/OpenGL ES Backend',
+        version: 'Host Driver',
+        sizeBytes: null,
+        required: true,
+        downloadStatus: 'Selesai',
+        verifyStatus: params.selectedGraphicsLabel && params.selectedGraphicsLabel !== 'UNAVAILABLE' ? 'Terverifikasi' : 'Menunggu',
+        installStatus: params.selectedGraphicsLabel && params.selectedGraphicsLabel !== 'UNAVAILABLE' ? 'Terpasang' : 'Belum Terpasang',
+        note: `Backend terpilih otomatis: ${params.selectedGraphicsLabel}`,
+      },
+    ];
+  }
 
   return [
     toRow('wine-arm64', 'Wine Runtime'),

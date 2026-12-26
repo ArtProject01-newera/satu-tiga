@@ -263,13 +263,14 @@ object RuntimeCatalog {
 
     fun parseJson(raw: String): BuiltInRuntimeCatalogDocument {
         val root = JSONObject(raw)
+        val rootArch = root.optString("architecture", "").trim()
         val componentsArray: JSONArray = root.optJSONArray("components") ?: JSONArray()
         val parsed = buildList {
             for (i in 0 until componentsArray.length()) {
                 val obj = componentsArray.optJSONObject(i) ?: continue
                 val id = obj.optString("id").trim()
                 if (id.isEmpty()) continue
-                val abi = obj.optString("androidAbi").ifBlank { obj.optString("architecture", "none") }
+                val abi = obj.optString("androidAbi").ifBlank { obj.optString("architecture", rootArch.ifBlank { "none" }) }
                 val artifactUrl = listOf("releaseArtifactUrl", "downloadUrl", "officialDownloadUrl")
                     .firstNotNullOfOrNull { key ->
                         if (!obj.isNull(key)) obj.optString(key).trim().takeIf { it.isNotEmpty() } else null
@@ -278,7 +279,13 @@ object RuntimeCatalog {
                     .firstNotNullOfOrNull { key ->
                         if (!obj.isNull(key)) obj.optString(key).trim().takeIf { it.isNotEmpty() } else null
                     }
-                val defaultRequired = id in setOf("wine-arm64", "box64-dynarec", "mesa-turnip-adreno")
+                val isArmv7Entry = rootArch.equals("armeabi-v7a", ignoreCase = true) ||
+                    abi.equals("armeabi-v7a", ignoreCase = true)
+                val defaultRequired = if (isArmv7Entry) {
+                    id in setOf("wine-arm32", "mesa-fallback-armv7")
+                } else {
+                    id in setOf("wine-arm64", "box64-dynarec", "mesa-turnip-adreno")
+                }
                 add(
                     RuntimeComponentSpec(
                         id = id,
@@ -1800,7 +1807,12 @@ class RuntimePackageManager(
                         throw SecurityException("Verifikasi SHA-256 gagal untuk \${spec.id}.")
                     }
 
-                    onProgress?.invoke(stagingArchive.length(), expectedTotal.coerceAtLeast(stagingArchive.length()), "Mengekstrak & memeriksa ELF64 ARM64")
+                    val elfVerifyLabel = if (spec.androidAbi.equals("armeabi-v7a", ignoreCase = true)) {
+                        "Mengekstrak & memeriksa ELF32 ARM (EM_ARM=40)"
+                    } else {
+                        "Mengekstrak & memeriksa ELF64 AArch64 (EM_AARCH64=183)"
+                    }
+                    onProgress?.invoke(stagingArchive.length(), expectedTotal.coerceAtLeast(stagingArchive.length()), elfVerifyLabel)
                     val archiveUrlOrName = (spec.releaseArtifactUrl ?: spec.bundledAssetPath ?: "").substringBefore('?').lowercase()
                     val isTarXz = archiveUrlOrName.endsWith(".tar.xz") || integrityManager.isXzArchive(stagingArchive)
                     val extractedFiles = if (isTarXz) {
@@ -2082,11 +2094,19 @@ class RuntimePackageManager(
 
     /**
      * Fetches a trusted HTTPS runtime manifest JSON and validates every entry strictly
-     * against HTTPS-only, placeholder-host blocking, arm64-v8a ABI, positive size, and
-     * plausible 64-hex SHA-256 checksums. Never synthesizes hashes from downloaded files.
+     * against HTTPS-only, placeholder-host blocking, target ABI (no Box64/ARM64 on ARMv7),
+     * positive size, and plausible 64-hex SHA-256 checksums.
      */
-    fun fetchOfficialManifest(manifestUrl: String): Result<BuiltInRuntimeCatalogDocument> = runCatching {
+    fun fetchOfficialManifest(
+        manifestUrl: String,
+        targetAbi: String? = null,
+    ): Result<BuiltInRuntimeCatalogDocument> = runCatching {
         val url = validateOfficialHttpsUrl(manifestUrl).getOrThrow()
+        val manifestLabel = when {
+            targetAbi.equals("armeabi-v7a", ignoreCase = true) -> "runtime-armv7.json"
+            targetAbi.equals("arm64-v8a", ignoreCase = true) -> "runtime-arm64.json"
+            else -> "manifest.json"
+        }
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 15_000
@@ -2100,7 +2120,7 @@ class RuntimePackageManager(
                 throw IllegalStateException("HTTP \$code saat GET \$manifestUrl — repositori mungkin masih Private atau akses ditolak.")
             }
             if (code == 404) {
-                throw IllegalStateException("HTTP 404 saat GET \$manifestUrl — manifest.json belum terbit atau repositori masih Private.")
+                throw IllegalStateException("HTTP 404 saat GET \$manifestUrl — \$manifestLabel belum terbit atau repositori masih Private.")
             }
             if (code !in 200..299) {
                 throw IllegalStateException("HTTP \$code saat mengunduh manifest runtime (\$manifestUrl).")
@@ -2109,11 +2129,35 @@ class RuntimePackageManager(
         } finally {
             conn.disconnect()
         }
-        val doc = try {
-            RuntimeCatalog.parseJson(rawJson)
+        val rootObj = try {
+            JSONObject(rawJson)
         } catch (err: Exception) {
             val snippet = rawJson.take(120).replace(Regex("\\\\s+"), " ")
-            throw IllegalStateException("Gagal parsing JSON manifest.json: \${err.message} (cuplikan: \$snippet)", err)
+            throw IllegalStateException("Gagal parsing JSON \$manifestLabel: \${err.message} (cuplikan: \$snippet)", err)
+        }
+        val rootArch = rootObj.optString("architecture", "").trim()
+        if (!targetAbi.isNullOrBlank() && rootArch.isNotBlank() && !rootArch.equals(targetAbi, ignoreCase = true)) {
+            throw SecurityException("Manifest arsitektur '\$rootArch' ditolak untuk perangkat '\$targetAbi' (fallback lintas-arsitektur dilarang).")
+        }
+        val doc = RuntimeCatalog.parseJson(rawJson)
+        if (!targetAbi.isNullOrBlank()) {
+            val crossAbi = doc.components.filter { comp ->
+                val isArmv7Target = targetAbi.equals("armeabi-v7a", ignoreCase = true)
+                if (isArmv7Target) {
+                    comp.id.contains("box64", ignoreCase = true) ||
+                        comp.id.contains("wine-arm64", ignoreCase = true) ||
+                        comp.androidAbi.equals("arm64-v8a", ignoreCase = true) ||
+                        (comp.androidAbi.isNotBlank() && !comp.androidAbi.equals("armeabi-v7a", ignoreCase = true))
+                } else {
+                    comp.androidAbi.equals("armeabi-v7a", ignoreCase = true) ||
+                        comp.androidAbi.equals("armeabi", ignoreCase = true)
+                }
+            }
+            if (crossAbi.isNotEmpty()) {
+                throw SecurityException(
+                    "Manifest \$manifestLabel memuat komponen lintas-ABI yang dilarang untuk \$targetAbi: \${crossAbi.joinToString { "\${it.id}(\${it.androidAbi})" }}"
+                )
+            }
         }
         val invalidComponents = doc.components.filter { comp ->
             comp.required && (
@@ -2166,7 +2210,7 @@ class RuntimePackageManager(
             throw SecurityException("Manifest ARM64 ditolak untuk runtime ARMv7 32-bit. Gunakan runtime-armv7.json.")
         }
         if (candidateNames.any { url.path.endsWith("/\$it", ignoreCase = true) }) {
-            return@runCatching fetchOfficialManifest(url.toString()).getOrThrow()
+            return@runCatching fetchOfficialManifest(url.toString(), targetAbi).getOrThrow()
         }
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
@@ -2223,7 +2267,7 @@ class RuntimePackageManager(
                 if (manifestArch.isNotBlank() && !manifestArch.equals(targetAbi, ignoreCase = true)) {
                     throw SecurityException("Manifest arsitektur \$manifestArch tidak cocok dengan runtime \$targetAbi.")
                 }
-                return@runCatching fetchOfficialManifest(url.toString()).getOrThrow()
+                return@runCatching fetchOfficialManifest(url.toString(), targetAbi).getOrThrow()
             }
             json
         }
@@ -2242,7 +2286,7 @@ class RuntimePackageManager(
         }
         val resolvedUrl = manifestDownloadUrl
             ?: throw IllegalStateException("Asset \$primaryName tidak ditemukan pada rilis terbaru untuk ABI \$targetAbi.")
-        fetchOfficialManifest(resolvedUrl).getOrThrow()
+        fetchOfficialManifest(resolvedUrl, targetAbi).getOrThrow()
     }
 
     private fun verifyNativeBinariesInDir(dir: File, spec: RuntimeComponentSpec) {
@@ -3133,22 +3177,28 @@ class RuntimeBootstrapper(
             )
         }
 
-        val activeAbi = if (profile.supported64BitAbis.contains("arm64-v8a") && profile.appProcessIs64Bit) {
+        val compiledNativeAbi = runCatching { NativeEngineProbe.checkCompiledAbi() }.getOrDefault("")
+        val nativePointerBytes = runCatching { NativeEngineProbe.checkPointerSizeBytes() }.getOrDefault(0)
+        val processIs64Bit = profile.appProcessIs64Bit &&
+            !compiledNativeAbi.equals("armeabi-v7a", ignoreCase = true) &&
+            nativePointerBytes != 4
+        val activeAbi = if (profile.supported64BitAbis.contains("arm64-v8a") && profile.osIs64Bit && processIs64Bit) {
             "arm64-v8a"
         } else {
             "armeabi-v7a"
         }
         val activeManifestName = if (activeAbi == "armeabi-v7a") "runtime-armv7.json" else "runtime-arm64.json"
-        val osBitnessLabel = if (profile.supported64BitAbis.contains("arm64-v8a")) "64-bit" else "32-bit"
-        val appBitnessLabel = if (profile.appProcessIs64Bit) "64-bit" else "32-bit"
+        val cpuBitnessLabel = if (profile.cpuIs64Bit) "64-bit" else "32-bit"
+        val osBitnessLabel = if (profile.osIs64Bit && profile.supported64BitAbis.contains("arm64-v8a")) "64-bit" else "32-bit"
+        val appBitnessLabel = if (processIs64Bit) "64-bit" else "32-bit"
         val selectedRuntimeLabel = if (activeAbi == "armeabi-v7a") {
             "NEXORA ARMv7 32-bit Runtime (Wine 32-bit / Box86 opsional)"
         } else {
             "NEXORA ARM64 64-bit Runtime (Wine ARM64 / Box64)"
         }
-        recordLog("INFO", 1, "[ARCH] Hardware ABI: \${profile.primaryAbi} (\${profile.supportedAbis.joinToString(", ")})")
+        recordLog("INFO", 1, "[ARCH] Hardware ABI: \${profile.primaryAbi} (\${profile.supportedAbis.joinToString(", ")}) · CPU=\$cpuBitnessLabel")
         recordLog("INFO", 1, "[ARCH] Android OS: \$osBitnessLabel (API \${profile.sdkInt})")
-        recordLog("INFO", 1, "[ARCH] Application Bitness: \$appBitnessLabel")
+        recordLog("INFO", 1, "[ARCH] Application Bitness: \$appBitnessLabel (native=\$compiledNativeAbi, ptr=\${nativePointerBytes}B)")
         recordLog("INFO", 1, "[ARCH] Selected Runtime: \$selectedRuntimeLabel")
         recordLog("INFO", 1, "[ARCH] Manifest: \$activeManifestName")
         val manifestUrl = RuntimePackageManager.DEFAULT_RUNTIME_RELEASES_API_URL
@@ -3187,18 +3237,27 @@ class RuntimeBootstrapper(
         val expectedTotalBytes = required.sumOf { (it.fileSizeBytes ?: 0L).coerceAtLeast(0L) }
         if (required.isEmpty()) {
             val fetchDetail = manifestFetchError?.let { " Detail manifest: \$it" } ?: ""
+            val missingMsg = if (activeAbi == "armeabi-v7a") {
+                "UNSUPPORTED/UNAVAILABLE: Runtime ARMv7 32-bit (wine-arm32, box86-dynarec opsional, ELF32 EM_ARM=40) belum tersedia di \$activeManifestName. Box64 & Wine ARM64 diblokir.\$fetchDetail"
+            } else {
+                "Daftar komponen runtime wajib kosong atau belum tersedia di \$activeManifestName.\$fetchDetail"
+            }
             return emit(
                 state = BuiltInEngineState.RUNTIME_MISSING,
                 step = 6,
                 progressPercent = 0,
-                msg = "Daftar komponen runtime wajib kosong atau belum tersedia.\$fetchDetail",
+                msg = missingMsg,
                 gfx = decision.selectedGraphics,
                 totalRequired = 0,
                 storageUsedBytes = packageManager.installedStorageBytes(),
                 lowMemoryMode = decision.lowMemoryMode,
                 detectedAbis = decision.detectedAbis,
                 alternatives = decision.alternatives,
-                deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
+                deviceStatus = if (activeAbi == "armeabi-v7a" && !decision.arm32Supported) {
+                    DeviceCompatibilityStatus.DEVICE_UNSUPPORTED
+                } else {
+                    DeviceCompatibilityStatus.DEVICE_SUPPORTED
+                },
             )
         }
         // Reject cross-ABI runtime installation (never install ARM64 binaries into a 32-bit process or ARM32 device).
@@ -3357,15 +3416,16 @@ class RuntimeBootstrapper(
         val defaultGfx = if (decision.selectedGraphics == GraphicsBackendChoice.OPENGLES_FALLBACK) "opengles" else "vulkan"
         val defaultPreset = if (decision.lowMemoryMode) "stability" else "balanced"
         val containerMgr = WindowsContainerManager(repository)
+        val isArmv7Runtime = activeAbi == "armeabi-v7a"
         containerMgr.ensureContainer(
             WindowsContainerSpec(
                 id = "default",
-                displayName = "Default Windows 10 Container",
+                displayName = if (isArmv7Runtime) "Default Windows 10 Container (Win32)" else "Default Windows 10 Container",
                 windowsVersion = "win10",
-                arch = "win64",
+                arch = if (isArmv7Runtime) "win32" else "win64",
                 dpi = 96,
                 graphicsMode = defaultGfx,
-                box64Preset = defaultPreset,
+                box64Preset = if (isArmv7Runtime) "none" else defaultPreset,
                 dllOverrides = if (decision.dxvkAllowed) "dxgi=n,b;d3d11=n,b" else "dxgi,d3d9,d3d10core,d3d11=b",
             )
         ).onFailure { err ->
@@ -3376,7 +3436,11 @@ class RuntimeBootstrapper(
             state = BuiltInEngineState.TESTING,
             step = 12,
             progressPercent = 94,
-            msg = "Menjalankan health check binary ELF64 AArch64...",
+            msg = if (isArmv7Runtime) {
+                "Menjalankan health check binary ELF32 ARM (EM_ARM=40)..."
+            } else {
+                "Menjalankan health check binary ELF64 AArch64 (EM_AARCH64=183)..."
+            },
             gfx = decision.selectedGraphics,
             verifiedIds = acquired.toList(),
             totalRequired = totalRequired,

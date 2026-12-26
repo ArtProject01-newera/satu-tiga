@@ -5,6 +5,7 @@ import {
   buildSetupComponentRows,
   categorizeSetupError,
   formatDownloadSpeed,
+  getSetupStagesForAbi,
   mapNativeStateToFirstLaunchStatus,
   shouldShowFirstLaunchSetup,
 } from './firstLaunchSetup.ts';
@@ -292,3 +293,74 @@ test('evaluateArchitectureBreakdown never assumes Android 10 implies ARM64 and b
   assert.equal(arm64CpuWith32BitOs.deviceStatus, 'DEVICE_UNSUPPORTED');
   assert.match(arm64CpuWith32BitOs.reason, /INCOMPATIBLE/i);
 });
+
+test('ARMv7 setup stages, components, error guidance, and JNI compiled ABI never request ARM64 or Box64', async () => {
+  const { evaluateArchitectureBreakdown } = await import('./firstLaunchSetup.ts');
+
+  const armv7Stages = getSetupStagesForAbi('armeabi-v7a');
+  const armv7Joined = armv7Stages.map((s) => `${s.label} ${s.detail}`).join(' ');
+  assert.match(armv7Joined, /ELF32/i);
+  assert.match(armv7Joined, /EM_ARM=40/);
+  assert.doesNotMatch(armv7Joined, /Box64/i);
+  assert.doesNotMatch(armv7Joined, /ELF64/i);
+
+  const arm64Stages = getSetupStagesForAbi('arm64-v8a');
+  const arm64Joined = arm64Stages.map((s) => `${s.label} ${s.detail}`).join(' ');
+  assert.match(arm64Joined, /ELF64/i);
+  assert.match(arm64Joined, /EM_AARCH64=183/);
+  assert.match(arm64Joined, /Box64/i);
+
+  const armv7Rows = buildSetupComponentRows({
+    verifiedIds: [],
+    failedIds: [],
+    dxvkSupported: false,
+    selectedGraphicsLabel: 'OPENGLES_FALLBACK',
+    targetAbi: 'armeabi-v7a',
+  });
+  const armv7Ids = armv7Rows.map((r) => r.id);
+  assert.ok(armv7Ids.includes('wine-arm32'));
+  assert.ok(armv7Ids.includes('box86-dynarec'));
+  assert.ok(armv7Ids.includes('mesa-fallback-armv7'));
+  assert.ok(!armv7Ids.includes('wine-arm64'));
+  assert.ok(!armv7Ids.includes('box64-dynarec'));
+  assert.ok(!armv7Ids.includes('dxvk-vulkan'));
+
+  const armv7MissingErr = categorizeSetupError(
+    'Komponen inti belum tersedia: wine-arm32, box86-dynarec',
+    'armeabi-v7a'
+  );
+  assert.equal(armv7MissingErr.code, 'RUNTIME_MISSING');
+  assert.match(armv7MissingErr.solution, /ELF32 EM_ARM=40/);
+  assert.match(armv7MissingErr.solution, /Box64 dan Wine ARM64 tidak digunakan/i);
+
+  const armv7Jni = evaluateArchitectureBreakdown({
+    deviceReport: {
+      sdkInt: 29,
+      primaryAbi: 'armeabi-v7a',
+      supportedAbis: ['armeabi-v7a', 'armeabi'],
+      supported64BitAbis: [],
+      supported32BitAbis: ['armeabi-v7a', 'armeabi'],
+      cpuIs64Bit: false,
+      osIs64Bit: false,
+      appProcessIs64Bit: false,
+      nativeArm64Probe: false,
+      nativeArm32Probe: true,
+      nativeCompiledAbi: 'armeabi-v7a',
+      nativePointerSizeBytes: 4,
+      nativeRuntimeArch: 'armeabi-v7a',
+      hasVulkanLoader: false,
+      gpuVendor: 'ARM',
+      gpuRenderer: 'Mali',
+      vulkanVersionRaw: 0,
+      availableStorageBytes: 4e9,
+      totalRamBytes: 3e9,
+      cpuCores: 4,
+    },
+  });
+  assert.equal(armv7Jni.activeAbi, 'armeabi-v7a');
+  assert.equal(armv7Jni.elfRequirement, 'ELF32 ARM (EM_ARM=40)');
+  assert.equal(armv7Jni.cpuIs64Bit, false);
+  assert.equal(armv7Jni.osIs64Bit, false);
+  assert.equal(armv7Jni.appProcessIs64Bit, false);
+});
+
