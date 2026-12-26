@@ -313,6 +313,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -596,7 +597,7 @@ fun SafFileExplorerPane(
                             imageVector = when {
                                 entry.isDirectory -> Icons.Rounded.Folder
                                 entry.isApk -> Icons.Rounded.Android
-                                else -> Icons.Rounded.InsertDriveFile
+                                else -> Icons.AutoMirrored.Rounded.InsertDriveFile
                             },
                             contentDescription = null
                         )

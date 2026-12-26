@@ -153,10 +153,10 @@ jobs:
         with:
           gradle-version: "8.10.2"
           cache-disabled: false
-          cache-read-only: true
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
           workflow-job-context: "nexora-quality-check"
 
-      - name: Select Gradle command
+      - name: Select Gradle command & configure HTTP 429 retry helper
         shell: bash
         run: |
           set -euo pipefail
@@ -166,6 +166,38 @@ jobs:
           else
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           fi
+          cat > "$RUNNER_TEMP/gradle-retry.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          LOG_FILE="${LOG_FILE:?LOG_FILE must be set}"
+          MAX_ATTEMPTS="${GRADLE_MAX_ATTEMPTS:-3}"
+          BACKOFF_SECS="${GRADLE_BACKOFF_SECS:-15}"
+          : > "$LOG_FILE"
+          ATTEMPT=1
+          while true; do
+            echo "==> [Attempt ${ATTEMPT}/${MAX_ATTEMPTS}] ${GRADLE_CMD} --max-workers=4 $*" | tee -a "$LOG_FILE"
+            ATTEMPT_LOG="$(mktemp)"
+            "$GRADLE_CMD" --max-workers=4 "$@" 2>&1 | tee "$ATTEMPT_LOG"
+            RC=${PIPESTATUS[0]}
+            cat "$ATTEMPT_LOG" >> "$LOG_FILE"
+            if [ "$RC" -eq 0 ]; then
+              rm -f "$ATTEMPT_LOG"
+              exit 0
+            fi
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ] && grep -Eiq '(status code 429|Too Many Requests|status code 50[234]|Read timed out|Connection reset|SocketTimeoutException|UnknownHostException|Could not (GET|HEAD) .*repo\.maven\.apache\.org|Could not (GET|HEAD) .*maven-central\.storage-download\.googleapis\.com)' "$ATTEMPT_LOG"; then
+              SLEEP_FOR=$((BACKOFF_SECS * ATTEMPT))
+              echo "WARNING: Transient HTTP 429/network error during Gradle dependency resolution. Retrying in ${SLEEP_FOR}s (attempt $((ATTEMPT + 1))/${MAX_ATTEMPTS})..." | tee -a "$LOG_FILE"
+              rm -f "$ATTEMPT_LOG"
+              sleep "$SLEEP_FOR"
+              ATTEMPT=$((ATTEMPT + 1))
+              continue
+            fi
+            echo "ERROR: Gradle failed with exit code ${RC} after ${ATTEMPT} attempt(s)." | tee -a "$LOG_FILE"
+            rm -f "$ATTEMPT_LOG"
+            exit "$RC"
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/gradle-retry.sh"
 
       - name: Gradle validation & dual-ABI policy gate
         id: gradle_validate
@@ -173,16 +205,17 @@ jobs:
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD projects verifyAllowedAbiPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/gradle-validation.log"
+          LOG_FILE="$GITHUB_WORKSPACE/ci-reports/gradle-validation.log" "$RUNNER_TEMP/gradle-retry.sh" projects verifyAllowedAbiPolicy verifyNoEmptySourceFiles --stacktrace
 
-      - name: Dependency verification report
+      - name: Dependency verification report (runtime & androidTest)
         id: deps_check
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD :app:dependencies --configuration debugRuntimeClasspath --stacktrace > "$GITHUB_WORKSPACE/ci-reports/dependencies-debug.txt" 2>&1
-          echo "PASS: Dependency graph generated for :app (debugRuntimeClasspath)."
+          LOG_FILE="$GITHUB_WORKSPACE/ci-reports/dependencies-debug.txt" "$RUNNER_TEMP/gradle-retry.sh" :app:dependencies --configuration debugRuntimeClasspath --stacktrace
+          LOG_FILE="$GITHUB_WORKSPACE/ci-reports/dependencies-androidTest.txt" "$RUNNER_TEMP/gradle-retry.sh" :app:dependencies --configuration debugAndroidTestRuntimeClasspath --stacktrace
+          echo "PASS: Dependency graphs generated for :app (debugRuntimeClasspath & debugAndroidTestRuntimeClasspath)."
 
       - name: C++20 native compile validation (NDK r27c + CMake 3.22.1, arm64-v8a & armeabi-v7a)
         id: cpp_check
@@ -190,17 +223,17 @@ jobs:
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD :core:native:externalNativeBuildDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/cpp-compile.log"
+          LOG_FILE="$GITHUB_WORKSPACE/ci-reports/cpp-compile.log" "$RUNNER_TEMP/gradle-retry.sh" :core:native:externalNativeBuildDebug --stacktrace
 
-      - name: Kotlin compilation & Android Lint across all modules
+      - name: Kotlin compilation, Android Test compilation & Android Lint across all modules
         id: lint_check
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
           set +e
-          $GRADLE_CMD compileDebugKotlin lintDebug --continue --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/gradle-lint.log"
-          LINT_RC=${PIPESTATUS[0]}
+          LOG_FILE="$GITHUB_WORKSPACE/ci-reports/gradle-lint.log" "$RUNNER_TEMP/gradle-retry.sh" compileDebugKotlin compileDebugAndroidTestKotlin lintDebug --continue --stacktrace
+          LINT_RC=$?
           set -e
           find . -path "*/build/reports/lint-results-*" -type f -exec cp {} "$GITHUB_WORKSPACE/ci-reports/lint/" \; 2>/dev/null || true
           echo "lint_exit_code=$LINT_RC" >> "$GITHUB_OUTPUT"
@@ -213,8 +246,8 @@ jobs:
         run: |
           set -euo pipefail
           set +e
-          $GRADLE_CMD testDebugUnitTest --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-reports/gradle-unit-tests.log"
-          TEST_RC=${PIPESTATUS[0]}
+          LOG_FILE="$GITHUB_WORKSPACE/ci-reports/gradle-unit-tests.log" "$RUNNER_TEMP/gradle-retry.sh" testDebugUnitTest --stacktrace
+          TEST_RC=$?
           set -e
           find . -path "*/build/reports/tests/*" -type f -name "*.xml" -exec cp {} "$GITHUB_WORKSPACE/ci-reports/tests/" \; 2>/dev/null || true
           echo "test_exit_code=$TEST_RC" >> "$GITHUB_OUTPUT"

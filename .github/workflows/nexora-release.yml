@@ -180,10 +180,10 @@ jobs:
         with:
           gradle-version: "8.10.2"
           cache-disabled: false
-          cache-read-only: true
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
           workflow-job-context: "nexora-release"
 
-      - name: Select Gradle command
+      - name: Select Gradle command & configure HTTP 429 retry helper
         shell: bash
         run: |
           set -euo pipefail
@@ -193,13 +193,45 @@ jobs:
           else
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           fi
+          cat > "$RUNNER_TEMP/gradle-retry.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          LOG_FILE="${LOG_FILE:?LOG_FILE must be set}"
+          MAX_ATTEMPTS="${GRADLE_MAX_ATTEMPTS:-3}"
+          BACKOFF_SECS="${GRADLE_BACKOFF_SECS:-15}"
+          : > "$LOG_FILE"
+          ATTEMPT=1
+          while true; do
+            echo "==> [Attempt ${ATTEMPT}/${MAX_ATTEMPTS}] ${GRADLE_CMD} --max-workers=4 $*" | tee -a "$LOG_FILE"
+            ATTEMPT_LOG="$(mktemp)"
+            "$GRADLE_CMD" --max-workers=4 "$@" 2>&1 | tee "$ATTEMPT_LOG"
+            RC=${PIPESTATUS[0]}
+            cat "$ATTEMPT_LOG" >> "$LOG_FILE"
+            if [ "$RC" -eq 0 ]; then
+              rm -f "$ATTEMPT_LOG"
+              exit 0
+            fi
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ] && grep -Eiq '(status code 429|Too Many Requests|status code 50[234]|Read timed out|Connection reset|SocketTimeoutException|UnknownHostException|Could not (GET|HEAD) .*repo\.maven\.apache\.org|Could not (GET|HEAD) .*maven-central\.storage-download\.googleapis\.com)' "$ATTEMPT_LOG"; then
+              SLEEP_FOR=$((BACKOFF_SECS * ATTEMPT))
+              echo "WARNING: Transient HTTP 429/network error during Gradle dependency resolution. Retrying in ${SLEEP_FOR}s (attempt $((ATTEMPT + 1))/${MAX_ATTEMPTS})..." | tee -a "$LOG_FILE"
+              rm -f "$ATTEMPT_LOG"
+              sleep "$SLEEP_FOR"
+              ATTEMPT=$((ATTEMPT + 1))
+              continue
+            fi
+            echo "ERROR: Gradle failed with exit code ${RC} after ${ATTEMPT} attempt(s)." | tee -a "$LOG_FILE"
+            rm -f "$ATTEMPT_LOG"
+            exit "$RC"
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/gradle-retry.sh"
 
       - name: Verify dual-ABI policy before release build
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD verifyAllowedAbiPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/gradle-policy.log"
+          LOG_FILE="$GITHUB_WORKSPACE/release-artifacts/reports/gradle-policy.log" "$RUNNER_TEMP/gradle-retry.sh" verifyAllowedAbiPolicy verifyNoEmptySourceFiles --stacktrace
 
       - name: Decode Release Keystore from GitHub Secrets (if configured)
         id: keystore
@@ -235,7 +267,7 @@ jobs:
           NEXORA_KEY_PASSWORD: ${{ secrets.NEXORA_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD clean testDebugUnitTest :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/gradle-release.log"
+          LOG_FILE="$GITHUB_WORKSPACE/release-artifacts/reports/gradle-release.log" "$RUNNER_TEMP/gradle-retry.sh" clean testDebugUnitTest :app:assembleRelease --stacktrace
           if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
             SRC_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
             SRC_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"

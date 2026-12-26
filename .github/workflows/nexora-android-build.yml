@@ -151,20 +151,52 @@ jobs:
             echo "cmd=gradle" >> "$GITHUB_OUTPUT"
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
           fi
+          cat > "$RUNNER_TEMP/gradle-retry.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          LOG_FILE="${LOG_FILE:?LOG_FILE must be set}"
+          MAX_ATTEMPTS="${GRADLE_MAX_ATTEMPTS:-3}"
+          BACKOFF_SECS="${GRADLE_BACKOFF_SECS:-15}"
+          : > "$LOG_FILE"
+          ATTEMPT=1
+          while true; do
+            echo "==> [Attempt ${ATTEMPT}/${MAX_ATTEMPTS}] ${GRADLE_CMD} --max-workers=4 $*" | tee -a "$LOG_FILE"
+            ATTEMPT_LOG="$(mktemp)"
+            "$GRADLE_CMD" --max-workers=4 "$@" 2>&1 | tee "$ATTEMPT_LOG"
+            RC=${PIPESTATUS[0]}
+            cat "$ATTEMPT_LOG" >> "$LOG_FILE"
+            if [ "$RC" -eq 0 ]; then
+              rm -f "$ATTEMPT_LOG"
+              exit 0
+            fi
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ] && grep -Eiq '(status code 429|Too Many Requests|status code 50[234]|Read timed out|Connection reset|SocketTimeoutException|UnknownHostException|Could not (GET|HEAD) .*repo\.maven\.apache\.org|Could not (GET|HEAD) .*maven-central\.storage-download\.googleapis\.com)' "$ATTEMPT_LOG"; then
+              SLEEP_FOR=$((BACKOFF_SECS * ATTEMPT))
+              echo "WARNING: Transient HTTP 429/network error during Gradle dependency resolution. Retrying in ${SLEEP_FOR}s (attempt $((ATTEMPT + 1))/${MAX_ATTEMPTS})..." | tee -a "$LOG_FILE"
+              rm -f "$ATTEMPT_LOG"
+              sleep "$SLEEP_FOR"
+              ATTEMPT=$((ATTEMPT + 1))
+              continue
+            fi
+            echo "ERROR: Gradle failed with exit code ${RC} after ${ATTEMPT} attempt(s)." | tee -a "$LOG_FILE"
+            rm -f "$ATTEMPT_LOG"
+            exit "$RC"
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/gradle-retry.sh"
 
       - name: Verify dual-ABI policy (arm64-v8a & armeabi-v7a), non-empty sources, and clean stale build outputs
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD clean verifyAllowedAbiPolicy verifyNoEmptySourceFiles --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-policy.log"
+          LOG_FILE="$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-policy.log" "$RUNNER_TEMP/gradle-retry.sh" clean verifyAllowedAbiPolicy verifyNoEmptySourceFiles --stacktrace
 
       - name: Compile C++20 NDK native library (arm64-v8a & armeabi-v7a)
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD :core:native:externalNativeBuildDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-cmake-ndk.log"
+          LOG_FILE="$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-cmake-ndk.log" "$RUNNER_TEMP/gradle-retry.sh" :core:native:externalNativeBuildDebug --stacktrace
 
       - name: Run unit tests (testDebugUnitTest)
         id: unit_tests
@@ -172,7 +204,7 @@ jobs:
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD testDebugUnitTest --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-unit-tests.log"
+          LOG_FILE="$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-unit-tests.log" "$RUNNER_TEMP/gradle-retry.sh" testDebugUnitTest --stacktrace
 
       - name: Build & verify Debug APKs (ARM64 + ARMv7 32-bit)
         id: build_debug
@@ -180,7 +212,7 @@ jobs:
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD :app:assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-debug-build.log"
+          LOG_FILE="$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-debug-build.log" "$RUNNER_TEMP/gradle-retry.sh" :app:assembleDebug --stacktrace
           DEBUG_ARM64="app/build/outputs/apk/debug/app-arm64-v8a-debug.apk"
           DEBUG_ARM32="app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk"
           for f in "$DEBUG_ARM64" "$DEBUG_ARM32"; do
@@ -229,7 +261,7 @@ jobs:
           NEXORA_KEY_PASSWORD: ${{ secrets.NEXORA_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          $GRADLE_CMD :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-release-build.log"
+          LOG_FILE="$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-release-build.log" "$RUNNER_TEMP/gradle-retry.sh" :app:assembleRelease --stacktrace
           if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
             echo "rel_arm64=app/build/outputs/apk/release/app-arm64-v8a-release.apk" >> "$GITHUB_OUTPUT"
             echo "rel_arm32=app/build/outputs/apk/release/app-armeabi-v7a-release.apk" >> "$GITHUB_OUTPUT"

@@ -1061,9 +1061,9 @@ test('GitHub Actions workflows isolate Gradle cache keys to prevent ReserveCache
   const expectedContexts = new Set<string>();
   const workflows = [
     { path: '.github/workflows/nexora-android-build.yml', context: 'nexora-android-build', readOnly: "${{ github.ref != 'refs/heads/main' }}" },
-    { path: '.github/workflows/nexora-quality-check.yml', context: 'nexora-quality-check', readOnly: 'true' },
-    { path: '.github/workflows/nexora-release.yml', context: 'nexora-release', readOnly: 'true' },
-    { path: '.github/workflows/nexora-runtime-build.yml', context: 'nexora-runtime-build', readOnly: 'true' },
+    { path: '.github/workflows/nexora-quality-check.yml', context: 'nexora-quality-check', readOnly: "${{ github.ref != 'refs/heads/main' }}" },
+    { path: '.github/workflows/nexora-release.yml', context: 'nexora-release', readOnly: "${{ github.ref != 'refs/heads/main' }}" },
+    { path: '.github/workflows/nexora-runtime-build.yml', context: 'nexora-runtime-build', readOnly: "${{ github.ref != 'refs/heads/main' }}" },
   ];
   for (const wf of workflows) {
     const content = fs.readFileSync(wf.path, 'utf8');

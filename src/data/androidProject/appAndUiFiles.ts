@@ -1178,7 +1178,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE ||
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
             level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
         ) {
             webView?.clearCache(false)

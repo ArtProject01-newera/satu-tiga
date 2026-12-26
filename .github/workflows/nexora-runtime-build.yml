@@ -103,7 +103,7 @@ jobs:
         with:
           gradle-version: "8.10.2"
           cache-disabled: false
-          cache-read-only: true
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
           workflow-job-context: "nexora-runtime-build"
 
       - name: Select Gradle command
