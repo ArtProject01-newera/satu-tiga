@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSyntheticPeBytesForTest } from './peInspector';
+import { buildSyntheticMsiBytesForTest } from './msiInspector';
 import {
   cancelWindowsPackageExecution,
   executeWindowsPackageViaBridge,
@@ -33,6 +34,8 @@ function makeReadyRuntime(): WindowsRuntimeAvailability {
     environment: 'android_native',
     wineReady: true,
     box64Ready: true,
+    msiexecReady: true,
+    msiexecPath: '/data/nexora/runtime/wine-arm64/lib/wine/x86_64-windows/msiexec.exe',
     mesaReady: true,
     exeLauncherEnabled: true,
     selectedGraphics: 'TURNIP_ZINK',
@@ -311,6 +314,7 @@ test('inspectWindowsPackageBytes routes x86 32-bit EXE to Box86 + Wine 32-bit on
     ...armv7Missing,
     wine32Ready: true,
     box86Ready: true,
+    msiexecReady: true,
     mesaReady: true,
     exeLauncherEnabled: true,
     missingRequired: [],
@@ -321,4 +325,144 @@ test('inspectWindowsPackageBytes routes x86 32-bit EXE to Box86 + Wine 32-bit on
   assert.equal(ready.isExecutable, true);
   assert.deepEqual(ready.commandPreview, ['bin/box86', 'bin/wine', '/dl/App32.exe']);
   assert.equal(ready.openWithOptions[0]?.enabled, true);
+});
+
+test('MSI x86, x64, ARM64 CFB parsing, honest msiexec gating, and corrupt/IA64 handling', () => {
+  // MSI x64 with msiexec available -> READY
+  const msiX64 = buildSyntheticMsiBytesForTest('x64;1033', 'Modern Suite');
+  const readyX64 = inspectWindowsPackageBytes('Modern.msi', msiX64.length, msiX64, '/dl/Modern.msi', makeReadyRuntime());
+  assert.equal(readyX64.kind, 'MSI_INSTALLER');
+  assert.equal(readyX64.architecture, 'X86_64');
+  assert.equal(readyX64.msi?.isValidCfbStructure, true);
+  assert.equal(readyX64.msi?.templateRaw, 'x64;1033');
+  assert.equal(readyX64.compatibilityVerdict, 'READY');
+  assert.equal(readyX64.blockCode, 'NONE');
+  assert.deepEqual(readyX64.commandPreview, ['bin/box64', 'bin/wine', 'msiexec', '/i', '/dl/Modern.msi']);
+
+  // MSI x64 when Wine/Box64 are ready but msiexec is absent -> MSIEXEC_UNAVAILABLE (not corrupt, not fake READY)
+  const noMsiexecRt: WindowsRuntimeAvailability = {
+    ...makeReadyRuntime(),
+    msiexecReady: false,
+    msiexecPath: null,
+  };
+  const unavailX64 = inspectWindowsPackageBytes('Modern.msi', msiX64.length, msiX64, '/dl/Modern.msi', noMsiexecRt);
+  assert.equal(unavailX64.kind, 'MSI_INSTALLER');
+  assert.equal(unavailX64.compatibilityVerdict, 'MSIEXEC_UNAVAILABLE');
+  assert.equal(unavailX64.blockCode, 'MSIEXEC_UNAVAILABLE');
+  assert.equal(unavailX64.isExecutable, false);
+  assert.ok(unavailX64.blockers.some((b) => b.toLowerCase().includes('msiexec')));
+  assert.ok(unavailX64.alternatives.length > 0);
+
+  // MSI x86 on ARM64 without Box86/Wine32 -> blocked with ARCH_UNSUPPORTED
+  const msiX86 = buildSyntheticMsiBytesForTest('Intel;1033', 'Legacy x86 Setup');
+  const x86OnArm64 = inspectWindowsPackageBytes('Legacy.msi', msiX86.length, msiX86, '/dl/Legacy.msi', makeReadyRuntime());
+  assert.equal(x86OnArm64.kind, 'MSI_INSTALLER');
+  assert.equal(x86OnArm64.architecture, 'X86');
+  assert.equal(x86OnArm64.compatibilityVerdict, 'UNSUPPORTED');
+  assert.equal(x86OnArm64.blockCode, 'ARCH_UNSUPPORTED');
+
+  // MSI x86 on ARMv7 with Box86 + Wine32 + msiexec -> READY
+  const armv7MsiReady: WindowsRuntimeAvailability = {
+    environment: 'android_native',
+    wineReady: false,
+    box64Ready: false,
+    wine32Ready: true,
+    box86Ready: true,
+    msiexecReady: true,
+    hostAbi: 'armeabi-v7a',
+    mesaReady: true,
+    exeLauncherEnabled: true,
+    selectedGraphics: 'TURNIP_ZINK',
+    lowMemoryMode: true,
+    missingRequired: [],
+    reasons: [],
+  };
+  const x86OnArmv7 = inspectWindowsPackageBytes('Legacy.msi', msiX86.length, msiX86, '/dl/Legacy.msi', armv7MsiReady);
+  assert.equal(x86OnArmv7.compatibilityVerdict, 'READY');
+  assert.deepEqual(x86OnArmv7.commandPreview, ['bin/box86', 'bin/wine', 'msiexec', '/i', '/dl/Legacy.msi']);
+
+  // MSI x86 on ARMv7 without msiexec -> MSIEXEC_UNAVAILABLE
+  const x86NoMsiexec = inspectWindowsPackageBytes('Legacy.msi', msiX86.length, msiX86, '/dl/Legacy.msi', {
+    ...armv7MsiReady,
+    msiexecReady: false,
+  });
+  assert.equal(x86NoMsiexec.compatibilityVerdict, 'MSIEXEC_UNAVAILABLE');
+  assert.equal(x86NoMsiexec.blockCode, 'MSIEXEC_UNAVAILABLE');
+
+  // MSI ARM64 -> uses direct Wine without Box64
+  const msiArm64 = buildSyntheticMsiBytesForTest('Arm64;1033', 'ARM64 Setup');
+  const arm64Info = inspectWindowsPackageBytes('Arm64App.msi', msiArm64.length, msiArm64, '/dl/Arm64App.msi', makeReadyRuntime());
+  assert.equal(arm64Info.architecture, 'ARM64');
+  assert.equal(arm64Info.compatibilityVerdict, 'READY');
+  assert.deepEqual(arm64Info.commandPreview, ['bin/wine', 'msiexec', '/i', '/dl/Arm64App.msi']);
+
+  // MSI IA64 (Itanium) -> rejected cleanly
+  const msiIa64 = buildSyntheticMsiBytesForTest('Intel64;1033', 'Itanium Setup');
+  const ia64Info = inspectWindowsPackageBytes('Ia64.msi', msiIa64.length, msiIa64, '/dl/Ia64.msi', makeReadyRuntime());
+  assert.equal(ia64Info.compatibilityVerdict, 'UNSUPPORTED');
+  assert.equal(ia64Info.blockCode, 'ARCH_UNSUPPORTED');
+
+  // Corrupt CFB (>= 512 bytes, bad major version)
+  const corrupt = new Uint8Array(512);
+  corrupt.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], 0);
+  corrupt[26] = 9;
+  const corruptInfo = inspectWindowsPackageBytes('Broken.msi', corrupt.length, corrupt, '/dl/Broken.msi', makeReadyRuntime());
+  assert.equal(corruptInfo.kind, 'UNSUPPORTED');
+  assert.equal(corruptInfo.blockCode, 'CORRUPT_HEADER');
+});
+
+test('header-first detection handles mismatched extensions and rejects binary scripts', () => {
+  const pe = buildSyntheticPeBytesForTest(0x8664, 0x020b, 2, false);
+  const peAsMsi = inspectWindowsPackageBytes('Disguised.msi', pe.length, pe, '/dl/Disguised.msi', makeReadyRuntime());
+  assert.equal(peAsMsi.kind, 'EXE_PORTABLE');
+  assert.ok(peAsMsi.extensionMismatchNote && peAsMsi.extensionMismatchNote.includes('.msi'));
+
+  const msi = buildSyntheticMsiBytesForTest('x64;1033', 'Wrapped MSI');
+  const msiAsExe = inspectWindowsPackageBytes('Wrapped.exe', msi.length, msi, '/dl/Wrapped.exe', makeReadyRuntime());
+  assert.equal(msiAsExe.kind, 'MSI_INSTALLER');
+  assert.ok(msiAsExe.extensionMismatchNote && msiAsExe.extensionMismatchNote.includes('.exe'));
+
+  const binaryBat = new Uint8Array([0x00, 0x01, 0x02, 0x00, 0x03, 0x04]);
+  const badBat = inspectWindowsPackageBytes('fake.bat', binaryBat.length, binaryBat, '/dl/fake.bat', makeReadyRuntime());
+  assert.equal(badBat.kind, 'UNSUPPORTED');
+  assert.equal(badBat.blockCode, 'INVALID_FORMAT');
+});
+
+test('bridge blocked responses map blockCode to specific phase labels instead of generic Diblokir Runtime', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    const msi = buildSyntheticMsiBytesForTest('x64;1033', 'Bridge Test');
+    const info = inspectWindowsPackageBytes('BridgeTest.msi', msi.length, msi, '/dl/BridgeTest.msi', makeReadyRuntime());
+
+    const cases = [
+      'MSIEXEC_UNAVAILABLE',
+      'FILE_ACCESS_DENIED',
+      'FILE_NOT_FOUND',
+      'MISSING_RUNTIME',
+      'PATH_UNSAFE',
+      'INVALID_FORMAT',
+      'CORRUPT_HEADER',
+      'ARCH_UNSUPPORTED',
+    ] as const;
+
+    for (const code of cases) {
+      (globalThis as { window?: unknown }).window = {
+        NexoraAndroidBridge: {
+          installWindowsPackageJson: () =>
+            JSON.stringify({
+              status: 'blocked',
+              blockCode: code,
+              reasons: [`Alasan untuk ${code}`],
+              alternatives: [`Solusi untuk ${code}`],
+            }),
+        },
+      };
+      const res = executeWindowsPackageViaBridge(info, 'install', `id-${code}`);
+      assert.equal(res.status, 'blocked');
+      assert.equal(res.blockCode, code);
+      assert.notEqual(res.phaseLabel, 'Diblokir Runtime', `phaseLabel must be specific for ${code}`);
+    }
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
 });

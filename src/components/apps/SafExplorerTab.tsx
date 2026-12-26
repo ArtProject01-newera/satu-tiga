@@ -863,34 +863,51 @@ export function SafExplorerTab({
 
                       {isWindowsExecutableFileName(selectedNode.name) && (
                         <div className="space-y-2 pt-1 border-t border-slate-200 dark:border-slate-800">
-                          {winCache[selectedNode.path] && (
-                            <div className="text-[11px] space-y-1 text-slate-600 dark:text-slate-300">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="font-semibold text-sky-600 dark:text-sky-400">
-                                  {winCache[selectedNode.path].kindLabel}
-                                </span>
-                                {winCache[selectedNode.path].architecture === 'X86' && (
-                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-mono text-amber-700 dark:text-amber-300">
-                                    x86 32-bit
+                          {winCache[selectedNode.path] && (() => {
+                            const info = winCache[selectedNode.path];
+                            const isMsi = info.kind === 'MSI_INSTALLER';
+                            const basePath =
+                              info.architecture === 'X86'
+                                ? 'Box86 + Wine 32-bit (ARMv7)'
+                                : info.architecture === 'ARM64'
+                                  ? 'Wine ARM64'
+                                  : 'Box64 + Wine 64-bit (ARM64)';
+                            return (
+                              <div className="text-[11px] space-y-1 text-slate-600 dark:text-slate-300">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-sky-600 dark:text-sky-400">
+                                    {info.kindLabel}
                                   </span>
+                                  {info.architecture === 'X86' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-mono text-amber-700 dark:text-amber-300">
+                                      x86 32-bit
+                                    </span>
+                                  )}
+                                </div>
+                                <div>
+                                  Arsitektur: {info.architectureLabel}
+                                  {info.msi?.templateRaw ? ` (${info.msi.templateRaw})` : ''}
+                                </div>
+                                <div>
+                                  Jalur Runtime: {isMsi ? `${basePath} + msiexec` : basePath}
+                                </div>
+                                {isMsi && info.runtime.msiexecReady !== undefined && (
+                                  <div>
+                                    msiexec:{' '}
+                                    {info.runtime.msiexecReady
+                                      ? 'Tersedia pada runtime Wine'
+                                      : 'Belum tersedia pada runtime Wine'}
+                                  </div>
+                                )}
+                                <div>Status: {info.compatibilityLabel}</div>
+                                {info.extensionMismatchNote && (
+                                  <div className="text-[10.5px] text-amber-600 dark:text-amber-300 leading-snug">
+                                    {info.extensionMismatchNote}
+                                  </div>
                                 )}
                               </div>
-                              <div>
-                                Arsitektur: {winCache[selectedNode.path].architectureLabel}
-                              </div>
-                              <div>
-                                Jalur Runtime:{' '}
-                                {winCache[selectedNode.path].architecture === 'X86'
-                                  ? 'Box86 + Wine 32-bit (ARMv7)'
-                                  : winCache[selectedNode.path].architecture === 'ARM64'
-                                    ? 'Wine ARM64'
-                                    : 'Box64 + Wine 64-bit (ARM64)'}
-                              </div>
-                              <div>
-                                Status: {winCache[selectedNode.path].compatibilityLabel}
-                              </div>
-                            </div>
-                          )}
+                            );
+                          })()}
                           <button
                             type="button"
                             onClick={() => void handleOpenWindowsPackage(selectedNode)}

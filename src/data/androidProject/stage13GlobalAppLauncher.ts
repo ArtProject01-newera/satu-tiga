@@ -348,6 +348,11 @@ class NexoraWebViewBridge(
     private val onGetGameBoosterTelemetryJson: () -> String = { "{}" },
     private val onOptimizeNexoraMemoryJson: () -> String = { """{"ok":false,"freedHintBytes":0,"message":"Bridge belum terhubung."}""" },
     private val onOpenSystemSettings: (String) -> Boolean = { false },
+    private val onGetAutoApkDetectionJson: () -> String = { "{}" },
+    private val onDownloadAndInstallAutoApk: (String, String, String, String) -> String = { _, _, _, _ ->
+        """{"ok":false,"status":"not_connected","message":"Native auto APK installer belum terhubung."}"""
+    },
+    private val onLaunchNexoraApp: () -> Boolean = { false },
 ) {
     @JavascriptInterface
     fun isAppInstalled(packageName: String): Boolean =
@@ -660,6 +665,24 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun openSystemSettings(target: String): Boolean =
         onOpenSystemSettings(target)
+
+    // --- Auto APK Architecture Detection & Verified PackageInstaller Handoff ---
+
+    @JavascriptInterface
+    fun getAutoApkDetectionJson(): String =
+        onGetAutoApkDetectionJson()
+
+    @JavascriptInterface
+    fun downloadAndInstallAutoApk(
+        downloadUrl: String,
+        fileName: String,
+        expectedAbi: String,
+        expectedSha256: String,
+    ): String = onDownloadAndInstallAutoApk(downloadUrl, fileName, expectedAbi, expectedSha256)
+
+    @JavascriptInterface
+    fun launchNexoraApp(): Boolean =
+        onLaunchNexoraApp()
 }
 `,
   },

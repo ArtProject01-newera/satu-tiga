@@ -6,8 +6,8 @@ import {
   Camera,
   Check,
   ChevronRight,
+  ChevronUp,
   Cpu,
-  Crown,
   Download,
   ExternalLink,
   Gamepad2,
@@ -239,6 +239,7 @@ export function GameBoosterApp({
   const [gameSearch, setGameSearch] = useState('');
   const [customGameName, setCustomGameName] = useState('');
   const [showProfileInfo, setShowProfileInfo] = useState(false);
+  const [showModeDrawer, setShowModeDrawer] = useState(false);
   const [discoveredAndroidApps, setDiscoveredAndroidApps] = useState<DiscoveredGame[]>([]);
   const [discoveredWinApps, setDiscoveredWinApps] = useState<DiscoveredGame[]>([]);
 
@@ -946,45 +947,47 @@ export function GameBoosterApp({
   const activeProfileMeta =
     BOOST_PROFILES.find((p) => p.id === state.activeProfile) ?? BOOST_PROFILES[1];
 
+  const compactProfileLabel =
+    state.activeProfile === 'max-performance'
+      ? 'Optimal'
+      : state.activeProfile === 'balanced'
+        ? 'Seimbang'
+        : 'Hemat Daya';
+
+  const statusDotClass =
+    boostStatus === 'boosting'
+      ? 'bg-amber-400 animate-pulse'
+      : statusToast?.kind === 'error'
+        ? 'bg-orange-400'
+        : statusToast?.kind === 'warning'
+          ? 'bg-amber-400'
+          : 'bg-emerald-400';
+
+  const statusShortText =
+    boostStatus === 'boosting'
+      ? 'Mengoptimalkan...'
+      : state.activeSession
+        ? `Sesi aktif: ${state.activeSession.name} · ${formatDuration(sessionSeconds)}`
+        : statusToast?.text ?? 'Siap digunakan';
+
   return (
     <div className="relative h-full w-full overflow-hidden text-slate-100 select-none [color-scheme:dark]">
-      {/* Translucent wallpaper layer underneath the Black & Crimson glass */}
+      {/* Subtle wallpaper sheen underneath the dark obsidian crimson/purple shell */}
       {wallpaperSrc && (
         <img
           src={wallpaperSrc}
           alt=""
           aria-hidden="true"
           referrerPolicy="no-referrer"
-          className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-35"
+          className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-[0.08]"
         />
       )}
 
-      <div className="nexora-booster-shell relative h-full w-full flex flex-col lg:flex-row overflow-hidden">
-        {/* Sidebar: left rail in landscape, compact horizontal bar in portrait */}
-        <aside className="nexora-booster-sidebar w-full lg:w-56 shrink-0 border-b lg:border-b-0 lg:border-r flex flex-col">
-          <div className="px-4 py-3.5 lg:pt-5 lg:pb-4 flex items-center justify-between lg:flex-col lg:items-center gap-2">
-            <div className="flex items-center lg:flex-col gap-2">
-              <div className="w-9 h-9 lg:w-11 lg:h-11 rounded-xl bg-gradient-to-br from-red-600 to-rose-900 border border-red-400/40 flex items-center justify-center shadow-[0_0_22px_rgba(220,38,38,0.45)]">
-                <svg viewBox="0 0 24 24" className="w-5 h-5 lg:w-6 lg:h-6 text-white" fill="currentColor" aria-hidden="true">
-                  <path d="M4 4h4.5l7.5 10.5V4H20v16h-4.5L8 9.5V20H4V4z" />
-                </svg>
-              </div>
-              <span className="text-sm lg:text-xs font-bold tracking-[0.26em] text-red-100">
-                NEXORA
-              </span>
-            </div>
-            <div className="flex lg:hidden items-center gap-2 text-xs">
-              <span className="text-slate-300">Mode Game</span>
-              <CrimsonToggle
-                checked={state.gameModeActive}
-                onChange={handleToggleGameMode}
-                label="Toggle Mode Game Aktif"
-              />
-            </div>
-          </div>
-
+      <div className="nexora-booster-shell relative h-full w-full flex flex-col min-[560px]:flex-row overflow-hidden">
+        {/* Sidebar: compact vertical rail in Android landscape & desktop, wrapped strip on narrow portrait */}
+        <aside className="nexora-booster-sidebar w-full min-[560px]:w-[148px] sm:w-[164px] md:w-[178px] shrink-0 border-b min-[560px]:border-b-0 min-[560px]:border-r flex flex-col justify-start min-h-0">
           <nav
-            className="flex lg:flex-col gap-1 px-2.5 pb-2.5 lg:py-2 overflow-x-auto lg:overflow-visible"
+            className="flex flex-wrap min-[560px]:flex-col gap-0.5 sm:gap-1 p-1.5 min-[560px]:py-2.5 min-[560px]:px-2 overflow-y-auto nexora-scrollbar"
             aria-label="Navigasi Game Booster"
           >
             {SIDEBAR_ITEMS.map((item) => {
@@ -994,77 +997,65 @@ export function GameBoosterApp({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setSection(item.id)}
-                  className={`flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-400 ${
+                  onClick={() => {
+                    setSection(item.id);
+                    setShowModeDrawer(false);
+                  }}
+                  className={`flex items-center gap-2 px-2 py-1.5 min-[560px]:px-2.5 min-[560px]:py-2 rounded-lg text-[10.5px] sm:text-[11.5px] font-medium whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-red-400 ${
                     active
                       ? 'nexora-booster-nav-active text-white'
-                      : 'text-slate-300 border border-transparent hover:bg-red-950/35 hover:text-white'
+                      : 'text-slate-300/85 border border-transparent hover:bg-white/[0.04] hover:text-white'
                   }`}
                 >
-                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-red-300' : 'text-slate-400'}`} />
-                  <span>{item.label}</span>
+                  <Icon
+                    className={`w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 ${
+                      active ? 'text-white' : 'text-slate-400'
+                    }`}
+                  />
+                  <span className="truncate">{item.label}</span>
                 </button>
               );
             })}
           </nav>
-
-          {/* Bottom Mode Game Aktif card (landscape) */}
-          <div className="hidden lg:block mt-auto p-3">
-            <div className="nexora-booster-panel rounded-2xl p-3 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Crown className={`w-4 h-4 shrink-0 ${state.gameModeActive ? 'text-red-400' : 'text-slate-400'}`} />
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-white leading-tight">
-                    Mode Game
-                  </div>
-                  <div className="text-[11px] text-slate-300 leading-tight">
-                    {state.gameModeActive ? 'Aktif' : 'Siaga'}
-                  </div>
-                </div>
-              </div>
-              <CrimsonToggle
-                checked={state.gameModeActive}
-                onChange={handleToggleGameMode}
-                label="Toggle Mode Game Aktif"
-              />
-            </div>
-          </div>
         </aside>
 
         {/* Main Content Viewport */}
-        <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
-          {/* Header */}
-          <header className="px-4 lg:px-6 pt-3.5 pb-2.5 flex items-center justify-between gap-3 shrink-0 border-b border-red-500/15 bg-black/20">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-10 h-10 rounded-full bg-gradient-to-br from-red-600/35 to-black border border-red-500/45 flex items-center justify-center shrink-0">
-                <Rocket className="w-5 h-5 text-red-300" />
+        <main className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          {/* Compact sub-header only for secondary sections (Game Booster uses the reference hero banner) */}
+          {section !== 'booster' && (
+            <header className="px-3 sm:px-4 py-2 flex items-center justify-between gap-2 shrink-0 border-b border-red-500/15 bg-black/25">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-red-600/35 to-purple-900/40 border border-red-500/35 flex items-center justify-center shrink-0">
+                  {(() => {
+                    const ActiveIcon = SIDEBAR_ITEMS.find((i) => i.id === section)?.icon ?? Rocket;
+                    return <ActiveIcon className="w-3.5 h-3.5 text-red-300" />;
+                  })()}
+                </div>
+                <div className="min-w-0">
+                  <h1 className="text-xs sm:text-sm font-semibold tracking-tight text-white truncate">
+                    {SIDEBAR_ITEMS.find((i) => i.id === section)?.label}
+                  </h1>
+                  {state.activeSession && (
+                    <p className="text-[10px] text-slate-300 truncate">
+                      Sesi aktif: {state.activeSession.name} · {formatDuration(sessionSeconds)}
+                    </p>
+                  )}
+                </div>
               </div>
-              <div className="min-w-0">
-                <h1 className="text-base lg:text-lg font-bold tracking-tight text-white truncate">
-                  {section === 'booster'
-                    ? 'Game Booster'
-                    : SIDEBAR_ITEMS.find((i) => i.id === section)?.label}
-                </h1>
-                <p className="text-[11px] lg:text-xs text-slate-300 truncate">
-                  {state.activeSession
-                    ? `Sesi aktif: ${state.activeSession.name} · ${formatDuration(sessionSeconds)}`
-                    : 'Optimasi performa untuk pengalaman gaming maksimal'}
-                </p>
-              </div>
-            </div>
-            {state.activeSession && (
-              <button
-                type="button"
-                onClick={handleEndSession}
-                className="px-3 py-1.5 rounded-lg bg-red-600/25 hover:bg-red-600/40 border border-red-400/50 text-xs font-medium text-red-100 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Akhiri Sesi
-              </button>
-            )}
-          </header>
+              {state.activeSession && (
+                <button
+                  type="button"
+                  onClick={handleEndSession}
+                  className="px-2.5 py-1 rounded-md bg-red-600/25 hover:bg-red-600/40 border border-red-400/50 text-[10.5px] font-medium text-red-100 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Akhiri Sesi
+                </button>
+              )}
+            </header>
+          )}
 
           {/* View Bodies */}
-          <div className="flex-1 min-h-0 overflow-hidden">
+          <div className="flex-1 min-h-0 overflow-hidden relative">
             {section === 'controller' && (
               <GamepadMapperApp initialTab="dashboard" embedded onNotify={onNotify} />
             )}
@@ -1074,498 +1065,441 @@ export function GameBoosterApp({
             )}
 
             {section === 'booster' && (
-              <div className="h-full overflow-y-auto nexora-scrollbar px-4 lg:px-6 py-4 space-y-4">
-                {/* Upper Row: Performance · BOOST Ring · Quick Boost Mode */}
-                <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-                  {/* Status Performa */}
-                  <div className="lg:col-span-4 nexora-booster-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <Activity className="w-4 h-4 text-red-400" />
-                        <h2 className="text-sm font-semibold text-white">Status Performa</h2>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void refreshTelemetry()}
-                        title="Muat ulang data performa"
-                        className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+              <div className="relative h-full w-full flex flex-col px-3 sm:px-4 md:px-5 pt-2.5 sm:pt-3.5 pb-2.5 sm:pb-3 gap-2 sm:gap-2.5 overflow-hidden">
+                {/* Decorative futuristic diagonal crimson/purple circuit lines backdrop */}
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 800 420"
+                  preserveAspectRatio="xMidYMid slice"
+                  className="pointer-events-none absolute inset-0 h-full w-full opacity-55"
+                >
+                  <defs>
+                    <linearGradient id="gb-circuit-red" x1="0" y1="1" x2="1" y2="0">
+                      <stop offset="0%" stopColor="#ef4444" stopOpacity="0" />
+                      <stop offset="50%" stopColor="#ef4444" stopOpacity="0.45" />
+                      <stop offset="100%" stopColor="#a855f7" stopOpacity="0" />
+                    </linearGradient>
+                  </defs>
+                  <path d="M 0 380 L 130 280 L 210 280 L 310 190" fill="none" stroke="url(#gb-circuit-red)" strokeWidth="1.4" />
+                  <path d="M 20 420 L 160 315 L 270 315 L 340 255" fill="none" stroke="url(#gb-circuit-red)" strokeWidth="1" opacity="0.65" />
+                  <path d="M 520 380 L 630 295 L 705 295 L 800 220" fill="none" stroke="url(#gb-circuit-red)" strokeWidth="1.4" />
+                  <path d="M 560 420 L 690 320 L 760 320 L 800 285" fill="none" stroke="url(#gb-circuit-red)" strokeWidth="1" opacity="0.55" />
+                  <path d="M 180 140 L 285 225" fill="none" stroke="url(#gb-circuit-red)" strokeWidth="0.9" opacity="0.4" />
+                  <path d="M 610 155 L 510 235" fill="none" stroke="url(#gb-circuit-red)" strokeWidth="0.9" opacity="0.4" />
+                </svg>
 
-                    <div className="flex items-baseline justify-between gap-2">
-                      <div>
-                        <div className="text-2xl font-bold font-mono tabular-nums text-white">
-                          {telemetry?.gameFps !== null && telemetry?.gameFps !== undefined
-                            ? `${telemetry.gameFps} FPS`
-                            : 'N/A'}
-                        </div>
-                        <div className="text-[11px] text-slate-400">
-                          Game FPS · UI {telemetry?.uiFps ?? 'N/A'} FPS
-                        </div>
-                      </div>
-                      <div className="text-right text-[11px] font-mono tabular-nums text-red-300">
-                        {telemetry?.source === 'android_native' ? 'Android Native' : 'Web Preview'}
-                      </div>
-                    </div>
-
-                    <SparklineChart
-                      points={history}
-                      valueKey={telemetry?.ramUsagePercent !== null ? 'ramPercent' : 'uiFps'}
-                      maxVal={telemetry?.ramUsagePercent !== null ? 100 : 120}
-                      emptyLabel="Mengumpulkan sampel performa nyata..."
-                    />
-
-                    <div className="grid grid-cols-4 gap-2 pt-2 border-t border-red-500/15 text-center">
-                      <div>
-                        <Thermometer className="w-3.5 h-3.5 mx-auto text-red-400 mb-0.5" />
-                        <div className="text-xs font-semibold font-mono tabular-nums text-white">
-                          {currentTempDisplay}
-                        </div>
-                        <div className="text-[10px] text-slate-400">Suhu</div>
-                      </div>
-                      <div>
-                        {telemetry?.batteryCharging ? (
-                          <BatteryCharging className="w-3.5 h-3.5 mx-auto text-emerald-400 mb-0.5" />
-                        ) : (
-                          <Battery className="w-3.5 h-3.5 mx-auto text-emerald-400 mb-0.5" />
-                        )}
-                        <div className="text-xs font-semibold font-mono tabular-nums text-white">
-                          {currentBattDisplay}
-                        </div>
-                        <div className="text-[10px] text-slate-400">Baterai</div>
-                      </div>
-                      <div>
-                        <Cpu className="w-3.5 h-3.5 mx-auto text-rose-300 mb-0.5" />
-                        <div className="text-xs font-semibold font-mono tabular-nums text-white">
-                          {currentCpuDisplay}
-                        </div>
-                        <div className="text-[10px] text-slate-400">CPU</div>
-                      </div>
-                      <div>
-                        <Gauge className="w-3.5 h-3.5 mx-auto text-red-300 mb-0.5" />
-                        <div className="text-xs font-semibold font-mono tabular-nums text-white">
-                          {currentRamDisplay}
-                        </div>
-                        <div className="text-[10px] text-slate-400">RAM</div>
-                      </div>
+                {/* 1. Compact Top Game Booster Toggle Banner */}
+                <section className="nexora-booster-panel relative z-10 shrink-0 rounded-xl px-3.5 py-2 sm:px-4 sm:py-2.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                    <Rocket className="w-5 h-5 sm:w-6 sm:h-6 text-red-500 shrink-0 drop-shadow-[0_0_8px_rgba(239,68,68,0.55)]" />
+                    <div className="min-w-0">
+                      <h1 className="text-[13px] sm:text-[15px] font-bold tracking-tight text-white leading-tight truncate">
+                        Game Booster
+                      </h1>
+                      <p className="text-[10px] sm:text-[11px] text-slate-300/80 leading-tight truncate">
+                        Optimasi performa untuk pengalaman gaming maksimal
+                      </p>
                     </div>
                   </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {state.activeSession && (
+                      <button
+                        type="button"
+                        onClick={handleEndSession}
+                        className="px-2 py-1 rounded-md bg-red-600/25 hover:bg-red-600/40 border border-red-400/45 text-[10px] font-medium text-red-100 whitespace-nowrap cursor-pointer"
+                      >
+                        Akhiri
+                      </button>
+                    )}
+                    <CrimsonToggle
+                      checked={state.gameModeActive}
+                      onChange={handleToggleGameMode}
+                      label="Toggle Mode Game Aktif"
+                    />
+                  </div>
+                </section>
 
-                  {/* Central BOOST Ring Button */}
-                  <div className="lg:col-span-4 flex flex-col items-center justify-center py-2">
-                    <div className="relative w-52 h-52 lg:w-56 lg:h-56 flex items-center justify-center">
-                      <div
-                        className={`nexora-boost-ring-outer absolute inset-0 rounded-full pointer-events-none ${
-                          boostStatus === 'boosting' ? 'animate-nexora-boost-pulse' : ''
-                        }`}
-                      />
-                      {/* Outer segmented precision ring */}
-                      <svg
-                        viewBox="0 0 220 220"
-                        className={`absolute inset-1 w-[calc(100%-8px)] h-[calc(100%-8px)] pointer-events-none ${
-                          boostStatus === 'boosting'
-                            ? 'animate-nexora-boost-spin'
-                            : settings.animationsEnabled && !settings.powerSaverUi
+                {/* 2. Single-Row CPU, RAM, and FPS Stats Bar */}
+                <section
+                  aria-label="Statistik performa"
+                  className="nexora-booster-panel relative z-10 shrink-0 rounded-xl grid grid-cols-3 divide-x divide-red-500/35 py-1.5 sm:py-2.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void refreshTelemetry()}
+                    title={`CPU: ${currentCpuDisplay} · Suhu: ${currentTempDisplay} (ketuk untuk muat ulang)`}
+                    className="flex items-center justify-center gap-2 sm:gap-3 px-2 py-0.5 hover:bg-white/[0.03] transition-colors cursor-pointer min-w-0"
+                  >
+                    <Cpu className="w-4 h-4 sm:w-[18px] sm:h-[18px] text-red-500 shrink-0" />
+                    <div className="text-left min-w-0">
+                      <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-white leading-tight truncate">
+                        {currentTempDisplay !== 'N/A' ? currentTempDisplay : currentCpuDisplay}
+                      </div>
+                      <div className="text-[9.5px] sm:text-[10.5px] text-slate-400 leading-tight truncate">
+                        {currentTempDisplay !== 'N/A' ? 'Suhu CPU' : 'CPU'}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSection('performance')}
+                    title="Lihat grafik memori real-time"
+                    className="flex items-center justify-center gap-2 sm:gap-3 px-2 py-0.5 hover:bg-white/[0.03] transition-colors cursor-pointer min-w-0"
+                  >
+                    <Gauge className="w-4 h-4 sm:w-[18px] sm:h-[18px] text-red-500 shrink-0" />
+                    <div className="text-left min-w-0">
+                      <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-white leading-tight truncate">
+                        {currentRamDisplay}
+                      </div>
+                      <div className="text-[9.5px] sm:text-[10.5px] text-slate-400 leading-tight truncate">
+                        Penggunaan RAM
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSection('performance')}
+                    title={`Game FPS: ${telemetry?.gameFps ?? 'N/A'} · UI FPS: ${telemetry?.uiFps ?? 'N/A'}`}
+                    className="flex items-center justify-center gap-2 sm:gap-3 px-2 py-0.5 hover:bg-white/[0.03] transition-colors cursor-pointer min-w-0"
+                  >
+                    <Activity className="w-4 h-4 sm:w-[18px] sm:h-[18px] text-red-500 shrink-0" />
+                    <div className="text-left min-w-0">
+                      <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-white leading-tight truncate">
+                        {telemetry?.gameFps !== null && telemetry?.gameFps !== undefined
+                          ? `${telemetry.gameFps}`
+                          : 'N/A'}
+                      </div>
+                      <div className="text-[9.5px] sm:text-[10.5px] text-slate-400 leading-tight truncate">
+                        FPS
+                      </div>
+                    </div>
+                  </button>
+                </section>
+
+                {/* 3. Centered Hero BOOST Ring Stage */}
+                <section className="relative z-10 flex-1 min-h-0 flex flex-col items-center justify-center py-1">
+                  <div className="relative w-40 h-40 sm:w-44 sm:h-44 md:w-48 md:h-48 max-h-[calc(100%-8px)] aspect-square flex items-center justify-center">
+                    <div
+                      className={`nexora-boost-ring-outer absolute inset-0 rounded-full pointer-events-none ${
+                        boostStatus === 'boosting' ? 'animate-nexora-boost-pulse' : ''
+                      }`}
+                    />
+                    <svg
+                      viewBox="0 0 220 220"
+                      className={`absolute inset-0 w-full h-full pointer-events-none ${
+                        boostStatus === 'boosting'
+                          ? 'animate-nexora-boost-spin'
+                          : settings.animationsEnabled && !settings.powerSaverUi
                             ? 'animate-nexora-boost-spin-slow'
                             : ''
-                        }`}
-                        aria-hidden="true"
-                      >
-                        <circle
-                          cx="110"
-                          cy="110"
-                          r="100"
-                          fill="none"
-                          stroke={boostStatus === 'optimized' ? '#34d399' : '#ef4444'}
-                          strokeOpacity="0.45"
-                          strokeWidth="2"
-                          strokeDasharray="10 8"
-                        />
-                        <circle
-                          cx="110"
-                          cy="110"
-                          r="89"
-                          fill="none"
-                          stroke={boostStatus === 'optimized' ? '#10b981' : '#f87171'}
-                          strokeOpacity="0.85"
-                          strokeWidth="3.5"
-                          strokeDasharray="110 70 40 60"
-                          strokeLinecap="round"
-                        />
-                      </svg>
+                      }`}
+                      aria-hidden="true"
+                    >
+                      <circle
+                        cx="110"
+                        cy="110"
+                        r="102"
+                        fill="none"
+                        stroke={boostStatus === 'optimized' ? '#34d399' : '#ef4444'}
+                        strokeOpacity="0.4"
+                        strokeWidth="1.5"
+                        strokeDasharray="6 8"
+                      />
+                      <circle
+                        cx="110"
+                        cy="110"
+                        r="90"
+                        fill="none"
+                        stroke={boostStatus === 'optimized' ? '#10b981' : '#f43f5e'}
+                        strokeOpacity="0.9"
+                        strokeWidth="3"
+                        strokeDasharray="128 52 38 48"
+                        strokeLinecap="round"
+                      />
+                    </svg>
 
-                      <button
-                        type="button"
-                        disabled={boostStatus === 'boosting'}
-                        onClick={() => void handleBoost()}
-                        aria-label={`Jalankan ${boostButtonLabel}`}
-                        className={`nexora-boost-ring-core relative w-36 h-36 lg:w-40 lg:h-40 rounded-full flex flex-col items-center justify-center gap-1 text-center px-3 cursor-pointer disabled:cursor-wait focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-red-400 ${
-                          boostStatus === 'optimized'
-                            ? 'nexora-boost-ring-optimized'
-                            : boostStatus === 'error'
+                    <button
+                      type="button"
+                      disabled={boostStatus === 'boosting'}
+                      onClick={() => void handleBoost()}
+                      aria-label={`Jalankan ${boostButtonLabel}`}
+                      className={`nexora-boost-ring-core relative w-[74%] h-[74%] rounded-full flex flex-col items-center justify-center gap-0.5 sm:gap-1 text-center px-2 cursor-pointer disabled:cursor-wait focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-red-400 ${
+                        boostStatus === 'optimized'
+                          ? 'nexora-boost-ring-optimized'
+                          : boostStatus === 'error'
                             ? 'nexora-boost-ring-error'
                             : ''
-                        }`}
-                      >
-                        <Gamepad2
-                          className={`w-8 h-8 ${
-                            boostStatus === 'optimized'
-                              ? 'text-emerald-300'
-                              : boostStatus === 'error'
+                      }`}
+                    >
+                      <Gamepad2
+                        className={`w-5 h-5 sm:w-6 sm:h-6 ${
+                          boostStatus === 'optimized'
+                            ? 'text-emerald-300'
+                            : boostStatus === 'error'
                               ? 'text-amber-300'
                               : 'text-white'
-                          }`}
-                        />
-                        <span className="text-xl font-bold tracking-[0.12em] text-white">
-                          {boostButtonLabel}
-                        </span>
-                        <span className="text-[10px] leading-tight text-slate-300">
-                          {boostSubLabel}
-                        </span>
-                      </button>
-                    </div>
-                    <div className="mt-1 text-[11px] text-slate-400 text-center">
-                      Profil: <span className="text-red-200 font-medium">{activeProfileMeta.label}</span>
-                      {' · '}Controller: <span className="text-white tabular-nums">{controllers.length}</span>
-                    </div>
+                        }`}
+                      />
+                      <span className="text-base sm:text-lg font-bold tracking-[0.08em] text-white leading-none">
+                        {boostButtonLabel}
+                      </span>
+                      <span className="text-[9px] sm:text-[9.5px] leading-tight text-slate-300/90 max-w-[92px]">
+                        {boostStatus === 'idle' ? 'Klik untuk mengoptimalkan game' : boostSubLabel}
+                      </span>
+                    </button>
                   </div>
+                </section>
 
-                  {/* Mode Boost Cepat */}
-                  <div className="lg:col-span-4 nexora-booster-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <Zap className="w-4 h-4 text-red-400" />
-                        <h2 className="text-sm font-semibold text-white">Mode Boost Cepat</h2>
-                      </div>
+                {/* Non-blocking docked Mini-HUD strip (only shown when user explicitly toggles Floating Tools) */}
+                {showFloatingHud && (
+                  <div className="nexora-booster-panel relative z-20 shrink-0 rounded-lg px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+                    <div className="flex items-center gap-3 font-mono tabular-nums text-slate-200">
+                      <span>UI: {telemetry?.uiFps ?? 'N/A'} FPS</span>
+                      <span>RAM: {currentRamDisplay}</span>
+                      <span>Batt: {currentBattDisplay}</span>
+                      <span>Pad: {controllers.length}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setShowProfileInfo((v) => !v)}
-                        aria-label="Info kejujuran profil"
-                        className="p-1 rounded-full hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                        onClick={() => void handleScreenshot()}
+                        className="px-2 py-0.5 rounded bg-white/10 hover:bg-red-600/35 text-white cursor-pointer"
                       >
-                        <Info className="w-4 h-4" />
+                        Screenshot
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSection('mapping')}
+                        className="px-2 py-0.5 rounded bg-white/10 hover:bg-red-600/35 text-white cursor-pointer"
+                      >
+                        Mapping
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleToggleFloatingTools}
+                        aria-label="Tutup Floating Tools"
+                        className="text-slate-400 hover:text-white cursor-pointer p-0.5"
+                      >
+                        <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
+                  </div>
+                )}
 
-                    {showProfileInfo && (
-                      <div className="rounded-lg bg-red-950/50 border border-red-500/30 p-2.5 text-[11px] leading-relaxed text-red-100">
-                        {activeProfileMeta.honestNote}
-                      </div>
-                    )}
+                {/* Honest profile info note (only when user taps info icon) */}
+                {showProfileInfo && (
+                  <div className="relative z-20 shrink-0 rounded-lg bg-[#140a1d] border border-purple-500/35 px-3 py-1.5 flex items-center justify-between gap-2 text-[10.5px] text-purple-100">
+                    <span className="truncate">{activeProfileMeta.honestNote}</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowProfileInfo(false)}
+                      aria-label="Tutup info profil"
+                      className="text-purple-300 hover:text-white shrink-0 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
-                    <div className="grid grid-cols-3 gap-2.5 flex-1">
+                {/* Expandable Mode & Quick Tools drawer (opens cleanly above status bar when requested) */}
+                {showModeDrawer && (
+                  <div className="nexora-booster-panel relative z-20 shrink-0 rounded-xl p-2.5 sm:p-3 space-y-2.5 text-[11px] max-h-[55%] overflow-y-auto nexora-scrollbar">
+                    <div className="grid grid-cols-3 gap-2">
                       {BOOST_PROFILES.map((profile) => {
                         const active = state.activeProfile === profile.id;
                         const Icon =
                           profile.id === 'power-saver'
                             ? Leaf
                             : profile.id === 'balanced'
-                            ? Gauge
-                            : Rocket;
+                              ? Gauge
+                              : Rocket;
                         return (
                           <button
                             key={profile.id}
                             type="button"
                             onClick={() => handleSelectProfile(profile.id)}
-                            className={`rounded-xl p-2.5 flex flex-col items-center justify-between gap-2 text-center border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-400 ${
+                            className={`rounded-lg px-2 py-2 flex items-center justify-center gap-1.5 border transition-colors cursor-pointer ${
                               active
                                 ? 'nexora-booster-profile-active text-white'
                                 : 'bg-white/[0.03] border-white/10 hover:border-red-500/35 text-slate-300'
                             }`}
                           >
                             <Icon
-                              className={`w-6 h-6 mt-1 ${
+                              className={`w-3.5 h-3.5 shrink-0 ${
                                 profile.id === 'power-saver'
                                   ? 'text-emerald-400'
                                   : active
-                                  ? 'text-red-200'
-                                  : 'text-slate-200'
+                                    ? 'text-red-200'
+                                    : 'text-slate-300'
                               }`}
                             />
-                            <div>
-                              <div className="text-xs font-semibold text-white leading-tight">
-                                {profile.label}
-                              </div>
-                              <div className="text-[10px] text-slate-300 mt-1 leading-snug">
-                                {profile.shortDesc}
-                              </div>
-                            </div>
-                            <span
-                              className={`w-5 h-5 rounded-full flex items-center justify-center border ${
-                                active
-                                  ? 'bg-red-600 border-red-300 text-white'
-                                  : 'border-white/25 text-transparent'
-                              }`}
-                            >
-                              <Check className="w-3 h-3" />
-                            </span>
+                            <span className="font-semibold truncate">{profile.label}</span>
                           </button>
                         );
                       })}
                     </div>
-                  </div>
-                </section>
 
-                {/* Lower Row: Fitur Optimasi · Gaming Tools · Pengaturan Tambahan */}
-                <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-                  {/* Fitur Optimasi */}
-                  <div className="lg:col-span-4 nexora-booster-panel rounded-2xl p-4 space-y-3">
-                    <div className="flex items-center gap-2">
-                      <Sliders className="w-4 h-4 text-red-400" />
-                      <h2 className="text-sm font-semibold text-white">Fitur Optimasi</h2>
-                    </div>
-                    <div className="space-y-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-3">
-                        <button
-                          type="button"
-                          onClick={() => void handleClearRamNow()}
-                          className="text-left min-w-0 flex-1 hover:text-red-200 transition-colors cursor-pointer"
-                        >
-                          <div className="font-medium text-white">Clear RAM (Aman)</div>
-                          <div className="text-[11px] text-slate-400 truncate">
-                            {telemetry?.ramUsedBytes !== null && telemetry?.ramTotalBytes !== null && telemetry
-                              ? `${formatBytesMb(telemetry.ramUsedBytes)} / ${formatBytesMb(telemetry.ramTotalBytes)}`
-                              : 'Bersihkan cache internal Nexora'}
-                          </div>
-                        </button>
-                        <CrimsonToggle
-                          checked={state.clearRamOnBoost}
-                          onChange={(next) => persistState((p) => ({ ...p, clearRamOnBoost: next }))}
-                          label="Bersihkan cache memori internal saat BOOST"
-                        />
-                      </div>
-
-                      <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
-                        <button
-                          type="button"
-                          onClick={() => openAndroidSetting('apps', 'Aplikasi')}
-                          className="text-left min-w-0 flex-1 hover:text-red-200 transition-colors cursor-pointer"
-                        >
-                          <div className="font-medium text-white inline-flex items-center gap-1">
-                            <span>Aplikasi Latar Belakang</span>
-                            <ExternalLink className="w-3 h-3 text-red-400" />
-                          </div>
-                          <div className="text-[11px] text-slate-400 truncate">
-                            Shortcut ke Pengaturan Aplikasi Android
-                          </div>
-                        </button>
-                        <CrimsonToggle
-                          checked={state.trackBackgroundApps}
-                          onChange={(next) => persistState((p) => ({ ...p, trackBackgroundApps: next }))}
-                          label="Pantau pintasan aplikasi latar belakang"
-                        />
-                      </div>
-
-                      <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
-                        <button
-                          type="button"
-                          onClick={() => openAndroidSetting('wifi', 'Jaringan')}
-                          className="text-left min-w-0 flex-1 hover:text-red-200 transition-colors cursor-pointer"
-                        >
-                          <div className="font-medium text-white inline-flex items-center gap-1.5">
-                            {telemetry?.networkOnline === false ? (
-                              <WifiOff className="w-3.5 h-3.5 text-amber-400" />
-                            ) : (
-                              <Wifi className="w-3.5 h-3.5 text-emerald-400" />
-                            )}
-                            <span>Info Jaringan</span>
-                          </div>
-                          <div className="text-[11px] text-slate-400 truncate">
-                            {telemetry?.networkType ?? 'Memeriksa...'}
-                            {telemetry?.networkDownlinkMbps ? ` · ~${telemetry.networkDownlinkMbps} Mbps` : ''}
-                          </div>
-                        </button>
-                        <CrimsonToggle
-                          checked={state.monitorNetwork}
-                          onChange={(next) => persistState((p) => ({ ...p, monitorNetwork: next }))}
-                          label="Tampilkan info konektivitas jaringan"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Gaming Tools */}
-                  <div className="lg:col-span-4 nexora-booster-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <Layers className="w-4 h-4 text-red-400" />
-                      <h2 className="text-sm font-semibold text-white">Gaming Tools</h2>
-                    </div>
-                    <div className="grid grid-cols-4 gap-2 flex-1">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleClearRamNow()}
+                        className="rounded-lg border border-white/10 bg-white/[0.04] hover:border-red-500/40 px-2 py-1.5 flex items-center justify-center gap-1.5 text-slate-100 cursor-pointer"
+                      >
+                        <Zap className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                        <span className="truncate">Clear RAM</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => void handleScreenshot()}
-                        className="rounded-xl border border-white/10 bg-white/[0.04] hover:border-red-500/45 hover:bg-red-950/35 p-2.5 flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium text-slate-100 transition-colors cursor-pointer"
+                        className="rounded-lg border border-white/10 bg-white/[0.04] hover:border-red-500/40 px-2 py-1.5 flex items-center justify-center gap-1.5 text-slate-100 cursor-pointer"
                       >
-                        <Camera className="w-5 h-5 text-white" />
-                        <span className="truncate max-w-full">Screenshot</span>
+                        <Camera className="w-3.5 h-3.5 text-slate-200 shrink-0" />
+                        <span className="truncate">Screenshot</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleToggleRecord()}
-                        className={`rounded-xl border p-2.5 flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                        className={`rounded-lg border px-2 py-1.5 flex items-center justify-center gap-1.5 cursor-pointer ${
                           isRecording
                             ? 'border-red-400 bg-red-600/35 text-white'
-                            : 'border-white/10 bg-white/[0.04] hover:border-red-500/45 hover:bg-red-950/35 text-slate-100'
+                            : 'border-white/10 bg-white/[0.04] hover:border-red-500/40 text-slate-100'
                         }`}
                       >
                         {isRecording ? (
-                          <Square className="w-5 h-5 text-red-200" />
+                          <Square className="w-3.5 h-3.5 text-red-200 shrink-0" />
                         ) : (
-                          <Video className="w-5 h-5 text-white" />
+                          <Video className="w-3.5 h-3.5 text-slate-200 shrink-0" />
                         )}
-                        <span className="truncate max-w-full tabular-nums">
+                        <span className="truncate tabular-nums">
                           {isRecording ? formatDuration(recordSeconds) : 'Record'}
                         </span>
                       </button>
                       <button
                         type="button"
                         onClick={handleToggleFloatingTools}
-                        className={`rounded-xl border p-2.5 flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                        className={`rounded-lg border px-2 py-1.5 flex items-center justify-center gap-1.5 cursor-pointer ${
                           showFloatingHud
-                            ? 'border-red-400 bg-red-600/30 text-white'
-                            : 'border-white/10 bg-white/[0.04] hover:border-red-500/45 hover:bg-red-950/35 text-slate-100'
+                            ? 'border-purple-400 bg-purple-600/30 text-white'
+                            : 'border-white/10 bg-white/[0.04] hover:border-purple-500/40 text-slate-100'
                         }`}
                       >
-                        <Monitor className="w-5 h-5 text-white" />
-                        <span className="leading-tight text-center">Floating Tools</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSection('mapping')}
-                        className="rounded-xl border border-white/10 bg-white/[0.04] hover:border-red-500/45 hover:bg-red-950/35 p-2.5 flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium text-slate-100 transition-colors cursor-pointer"
-                      >
-                        <Gamepad2 className="w-5 h-5 text-white" />
-                        <span className="leading-tight text-center">Game Mapping</span>
+                        <Monitor className="w-3.5 h-3.5 text-purple-300 shrink-0" />
+                        <span className="truncate">Mini HUD</span>
                       </button>
                     </div>
-                  </div>
 
-                  {/* Pengaturan Tambahan */}
-                  <div className="lg:col-span-4 nexora-booster-panel rounded-2xl p-4 space-y-2.5">
-                    <div className="flex items-center gap-2">
-                      <Settings className="w-4 h-4 text-red-400" />
-                      <h2 className="text-sm font-semibold text-white">Pengaturan Tambahan</h2>
-                    </div>
-                    <div className="divide-y divide-white/10 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => openAndroidSetting('display', 'Layar / Refresh Rate')}
-                        className="w-full py-2.5 flex items-center justify-between gap-3 hover:text-red-200 cursor-pointer"
-                      >
-                        <span className="text-slate-100 font-medium">Refresh Rate</span>
-                        <span className="inline-flex items-center gap-1 text-slate-400 font-mono tabular-nums">
-                          {telemetry?.currentRefreshRateHz
-                            ? `${Math.round(telemetry.currentRefreshRateHz)} Hz`
-                            : 'Default (Sistem)'}
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openAndroidSetting('display', 'Resolusi Layar')}
-                        className="w-full py-2.5 flex items-center justify-between gap-3 hover:text-red-200 cursor-pointer"
-                      >
-                        <span className="text-slate-100 font-medium">Resolusi Game</span>
-                        <span className="inline-flex items-center gap-1 text-slate-400 font-mono tabular-nums">
-                          {telemetry?.resolutionWidth && telemetry?.resolutionHeight
-                            ? `${telemetry.resolutionWidth}×${telemetry.resolutionHeight}`
-                            : 'Default'}
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </span>
-                      </button>
-                      <div className="w-full py-2.5 flex items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/10 text-[10.5px] text-slate-300">
+                      <div className="flex flex-wrap items-center gap-3">
                         <button
                           type="button"
-                          onClick={() => openAndroidSetting('dnd', 'Do Not Disturb')}
-                          className="text-left text-slate-100 font-medium hover:text-red-200 cursor-pointer inline-flex items-center gap-1"
+                          onClick={() => openAndroidSetting('display', 'Layar / Refresh Rate')}
+                          className="hover:text-white cursor-pointer"
                         >
-                          <span>Gaming Focus</span>
-                          <ExternalLink className="w-3 h-3 text-red-400" />
+                          Hz:{' '}
+                          <span className="font-mono text-purple-200">
+                            {telemetry?.currentRefreshRateHz
+                              ? `${Math.round(telemetry.currentRefreshRateHz)} Hz`
+                              : 'Sistem'}
+                          </span>
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => openAndroidSetting('wifi', 'Jaringan')}
+                          className="inline-flex items-center gap-1 hover:text-white cursor-pointer"
+                        >
+                          {telemetry?.networkOnline === false ? (
+                            <WifiOff className="w-3 h-3 text-amber-400" />
+                          ) : (
+                            <Wifi className="w-3 h-3 text-emerald-400" />
+                          )}
+                          <span>{telemetry?.networkType ?? 'N/A'}</span>
+                        </button>
+                        <span className="inline-flex items-center gap-1">
+                          {telemetry?.batteryCharging ? (
+                            <BatteryCharging className="w-3 h-3 text-emerald-400" />
+                          ) : (
+                            <Battery className="w-3 h-3 text-emerald-400" />
+                          )}
+                          <span>{currentBattDisplay}</span>
+                        </span>
+                      </div>
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <span>Focus</span>
                         <CrimsonToggle
                           checked={state.gamingFocusEnabled}
                           onChange={handleToggleGamingFocus}
                           label="Toggle Gaming Focus internal"
                         />
-                      </div>
+                      </label>
                     </div>
-                  </div>
-                </section>
-
-                {/* Bottom Status Toast Banner */}
-                {statusToast && (
-                  <div
-                    role="status"
-                    className={`nexora-booster-panel rounded-xl px-4 py-2.5 flex items-center justify-between gap-3 text-xs ${
-                      statusToast.kind === 'error'
-                        ? 'border-orange-500/50 text-orange-100'
-                        : statusToast.kind === 'warning'
-                        ? 'border-amber-500/45 text-amber-100'
-                        : 'border-red-500/35 text-slate-100'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span
-                        className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 ${
-                          statusToast.kind === 'success'
-                            ? 'bg-emerald-500 text-black'
-                            : statusToast.kind === 'error'
-                            ? 'bg-orange-500 text-black'
-                            : statusToast.kind === 'warning'
-                            ? 'bg-amber-400 text-black'
-                            : 'bg-red-500 text-white'
-                        }`}
-                      >
-                        {statusToast.kind === 'success' ? (
-                          <Check className="w-3.5 h-3.5" />
-                        ) : statusToast.kind === 'error' || statusToast.kind === 'warning' ? (
-                          <ShieldAlert className="w-3.5 h-3.5" />
-                        ) : (
-                          <Info className="w-3.5 h-3.5" />
-                        )}
-                      </span>
-                      <span className="truncate">{statusToast.text}</span>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label="Tutup pesan status"
-                      onClick={() => setStatusToast(null)}
-                      className="text-slate-400 hover:text-white cursor-pointer shrink-0"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
                   </div>
                 )}
+
+                {/* 4. Docked Bottom Status & Mode Bar (inside window, never collides with taskbar) */}
+                <footer
+                  role="status"
+                  className="nexora-booster-status-bar relative z-20 shrink-0 rounded-xl px-3 py-1.5 sm:py-2 flex items-center justify-between gap-2 text-[11px]"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Zap className="w-3.5 h-3.5 text-purple-400 shrink-0" />
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotClass}`} />
+                    <span className="text-slate-200 truncate">{statusShortText}</span>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowProfileInfo((v) => !v)}
+                      aria-label="Info kejujuran profil"
+                      className="p-0.5 rounded-full text-purple-300 hover:text-white cursor-pointer"
+                    >
+                      <Info className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowModeDrawer((v) => !v)}
+                      aria-expanded={showModeDrawer}
+                      className="inline-flex items-center gap-1 font-medium text-purple-300 hover:text-purple-100 whitespace-nowrap cursor-pointer"
+                    >
+                      <span>Mode: {compactProfileLabel}</span>
+                      <ChevronUp
+                        className={`w-3.5 h-3.5 transition-transform ${
+                          showModeDrawer ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </footer>
               </div>
             )}
 
             {section === 'games' && (
-              <div className="h-full overflow-y-auto nexora-scrollbar px-4 lg:px-6 py-4 space-y-4">
-                <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center justify-between">
+              <div className="h-full overflow-y-auto nexora-scrollbar px-3 sm:px-4 py-3 space-y-3">
+                <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center justify-between">
                   <div className="relative flex-1 max-w-md">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
                       value={gameSearch}
                       onChange={(e) => setGameSearch(e.target.value)}
                       placeholder="Cari game Android atau PC Runtime..."
-                      className="w-full pl-9 pr-3 py-2 rounded-xl bg-black/45 border border-red-500/25 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-red-400"
+                      className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-black/45 border border-red-500/25 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-red-400"
                     />
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <input
                       type="text"
                       value={customGameName}
                       onChange={(e) => setCustomGameName(e.target.value)}
                       placeholder="Tambah profil game..."
-                      className="px-3 py-2 rounded-xl bg-black/45 border border-white/15 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-red-400"
+                      className="flex-1 sm:w-44 px-2.5 py-1.5 rounded-lg bg-black/45 border border-white/15 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-red-400"
                     />
                     <button
                       type="button"
                       onClick={handleAddCustomGame}
-                      className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+                      className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
                     >
                       Tambah
                     </button>
@@ -1573,35 +1507,35 @@ export function GameBoosterApp({
                 </div>
 
                 {allGames.length === 0 ? (
-                  <div className="nexora-booster-panel rounded-2xl p-6 text-center space-y-2">
-                    <Gamepad2 className="w-8 h-8 mx-auto text-red-400" />
-                    <div className="text-sm font-semibold text-white">
+                  <div className="nexora-booster-panel rounded-xl p-5 text-center space-y-1.5">
+                    <Gamepad2 className="w-7 h-7 mx-auto text-red-400" />
+                    <div className="text-xs sm:text-sm font-semibold text-white">
                       Belum ada game Android atau PC Runtime terdeteksi
                     </div>
-                    <p className="text-xs text-slate-400 max-w-md mx-auto">
-                      Di APK Android asli, Game Center otomatis membaca aplikasi dari PackageManager dan PC Runtime. Di Web Preview, tambahkan profil game kustom di atas untuk menguji integrasi profil, controller, dan durasi sesi.
+                    <p className="text-[11px] text-slate-400 max-w-md mx-auto">
+                      Di APK Android asli, Game Center otomatis membaca aplikasi dari PackageManager dan PC Runtime. Di Web Preview, tambahkan profil game kustom di atas.
                     </p>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
                     {allGames.map((game) => {
                       const saved = state.perGameProfiles[game.id];
                       const activeProfile = saved?.boostProfile ?? state.activeProfile;
                       const isPlaying = state.activeSession?.gameId === game.id;
                       return (
-                        <div key={game.id} className="nexora-booster-panel rounded-2xl p-4 flex flex-col gap-3">
+                        <div key={game.id} className="nexora-booster-panel rounded-xl p-3 flex flex-col gap-2">
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0">
-                              <h3 className="text-sm font-semibold text-white truncate">{game.name}</h3>
-                              <div className="text-[11px] text-slate-400 truncate">{game.subtitle}</div>
+                              <h3 className="text-xs sm:text-sm font-semibold text-white truncate">{game.name}</h3>
+                              <div className="text-[10.5px] text-slate-400 truncate">{game.subtitle}</div>
                             </div>
                             <span className="text-[10px] font-mono tabular-nums text-red-300 shrink-0">
                               {saved?.totalPlaySeconds ? formatDuration(saved.totalPlaySeconds) : '0m 00d'}
                             </span>
                           </div>
 
-                          <div className="grid grid-cols-2 gap-2 text-[11px]">
-                            <label className="space-y-1">
+                          <div className="grid grid-cols-2 gap-1.5 text-[10.5px]">
+                            <label className="space-y-0.5">
                               <span className="text-slate-400">Profil Booster</span>
                               <select
                                 value={activeProfile}
@@ -1610,7 +1544,7 @@ export function GameBoosterApp({
                                     boostProfile: e.target.value as BoostProfileId,
                                   })
                                 }
-                                className="w-full px-2 py-1.5 rounded-lg bg-black/60 border border-white/15 text-white"
+                                className="w-full px-2 py-1 rounded-md bg-black/60 border border-white/15 text-white"
                               >
                                 {BOOST_PROFILES.map((bp) => (
                                   <option key={bp.id} value={bp.id}>
@@ -1619,14 +1553,14 @@ export function GameBoosterApp({
                                 ))}
                               </select>
                             </label>
-                            <label className="space-y-1">
+                            <label className="space-y-0.5">
                               <span className="text-slate-400">Profil Controller</span>
                               <select
                                 value={saved?.gamepadProfileId ?? loadActiveProfileId()}
                                 onChange={(e) =>
                                   updateGameProfile(game, { gamepadProfileId: e.target.value })
                                 }
-                                className="w-full px-2 py-1.5 rounded-lg bg-black/60 border border-white/15 text-white"
+                                className="w-full px-2 py-1 rounded-md bg-black/60 border border-white/15 text-white"
                               >
                                 {gamepadProfiles.map((gp) => (
                                   <option key={gp.id} value={gp.id}>
@@ -1637,8 +1571,8 @@ export function GameBoosterApp({
                             </label>
                           </div>
 
-                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/10">
-                            <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/10">
+                            <label className="flex items-center gap-1.5 text-[10.5px] text-slate-300 cursor-pointer">
                               <input
                                 type="checkbox"
                                 checked={Boolean(saved?.gamingFocus)}
@@ -1652,7 +1586,7 @@ export function GameBoosterApp({
                             <button
                               type="button"
                               onClick={() => (isPlaying ? handleEndSession() : handleLaunchGame(game))}
-                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
                                 isPlaying
                                   ? 'bg-zinc-800 border border-red-400/50 text-red-100'
                                   : 'bg-red-600 hover:bg-red-500 text-white'
@@ -1678,11 +1612,11 @@ export function GameBoosterApp({
                 )}
 
                 {state.recentSessions.length > 0 && (
-                  <div className="nexora-booster-panel rounded-2xl p-4 space-y-2">
-                    <h3 className="text-sm font-semibold text-white">Riwayat Sesi Bermain</h3>
-                    <div className="divide-y divide-white/10 text-xs">
+                  <div className="nexora-booster-panel rounded-xl p-3 space-y-1.5">
+                    <h3 className="text-xs font-semibold text-white">Riwayat Sesi Bermain</h3>
+                    <div className="divide-y divide-white/10 text-[11px]">
                       {state.recentSessions.slice(0, 6).map((s, idx) => (
-                        <div key={`${s.gameId}-${idx}`} className="py-2 flex items-center justify-between gap-4">
+                        <div key={`${s.gameId}-${idx}`} className="py-1.5 flex items-center justify-between gap-3">
                           <span className="text-white truncate">{s.name}</span>
                           <span className="text-slate-400 font-mono tabular-nums shrink-0">
                             {formatDuration(s.durationSec)} · {s.appliedProfile}
@@ -1696,11 +1630,11 @@ export function GameBoosterApp({
             )}
 
             {section === 'performance' && (
-              <div className="h-full overflow-y-auto nexora-scrollbar px-4 lg:px-6 py-4 space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="nexora-booster-panel rounded-2xl p-4 space-y-2">
-                    <h3 className="text-sm font-semibold text-white">Grafik Memori Real-Time</h3>
-                    <p className="text-[11px] text-slate-400">
+              <div className="h-full overflow-y-auto nexora-scrollbar px-3 sm:px-4 py-3 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="nexora-booster-panel rounded-xl p-3 space-y-1.5">
+                    <h3 className="text-xs font-semibold text-white">Grafik Memori Real-Time</h3>
+                    <p className="text-[10.5px] text-slate-400 truncate">
                       Sumber: {telemetry?.ramSourceLabel ?? 'N/A'}
                     </p>
                     <SparklineChart
@@ -1709,24 +1643,24 @@ export function GameBoosterApp({
                       maxVal={100}
                       emptyLabel="Data penggunaan memori tidak tersedia di platform ini."
                     />
-                    <div className="flex justify-between text-xs font-mono tabular-nums text-slate-300">
+                    <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-300">
                       <span>Terpakai: {formatBytesMb(telemetry?.ramUsedBytes ?? null)}</span>
                       <span>Tersedia: {formatBytesMb(telemetry?.ramAvailBytes ?? null)}</span>
                     </div>
                   </div>
-                  <div className="nexora-booster-panel rounded-2xl p-4 space-y-2">
-                    <h3 className="text-sm font-semibold text-white">Grafik Nexora UI FPS</h3>
-                    <p className="text-[11px] text-slate-400">
-                      Mengukur frame loop UI Nexora (bukan FPS game eksternal).
+                  <div className="nexora-booster-panel rounded-xl p-3 space-y-1.5">
+                    <h3 className="text-xs font-semibold text-white">Grafik Nexora UI FPS</h3>
+                    <p className="text-[10.5px] text-slate-400 truncate">
+                      Frame loop UI Nexora (bukan FPS game eksternal).
                     </p>
                     <SparklineChart
                       points={history}
                       valueKey="uiFps"
                       maxVal={144}
-                      stroke="#f87171"
+                      stroke="#a855f7"
                       emptyLabel="Mengukur frame UI..."
                     />
-                    <div className="flex justify-between text-xs font-mono tabular-nums text-slate-300">
+                    <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-300">
                       <span>UI FPS: {telemetry?.uiFps ?? 'N/A'}</span>
                       <span>Game FPS: N/A</span>
                     </div>
@@ -1734,22 +1668,22 @@ export function GameBoosterApp({
                 </div>
 
                 {state.lastBoostResult && (
-                  <div className="nexora-booster-panel rounded-2xl p-4 space-y-2">
-                    <h3 className="text-sm font-semibold text-white">Hasil Optimasi Terakhir</h3>
-                    <div className="divide-y divide-white/10 text-xs">
+                  <div className="nexora-booster-panel rounded-xl p-3 space-y-1.5">
+                    <h3 className="text-xs font-semibold text-white">Hasil Optimasi Terakhir</h3>
+                    <div className="divide-y divide-white/10 text-[11px]">
                       {state.lastBoostResult.steps.map((st, idx) => (
-                        <div key={idx} className="py-2 flex items-start justify-between gap-4">
-                          <div>
-                            <div className="font-medium text-white">{st.label}</div>
-                            <div className="text-[11px] text-slate-400">{st.detail}</div>
+                        <div key={idx} className="py-1.5 flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="font-medium text-white truncate">{st.label}</div>
+                            <div className="text-[10.5px] text-slate-400">{st.detail}</div>
                           </div>
                           <span
-                            className={`font-mono text-[11px] shrink-0 ${
+                            className={`font-mono text-[10.5px] shrink-0 ${
                               st.status === 'ok'
                                 ? 'text-emerald-300'
                                 : st.status === 'warning'
-                                ? 'text-amber-300'
-                                : 'text-orange-300'
+                                  ? 'text-amber-300'
+                                  : 'text-orange-300'
                             }`}
                           >
                             {st.status.toUpperCase()}
@@ -1760,9 +1694,9 @@ export function GameBoosterApp({
                   </div>
                 )}
 
-                <div className="nexora-booster-panel rounded-2xl p-4 space-y-2">
-                  <h3 className="text-sm font-semibold text-white">Status Ketersediaan API Perangkat</h3>
-                  <div className="divide-y divide-white/10 text-xs">
+                <div className="nexora-booster-panel rounded-xl p-3 space-y-1.5">
+                  <h3 className="text-xs font-semibold text-white">Status Ketersediaan API Perangkat</h3>
+                  <div className="divide-y divide-white/10 text-[11px]">
                     {(
                       [
                         ['External Game FPS', 'NOT SUPPORTED', 'Dibatasi Android tanpa akses SurfaceFlinger/root.'],
@@ -1799,12 +1733,12 @@ export function GameBoosterApp({
                         ['Overclock / CPU Governor', 'NOT SUPPORTED', 'Tidak diizinkan oleh Android non-root.'],
                       ] as Array<[string, VerificationBadge, string]>
                     ).map(([label, badge, note]) => (
-                      <div key={label} className="py-2 flex items-center justify-between gap-4">
+                      <div key={label} className="py-1.5 flex items-center justify-between gap-3">
                         <div className="min-w-0">
                           <div className="font-medium text-white">{label}</div>
-                          <div className="text-[11px] text-slate-400 truncate">{note}</div>
+                          <div className="text-[10.5px] text-slate-400 truncate">{note}</div>
                         </div>
-                        <span className={`font-mono text-[11px] font-semibold shrink-0 ${BADGE_STYLE[badge]}`}>
+                        <span className={`font-mono text-[10.5px] font-semibold shrink-0 ${BADGE_STYLE[badge]}`}>
                           {badge}
                         </span>
                       </div>
@@ -1815,13 +1749,13 @@ export function GameBoosterApp({
             )}
 
             {section === 'settings' && (
-              <div className="h-full overflow-y-auto nexora-scrollbar px-4 lg:px-6 py-4 space-y-4">
-                <div className="nexora-booster-panel rounded-2xl p-4 space-y-3 text-xs">
-                  <h3 className="text-sm font-semibold text-white">Integrasi Sesi & Preferensi</h3>
-                  <div className="flex items-center justify-between gap-4 py-1">
+              <div className="h-full overflow-y-auto nexora-scrollbar px-3 sm:px-4 py-3 space-y-3">
+                <div className="nexora-booster-panel rounded-xl p-3 space-y-2.5 text-[11px]">
+                  <h3 className="text-xs font-semibold text-white">Integrasi Sesi & Preferensi</h3>
+                  <div className="flex items-center justify-between gap-3 py-0.5">
                     <div>
                       <div className="font-medium text-white">Terapkan profil otomatis saat membuka game</div>
-                      <div className="text-[11px] text-slate-400">
+                      <div className="text-[10.5px] text-slate-400">
                         Mengaktifkan profil booster & controller tersimpan per game.
                       </div>
                     </div>
@@ -1831,10 +1765,10 @@ export function GameBoosterApp({
                       label="Terapkan profil otomatis"
                     />
                   </div>
-                  <div className="flex items-center justify-between gap-4 py-2 border-t border-white/10">
+                  <div className="flex items-center justify-between gap-3 py-1.5 border-t border-white/10">
                     <div>
                       <div className="font-medium text-white">Kembalikan pengaturan setelah sesi selesai</div>
-                      <div className="text-[11px] text-slate-400">
+                      <div className="text-[10.5px] text-slate-400">
                         Mengembalikan animasi, transparansi, DND internal & profil gamepad sebelumnya.
                       </div>
                     </div>
@@ -1844,11 +1778,11 @@ export function GameBoosterApp({
                       label="Kembalikan pengaturan setelah keluar"
                     />
                   </div>
-                  <div className="flex items-center justify-between gap-4 py-2 border-t border-white/10">
+                  <div className="flex items-center justify-between gap-3 py-1.5 border-t border-white/10">
                     <div>
                       <div className="font-medium text-white">Gaming Focus internal Nexora</div>
-                      <div className="text-[11px] text-slate-400">
-                        Mengurangi notifikasi & animasi Nexora. Tidak memblokir notifikasi Android secara diam-diam.
+                      <div className="text-[10.5px] text-slate-400">
+                        Mengurangi notifikasi & animasi Nexora tanpa memblokir DND sistem diam-diam.
                       </div>
                     </div>
                     <CrimsonToggle
@@ -1859,12 +1793,9 @@ export function GameBoosterApp({
                   </div>
                 </div>
 
-                <div className="nexora-booster-panel rounded-2xl p-4 space-y-3 text-xs">
-                  <h3 className="text-sm font-semibold text-white">Pengaturan Sistem Android</h3>
-                  <p className="text-[11px] text-slate-400">
-                    Android tidak mengizinkan aplikasi biasa memaksa refresh rate global, resolusi game lain, atau DND tanpa persetujuan. Gunakan shortcut resmi berikut:
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="nexora-booster-panel rounded-xl p-3 space-y-2.5 text-[11px]">
+                  <h3 className="text-xs font-semibold text-white">Pengaturan Sistem Android</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {(
                       [
                         ['display', 'Layar & Refresh Rate'],
@@ -1877,14 +1808,14 @@ export function GameBoosterApp({
                         key={key}
                         type="button"
                         onClick={() => openAndroidSetting(key, title)}
-                        className="flex items-center justify-between px-3.5 py-2.5 rounded-xl border border-white/10 bg-white/[0.04] hover:border-red-500/45 text-slate-100 cursor-pointer"
+                        className="flex items-center justify-between px-3 py-2 rounded-lg border border-white/10 bg-white/[0.04] hover:border-red-500/45 text-slate-100 cursor-pointer"
                       >
-                        <span>{title}</span>
-                        <ExternalLink className="w-3.5 h-3.5 text-red-400" />
+                        <span className="truncate">{title}</span>
+                        <ExternalLink className="w-3.5 h-3.5 text-red-400 shrink-0" />
                       </button>
                     ))}
                   </div>
-                  <div className="pt-2 border-t border-white/10 flex justify-end">
+                  <div className="pt-1.5 border-t border-white/10 flex justify-end">
                     <button
                       type="button"
                       onClick={() => {
@@ -1898,9 +1829,9 @@ export function GameBoosterApp({
                         }));
                         showToast('info', 'Preferensi Game Booster dikembalikan ke default.');
                       }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/15 text-slate-200 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/10 border border-white/15 text-slate-200 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-3 h-3" />
                       <span>Reset Preferensi</span>
                     </button>
                   </div>
@@ -1909,10 +1840,10 @@ export function GameBoosterApp({
             )}
 
             {section === 'power' && (
-              <div className="h-full overflow-y-auto nexora-scrollbar px-4 lg:px-6 py-4 space-y-4">
-                <div className="nexora-booster-panel rounded-2xl p-4 space-y-3">
-                  <h3 className="text-sm font-semibold text-white">Profil Daya Nexora</h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="h-full overflow-y-auto nexora-scrollbar px-3 sm:px-4 py-3 space-y-3">
+                <div className="nexora-booster-panel rounded-xl p-3 space-y-2.5">
+                  <h3 className="text-xs font-semibold text-white">Profil Daya Nexora</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     {BOOST_PROFILES.map((p) => {
                       const active = state.activeProfile === p.id;
                       return (
@@ -1920,38 +1851,41 @@ export function GameBoosterApp({
                           key={p.id}
                           type="button"
                           onClick={() => handleSelectProfile(p.id)}
-                          className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                          className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
                             active
                               ? 'nexora-booster-profile-active text-white'
                               : 'border-white/10 bg-white/[0.04] hover:border-red-500/40 text-slate-200'
                           }`}
                         >
-                          <div className="text-sm font-semibold">{p.label}</div>
-                          <div className="text-[11px] text-slate-300 mt-1">{p.honestNote}</div>
+                          <div className="text-xs font-semibold flex items-center justify-between gap-2">
+                            <span>{p.label}</span>
+                            {active && <Check className="w-3.5 h-3.5 text-red-300" />}
+                          </div>
+                          <div className="text-[10.5px] text-slate-300 mt-0.5 leading-snug">{p.honestNote}</div>
                         </button>
                       );
                     })}
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
                   <button
                     type="button"
                     onClick={onLockScreen}
-                    className="nexora-booster-panel rounded-2xl p-4 flex flex-col items-start gap-2 hover:border-red-400/60 cursor-pointer"
+                    className="nexora-booster-panel rounded-xl p-3 flex flex-col items-start gap-1.5 hover:border-red-400/60 cursor-pointer"
                   >
-                    <Lock className="w-5 h-5 text-red-400" />
+                    <Lock className="w-4 h-4 text-red-400" />
                     <span className="font-semibold text-white">Kunci Layar</span>
-                    <span className="text-[11px] text-slate-400">Aktifkan Lockscreen Nexora.</span>
+                    <span className="text-[10px] text-slate-400 text-left">Aktifkan Lockscreen Nexora.</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => openAndroidSetting('battery', 'Battery Saver')}
-                    className="nexora-booster-panel rounded-2xl p-4 flex flex-col items-start gap-2 hover:border-red-400/60 cursor-pointer"
+                    className="nexora-booster-panel rounded-xl p-3 flex flex-col items-start gap-1.5 hover:border-red-400/60 cursor-pointer"
                   >
-                    <Battery className="w-5 h-5 text-emerald-400" />
+                    <Battery className="w-4 h-4 text-emerald-400" />
                     <span className="font-semibold text-white">Pengaturan Baterai</span>
-                    <span className="text-[11px] text-slate-400">Shortcut Battery Saver Android.</span>
+                    <span className="text-[10px] text-slate-400 text-left">Shortcut Battery Saver Android.</span>
                   </button>
                   <button
                     type="button"
@@ -1960,21 +1894,21 @@ export function GameBoosterApp({
                       window.NexoraAndroidBridge?.stopGamepadOverlay?.();
                       showToast('info', 'Floating Tools ditutup.');
                     }}
-                    className="nexora-booster-panel rounded-2xl p-4 flex flex-col items-start gap-2 hover:border-red-400/60 cursor-pointer"
+                    className="nexora-booster-panel rounded-xl p-3 flex flex-col items-start gap-1.5 hover:border-red-400/60 cursor-pointer"
                   >
-                    <Download className="w-5 h-5 text-rose-300" />
+                    <Download className="w-4 h-4 text-rose-300" />
                     <span className="font-semibold text-white">Tutup Floating Tools</span>
-                    <span className="text-[11px] text-slate-400">Hentikan HUD/overlay aktif.</span>
+                    <span className="text-[10px] text-slate-400 text-left">Hentikan HUD/overlay aktif.</span>
                   </button>
                   <button
                     type="button"
                     onClick={handleEndSession}
                     disabled={!state.activeSession}
-                    className="nexora-booster-panel rounded-2xl p-4 flex flex-col items-start gap-2 hover:border-red-400/60 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+                    className="nexora-booster-panel rounded-xl p-3 flex flex-col items-start gap-1.5 hover:border-red-400/60 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
                   >
-                    <Power className="w-5 h-5 text-red-400" />
+                    <Power className="w-4 h-4 text-red-400" />
                     <span className="font-semibold text-white">Akhiri Sesi Game</span>
-                    <span className="text-[11px] text-slate-400">
+                    <span className="text-[10px] text-slate-400 text-left truncate max-w-full">
                       {state.activeSession ? state.activeSession.name : 'Tidak ada sesi aktif.'}
                     </span>
                   </button>
@@ -1983,45 +1917,6 @@ export function GameBoosterApp({
             )}
           </div>
         </main>
-
-        {/* Internal Floating Tools Mini-HUD */}
-        {showFloatingHud && (
-          <div className="nexora-booster-panel absolute right-3 top-14 z-30 w-56 rounded-2xl p-3 space-y-2 text-xs shadow-2xl">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-white">Floating Tools</span>
-              <button
-                type="button"
-                onClick={handleToggleFloatingTools}
-                aria-label="Tutup Floating Tools"
-                className="text-slate-400 hover:text-white cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-1.5 font-mono tabular-nums text-[11px] text-slate-200">
-              <span>UI: {telemetry?.uiFps ?? 'N/A'} FPS</span>
-              <span>RAM: {currentRamDisplay}</span>
-              <span>Batt: {currentBattDisplay}</span>
-              <span>Pad: {controllers.length}</span>
-            </div>
-            <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-white/10">
-              <button
-                type="button"
-                onClick={() => void handleScreenshot()}
-                className="px-2 py-1.5 rounded-lg bg-white/10 hover:bg-red-600/40 text-white cursor-pointer"
-              >
-                Screenshot
-              </button>
-              <button
-                type="button"
-                onClick={() => setSection('mapping')}
-                className="px-2 py-1.5 rounded-lg bg-white/10 hover:bg-red-600/40 text-white cursor-pointer"
-              >
-                Mapping
-              </button>
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

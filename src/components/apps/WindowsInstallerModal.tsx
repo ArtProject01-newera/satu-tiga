@@ -66,23 +66,30 @@ export function WindowsInstallerModal({
     inspection.isExecutable &&
     inspection.compatibilityVerdict === 'READY';
 
-  const status = session?.status ?? (inspection.compatibilityVerdict === 'UNSUPPORTED' ? 'blocked' : 'ready');
+  const status =
+    session?.status ??
+    (inspection.compatibilityVerdict === 'UNSUPPORTED' ||
+    inspection.compatibilityVerdict === 'MSIEXEC_UNAVAILABLE'
+      ? 'blocked'
+      : 'ready');
 
   const statusLabel = (() => {
-    if (isProcessing) return defaultMode === 'install' ? 'Installing...' : 'Starting...';
+    if (isProcessing) return defaultMode === 'install' ? 'Memproses...' : 'Memulai...';
     if (session) return session.phaseLabel;
     switch (inspection.compatibilityVerdict) {
       case 'READY':
         return inspection.isInstaller
-          ? 'Ready to install via Wine runtime'
-          : 'Ready to run via Wine runtime';
+          ? 'Siap diinstal melalui Wine runtime'
+          : 'Siap dijalankan melalui Wine runtime';
+      case 'MSIEXEC_UNAVAILABLE':
+        return 'Fitur msiexec Belum Tersedia';
       case 'NEEDS_RUNTIME':
-        return 'Wine / Box64 runtime required';
+        return 'Komponen Wine / Box64 Belum Terpasang';
       case 'WEB_PREVIEW':
-        return 'Requires Android APK with Wine runtime';
+        return 'Memerlukan APK Android dengan Wine Runtime';
       case 'UNSUPPORTED':
       default:
-        return 'Incompatible package';
+        return inspection.compatibilityLabel || 'Paket Tidak Kompatibel';
     }
   })();
 
@@ -125,21 +132,36 @@ export function WindowsInstallerModal({
         ? Terminal
         : FileCode2;
 
+  const isMsiexecUnavailable =
+    inspection.compatibilityVerdict === 'MSIEXEC_UNAVAILABLE' ||
+    session?.blockCode === 'MSIEXEC_UNAVAILABLE';
+
   const progressColor =
     status === 'succeeded'
       ? 'bg-[#4cc2ff]'
-      : status === 'failed' || status === 'blocked'
-        ? 'bg-rose-500'
-        : status === 'cancelled'
-          ? 'bg-slate-400'
-          : status === 'ready'
-            ? 'bg-[#4cc2ff]/45'
-            : 'bg-[#4cc2ff]';
+      : isMsiexecUnavailable
+        ? 'bg-amber-400'
+        : status === 'failed' || status === 'blocked'
+          ? 'bg-rose-500'
+          : status === 'cancelled'
+            ? 'bg-slate-400'
+            : status === 'ready'
+              ? 'bg-[#4cc2ff]/45'
+              : 'bg-[#4cc2ff]';
 
   const activeIssues =
     session && session.errorReasons.length > 0 ? session.errorReasons : inspection.blockers;
   const activeAlternatives =
     session && session.alternatives.length > 0 ? session.alternatives : inspection.alternatives;
+
+  const architectureDisplay = inspection.msi?.templateRaw
+    ? `${inspection.architectureLabel} (Template: ${inspection.msi.templateRaw})`
+    : inspection.architectureLabel;
+
+  const formatDisplay =
+    inspection.installerFamilyLabel && inspection.installerFamily !== 'UNKNOWN'
+      ? `${inspection.kindLabel} · ${inspection.installerFamilyLabel}`
+      : inspection.kindLabel;
 
   if (minimized) {
     return (
@@ -164,9 +186,9 @@ export function WindowsInstallerModal({
       aria-modal="true"
       aria-label={`Windows Installer: ${inspection.appTitle}`}
     >
-      <div className="w-full max-w-[540px] rounded-[10px] bg-[#1f2024] border border-white/[0.11] shadow-[0_24px_70px_rgba(0,0,0,0.65)] overflow-hidden text-white animate-nexora-pop">
+      <div className="w-full max-w-[560px] max-h-[90vh] flex flex-col rounded-[10px] bg-[#1f2024] border border-white/[0.11] shadow-[0_24px_70px_rgba(0,0,0,0.65)] overflow-hidden text-white animate-nexora-pop">
         {/* Top window controls matching reference aesthetic */}
-        <div className="flex items-center justify-end h-8 px-1.5">
+        <div className="flex items-center justify-end h-8 px-1.5 shrink-0">
           <button
             type="button"
             onClick={() => setMinimized(true)}
@@ -186,7 +208,7 @@ export function WindowsInstallerModal({
         </div>
 
         {/* Main body */}
-        <div className="px-7 pt-1 pb-6 space-y-4">
+        <div className="px-7 pt-1 pb-6 space-y-4 overflow-y-auto nexora-scrollbar">
           {/* App header row */}
           <div className="flex items-center gap-4">
             <div className="w-14 h-14 rounded-[10px] bg-[#2a2d35] border border-white/10 flex items-center justify-center shrink-0">
@@ -210,23 +232,32 @@ export function WindowsInstallerModal({
             {inspection.description}
           </p>
 
-          {/* Compact technical metadata */}
+          {/* Compact file path & size */}
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-white/55">
             <span className="truncate max-w-full" title={inspection.filePath}>
               {inspection.filePath}
             </span>
             <span>{formatBytes(inspection.sizeBytes)}</span>
-            <span>{inspection.architectureLabel}</span>
           </div>
 
-          {/* Status line + crisp thin cyan progress bar */}
+          {inspection.extensionMismatchNote && (
+            <div className="rounded-[6px] bg-amber-500/10 border border-amber-400/30 px-3 py-2 text-[11.5px] text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <span>{inspection.extensionMismatchNote}</span>
+            </div>
+          )}
+
+          {/* Status line + crisp thin progress bar */}
           <div className="space-y-2 pt-1">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-[13px] font-semibold text-white">
                 {status === 'succeeded' && (
                   <CheckCircle2 className="w-4 h-4 text-[#4cc2ff] shrink-0" />
                 )}
-                {(status === 'failed' || status === 'blocked') && (
+                {isMsiexecUnavailable && (
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                )}
+                {!isMsiexecUnavailable && (status === 'failed' || status === 'blocked') && (
                   <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
                 )}
                 {status === 'cancelled' && (
@@ -254,24 +285,70 @@ export function WindowsInstallerModal({
             </div>
           </div>
 
-          {/* Honest blockers / error summary */}
-          {activeIssues.length > 0 && status !== 'succeeded' && (
-            <div className="rounded-[6px] bg-white/[0.04] border border-white/10 p-3 space-y-1.5 text-[12px]">
-              <div className="font-medium text-amber-300">
-                {status === 'failed' ? 'Penyebab Kegagalan' : 'Persyaratan Kompatibilitas'}
+          {/* Structured 5-field diagnostic panel */}
+          <div className="rounded-[6px] bg-white/[0.04] border border-white/10 p-3.5 space-y-2.5 text-[12px]">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <div className="text-[10.5px] uppercase tracking-wider text-white/50">
+                  Format File
+                </div>
+                <div className="font-medium text-white mt-0.5 break-words">
+                  {formatDisplay}
+                </div>
               </div>
-              <ul className="space-y-1 text-[#d4d6dc] list-disc pl-4">
-                {activeIssues.map((reason, idx) => (
-                  <li key={idx}>{reason}</li>
-                ))}
-              </ul>
-              {activeAlternatives.length > 0 && (
-                <p className="text-[11.5px] text-[#7cc4fa]/90 pt-1">
-                  Saran: {activeAlternatives[0]}
-                </p>
-              )}
+              <div>
+                <div className="text-[10.5px] uppercase tracking-wider text-white/50">
+                  Arsitektur
+                </div>
+                <div className="font-medium text-white mt-0.5 break-words">
+                  {architectureDisplay}
+                </div>
+              </div>
             </div>
-          )}
+
+            <div className="pt-2 border-t border-white/[0.08]">
+              <div className="text-[10.5px] uppercase tracking-wider text-white/50">
+                Status Kompatibilitas
+              </div>
+              <div
+                className={`font-semibold mt-0.5 ${
+                  status === 'succeeded' || inspection.compatibilityVerdict === 'READY'
+                    ? 'text-[#4cc2ff]'
+                    : isMsiexecUnavailable || inspection.compatibilityVerdict === 'NEEDS_RUNTIME' || inspection.compatibilityVerdict === 'WEB_PREVIEW'
+                      ? 'text-amber-300'
+                      : 'text-rose-300'
+                }`}
+              >
+                {statusLabel}
+              </div>
+            </div>
+
+            {activeIssues.length > 0 && status !== 'succeeded' && (
+              <div className="pt-2 border-t border-white/[0.08] space-y-1">
+                <div className="text-[10.5px] uppercase tracking-wider text-amber-300">
+                  Penyebab Kegagalan
+                </div>
+                <ul className="space-y-1 text-[#d4d6dc] list-disc pl-4">
+                  {activeIssues.map((reason, idx) => (
+                    <li key={idx}>{reason}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {activeAlternatives.length > 0 && status !== 'succeeded' && (
+              <div className="pt-2 border-t border-white/[0.08] space-y-1">
+                <div className="text-[10.5px] uppercase tracking-wider text-[#7cc4fa]">
+                  Solusi yang Dapat Dilakukan
+                </div>
+                <ul className="space-y-1 text-[#b8dcf7] list-disc pl-4">
+                  {activeAlternatives.map((alt, idx) => (
+                    <li key={idx}>{alt}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
 
           {/* Expandable command & runtime log */}
           <div className="pt-0.5">
@@ -312,7 +389,7 @@ export function WindowsInstallerModal({
         </div>
 
         {/* Separated darker footer bar */}
-        <div className="px-7 py-4 bg-[#191a1e] border-t border-white/[0.06] flex flex-wrap items-center justify-end gap-2.5">
+        <div className="px-7 py-4 bg-[#191a1e] border-t border-white/[0.06] flex flex-wrap items-center justify-end gap-2.5 shrink-0">
           {onDownloadCopy && (
             <button
               type="button"
@@ -326,6 +403,7 @@ export function WindowsInstallerModal({
 
           {onOpenRuntimeManager &&
             (inspection.compatibilityVerdict === 'NEEDS_RUNTIME' ||
+              inspection.compatibilityVerdict === 'MSIEXEC_UNAVAILABLE' ||
               inspection.compatibilityVerdict === 'WEB_PREVIEW' ||
               status === 'blocked') && (
               <button

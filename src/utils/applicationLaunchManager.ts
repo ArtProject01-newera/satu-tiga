@@ -160,6 +160,8 @@ export interface NativeRuntimeSnapshot {
   detectedAbis: string[];
   alternatives: string[];
   exeLauncherEnabled: boolean;
+  msiexecAvailable?: boolean;
+  msiexecPath?: string | null;
   activeComponentId?: string;
   activePhase?: string;
   installedVersion?: string | null;

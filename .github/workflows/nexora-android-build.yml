@@ -238,6 +238,20 @@ jobs:
           cp "$DEBUG_ARM32" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-ARMv7-32bit-debug.apk"
           bash scripts/verify_apk_arm64.sh "$DEBUG_ARM64" false "arm64-v8a" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-arm64-report.txt"
           bash scripts/verify_apk_arm64.sh "$DEBUG_ARM32" false "armeabi-v7a" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-armv7-report.txt"
+          PKG_ARM64=$(aapt2 dump badging "$DEBUG_ARM64" | grep -m1 -oE "package: name='[^']+'" | cut -d"'" -f2)
+          PKG_ARM32=$(aapt2 dump badging "$DEBUG_ARM32" | grep -m1 -oE "package: name='[^']+'" | cut -d"'" -f2)
+          echo "Debug applicationId parity: arm64=$PKG_ARM64 armv7=$PKG_ARM32" | tee -a "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-parity.txt"
+          if [ -z "$PKG_ARM64" ] || [ "$PKG_ARM64" != "$PKG_ARM32" ]; then
+            echo "ERROR: Debug APK applicationId mismatch ($PKG_ARM64 vs $PKG_ARM32)." >&2
+            exit 1
+          fi
+          CERT_ARM64=$(apksigner verify --print-certs "$DEBUG_ARM64" | grep -m1 "SHA-256 digest:" | awk '{print $NF}')
+          CERT_ARM32=$(apksigner verify --print-certs "$DEBUG_ARM32" | grep -m1 "SHA-256 digest:" | awk '{print $NF}')
+          echo "Debug signing cert SHA-256: arm64=$CERT_ARM64 armv7=$CERT_ARM32" | tee -a "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-parity.txt"
+          if [ -z "$CERT_ARM64" ] || [ "$CERT_ARM64" != "$CERT_ARM32" ]; then
+            echo "ERROR: Debug APK signing key mismatch between ARM64 and ARMv7 variants." >&2
+            exit 1
+          fi
 
       - name: Decode Release Keystore from GitHub Secrets (if configured)
         id: keystore

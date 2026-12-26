@@ -1,4 +1,9 @@
 import { inspectPeBytes, type PeArchitecture, type PeInspectionResult } from './peInspector';
+import {
+  hasOleCfbMagic,
+  inspectMsiBytes,
+  type MsiInspectionResult,
+} from './msiInspector';
 import type { NativeRuntimeSnapshot } from './applicationLaunchManager';
 
 export type WindowsPackageExtension = 'exe' | 'msi' | 'bat' | 'cmd';
@@ -25,8 +30,24 @@ export type WindowsInstallerFamily =
 export type WindowsCompatibilityVerdict =
   | 'READY'
   | 'NEEDS_RUNTIME'
+  | 'MSIEXEC_UNAVAILABLE'
   | 'WEB_PREVIEW'
   | 'UNSUPPORTED';
+
+export type WindowsBlockCode =
+  | 'NONE'
+  | 'MSIEXEC_UNAVAILABLE'
+  | 'MISSING_RUNTIME'
+  | 'WEB_PREVIEW'
+  | 'ARCH_UNSUPPORTED'
+  | 'FILE_ACCESS_DENIED'
+  | 'FILE_NOT_FOUND'
+  | 'PATH_UNSAFE'
+  | 'INVALID_FORMAT'
+  | 'CORRUPT_HEADER'
+  | 'DLL_NOT_EXECUTABLE'
+  | 'BRIDGE_MISSING'
+  | 'RUNTIME_ERROR';
 
 export type WindowsInstallMode = 'install' | 'run';
 
@@ -47,6 +68,9 @@ export interface WindowsRuntimeAvailability {
   box64Ready: boolean;
   wine32Ready?: boolean;
   box86Ready?: boolean;
+  /** Real availability of Windows Installer (`msiexec`) inside the installed Wine runtime. */
+  msiexecReady?: boolean;
+  msiexecPath?: string | null;
   hostAbi?: string;
   mesaReady: boolean;
   exeLauncherEnabled: boolean;
@@ -76,6 +100,7 @@ export interface WindowsPackageInspection {
   isPortable: boolean;
   isExecutable: boolean;
   pe: PeInspectionResult | null;
+  msi: MsiInspectionResult | null;
   architecture: PeArchitecture;
   architectureLabel: string;
   appTitle: string;
@@ -85,6 +110,8 @@ export interface WindowsPackageInspection {
   commandPreview: string[];
   compatibilityVerdict: WindowsCompatibilityVerdict;
   compatibilityLabel: string;
+  blockCode: WindowsBlockCode;
+  extensionMismatchNote?: string;
   blockers: string[];
   alternatives: string[];
   runtime: WindowsRuntimeAvailability;
@@ -113,6 +140,7 @@ export interface InstalledWindowsApp {
 export interface WindowsInstallEvent {
   installId: string;
   status: WindowsInstallStatus;
+  blockCode?: WindowsBlockCode;
   phaseLabel: string;
   message: string;
   exitCode?: number | null;
@@ -128,8 +156,7 @@ export interface WindowsInstallEvent {
 export const INSTALLED_WINDOWS_APPS_STORAGE_KEY = 'nexora.windows.installedApps.v1';
 
 const WINDOWS_EXTENSIONS = new Set<string>(['exe', 'msi', 'bat', 'cmd']);
-const MSI_OLE_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
-const INSPECT_HEAD_BYTES = 512 * 1024; // Read at most 512 KB for PE + installer signature detection
+const INSPECT_HEAD_BYTES = 2 * 1024 * 1024; // Read up to 2 MB so OLE CFB FAT/SummaryInformation & PE markers resolve accurately
 
 const INSTALLER_FILENAME_PATTERN =
   /(?:^|[\s._-])(setup|install|installer|update|updater|bootstrap|redist|vc_redist|dotnet|webinstall)(?:[\s._-]|$|\d)/i;
@@ -170,12 +197,18 @@ function bytesContainAscii(bytes: Uint8Array, needle: string): boolean {
   return false;
 }
 
-function hasMsiOleMagic(bytes: Uint8Array): boolean {
-  if (bytes.length < MSI_OLE_MAGIC.length) return false;
-  for (let i = 0; i < MSI_OLE_MAGIC.length; i++) {
-    if (bytes[i] !== MSI_OLE_MAGIC[i]) return false;
+function hasMzHeader(bytes: Uint8Array): boolean {
+  return bytes.length >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a;
+}
+
+function isLikelyTextScript(bytes: Uint8Array): boolean {
+  if (bytes.length === 0) return true;
+  const sampleLen = Math.min(bytes.length, 4096);
+  let nulCount = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    if (bytes[i] === 0) nulCount++;
   }
-  return true;
+  return nulCount === 0;
 }
 
 function deriveAppTitle(fileName: string): string {
@@ -229,6 +262,10 @@ export function probeWindowsRuntimeAvailability(): WindowsRuntimeAvailability {
       environment: 'web_preview',
       wineReady: false,
       box64Ready: false,
+      wine32Ready: false,
+      box86Ready: false,
+      msiexecReady: false,
+      msiexecPath: null,
       mesaReady: false,
       exeLauncherEnabled: false,
       selectedGraphics: null,
@@ -321,12 +358,21 @@ export function probeWindowsRuntimeAvailability(): WindowsRuntimeAvailability {
     reasons.push(`Komponen wajib belum lengkap: ${missing.join(', ')}.`);
   }
 
+  const msiexecReady =
+    typeof snapshot.msiexecAvailable === 'boolean' ? snapshot.msiexecAvailable : undefined;
+  const msiexecPath =
+    typeof snapshot.msiexecPath === 'string' && snapshot.msiexecPath.trim()
+      ? snapshot.msiexecPath.trim()
+      : null;
+
   return {
     environment: 'android_native',
     wineReady,
     box64Ready,
     wine32Ready,
     box86Ready,
+    msiexecReady,
+    msiexecPath,
     hostAbi,
     mesaReady,
     exeLauncherEnabled,
@@ -345,9 +391,9 @@ function buildCommandPreview(
   const target = filePath || '<file>';
   switch (kind) {
     case 'MSI_INSTALLER':
-      return arch === 'ARM64'
-        ? ['bin/wine', 'msiexec', '/i', target]
-        : ['bin/box64', 'bin/wine', 'msiexec', '/i', target];
+      if (arch === 'ARM64') return ['bin/wine', 'msiexec', '/i', target];
+      if (arch === 'X86') return ['bin/box86', 'bin/wine', 'msiexec', '/i', target];
+      return ['bin/box64', 'bin/wine', 'msiexec', '/i', target];
     case 'BATCH_SCRIPT':
     case 'CMD_SCRIPT':
       return ['bin/box64', 'bin/wine', 'cmd', '/c', target];
@@ -411,16 +457,34 @@ export function inspectWindowsPackageBytes(
 ): WindowsPackageInspection {
   const runtime = runtimeOverride ?? probeWindowsRuntimeAvailability();
   const ext = getWindowsExtension(fileName);
-  const appTitle = deriveAppTitle(fileName);
+  const rawExt = fileName.includes('.') ? fileName.split('.').pop()?.toLowerCase() ?? '' : '';
+  let appTitle = deriveAppTitle(fileName);
   const versionLabel = deriveVersionGuess(fileName);
   const blockers: string[] = [];
   const alternatives: string[] = [];
+  let blockCode: WindowsBlockCode = 'NONE';
+  let extensionMismatchNote: string | undefined;
 
-  if (!ext) {
+  // Detect real format from binary header FIRST so we never misclassify solely by filename/extension.
+  const isOleHeader = hasOleCfbMagic(bytes);
+  const isMzHeader = hasMzHeader(bytes);
+  const effectiveExt: WindowsPackageExtension | null = isOleHeader
+    ? 'msi'
+    : isMzHeader
+      ? 'exe'
+      : ext;
+
+  if (isOleHeader && ext !== 'msi') {
+    extensionMismatchNote = `Ekstensi berkas '.${rawExt || '(tanpa ekstensi)'}', tetapi header biner terdeteksi sebagai OLE Compound File (Windows Installer MSI).`;
+  } else if (isMzHeader && ext !== 'exe') {
+    extensionMismatchNote = `Ekstensi berkas '.${rawExt || '(tanpa ekstensi)'}', tetapi header biner terdeteksi sebagai executable Windows PE (MZ/PE).`;
+  }
+
+  if (!effectiveExt) {
     return {
       fileName,
       filePath,
-      extension: fileName.includes('.') ? fileName.split('.').pop()?.toLowerCase() ?? '' : '',
+      extension: rawExt,
       sizeBytes,
       kind: 'UNSUPPORTED',
       kindLabel: 'Format Tidak Didukung',
@@ -430,17 +494,21 @@ export function inspectWindowsPackageBytes(
       isPortable: false,
       isExecutable: false,
       pe: null,
+      msi: null,
       architecture: 'UNKNOWN',
       architectureLabel: 'Tidak diketahui',
       appTitle,
       publisherLabel: 'Tidak terdeteksi',
       versionLabel,
-      description: 'Ekstensi berkas bukan .exe, .msi, .bat, atau .cmd.',
+      description: 'Ekstensi dan header biner berkas bukan EXE (MZ/PE), MSI (OLE CFB), BAT, atau CMD.',
       commandPreview: [],
       compatibilityVerdict: 'UNSUPPORTED',
-      compatibilityLabel: 'Tidak Didukung',
-      blockers: ['Hanya format .exe, .msi, .bat, dan .cmd yang didukung oleh Windows Compatibility Layer.'],
-      alternatives: ['Pilih berkas aplikasi atau installer Windows yang valid.'],
+      compatibilityLabel: 'Format Tidak Didukung',
+      blockCode: 'INVALID_FORMAT',
+      blockers: [
+        `Berkas '${fileName}' bukan paket Windows yang dikenali (.exe MZ/PE, .msi OLE CFB, .bat, atau .cmd).`,
+      ],
+      alternatives: ['Pilih berkas aplikasi atau installer Windows (.exe, .msi, .bat, .cmd) yang valid.'],
       runtime,
       openWithOptions: buildOpenWithOptions(false, false, runtime),
     };
@@ -454,44 +522,100 @@ export function inspectWindowsPackageBytes(
   let isPortable = false;
   let isExecutable = false;
   let pe: PeInspectionResult | null = null;
+  let msi: MsiInspectionResult | null = null;
   let architecture: PeArchitecture = 'UNKNOWN';
   let architectureLabel = 'Tidak diketahui';
   let publisherLabel = 'Aplikasi Windows';
   let description = '';
 
-  if (ext === 'msi') {
-    const validMsi = hasMsiOleMagic(bytes);
+  if (effectiveExt === 'msi') {
+    msi = inspectMsiBytes(bytes);
     installerFamily = 'MSI_OLE';
-    installerFamilyLabel = validMsi ? 'Microsoft Installer (OLE CFB)' : 'Header MSI tidak valid';
-    if (!validMsi) {
+    if (!msi.isValidOleMagic || !msi.isValidCfbStructure) {
       kind = 'UNSUPPORTED';
       kindLabel = 'MSI Tidak Valid';
-      description = 'Berkas berakhiran .msi tetapi header OLE Compound File (D0 CF 11 E0) tidak cocok.';
-      blockers.push('Signature berkas .msi tidak valid atau berkas rusak.');
-      alternatives.push('Unduh ulang installer .msi yang utuh dari penerbit resmi.');
+      installerFamilyLabel = 'Header MSI rusak / tidak valid';
+      blockCode = 'CORRUPT_HEADER';
+      description =
+        msi.errorMessage ||
+        'Berkas berakhiran .msi tetapi header/struktur OLE Compound File (D0 CF 11 E0) tidak valid.';
+      blockers.push(description);
+      alternatives.push(
+        'Pastikan unduhan selesai 100% dan unduh ulang installer .msi yang utuh dari penerbit resmi.'
+      );
     } else {
       kind = 'MSI_INSTALLER';
       kindLabel = 'MSI Installer';
+      installerFamilyLabel = msi.cfbMajorVersion
+        ? `Microsoft Installer (OLE CFB v${msi.cfbMajorVersion})`
+        : 'Microsoft Installer (OLE CFB)';
       isInstaller = true;
       isExecutable = true;
-      architecture = 'X86_64';
-      architectureLabel = 'Windows Installer (msiexec)';
-      publisherLabel = 'Microsoft Installer Package';
-      description = 'Paket instalasi Windows (.msi) yang dijalankan melalui Wine msiexec /i di dalam container terisolasi.';
+      architecture = msi.architecture;
+      architectureLabel = msi.architectureLabel;
+      if (msi.title) appTitle = msi.title;
+      publisherLabel = msi.author || 'Microsoft Installer Package';
+      description = msi.templateRaw
+        ? `Paket instalasi Windows (.msi) dengan platform '${msi.templateRaw}' (${msi.architectureLabel}). Dijalankan melalui Windows Installer (msiexec /i) pada runtime Wine.`
+        : msi.structureVerified
+          ? 'Paket instalasi Windows (.msi) valid (OLE CFB). Metadata PID_TEMPLATE tidak tercantum sehingga arsitektur perlu dipastikan saat eksekusi msiexec.'
+          : 'Header OLE Compound File (.msi) cocok, tetapi struktur penuh belum terbaca seluruhnya sehingga arsitektur belum terdeteksi.';
+
+      if (msi.isIa64) {
+        isExecutable = false;
+        blockCode = 'ARCH_UNSUPPORTED';
+        blockers.push(
+          'Paket MSI menarget arsitektur IA64 (Itanium) yang tidak didukung oleh Wine Android maupun Box64/Box86.'
+        );
+        alternatives.push('Gunakan varian x64 (x86_64), ARM64, atau x86 dari installer tersebut.');
+      } else if (msi.architecture === 'X86') {
+        const hasArmv7Box86 = Boolean(runtime.wine32Ready && runtime.box86Ready);
+        if (!hasArmv7Box86) {
+          isExecutable = false;
+          blockCode = 'ARCH_UNSUPPORTED';
+          blockers.push(
+            runtime.environment === 'web_preview'
+              ? 'MSI x86 (32-bit) terdeteksi. Sesi Web Preview tidak memiliki runtime Box86 + Wine 32-bit maupun msiexec.'
+              : runtime.hostAbi === 'armeabi-v7a'
+                ? 'MSI x86 (32-bit) terdeteksi, namun runtime Box86 (box86-dynarec) + Wine 32-bit (wine-arm32) belum terpasang/terverifikasi di perangkat ARMv7.'
+                : 'MSI x86 (32-bit) membutuhkan Wine WoW64 atau Box86 + Wine 32-bit (ARMv7) yang belum tersedia pada runtime saat ini.'
+          );
+          alternatives.push(
+            runtime.hostAbi === 'armeabi-v7a'
+              ? 'Pasang paket wine-arm32 dan box86-dynarec (ELF32 EM_ARM) beserta msiexec melalui Runtime Manager.'
+              : 'Gunakan varian installer x64 (x86_64) atau ARM64, atau jalankan pada perangkat ARMv7 setelah Box86 + Wine 32-bit tersedia.'
+          );
+        }
+      }
     }
-  } else if (ext === 'bat' || ext === 'cmd') {
-    kind = ext === 'bat' ? 'BATCH_SCRIPT' : 'CMD_SCRIPT';
-    kindLabel = ext === 'bat' ? 'Skrip Batch (.bat)' : 'Skrip Command (.cmd)';
-    installerFamily = 'SCRIPT';
-    installerFamilyLabel = 'Windows Command Script';
-    isPortable = true;
-    isExecutable = true;
-    architecture = 'X86_64';
-    architectureLabel = 'Wine cmd.exe';
-    publisherLabel = 'Skrip Windows';
-    description = `Skrip perintah Windows (.${ext}) yang dijalankan melalui Wine cmd /c tanpa interpolasi shell Android.`;
+  } else if (effectiveExt === 'bat' || effectiveExt === 'cmd') {
+    if (!isLikelyTextScript(bytes)) {
+      kind = 'UNSUPPORTED';
+      kindLabel = `Skrip .${effectiveExt.toUpperCase()} Tidak Valid`;
+      installerFamily = 'UNKNOWN';
+      installerFamilyLabel = 'Konten biner tidak sesuai';
+      blockCode = 'INVALID_FORMAT';
+      description = `Berkas berakhiran .${effectiveExt} berisi data biner (byte NUL), bukan skrip teks Windows Command.`;
+      blockers.push(
+        `File .${effectiveExt} bukan skrip teks yang valid dan tidak menyerupai executable PE maupun paket MSI.`
+      );
+      alternatives.push(
+        'Periksa kembali isi berkas atau pastikan ekstensi sesuai format sebenarnya (.exe / .msi / .bat / .cmd).'
+      );
+    } else {
+      kind = effectiveExt === 'bat' ? 'BATCH_SCRIPT' : 'CMD_SCRIPT';
+      kindLabel = effectiveExt === 'bat' ? 'Skrip Batch (.bat)' : 'Skrip Command (.cmd)';
+      installerFamily = 'SCRIPT';
+      installerFamilyLabel = 'Windows Command Script';
+      isPortable = true;
+      isExecutable = true;
+      architecture = 'X86_64';
+      architectureLabel = 'Wine cmd.exe';
+      publisherLabel = 'Skrip Windows';
+      description = `Skrip perintah Windows (.${effectiveExt}) yang dijalankan melalui Wine cmd /c tanpa interpolasi shell Android.`;
+    }
   } else {
-    // .exe
+    // PE Executable (.exe or header-detected MZ/PE)
     pe = inspectPeBytes(bytes, fileName);
     architecture = pe.architecture;
     architectureLabel = pe.architectureLabel;
@@ -500,14 +624,16 @@ export function inspectWindowsPackageBytes(
       kindLabel = 'EXE Tidak Valid';
       installerFamily = 'UNKNOWN';
       installerFamilyLabel = 'Header PE rusak';
+      blockCode = 'CORRUPT_HEADER';
       description = pe.errorMessage || 'Header MZ/PE Windows tidak ditemukan pada berkas ini.';
       blockers.push(pe.errorMessage || 'Berkas .exe bukan executable Windows PE yang valid.');
-      alternatives.push('Pastikan berkas selesai diunduh dan tidak korup.');
+      alternatives.push('Pastikan berkas selesai diunduh, tidak korup, dan bukan format arsip/dokumen lain.');
     } else if (pe.isDll) {
       kind = 'DLL_LIBRARY';
       kindLabel = 'Library DLL';
       installerFamily = 'UNKNOWN';
       installerFamilyLabel = 'Dynamic Link Library';
+      blockCode = 'DLL_NOT_EXECUTABLE';
       description = 'Berkas ini adalah library dinamis (DLL), bukan aplikasi yang dapat dijalankan langsung.';
       blockers.push('Library DLL tidak memiliki titik masuk aplikasi mandiri untuk dijalankan.');
       alternatives.push('Gunakan file .exe utama dari aplikasi terkait.');
@@ -538,6 +664,7 @@ export function inspectWindowsPackageBytes(
         const hasArmv7Box86 = Boolean(runtime.wine32Ready && runtime.box86Ready);
         if (!hasArmv7Box86) {
           isExecutable = false;
+          blockCode = 'ARCH_UNSUPPORTED';
           blockers.push(
             runtime.hostAbi === 'armeabi-v7a'
               ? 'EXE x86 32-bit terdeteksi, namun runtime Box86 (box86-dynarec) + Wine 32-bit (wine-arm32) belum terpasang/terverifikasi di perangkat ARMv7.'
@@ -551,6 +678,7 @@ export function inspectWindowsPackageBytes(
         }
       } else if (pe.architecture === 'UNKNOWN') {
         isExecutable = false;
+        blockCode = 'ARCH_UNSUPPORTED';
         blockers.push(`Arsitektur PE (${pe.machineHex}) belum didukung oleh runtime compatibility layer.`);
         alternatives.push('Gunakan build x86_64, x86 32-bit (ARMv7 Box86), atau ARM64.');
       }
@@ -564,29 +692,59 @@ export function inspectWindowsPackageBytes(
 
   if (blockers.length > 0) {
     compatibilityVerdict = 'UNSUPPORTED';
-    compatibilityLabel = 'Tidak Kompatibel';
+    compatibilityLabel =
+      blockCode === 'ARCH_UNSUPPORTED'
+        ? `Arsitektur ${architecture === 'X86' ? 'x86 32-bit' : 'Ini'} Belum Didukung`
+        : blockCode === 'CORRUPT_HEADER'
+          ? 'Header File Tidak Valid'
+          : blockCode === 'DLL_NOT_EXECUTABLE'
+            ? 'Library DLL (Tidak Dapat Dijalankan)'
+            : 'Tidak Kompatibel';
   } else if (runtime.environment === 'web_preview') {
     compatibilityVerdict = 'WEB_PREVIEW';
-    compatibilityLabel = 'Butuh APK Android + Wine';
+    blockCode = 'WEB_PREVIEW';
+    compatibilityLabel =
+      kind === 'MSI_INSTALLER'
+        ? 'MSI Valid · Butuh APK Android + msiexec'
+        : 'Butuh APK Android + Wine';
     blockers.push(...runtime.reasons);
-    alternatives.push('Bangun & instal APK NEXORA ARM64, lalu pasang Wine/Box64 di Runtime Manager.');
+    alternatives.push(
+      kind === 'MSI_INSTALLER'
+        ? 'Bangun & instal APK NEXORA Android, lalu pasang runtime Wine lengkap yang menyediakan msiexec.'
+        : 'Bangun & instal APK NEXORA ARM64, lalu pasang Wine/Box64 di Runtime Manager.'
+    );
   } else if (architecture === 'X86') {
     if (!runtime.wine32Ready || !runtime.box86Ready) {
       compatibilityVerdict = 'NEEDS_RUNTIME';
+      blockCode = 'MISSING_RUNTIME';
       compatibilityLabel = 'Box86 / Wine 32-bit Belum Siap';
       if (!runtime.wine32Ready) {
         blockers.push('Binary Wine 32-bit (wine-arm32) belum terpasang dan terverifikasi.');
       }
       if (!runtime.box86Ready) {
-        blockers.push('Binary Box86 (box86-dynarec) diperlukan untuk EXE x86 32-bit di ARMv7 namun belum tervalidasi.');
+        blockers.push('Binary Box86 (box86-dynarec) diperlukan untuk x86 32-bit di ARMv7 namun belum tervalidasi.');
       }
       alternatives.push('Buka Settings → Runtime & Components untuk memeriksa status Box86 & Wine 32-bit.');
+    } else if (kind === 'MSI_INSTALLER' && runtime.msiexecReady === false) {
+      compatibilityVerdict = 'MSIEXEC_UNAVAILABLE';
+      blockCode = 'MSIEXEC_UNAVAILABLE';
+      compatibilityLabel = 'Fitur msiexec Belum Tersedia';
+      isExecutable = false;
+      blockers.push(
+        'File MSI x86 (32-bit) valid, namun fitur Windows Installer (msiexec) belum tersedia pada runtime Wine 32-bit yang terpasang.'
+      );
+      alternatives.push(
+        'Perbarui paket Wine 32-bit agar menyertakan msiexec.exe.',
+        'Gunakan installer .EXE dari aplikasi yang sama bila tersedia.'
+      );
     }
   } else {
     const needsBox64 = architecture !== 'ARM64';
     if (!runtime.wineReady || (needsBox64 && !runtime.box64Ready)) {
       compatibilityVerdict = 'NEEDS_RUNTIME';
-      compatibilityLabel = 'Runtime Belum Siap';
+      blockCode = 'MISSING_RUNTIME';
+      compatibilityLabel =
+        kind === 'MSI_INSTALLER' ? 'MSI Valid · Runtime Wine Belum Siap' : 'Runtime Belum Siap';
       if (!runtime.wineReady) {
         blockers.push('Binary Wine ARM64 belum terpasang dan terverifikasi.');
       }
@@ -594,13 +752,25 @@ export function inspectWindowsPackageBytes(
         blockers.push('Binary Box64 Dynarec diperlukan untuk arsitektur x86_64 namun belum tervalidasi.');
       }
       alternatives.push('Buka Settings → Runtime & Components untuk memasang dan memvalidasi Wine/Box64.');
+    } else if (kind === 'MSI_INSTALLER' && runtime.msiexecReady === false) {
+      compatibilityVerdict = 'MSIEXEC_UNAVAILABLE';
+      blockCode = 'MSIEXEC_UNAVAILABLE';
+      compatibilityLabel = 'Fitur msiexec Belum Tersedia';
+      isExecutable = false;
+      blockers.push(
+        'File MSI valid, namun fitur Windows Installer (msiexec) belum tersedia pada runtime Wine yang terpasang.'
+      );
+      alternatives.push(
+        'Pasang atau perbarui paket Wine lengkap yang menyertakan msiexec.exe melalui Runtime Manager.',
+        'Gunakan installer .EXE dari aplikasi yang sama jika tersedia.'
+      );
     }
   }
 
   return {
     fileName,
     filePath,
-    extension: ext,
+    extension: effectiveExt,
     sizeBytes,
     kind,
     kindLabel,
@@ -610,6 +780,7 @@ export function inspectWindowsPackageBytes(
     isPortable,
     isExecutable,
     pe,
+    msi,
     architecture,
     architectureLabel,
     appTitle,
@@ -619,10 +790,16 @@ export function inspectWindowsPackageBytes(
     commandPreview,
     compatibilityVerdict,
     compatibilityLabel,
+    blockCode,
+    extensionMismatchNote,
     blockers,
     alternatives,
     runtime,
-    openWithOptions: buildOpenWithOptions(isExecutable, isInstaller, runtime),
+    openWithOptions: buildOpenWithOptions(
+      isExecutable && compatibilityVerdict !== 'MSIEXEC_UNAVAILABLE',
+      isInstaller,
+      runtime
+    ),
   };
 }
 
@@ -764,6 +941,7 @@ export function executeWindowsPackageViaBridge(
     return {
       installId,
       status: 'blocked',
+      blockCode: 'PATH_UNSAFE',
       phaseLabel: 'Path Tidak Aman',
       message: 'Path berkas tidak valid atau mengandung karakter terlarang.',
       logs: [...baseLogs, 'BLOCKED: Path gagal validasi keamanan.'],
@@ -774,11 +952,37 @@ export function executeWindowsPackageViaBridge(
     };
   }
 
-  if (inspection.compatibilityVerdict === 'UNSUPPORTED') {
+  if (inspection.compatibilityVerdict === 'MSIEXEC_UNAVAILABLE') {
     return {
       installId,
       status: 'blocked',
-      phaseLabel: 'Tidak Kompatibel',
+      blockCode: 'MSIEXEC_UNAVAILABLE',
+      phaseLabel: 'Fitur msiexec Belum Tersedia',
+      message:
+        inspection.blockers[0] ||
+        'Runtime Wine saat ini belum menyediakan komponen Windows Installer (msiexec).',
+      logs: [...baseLogs, ...inspection.blockers.map((b) => `UNAVAILABLE: ${b}`)],
+      errorReasons: inspection.blockers,
+      alternatives: inspection.alternatives,
+      startedAtMs,
+      finishedAtMs: Date.now(),
+    };
+  }
+
+  if (inspection.compatibilityVerdict === 'UNSUPPORTED') {
+    const phaseLabel =
+      inspection.blockCode === 'ARCH_UNSUPPORTED'
+        ? 'Arsitektur Tidak Didukung'
+        : inspection.blockCode === 'CORRUPT_HEADER'
+          ? 'Header File Tidak Valid'
+          : inspection.blockCode === 'DLL_NOT_EXECUTABLE'
+            ? 'Library DLL (Bukan Aplikasi)'
+            : 'Format Tidak Didukung';
+    return {
+      installId,
+      status: 'blocked',
+      blockCode: inspection.blockCode,
+      phaseLabel,
       message: inspection.blockers[0] || 'Berkas tidak didukung oleh Windows Compatibility Layer.',
       logs: [...baseLogs, ...inspection.blockers.map((b) => `BLOCKED: ${b}`)],
       errorReasons: inspection.blockers,
@@ -793,9 +997,15 @@ export function executeWindowsPackageViaBridge(
     return {
       installId,
       status: 'blocked',
-      phaseLabel: 'Runtime Native Tidak Tersedia',
+      blockCode: 'WEB_PREVIEW',
+      phaseLabel:
+        inspection.kind === 'MSI_INSTALLER'
+          ? 'Fitur msiexec Belum Tersedia (Web Preview)'
+          : 'Runtime Native Tidak Tersedia',
       message:
-        'Instalasi & eksekusi EXE/MSI memerlukan APK NEXORA Android dengan Wine/Box64 terpasang.',
+        inspection.kind === 'MSI_INSTALLER'
+          ? 'File MSI valid, namun instalasi MSI memerlukan APK NEXORA Android dengan Wine dan msiexec terpasang.'
+          : 'Instalasi & eksekusi EXE/MSI memerlukan APK NEXORA Android dengan Wine/Box64 terpasang.',
       logs: [
         ...baseLogs,
         'ENV: Web Preview (tidak ada NexoraAndroidBridge / Wine binary).',
@@ -850,6 +1060,7 @@ export function executeWindowsPackageViaBridge(
   try {
     const parsed = JSON.parse(raw) as {
       status?: string;
+      blockCode?: string;
       pid?: number;
       exitCode?: number;
       logs?: string[];
@@ -942,14 +1153,83 @@ export function executeWindowsPackageViaBridge(
       };
     }
 
+    const resolvedBlockCode: WindowsBlockCode = (() => {
+      switch (parsed.blockCode) {
+        case 'MSIEXEC_UNAVAILABLE':
+          return 'MSIEXEC_UNAVAILABLE';
+        case 'MISSING_RUNTIME':
+          return 'MISSING_RUNTIME';
+        case 'ARCH_UNSUPPORTED':
+          return 'ARCH_UNSUPPORTED';
+        case 'FILE_ACCESS_DENIED':
+          return 'FILE_ACCESS_DENIED';
+        case 'FILE_NOT_FOUND':
+          return 'FILE_NOT_FOUND';
+        case 'PATH_UNSAFE':
+          return 'PATH_UNSAFE';
+        case 'INVALID_FORMAT':
+          return 'INVALID_FORMAT';
+        case 'CORRUPT_HEADER':
+          return 'CORRUPT_HEADER';
+        case 'DLL_NOT_EXECUTABLE':
+          return 'DLL_NOT_EXECUTABLE';
+        default: {
+          const joined = reasons.join(' ').toLowerCase();
+          if (joined.includes('msiexec')) return 'MSIEXEC_UNAVAILABLE';
+          if (joined.includes('tidak ditemukan')) return 'FILE_NOT_FOUND';
+          if (joined.includes('izin') || joined.includes('permission') || joined.includes('tidak dapat dibaca'))
+            return 'FILE_ACCESS_DENIED';
+          if (joined.includes('32-bit') || joined.includes('arsitektur') || joined.includes('wow64'))
+            return 'ARCH_UNSUPPORTED';
+          if (joined.includes('wine') || joined.includes('box64') || joined.includes('box86') || joined.includes('komponen'))
+            return 'MISSING_RUNTIME';
+          return 'RUNTIME_ERROR';
+        }
+      }
+    })();
+
+    const specificPhaseLabel = (() => {
+      switch (resolvedBlockCode) {
+        case 'MSIEXEC_UNAVAILABLE':
+          return 'Fitur msiexec Belum Tersedia';
+        case 'MISSING_RUNTIME':
+          return 'Runtime Wine / Translator Belum Siap';
+        case 'ARCH_UNSUPPORTED':
+          return 'Arsitektur Tidak Didukung';
+        case 'FILE_ACCESS_DENIED':
+          return 'Izin Akses File Ditolak';
+        case 'FILE_NOT_FOUND':
+          return 'File Tidak Ditemukan';
+        case 'PATH_UNSAFE':
+          return 'Lokasi File Tidak Diizinkan';
+        case 'INVALID_FORMAT':
+          return 'Format File Tidak Didukung';
+        case 'CORRUPT_HEADER':
+          return 'Header File Tidak Valid';
+        case 'DLL_NOT_EXECUTABLE':
+          return 'Library DLL (Tidak Dapat Dijalankan)';
+        default:
+          return 'Instalasi Belum Dapat Dijalankan';
+      }
+    })();
+
     return {
       installId,
       status: 'blocked',
-      phaseLabel: 'Diblokir Runtime',
-      message: reasons[0] || 'Eksekusi diblokir karena runtime belum siap atau format tidak cocok.',
+      blockCode: resolvedBlockCode,
+      phaseLabel: specificPhaseLabel,
+      message:
+        reasons[0] ||
+        'Proses tidak dapat dijalankan karena persyaratan runtime atau file belum terpenuhi.',
       logs,
-      errorReasons: reasons.length > 0 ? reasons : ['Runtime Wine/Box64 memblokir eksekusi paket ini.'],
-      alternatives: alts.length > 0 ? alts : ['Buka Runtime & Components untuk memeriksa kesiapan Wine/Box64.'],
+      errorReasons:
+        reasons.length > 0
+          ? reasons
+          : ['Komponen runtime yang diperlukan untuk paket ini belum tersedia atau belum tervalidasi.'],
+      alternatives:
+        alts.length > 0
+          ? alts
+          : ['Buka Runtime & Components untuk memeriksa kesiapan Wine, Box64/Box86, dan msiexec.'],
       startedAtMs,
       finishedAtMs: Date.now(),
     };

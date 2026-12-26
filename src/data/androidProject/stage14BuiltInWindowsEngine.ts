@@ -3736,6 +3736,11 @@ data class WindowsPackageInfo(
     val isInstaller: Boolean,
     val isExecutable: Boolean,
     val reasons: List<String>,
+    val msiTemplate: String? = null,
+    val msiexecAvailable: Boolean? = null,
+    val msiexecPath: String? = null,
+    val blockCode: String = "NONE",
+    val extensionMismatchNote: String? = null,
 )
 
 sealed interface WindowsInstallOutcome {
@@ -3782,6 +3787,7 @@ sealed interface WindowsInstallOutcome {
         val logs: List<String>,
         val reasons: List<String>,
         val alternatives: List<String>,
+        val blockCode: String = "RUNTIME_ERROR",
     ) : WindowsInstallOutcome
 }
 
@@ -3835,8 +3841,345 @@ class WindowsExeLauncher(
         RegexOption.IGNORE_CASE,
     )
 
+    private val cfbEndOfChain = 0xFFFFFFFE.toInt()
+    private val cfbFreeSect = 0xFFFFFFFF.toInt()
+    private val cfbFatSect = 0xFFFFFFFD.toInt()
+    private val cfbDifSect = 0xFFFFFFFC.toInt()
+
+    data class MsiExecProbe(
+        val available: Boolean,
+        val resolvedPath: String?,
+        val mode: String,
+    )
+
+    data class MsiHeaderInspection(
+        val validMagic: Boolean,
+        val validStructure: Boolean,
+        val structureVerified: Boolean,
+        val majorVersion: Int?,
+        val templateRaw: String?,
+        val guestArch: WindowsGuestArch?,
+        val isIa64: Boolean,
+        val errorMessage: String?,
+    )
+
+    /**
+     * Checks whether the installed Wine runtime actually ships msiexec / msiexec.exe.
+     * Never fakes availability — only reports true when a real file exists on disk.
+     */
+    fun probeMsiexec(
+        isArmv7Stack: Boolean = false,
+        guestArch: WindowsGuestArch? = null,
+    ): MsiExecProbe {
+        val prefixRoot = repository.prefixDir().parentFile ?: repository.runtimeRootDir()
+        val wineComponentId = if (isArmv7Stack) "wine-arm32" else "wine-arm64"
+        val wineDir = repository.componentDir(wineComponentId)
+        val activePrefix = if (isArmv7Stack) File(prefixRoot, "prefix-win32") else prefixRoot
+
+        val candidates = buildList<File> {
+            add(File(wineDir, "bin/msiexec"))
+            add(File(wineDir, "bin/msiexec.exe"))
+            if (isArmv7Stack || guestArch == WindowsGuestArch.X86_32) {
+                add(File(wineDir, "lib/wine/i386-windows/msiexec.exe"))
+                add(File(activePrefix, "drive_c/windows/syswow64/msiexec.exe"))
+                add(File(activePrefix, "drive_c/windows/system32/msiexec.exe"))
+            } else if (guestArch == WindowsGuestArch.ARM64) {
+                add(File(wineDir, "lib/wine/aarch64-windows/msiexec.exe"))
+                add(File(activePrefix, "drive_c/windows/system32/msiexec.exe"))
+            } else {
+                add(File(wineDir, "lib/wine/x86_64-windows/msiexec.exe"))
+                add(File(wineDir, "lib64/wine/x86_64-windows/msiexec.exe"))
+                add(File(wineDir, "lib/wine/aarch64-windows/msiexec.exe"))
+                add(File(activePrefix, "drive_c/windows/system32/msiexec.exe"))
+            }
+        }
+        val found = candidates.firstOrNull { it.exists() && it.isFile && it.length() > 0L }
+        return if (found != null) {
+            MsiExecProbe(
+                available = true,
+                resolvedPath = found.absolutePath,
+                mode = if (found.name.equals("msiexec", ignoreCase = true) && found.canExecute()) {
+                    "direct_bin"
+                } else {
+                    "wine_builtin"
+                },
+            )
+        } else {
+            MsiExecProbe(available = false, resolvedPath = null, mode = "missing")
+        }
+    }
+
+    private fun hasOleCfbMagic(bytes: ByteArray): Boolean =
+        bytes.size >= msiOleMagic.size && msiOleMagic.indices.all { i -> bytes[i] == msiOleMagic[i] }
+
+    private fun hasMzHeader(bytes: ByteArray): Boolean =
+        bytes.size >= 2 && bytes[0] == 'M'.code.toByte() && bytes[1] == 'Z'.code.toByte()
+
+    private fun isLikelyTextScript(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return true
+        val sample = minOf(bytes.size, 4096)
+        for (i in 0 until sample) {
+            if (bytes[i] == 0.toByte()) return false
+        }
+        return true
+    }
+
+    private fun inspectMsiCfbBytes(bytes: ByteArray): MsiHeaderInspection {
+        if (!hasOleCfbMagic(bytes)) {
+            return MsiHeaderInspection(
+                validMagic = false,
+                validStructure = false,
+                structureVerified = false,
+                majorVersion = null,
+                templateRaw = null,
+                guestArch = null,
+                isIa64 = false,
+                errorMessage = "Signature OLE Compound File (D0 CF 11 E0 A1 B1 1A E1) tidak ditemukan.",
+            )
+        }
+        if (bytes.size < 512) {
+            return MsiHeaderInspection(
+                validMagic = true,
+                validStructure = true,
+                structureVerified = false,
+                majorVersion = null,
+                templateRaw = null,
+                guestArch = null,
+                isIa64 = false,
+                errorMessage = null,
+            )
+        }
+        val majorVersion = readUInt16LE(bytes, 0x1A)
+        val byteOrder = readUInt16LE(bytes, 0x1C)
+        val sectorShift = readUInt16LE(bytes, 0x1E)
+        val miniSectorShift = readUInt16LE(bytes, 0x20)
+        if (byteOrder != 0xFFFE) {
+            return MsiHeaderInspection(
+                validMagic = true,
+                validStructure = false,
+                structureVerified = false,
+                majorVersion = majorVersion,
+                templateRaw = null,
+                guestArch = null,
+                isIa64 = false,
+                errorMessage = "Header OLE CFB tidak valid (byte order tidak sesuai 0xFFFE).",
+            )
+        }
+        if ((majorVersion != 3 && majorVersion != 4) || (sectorShift != 9 && sectorShift != 12)) {
+            return MsiHeaderInspection(
+                validMagic = true,
+                validStructure = false,
+                structureVerified = false,
+                majorVersion = majorVersion,
+                templateRaw = null,
+                guestArch = null,
+                isIa64 = false,
+                errorMessage = "Versi atau ukuran sektor OLE CFB tidak valid (v\$majorVersion, sectorShift=\$sectorShift).",
+            )
+        }
+        if (miniSectorShift != 6) {
+            return MsiHeaderInspection(
+                validMagic = true,
+                validStructure = false,
+                structureVerified = false,
+                majorVersion = majorVersion,
+                templateRaw = null,
+                guestArch = null,
+                isIa64 = false,
+                errorMessage = "Ukuran mini-sektor OLE CFB tidak valid (miniSectorShift=\$miniSectorShift).",
+            )
+        }
+
+        val sectorSize = 1 shl sectorShift
+        val miniSectorSize = 1 shl miniSectorShift
+        val numFatSectors = readUInt32LE(bytes, 0x2C)
+        val firstDirSector = readUInt32LE(bytes, 0x30)
+        val miniStreamCutoff = readUInt32LE(bytes, 0x38).takeIf { it > 0 } ?: 4096
+        val firstMiniFatSector = readUInt32LE(bytes, 0x3C)
+        val numMiniFatSectors = readUInt32LE(bytes, 0x40)
+
+        val fatSectorIds = mutableListOf<Int>()
+        for (i in 0 until minOf(109, numFatSectors.coerceAtLeast(0))) {
+            val sid = readUInt32LE(bytes, 0x4C + i * 4)
+            if (sid != cfbFreeSect && sid != cfbEndOfChain) {
+                fatSectorIds.add(sid)
+            }
+        }
+        val fat = mutableListOf<Int>()
+        for (sid in fatSectorIds) {
+            val off = (sid + 1) * sectorSize
+            if (off < 0 || off >= bytes.size) break
+            val available = minOf(sectorSize, bytes.size - off)
+            for (j in 0 until available / 4) {
+                fat.add(readUInt32LE(bytes, off + j * 4))
+            }
+        }
+
+        fun readChain(startSector: Int, expectedSize: Int? = null): ByteArray {
+            if (startSector < 0 || startSector == cfbEndOfChain || startSector == cfbFreeSect) return ByteArray(0)
+            val out = java.io.ByteArrayOutputStream()
+            val visited = HashSet<Int>()
+            var cur = startSector
+            while (
+                cur >= 0 &&
+                cur != cfbEndOfChain &&
+                cur != cfbFreeSect &&
+                cur != cfbFatSect &&
+                cur != cfbDifSect &&
+                visited.size < 2048
+            ) {
+                if (!visited.add(cur)) break
+                val off = (cur + 1) * sectorSize
+                if (off < 0 || off >= bytes.size) break
+                val len = minOf(sectorSize, bytes.size - off)
+                out.write(bytes, off, len)
+                if (expectedSize != null && expectedSize > 0 && out.size() >= expectedSize) break
+                if (cur >= fat.size) break
+                cur = fat[cur]
+            }
+            val arr = out.toByteArray()
+            return if (expectedSize != null && expectedSize in 0 until arr.size) arr.copyOf(expectedSize) else arr
+        }
+
+        if (fat.isEmpty() || (firstDirSector + 1) * sectorSize >= bytes.size) {
+            return MsiHeaderInspection(
+                validMagic = true,
+                validStructure = true,
+                structureVerified = true,
+                majorVersion = majorVersion,
+                templateRaw = null,
+                guestArch = null,
+                isIa64 = false,
+                errorMessage = null,
+            )
+        }
+
+        val dirBytes = readChain(firstDirSector)
+        val entryCount = minOf(512, dirBytes.size / 128)
+        var rootStart = cfbEndOfChain
+        var rootSize = 0
+        var sumStart = -1
+        var sumSize = 0
+
+        for (i in 0 until entryCount) {
+            val off = i * 128
+            val nameLen = readUInt16LE(dirBytes, off + 64)
+            val objType = dirBytes[off + 66].toInt() and 0xFF
+            val startSec = readUInt32LE(dirBytes, off + 116)
+            val sizeLow = readUInt32LE(dirBytes, off + 120)
+            val name = if (nameLen >= 2 && off + nameLen <= dirBytes.size) {
+                String(dirBytes, off, nameLen - 2, Charsets.UTF_16LE).trimEnd('\\u0000')
+            } else {
+                ""
+            }
+            if (objType == 5) {
+                rootStart = startSec
+                rootSize = sizeLow
+            } else if (objType == 2 && name.lowercase(Locale.US).endsWith("summaryinformation")) {
+                sumStart = startSec
+                sumSize = sizeLow
+            }
+        }
+
+        if (sumStart < 0 || sumSize <= 0) {
+            return MsiHeaderInspection(
+                validMagic = true,
+                validStructure = true,
+                structureVerified = true,
+                majorVersion = majorVersion,
+                templateRaw = null,
+                guestArch = null,
+                isIa64 = false,
+                errorMessage = null,
+            )
+        }
+
+        val sumBytes = if (sumSize < miniStreamCutoff && numMiniFatSectors > 0) {
+            val miniFatRaw = readChain(firstMiniFatSector)
+            val miniFat = IntArray(miniFatRaw.size / 4) { idx -> readUInt32LE(miniFatRaw, idx * 4) }
+            val miniStream = readChain(rootStart, rootSize)
+            val out = java.io.ByteArrayOutputStream()
+            val visited = HashSet<Int>()
+            var cur = sumStart
+            while (cur >= 0 && cur != cfbEndOfChain && cur != cfbFreeSect && out.size() < sumSize && visited.size < 2048) {
+                if (!visited.add(cur)) break
+                val off = cur * miniSectorSize
+                if (off < 0 || off >= miniStream.size) break
+                val len = minOf(miniSectorSize, miniStream.size - off, sumSize - out.size())
+                out.write(miniStream, off, len)
+                if (cur >= miniFat.size) break
+                cur = miniFat[cur]
+            }
+            out.toByteArray()
+        } else {
+            readChain(sumStart, sumSize)
+        }
+
+        val templateRaw = parseSummaryTemplate(sumBytes)
+        val platformToken = templateRaw?.substringBefore(';')?.trim()?.lowercase(Locale.US)
+        val isIa64 = platformToken == "intel64"
+        val guestArch = when (platformToken) {
+            "x64", "amd64" -> WindowsGuestArch.X86_64
+            "arm64" -> WindowsGuestArch.ARM64
+            "intel", "x86", "i386" -> WindowsGuestArch.X86_32
+            else -> null
+        }
+        return MsiHeaderInspection(
+            validMagic = true,
+            validStructure = true,
+            structureVerified = true,
+            majorVersion = majorVersion,
+            templateRaw = templateRaw,
+            guestArch = guestArch,
+            isIa64 = isIa64,
+            errorMessage = null,
+        )
+    }
+
+    private fun parseSummaryTemplate(stream: ByteArray): String? {
+        if (stream.size < 48) return null
+        if (readUInt16LE(stream, 0) != 0xFFFE) return null
+        if (readUInt32LE(stream, 24) < 1) return null
+        val sectionOffset = readUInt32LE(stream, 44)
+        if (sectionOffset < 48 || sectionOffset + 8 > stream.size) return null
+        val propertyCount = readUInt32LE(stream, sectionOffset + 4)
+        if (propertyCount < 0 || propertyCount > 256) return null
+        for (i in 0 until propertyCount) {
+            val pairOff = sectionOffset + 8 + i * 8
+            if (pairOff + 8 > stream.size) break
+            val propId = readUInt32LE(stream, pairOff)
+            if (propId != 7) continue // PID_TEMPLATE
+            val valOff = sectionOffset + readUInt32LE(stream, pairOff + 4)
+            if (valOff + 8 > stream.size) return null
+            val propType = readUInt32LE(stream, valOff)
+            val count = readUInt32LE(stream, valOff + 4)
+            if (count <= 0 || count > 4096) return null
+            val dataStart = valOff + 8
+            return when (propType) {
+                0x001E -> {
+                    val end = minOf(stream.size, dataStart + count)
+                    if (dataStart >= stream.size) null
+                    else String(stream, dataStart, end - dataStart, Charsets.ISO_8859_1)
+                        .substringBefore('\\u0000')
+                        .trim()
+                        .ifEmpty { null }
+                }
+                0x001F -> {
+                    val end = minOf(stream.size, dataStart + count * 2)
+                    if (dataStart + 2 > stream.size) null
+                    else String(stream, dataStart, end - dataStart, Charsets.UTF_16LE)
+                        .substringBefore('\\u0000')
+                        .trim()
+                        .ifEmpty { null }
+                }
+                else -> null
+            }
+        }
+        return null
+    }
+
     fun inspectPackage(file: File): WindowsPackageInfo {
-        if (!file.exists() || !file.isFile || !file.canRead()) {
+        if (!file.exists()) {
             return WindowsPackageInfo(
                 fileName = file.name,
                 filePath = file.absolutePath,
@@ -3845,12 +4188,39 @@ class WindowsExeLauncher(
                 guestArch = null,
                 isInstaller = false,
                 isExecutable = false,
-                reasons = listOf("Berkas tidak ditemukan atau tidak dapat dibaca."),
+                reasons = listOf("Berkas tidak ditemukan di lokasi: \${file.absolutePath}"),
+                blockCode = "FILE_NOT_FOUND",
+            )
+        }
+        if (!file.isFile) {
+            return WindowsPackageInfo(
+                fileName = file.name,
+                filePath = file.absolutePath,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                installerFamily = "UNKNOWN",
+                guestArch = null,
+                isInstaller = false,
+                isExecutable = false,
+                reasons = listOf("Path bukan berkas reguler (kemungkinan direktori): \${file.absolutePath}"),
+                blockCode = "INVALID_FORMAT",
+            )
+        }
+        if (!file.canRead()) {
+            return WindowsPackageInfo(
+                fileName = file.name,
+                filePath = file.absolutePath,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                installerFamily = "UNKNOWN",
+                guestArch = null,
+                isInstaller = false,
+                isExecutable = false,
+                reasons = listOf("Izin baca file ditolak oleh Android pada path: \${file.absolutePath}"),
+                blockCode = "FILE_ACCESS_DENIED",
             )
         }
         val bytes = runCatching {
             file.inputStream().use { input ->
-                val maxLen = minOf(file.length(), 524288L).toInt()
+                val maxLen = minOf(file.length(), 2L * 1024L * 1024L).toInt()
                 val buf = ByteArray(maxLen)
                 var total = 0
                 while (total < maxLen) {
@@ -3866,11 +4236,23 @@ class WindowsExeLauncher(
 
     fun inspectPackageBytes(fileName: String, filePath: String, bytes: ByteArray): WindowsPackageInfo {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
-        return when (ext) {
+        val isOle = hasOleCfbMagic(bytes)
+        val isMz = hasMzHeader(bytes)
+        val effectiveExt = when {
+            isOle -> "msi"
+            isMz -> "exe"
+            else -> ext
+        }
+        val mismatchNote = when {
+            isOle && ext != "msi" -> "Ekstensi '.\$ext', tetapi header biner terdeteksi sebagai OLE Compound File (MSI Installer)."
+            isMz && ext != "exe" -> "Ekstensi '.\$ext', tetapi header biner terdeteksi sebagai executable Windows PE (MZ/PE)."
+            else -> null
+        }
+
+        return when (effectiveExt) {
             "msi" -> {
-                val validMsi = bytes.size >= msiOleMagic.size &&
-                    msiOleMagic.indices.all { i -> bytes[i] == msiOleMagic[i] }
-                if (!validMsi) {
+                val msi = inspectMsiCfbBytes(bytes)
+                if (!msi.validMagic || !msi.validStructure) {
                     WindowsPackageInfo(
                         fileName = fileName,
                         filePath = filePath,
@@ -3879,41 +4261,74 @@ class WindowsExeLauncher(
                         guestArch = null,
                         isInstaller = false,
                         isExecutable = false,
-                        reasons = listOf("Signature OLE Compound File pada berkas .msi tidak valid."),
+                        reasons = listOf(msi.errorMessage ?: "Header OLE Compound File pada berkas .msi tidak valid."),
+                        blockCode = "CORRUPT_HEADER",
+                        extensionMismatchNote = mismatchNote,
                     )
-                } else {
+                } else if (msi.isIa64) {
                     WindowsPackageInfo(
                         fileName = fileName,
                         filePath = filePath,
                         kind = WindowsPackageKind.MSI_INSTALLER,
                         installerFamily = "MSI_OLE",
-                        guestArch = WindowsGuestArch.X86_64,
+                        guestArch = null,
+                        isInstaller = true,
+                        isExecutable = false,
+                        reasons = listOf("Paket MSI menarget arsitektur IA64 (Itanium) yang tidak didukung oleh Wine Android."),
+                        msiTemplate = msi.templateRaw,
+                        blockCode = "ARCH_UNSUPPORTED",
+                        extensionMismatchNote = mismatchNote,
+                    )
+                } else {
+                    val msiProbe = probeMsiexec(
+                        isArmv7Stack = msi.guestArch == WindowsGuestArch.X86_32,
+                        guestArch = msi.guestArch,
+                    )
+                    WindowsPackageInfo(
+                        fileName = fileName,
+                        filePath = filePath,
+                        kind = WindowsPackageKind.MSI_INSTALLER,
+                        installerFamily = if (msi.majorVersion != null) "MSI_OLE_V\${msi.majorVersion}" else "MSI_OLE",
+                        guestArch = msi.guestArch,
                         isInstaller = true,
                         isExecutable = true,
                         reasons = emptyList(),
+                        msiTemplate = msi.templateRaw,
+                        msiexecAvailable = msiProbe.available,
+                        msiexecPath = msiProbe.resolvedPath,
+                        blockCode = "NONE",
+                        extensionMismatchNote = mismatchNote,
                     )
                 }
             }
-            "bat" -> WindowsPackageInfo(
-                fileName = fileName,
-                filePath = filePath,
-                kind = WindowsPackageKind.BATCH_SCRIPT,
-                installerFamily = "SCRIPT",
-                guestArch = WindowsGuestArch.X86_64,
-                isInstaller = false,
-                isExecutable = true,
-                reasons = emptyList(),
-            )
-            "cmd" -> WindowsPackageInfo(
-                fileName = fileName,
-                filePath = filePath,
-                kind = WindowsPackageKind.CMD_SCRIPT,
-                installerFamily = "SCRIPT",
-                guestArch = WindowsGuestArch.X86_64,
-                isInstaller = false,
-                isExecutable = true,
-                reasons = emptyList(),
-            )
+            "bat", "cmd" -> {
+                if (!isLikelyTextScript(bytes)) {
+                    WindowsPackageInfo(
+                        fileName = fileName,
+                        filePath = filePath,
+                        kind = WindowsPackageKind.UNSUPPORTED,
+                        installerFamily = "INVALID_SCRIPT",
+                        guestArch = null,
+                        isInstaller = false,
+                        isExecutable = false,
+                        reasons = listOf("Berkas .\$effectiveExt berisi data biner (byte NUL), bukan skrip teks Windows."),
+                        blockCode = "INVALID_FORMAT",
+                        extensionMismatchNote = mismatchNote,
+                    )
+                } else {
+                    WindowsPackageInfo(
+                        fileName = fileName,
+                        filePath = filePath,
+                        kind = if (effectiveExt == "bat") WindowsPackageKind.BATCH_SCRIPT else WindowsPackageKind.CMD_SCRIPT,
+                        installerFamily = "SCRIPT",
+                        guestArch = WindowsGuestArch.X86_64,
+                        isInstaller = false,
+                        isExecutable = true,
+                        reasons = emptyList(),
+                        blockCode = "NONE",
+                    )
+                }
+            }
             "exe" -> {
                 val arch = inspectPeGuestArchBytes(bytes)
                 if (arch == null) {
@@ -3926,6 +4341,8 @@ class WindowsExeLauncher(
                         isInstaller = false,
                         isExecutable = false,
                         reasons = listOf("File bukan executable Windows PE (MZ/PE) yang valid."),
+                        blockCode = "CORRUPT_HEADER",
+                        extensionMismatchNote = mismatchNote,
                     )
                 } else if (isPeDllBytes(bytes)) {
                     WindowsPackageInfo(
@@ -3937,12 +4354,14 @@ class WindowsExeLauncher(
                         isInstaller = false,
                         isExecutable = false,
                         reasons = listOf("Berkas adalah library DLL, bukan aplikasi mandiri."),
+                        blockCode = "DLL_NOT_EXECUTABLE",
+                        extensionMismatchNote = mismatchNote,
                     )
                 } else {
                     val family = detectExeInstallerFamily(fileName, bytes)
                     val isInstaller = family != "PORTABLE"
                     val unsupportedArch = if (arch == WindowsGuestArch.X86_32) {
-                        listOf("EXE x86 32-bit belum didukung tanpa WoW64/Box86.")
+                        listOf("EXE x86 32-bit membutuhkan Box86 + Wine 32-bit (ARMv7) atau WoW64.")
                     } else {
                         emptyList()
                     }
@@ -3955,6 +4374,8 @@ class WindowsExeLauncher(
                         isInstaller = isInstaller,
                         isExecutable = arch != WindowsGuestArch.X86_32,
                         reasons = unsupportedArch,
+                        blockCode = if (arch == WindowsGuestArch.X86_32) "ARCH_UNSUPPORTED" else "NONE",
+                        extensionMismatchNote = mismatchNote,
                     )
                 }
             }
@@ -3966,7 +4387,8 @@ class WindowsExeLauncher(
                 guestArch = null,
                 isInstaller = false,
                 isExecutable = false,
-                reasons = listOf("Ekstensi '.$ext' tidak didukung oleh Windows Compatibility Layer."),
+                reasons = listOf("Format berkas '.\$ext' bukan executable PE (.exe), paket OLE (.msi), atau skrip (.bat/.cmd)."),
+                blockCode = "INVALID_FORMAT",
             )
         }
     }
@@ -4237,6 +4659,7 @@ class WindowsExeLauncher(
         WindowsPackageKind.EXE_INSTALLER, WindowsPackageKind.EXE_PORTABLE -> when (info.guestArch) {
             WindowsGuestArch.ARM64 -> listOf(wineBin.absolutePath, targetFile.absolutePath)
             WindowsGuestArch.X86_64 -> listOf(box64Bin.absolutePath, wineBin.absolutePath, targetFile.absolutePath)
+            WindowsGuestArch.X86_32 -> listOf(box64Bin.absolutePath, wineBin.absolutePath, targetFile.absolutePath)
             else -> null
         }
         else -> null
@@ -4270,16 +4693,35 @@ class WindowsExeLauncher(
     ): WindowsInstallOutcome {
         val logs = mutableListOf<String>()
         val info = inspectPackage(packageFile)
-        logs.add("Paket terdeteksi: \${info.kind.name} (\${info.installerFamily})")
+        logs.add("Paket terdeteksi: \${info.kind.name} (\${info.installerFamily}), arsitektur=\${info.guestArch?.name ?: "UNKNOWN"}")
+        if (!info.msiTemplate.isNullOrBlank()) {
+            logs.add("MSI PID_TEMPLATE: \${info.msiTemplate}")
+        }
+        if (!info.extensionMismatchNote.isNullOrBlank()) {
+            logs.add("CATATAN: \${info.extensionMismatchNote}")
+        }
 
-        if (!info.isExecutable || info.kind == WindowsPackageKind.UNSUPPORTED || info.kind == WindowsPackageKind.DLL_LIBRARY) {
+        val isArmv7Host = profile.primaryAbi == "armeabi-v7a"
+        val isX86Package = info.guestArch == WindowsGuestArch.X86_32
+        val allowX86OnArmv7 = isArmv7Host && isX86Package && (
+            info.kind == WindowsPackageKind.EXE_INSTALLER ||
+                info.kind == WindowsPackageKind.EXE_PORTABLE ||
+                info.kind == WindowsPackageKind.MSI_INSTALLER
+            )
+
+        if (
+            info.kind == WindowsPackageKind.UNSUPPORTED ||
+            info.kind == WindowsPackageKind.DLL_LIBRARY ||
+            (!info.isExecutable && !allowX86OnArmv7)
+        ) {
             return WindowsInstallOutcome.Blocked(
                 installId = installId,
                 kind = info.kind,
                 guestArch = info.guestArch,
                 logs = logs,
                 reasons = info.reasons.ifEmpty { listOf("Berkas tidak didukung untuk dieksekusi.") },
-                alternatives = listOf("Pilih file .exe (x86_64/ARM64), .msi, .bat, atau .cmd yang valid."),
+                alternatives = listOf("Pilih file .exe (x86_64/ARM64/x86 ARMv7), .msi, .bat, atau .cmd yang valid."),
+                blockCode = info.blockCode.takeIf { it != "NONE" } ?: "INVALID_FORMAT",
             )
         }
 
@@ -4292,72 +4734,162 @@ class WindowsExeLauncher(
                 logs = logs,
                 reasons = decision.reasons,
                 alternatives = decision.alternatives,
+                blockCode = "MISSING_RUNTIME",
             )
         }
 
-        val catalog = repository.loadBuiltInCatalog()
-        val required = catalog.components.filter { it.required }
-        val health = healthChecker.runChecks(required)
-        if (!health.healthy) {
+        val useArmv7Stack = isArmv7Host
+        if (useArmv7Stack && !isX86Package && info.kind != WindowsPackageKind.BATCH_SCRIPT && info.kind != WindowsPackageKind.CMD_SCRIPT) {
+            val archLabel = info.guestArch?.name ?: "UNKNOWN"
             return WindowsInstallOutcome.Blocked(
                 installId = installId,
                 kind = info.kind,
                 guestArch = info.guestArch,
                 logs = logs,
-                reasons = health.failures,
-                alternatives = listOf("Pasang dan verifikasi seluruh komponen inti (Wine, Box64, Mesa/Vulkan) terlebih dahulu."),
+                reasons = listOf("Perangkat ARMv7 32-bit hanya dapat menjalankan paket x86 (32-bit). Paket ini terdeteksi sebagai \$archLabel."),
+                alternatives = listOf("Gunakan varian installer x86 (32-bit) atau jalankan pada perangkat arm64-v8a."),
+                blockCode = "ARCH_UNSUPPORTED",
             )
         }
 
-        val wineBin = File(repository.componentDir("wine-arm64"), "bin/wine")
-        val box64Bin = File(repository.componentDir("box64-dynarec"), "bin/box64")
-        if (!wineBin.exists() || !wineBin.canExecute()) {
+        if (!useArmv7Stack && isX86Package) {
             return WindowsInstallOutcome.Blocked(
                 installId = installId,
                 kind = info.kind,
                 guestArch = info.guestArch,
                 logs = logs,
-                reasons = listOf("Binary Wine (bin/wine) tidak ditemukan atau tidak executable."),
-                alternatives = listOf("Jalankan Repair Runtime di Settings → Runtime & Components."),
+                reasons = listOf("Paket x86 (32-bit) membutuhkan WoW64 atau Box86 + Wine 32-bit (ARMv7) yang belum tersedia pada runtime arm64-v8a saat ini."),
+                alternatives = listOf("Gunakan varian 64-bit (x64/x86_64) atau ARM64 dari installer tersebut."),
+                blockCode = "ARCH_UNSUPPORTED",
             )
         }
 
-        val needsBox64 = info.guestArch != WindowsGuestArch.ARM64
-        if (needsBox64 && (!box64Bin.exists() || !box64Bin.canExecute())) {
-            return WindowsInstallOutcome.Blocked(
-                installId = installId,
-                kind = info.kind,
-                guestArch = info.guestArch,
-                logs = logs,
-                reasons = listOf("Binary Box64 (bin/box64) diperlukan namun belum tersedia."),
-                alternatives = listOf("Jalankan Repair Runtime atau gunakan build ARM64."),
-            )
+        val wineBin: File
+        val translatorBin: File
+        val prefixRoot = repository.prefixDir().parentFile ?: repository.runtimeRootDir()
+        val activePrefixDir: File
+
+        if (useArmv7Stack) {
+            wineBin = File(repository.componentDir("wine-arm32"), "bin/wine")
+            translatorBin = File(repository.componentDir("box86-dynarec"), "bin/box86")
+            activePrefixDir = File(prefixRoot, "prefix-win32")
+            if (!wineBin.exists() || !wineBin.canExecute()) {
+                return WindowsInstallOutcome.Blocked(
+                    installId = installId,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    logs = logs,
+                    reasons = listOf("Binary Wine 32-bit (wine-arm32/bin/wine) belum tersedia atau tidak executable pada perangkat ARMv7."),
+                    alternatives = listOf("Pasang paket wine-arm32 (ELF32 EM_ARM) terverifikasi di Runtime Manager."),
+                    blockCode = "MISSING_RUNTIME",
+                )
+            }
+            if (!translatorBin.exists() || !translatorBin.canExecute()) {
+                return WindowsInstallOutcome.Blocked(
+                    installId = installId,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    logs = logs,
+                    reasons = listOf("Binary Box86 (box86-dynarec/bin/box86) diperlukan untuk paket x86 32-bit di ARMv7 namun belum tersedia."),
+                    alternatives = listOf("Pasang paket box86-dynarec (ELF32 EM_ARM) terverifikasi di Runtime Manager."),
+                    blockCode = "MISSING_RUNTIME",
+                )
+            }
+        } else {
+            val catalog = repository.loadBuiltInCatalog()
+            val required = catalog.components.filter { it.required }
+            val health = healthChecker.runChecks(required)
+            if (!health.healthy) {
+                return WindowsInstallOutcome.Blocked(
+                    installId = installId,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    logs = logs,
+                    reasons = health.failures,
+                    alternatives = listOf("Pasang dan verifikasi seluruh komponen inti (Wine, Box64, Mesa/Vulkan) terlebih dahulu."),
+                    blockCode = "MISSING_RUNTIME",
+                )
+            }
+            wineBin = File(repository.componentDir("wine-arm64"), "bin/wine")
+            translatorBin = File(repository.componentDir("box64-dynarec"), "bin/box64")
+            activePrefixDir = prefixRoot
+            if (!wineBin.exists() || !wineBin.canExecute()) {
+                return WindowsInstallOutcome.Blocked(
+                    installId = installId,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    logs = logs,
+                    reasons = listOf("Binary Wine (bin/wine) tidak ditemukan atau tidak executable."),
+                    alternatives = listOf("Jalankan Repair Runtime di Settings → Runtime & Components."),
+                    blockCode = "MISSING_RUNTIME",
+                )
+            }
+            val needsBox64 = info.guestArch != WindowsGuestArch.ARM64
+            if (needsBox64 && (!translatorBin.exists() || !translatorBin.canExecute())) {
+                return WindowsInstallOutcome.Blocked(
+                    installId = installId,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    logs = logs,
+                    reasons = listOf("Binary Box64 (bin/box64) diperlukan namun belum tersedia."),
+                    alternatives = listOf("Jalankan Repair Runtime atau gunakan build ARM64."),
+                    blockCode = "MISSING_RUNTIME",
+                )
+            }
         }
 
-        val command = buildPackageCommand(info, wineBin, box64Bin, packageFile)
+        // Honest MSI check: verify real msiexec exists before trying to invoke it.
+        if (info.kind == WindowsPackageKind.MSI_INSTALLER) {
+            val msiProbe = probeMsiexec(isArmv7Stack = useArmv7Stack, guestArch = info.guestArch)
+            logs.add("Pemeriksaan msiexec: available=\${msiProbe.available}, mode=\${msiProbe.mode}, path=\${msiProbe.resolvedPath ?: "-"}")
+            if (!msiProbe.available) {
+                return WindowsInstallOutcome.Blocked(
+                    installId = installId,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    logs = logs,
+                    reasons = listOf(
+                        "File MSI valid, namun fitur Windows Installer (msiexec) belum tersedia pada runtime Wine yang terpasang."
+                    ),
+                    alternatives = listOf(
+                        "Perbarui atau pasang paket Wine lengkap yang menyertakan msiexec.exe melalui Runtime Manager.",
+                        "Gunakan installer .EXE dari aplikasi yang sama jika tersedia.",
+                    ),
+                    blockCode = "MSIEXEC_UNAVAILABLE",
+                )
+            }
+        }
+
+        val command = buildPackageCommand(info, wineBin, translatorBin, packageFile)
             ?: return WindowsInstallOutcome.Blocked(
                 installId = installId,
                 kind = info.kind,
                 guestArch = info.guestArch,
                 logs = logs,
                 reasons = listOf("Perintah runtime tidak dapat dibentuk untuk arsitektur/format ini."),
-                alternatives = listOf("Gunakan paket Windows x86_64 atau ARM64 yang valid."),
+                alternatives = listOf("Gunakan paket Windows x86_64, ARM64, atau x86 (pada ARMv7 Box86) yang valid."),
+                blockCode = "ARCH_UNSUPPORTED",
             )
 
         val cancelFlag = AtomicBoolean(false)
         cancelledIds[installId] = cancelFlag
 
-        val prefixRoot = repository.prefixDir().parentFile ?: repository.runtimeRootDir()
         val tuning = compatibilityManager.computeLowMemoryTuning(profile.totalRamBytes)
         val env = linkedMapOf(
-            "WINEPREFIX" to prefixRoot.absolutePath,
-            "WINEARCH" to "win64",
+            "WINEPREFIX" to activePrefixDir.absolutePath,
+            "WINEARCH" to if (useArmv7Stack) "win32" else "win64",
             "NEXORA_GRAPHICS_BACKEND" to decision.selectedGraphics.name,
         )
-        if (!decision.dxvkAllowed) {
-            env["WINEDLLOVERRIDES"] = "dxgi,d3d9,d3d10core,d3d11=b"
+        if (useArmv7Stack) {
+            env["BOX86_DYNAREC"] = "1"
+            env["NEXORA_RUNTIME_STACK"] = "box86-wine32-armv7"
+            env.putAll(tuning.envOverrides.filterKeys { !it.startsWith("BOX64_") })
+        } else {
+            if (!decision.dxvkAllowed) {
+                env["WINEDLLOVERRIDES"] = "dxgi,d3d9,d3d10core,d3d11=b"
+            }
+            env.putAll(tuning.envOverrides)
         }
-        env.putAll(tuning.envOverrides)
 
         return runCatching {
             val pb = ProcessBuilder(command)
@@ -4930,6 +5462,194 @@ class BuiltInRuntimeEngineTest {
             val outcome = launcher.installOrRunPackage(msiFile, profile, "test-msi-1", "install")
             assertTrue("Expected Blocked when runtime is missing", outcome is WindowsInstallOutcome.Blocked)
             assertFalse(launcher.cancelInstall("non-existent-id"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    private fun buildSyntheticMsiCfb(template: String, title: String = "Test MSI"): ByteArray {
+        val sector = 512
+        val totalSectors = 5 // header + [0:FAT, 1:DIR, 2:MiniFAT, 3:MiniStream]
+        val out = ByteArray((1 + totalSectors) * sector)
+        fun putU16(off: Int, v: Int) {
+            out[off] = (v and 0xFF).toByte()
+            out[off + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+        fun putU32(off: Int, v: Int) {
+            out[off] = (v and 0xFF).toByte()
+            out[off + 1] = ((v ushr 8) and 0xFF).toByte()
+            out[off + 2] = ((v ushr 16) and 0xFF).toByte()
+            out[off + 3] = ((v ushr 24) and 0xFF).toByte()
+        }
+        fun putAscii(off: Int, s: String) {
+            s.toByteArray(Charsets.US_ASCII).copyInto(out, off)
+        }
+        // Build SummaryInformation property stream
+        val tBytes = (template + "\\u0000").toByteArray(Charsets.ISO_8859_1)
+        val titleBytes = (title + "\\u0000").toByteArray(Charsets.ISO_8859_1)
+        val props = listOf(Pair(2, titleBytes), Pair(7, tBytes))
+        val propHeaderSize = 8 + props.size * 8
+        var bodyOff = propHeaderSize
+        val propOffsets = props.map { (_, b) ->
+            val cur = bodyOff
+            val padded = (b.size + 3) and -4
+            bodyOff += 8 + padded
+            cur
+        }
+        val streamLen = 48 + bodyOff
+        val mini = ByteArray(streamLen)
+        fun mU16(off: Int, v: Int) {
+            mini[off] = (v and 0xFF).toByte()
+            mini[off + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+        fun mU32(off: Int, v: Int) {
+            mini[off] = (v and 0xFF).toByte()
+            mini[off + 1] = ((v ushr 8) and 0xFF).toByte()
+            mini[off + 2] = ((v ushr 16) and 0xFF).toByte()
+            mini[off + 3] = ((v ushr 24) and 0xFF).toByte()
+        }
+        mU16(0, 0xFFFE)
+        mU32(24, 1)
+        val fmtId = intArrayOf(0xF29F85E0.toInt(), 0x10684FF9, 0x080068AB, 0xD9B3272B.toInt())
+        mU32(28, fmtId[0]); mU16(32, 0x4FF9); mU16(34, 0x1068)
+        mini[36] = 0xAB.toByte(); mini[37] = 0x68.toByte(); mini[38] = 0x08.toByte(); mini[39] = 0x00.toByte()
+        mini[40] = 0x2B.toByte(); mini[41] = 0x27.toByte(); mini[42] = 0xB3.toByte(); mini[43] = 0xD9.toByte()
+        mU32(44, 48)
+        mU32(48, bodyOff)
+        mU32(52, props.size)
+        props.forEachIndexed { idx, (pid, bytes) ->
+            mU32(56 + idx * 8, pid)
+            mU32(60 + idx * 8, propOffsets[idx])
+            val valOff = 48 + propOffsets[idx]
+            mU32(valOff, 30) // VT_LPSTR
+            mU32(valOff + 4, bytes.size)
+            bytes.copyInto(mini, valOff + 8)
+        }
+
+        // CFB v3 header
+        val magic = byteArrayOf(0xD0.toByte(), 0xCF.toByte(), 0x11.toByte(), 0xE0.toByte(), 0xA1.toByte(), 0xB1.toByte(), 0x1A.toByte(), 0xE1.toByte())
+        magic.copyInto(out, 0)
+        putU16(24, 0x003E)
+        putU16(26, 3)
+        putU16(28, 0xFFFE)
+        putU16(30, 9)
+        putU16(32, 6)
+        putU32(44, 1) // 1 FAT sector
+        putU32(48, 1) // dir sector 1
+        putU32(56, 4096) // mini cutoff
+        putU32(60, 2) // mini FAT sector 2
+        putU32(64, 1)
+        putU32(68, -2) // end of DIFAT
+        putU32(76, 0) // DIFAT[0] = FAT sector 0
+        for (i in 1 until 109) putU32(76 + i * 4, -1)
+
+        // Sector 0: FAT
+        val fatBase = sector
+        putU32(fatBase + 0, -3) // FATSECT
+        putU32(fatBase + 4, -2) // DIR end
+        putU32(fatBase + 8, -2) // MiniFAT end
+        putU32(fatBase + 12, -2) // MiniStream end
+        for (i in 4 until 128) putU32(fatBase + i * 4, -1)
+
+        // Sector 1: Directory (Root + SummaryInformation)
+        val dirBase = sector * 2
+        val rootName = "Root Entry"
+        rootName.forEachIndexed { idx, ch -> putU16(dirBase + idx * 2, ch.code) }
+        putU16(dirBase + 64, (rootName.length + 1) * 2)
+        out[dirBase + 66] = 5 // root storage
+        putU32(dirBase + 68, -1); putU32(dirBase + 72, -1)
+        putU32(dirBase + 76, 1) // child = entry 1
+        putU32(dirBase + 116, 3) // mini stream sector 3
+        putU32(dirBase + 120, mini.size)
+
+        val e1 = dirBase + 128
+        val siName = "\\u0005SummaryInformation"
+        siName.forEachIndexed { idx, ch -> putU16(e1 + idx * 2, ch.code) }
+        putU16(e1 + 64, (siName.length + 1) * 2)
+        out[e1 + 66] = 2 // stream
+        putU32(e1 + 68, -1); putU32(e1 + 72, -1); putU32(e1 + 76, -1)
+        putU32(e1 + 116, 0) // first mini sector 0
+        putU32(e1 + 120, mini.size)
+
+        // Sector 2: MiniFAT
+        val miniFatBase = sector * 3
+        val miniSectors = (mini.size + 63) / 64
+        for (i in 0 until miniSectors) {
+            putU32(miniFatBase + i * 4, if (i + 1 < miniSectors) i + 1 else -2)
+        }
+
+        // Sector 3: MiniStream data
+        mini.copyInto(out, sector * 4)
+        return out
+    }
+
+    @Test
+    fun windowsExeLauncherParsesMsiArchitecturesMismatchesAndMsiexecAvailability() {
+        val tempRoot = Files.createTempDirectory("nexora-msi-arch-test").toFile()
+        try {
+            val repo = BuiltInRuntimeRepository(tempRoot)
+            val integrity = RuntimeIntegrityManager()
+            val hc = RuntimeHealthChecker(repo, integrity)
+            val compat = RuntimeCompatibilityManager()
+            val launcher = WindowsExeLauncher(repo, compat, hc)
+
+            // Valid MSI x86
+            val msiX86 = buildSyntheticMsiCfb("Intel;1033", "Legacy Installer")
+            val infoX86 = launcher.inspectPackageBytes("legacy.msi", "/tmp/legacy.msi", msiX86)
+            assertEquals(WindowsPackageKind.MSI_INSTALLER, infoX86.kind)
+            assertEquals(WindowsGuestArch.X86_32, infoX86.guestArch)
+            assertEquals("Intel;1033", infoX86.msiTemplate)
+            assertEquals(false, infoX86.msiexecAvailable)
+
+            // Valid MSI x64
+            val msiX64 = buildSyntheticMsiCfb("x64;1033", "Modern Installer")
+            val infoX64 = launcher.inspectPackageBytes("modern.msi", "/tmp/modern.msi", msiX64)
+            assertEquals(WindowsPackageKind.MSI_INSTALLER, infoX64.kind)
+            assertEquals(WindowsGuestArch.X86_64, infoX64.guestArch)
+            assertEquals("x64;1033", infoX64.msiTemplate)
+
+            // Valid MSI ARM64
+            val msiArm64 = buildSyntheticMsiCfb("Arm64;1033", "ARM64 Installer")
+            val infoArm64 = launcher.inspectPackageBytes("arm64.msi", "/tmp/arm64.msi", msiArm64)
+            assertEquals(WindowsPackageKind.MSI_INSTALLER, infoArm64.kind)
+            assertEquals(WindowsGuestArch.ARM64, infoArm64.guestArch)
+
+            // Corrupt OLE CFB header (>= 512 bytes, wrong byte order)
+            val corruptMsi = ByteArray(512)
+            byteArrayOf(0xD0.toByte(), 0xCF.toByte(), 0x11.toByte(), 0xE0.toByte(), 0xA1.toByte(), 0xB1.toByte(), 0x1A.toByte(), 0xE1.toByte()).copyInto(corruptMsi, 0)
+            corruptMsi[26] = 9 // invalid major version
+            val corruptInfo = launcher.inspectPackageBytes("corrupt.msi", "/tmp/corrupt.msi", corruptMsi)
+            assertEquals(WindowsPackageKind.UNSUPPORTED, corruptInfo.kind)
+            assertEquals("CORRUPT_HEADER", corruptInfo.blockCode)
+
+            // PE renamed to .msi must be detected by header with mismatch note
+            val pe = ByteArray(256)
+            pe[0] = 'M'.code.toByte(); pe[1] = 'Z'.code.toByte(); pe[0x3C] = 0x40.toByte()
+            pe[0x40] = 'P'.code.toByte(); pe[0x41] = 'E'.code.toByte()
+            pe[0x44] = 0x64.toByte(); pe[0x45] = 0x86.toByte()
+            val disguisedPe = launcher.inspectPackageBytes("renamed.msi", "/tmp/renamed.msi", pe)
+            assertEquals(WindowsPackageKind.EXE_PORTABLE, disguisedPe.kind)
+            assertNotNull(disguisedPe.extensionMismatchNote)
+
+            // MSI renamed to .exe must be detected by OLE header with mismatch note
+            val disguisedMsi = launcher.inspectPackageBytes("renamed.exe", "/tmp/renamed.exe", msiX64)
+            assertEquals(WindowsPackageKind.MSI_INSTALLER, disguisedMsi.kind)
+            assertNotNull(disguisedMsi.extensionMismatchNote)
+
+            // Binary NUL-filled .bat must be rejected as INVALID_FORMAT
+            val binBat = launcher.inspectPackageBytes("fake.bat", "/tmp/fake.bat", byteArrayOf(0, 1, 2, 0, 3, 4))
+            assertEquals(WindowsPackageKind.UNSUPPORTED, binBat.kind)
+            assertEquals("INVALID_FORMAT", binBat.blockCode)
+
+            // Real msiexec probe reflects filesystem honestly
+            val probeMissing = launcher.probeMsiexec(isArmv7Stack = false, guestArch = WindowsGuestArch.X86_64)
+            assertFalse(probeMissing.available)
+            val msiexecExe = File(repo.componentDir("wine-arm64"), "lib/wine/x86_64-windows/msiexec.exe")
+            msiexecExe.parentFile?.mkdirs()
+            msiexecExe.writeBytes(byteArrayOf(0x4D, 0x5A))
+            val probeFound = launcher.probeMsiexec(isArmv7Stack = false, guestArch = WindowsGuestArch.X86_64)
+            assertTrue(probeFound.available)
+            assertNotNull(probeFound.resolvedPath)
         } finally {
             tempRoot.deleteRecursively()
         }

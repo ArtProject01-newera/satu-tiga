@@ -626,6 +626,7 @@ import com.nexora.desktop.bridge.NexoraWebViewBridge
 import com.nexora.desktop.browser.NexoraBrowserEngine
 import com.nexora.desktop.gaming.GamepadOverlayService
 import com.nexora.desktop.overlay.FloatingDesktopOverlayService
+import com.nexora.runtime.builtin.AutoApkDetector
 import com.nexora.runtime.builtin.BootstrapOperationMode
 import com.nexora.runtime.builtin.DeviceRuntimeProfile
 import com.nexora.runtime.builtin.ExeLaunchResult
@@ -844,7 +845,7 @@ class MainActivity : ComponentActivity() {
             val appContainer = (application as? NexoraApplication)?.container
             appContainer?.runtimeBootstrapper?.primeFromPersistedMetadata()
             appContainer?.runtimeBootstrapper?.setSnapshotListener { snap ->
-                dispatchRuntimeSnapshot(snap.toJsonString())
+                dispatchRuntimeSnapshot(enrichRuntimeSnapshotJson(appContainer, snap.toJsonString()))
             }
             addJavascriptInterface(
                 NexoraWebViewBridge(
@@ -859,7 +860,8 @@ class MainActivity : ComponentActivity() {
                     onSaveDisplayScale = { scale -> saveDisplayScale(scale) },
                     getRuntimeDeviceReportProvider = { buildRuntimeDeviceReportJson() },
                     getRuntimeSnapshotProvider = {
-                        appContainer?.runtimeBootstrapper?.snapshot?.value?.toJsonString() ?: "{}"
+                        val raw = appContainer?.runtimeBootstrapper?.snapshot?.value?.toJsonString() ?: "{}"
+                        enrichRuntimeSnapshotJson(appContainer, raw)
                     },
                     onInstallBuiltInRuntime = { scheduleRuntimeOperation("install") },
                     onRepairBuiltInRuntime = { scheduleRuntimeOperation("repair") },
@@ -959,6 +961,11 @@ class MainActivity : ComponentActivity() {
                     onGetGameBoosterTelemetryJson = { buildGameBoosterTelemetryJson() },
                     onOptimizeNexoraMemoryJson = { optimizeNexoraMemoryJson() },
                     onOpenSystemSettings = { target -> openSystemSettingsTarget(target) },
+                    onGetAutoApkDetectionJson = { AutoApkDetector().detectDevice().toJsonString() },
+                    onDownloadAndInstallAutoApk = { url, name, abi, sha ->
+                        downloadAndConfirmAutoApkInstall(url, name, abi, sha)
+                    },
+                    onLaunchNexoraApp = { relaunchNexoraSelf() },
                 ),
                 "NexoraAndroidBridge"
             )
@@ -1459,6 +1466,125 @@ class MainActivity : ComponentActivity() {
         }.toString()
     }
 
+    private fun downloadAndConfirmAutoApkInstall(
+        downloadUrl: String,
+        rawFileName: String,
+        expectedAbi: String,
+        expectedSha256: String,
+    ): String {
+        val detector = AutoApkDetector()
+        val report = detector.detectDevice()
+        val (abiAllowed, abiReason) = detector.guardApkAbiCompatibility(report, expectedAbi)
+        if (!abiAllowed) {
+            return JSONObject()
+                .put("ok", false)
+                .put("status", "incompatible_abi")
+                .put("message", abiReason)
+                .toString()
+        }
+        if (!detector.isAllowedDownloadUrl(downloadUrl)) {
+            return JSONObject()
+                .put("ok", false)
+                .put("status", "blocked_url")
+                .put("message", "URL download ditolak: wajib HTTPS dari github.com atau *.githubusercontent.com.")
+                .toString()
+        }
+        val safeName = rawFileName.substringAfterLast('/').substringAfterLast('\\\\')
+            .replace(Regex("[^\\\\w.-]"), "_")
+            .ifBlank { report.selectedApkFileName ?: "NEXORA.apk" }
+        val apkDir = File(cacheDir, "auto_apk").apply { mkdirs() }
+        val destFile = File(apkDir, safeName)
+        if (!destFile.canonicalPath.startsWith(apkDir.canonicalPath + File.separator)) {
+            return JSONObject()
+                .put("ok", false)
+                .put("status", "blocked_path")
+                .put("message", "Nama file APK tidak valid.")
+                .toString()
+        }
+        return runCatching {
+            val conn = java.net.URL(downloadUrl).openConnection() as java.net.HttpURLConnection
+            conn.instanceFollowRedirects = true
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 60_000
+            conn.connect()
+            if (!detector.isAllowedDownloadUrl(conn.url.toString())) {
+                conn.disconnect()
+                error("Redirect download menuju host yang tidak diizinkan.")
+            }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                error("Download gagal (HTTP \${conn.responseCode}).")
+            }
+            conn.inputStream.use { input ->
+                destFile.outputStream().use { out -> input.copyTo(out) }
+            }
+            conn.disconnect()
+            if (destFile.length() <= 0L) error("File APK kosong (0 byte).")
+
+            // Enforce ZIP/APK PK header check.
+            val magic = ByteArray(4)
+            destFile.inputStream().use { it.read(magic) }
+            val isZip = magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte() &&
+                magic[2] == 0x03.toByte() && magic[3] == 0x04.toByte()
+            if (!isZip) {
+                destFile.delete()
+                error("File bukan arsip APK valid (magic PK tidak ditemukan).")
+            }
+
+            // Enforce SHA-256 verification when digest is provided.
+            if (expectedSha256.isNotBlank()) {
+                val (shaOk, shaDetail) = detector.verifySha256(destFile, expectedSha256)
+                if (!shaOk) {
+                    destFile.delete()
+                    error(shaDetail)
+                }
+            }
+
+            // Always go through Android PackageInstaller confirmation (never silent install).
+            val installer = com.nexora.system.apk.ApkPackageInstallerManager(this@MainActivity)
+            if (!installer.canRequestPackageInstalls()) {
+                installer.buildUnknownSourcesSettingsIntent()?.let { startActivity(it) }
+                return JSONObject()
+                    .put("ok", false)
+                    .put("status", "permission_required")
+                    .put("message", "Izinkan instalasi aplikasi dari sumber ini di Pengaturan Android, lalu coba lagi.")
+                    .toString()
+            }
+            val result = installer.startInstallSession(Uri.fromFile(destFile), safeName, inspector = null)
+            result.fold(
+                onSuccess = { sessionId ->
+                    JSONObject()
+                        .put("ok", true)
+                        .put("status", "pending_user_confirmation")
+                        .put("sessionId", sessionId)
+                        .put("message", "Verifikasi selesai. Konfirmasikan instalasi melalui dialog sistem Android.")
+                        .toString()
+                },
+                onFailure = { err ->
+                    JSONObject()
+                        .put("ok", false)
+                        .put("status", "install_failed")
+                        .put("message", err.message ?: "Gagal memulai sesi PackageInstaller.")
+                        .toString()
+                },
+            )
+        }.getOrElse { err ->
+            runCatching { destFile.delete() }
+            JSONObject()
+                .put("ok", false)
+                .put("status", "error")
+                .put("message", err.message ?: "Download atau verifikasi APK gagal.")
+                .toString()
+        }
+    }
+
+    private fun relaunchNexoraSelf(): Boolean = runCatching {
+        val intent = packageManager.getLaunchIntentForPackage(packageName) ?: return false
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        startActivity(intent)
+        true
+    }.getOrDefault(false)
+
     private fun openSystemSettingsTarget(target: String): Boolean {
         val action = when (target.lowercase(Locale.US)) {
             "dnd" -> android.provider.Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS
@@ -1543,12 +1669,34 @@ class MainActivity : ComponentActivity() {
                     "uninstall" -> bootstrapper.uninstall()
                     else -> bootstrapper.validateInstalled(buildDeviceRuntimeProfile())
                 }
-                dispatchRuntimeSnapshot(snap.toJsonString())
+                dispatchRuntimeSnapshot(enrichRuntimeSnapshotJson(appContainer, snap.toJsonString()))
             }.onFailure { err ->
                 NexoraLogger.error("Runtime", "Operasi runtime '$op' gagal", err)
             }
         }
         return true
+    }
+
+    private fun enrichRuntimeSnapshotJson(
+        appContainer: com.nexora.desktop.di.NexoraContainer?,
+        rawJson: String,
+    ): String {
+        if (appContainer == null) return rawJson
+        return runCatching {
+            val obj = JSONObject(rawJson)
+            val profile = buildDeviceRuntimeProfile()
+            val probe = appContainer.windowsExeLauncher.probeMsiexec(
+                isArmv7Stack = profile.primaryAbi == "armeabi-v7a",
+                guestArch = null,
+            )
+            obj.put("msiexecAvailable", probe.available)
+            if (!probe.resolvedPath.isNullOrBlank()) {
+                obj.put("msiexecPath", probe.resolvedPath)
+            } else {
+                obj.put("msiexecPath", JSONObject.NULL)
+            }
+            obj.toString()
+        }.getOrDefault(rawJson)
     }
 
     private fun scheduleRuntimeComponentRepair(rawComponentId: String): Boolean {
@@ -1564,7 +1712,7 @@ class MainActivity : ComponentActivity() {
                     buildDeviceRuntimeProfile(),
                     componentId
                 )
-                dispatchRuntimeSnapshot(snap.toJsonString())
+                dispatchRuntimeSnapshot(enrichRuntimeSnapshotJson(appContainer, snap.toJsonString()))
             }.onFailure { err ->
                 NexoraLogger.error("Runtime", "Perbaikan komponen tunggal '$componentId' gagal", err)
             }
@@ -1572,23 +1720,213 @@ class MainActivity : ComponentActivity() {
         return true
     }
 
-    private fun resolveSafeWindowsPackageFile(rawPath: String): File? {
-        val cleaned = rawPath.trim()
-        if (cleaned.isEmpty() || cleaned.contains('\\u0000')) return null
-        val pkgFile = runCatching { File(cleaned).canonicalFile }.getOrNull() ?: return null
-        val dataRoot = runCatching { applicationInfo.dataDir?.let { File(it).canonicalPath } }.getOrNull()
-        val isSensitiveInternal = dataRoot != null && (
-            pkgFile.path.startsWith("$dataRoot/shared_prefs") ||
-                pkgFile.path.startsWith("$dataRoot/databases") ||
-                pkgFile.path.contains("/.staging/") ||
-                pkgFile.path.contains("/.backup/")
-            )
-        val ext = pkgFile.name.substringAfterLast('.', "").lowercase(Locale.US)
-        val allowedExt = ext == "exe" || ext == "msi" || ext == "bat" || ext == "cmd"
-        if (isSensitiveInternal || !allowedExt || !pkgFile.exists() || !pkgFile.isFile || !pkgFile.canRead()) {
-            return null
+    private data class ResolvedWindowsPackage(
+        val file: File?,
+        val blockCode: String = "NONE",
+        val reasons: List<String> = emptyList(),
+        val alternatives: List<String> = emptyList(),
+    )
+
+    private fun hasSupportedBinaryHeader(file: File): Boolean = runCatching {
+        file.inputStream().use { input ->
+            val buf = ByteArray(8)
+            val read = input.read(buf)
+            val isMz = read >= 2 && buf[0] == 'M'.code.toByte() && buf[1] == 'Z'.code.toByte()
+            val isOle = read >= 8 &&
+                buf[0] == 0xD0.toByte() &&
+                buf[1] == 0xCF.toByte() &&
+                buf[2] == 0x11.toByte() &&
+                buf[3] == 0xE0.toByte() &&
+                buf[4] == 0xA1.toByte() &&
+                buf[5] == 0xB1.toByte() &&
+                buf[6] == 0x1A.toByte() &&
+                buf[7] == 0xE1.toByte()
+            isMz || isOle
         }
-        return pkgFile
+    }.getOrDefault(false)
+
+    private fun isSensitiveInternalPath(canonicalPath: String): Boolean {
+        val dataRoot = runCatching { applicationInfo.dataDir?.let { File(it).canonicalPath } }.getOrNull()
+        return dataRoot != null && (
+            canonicalPath.startsWith("$dataRoot/shared_prefs") ||
+                canonicalPath.startsWith("$dataRoot/databases") ||
+                canonicalPath.contains("/.staging/") ||
+                canonicalPath.contains("/.backup/")
+            )
+    }
+
+    private fun resolveSafeWindowsPackageFile(rawPath: String): ResolvedWindowsPackage {
+        val cleaned = rawPath.trim()
+        if (cleaned.isEmpty() || cleaned.contains('\\u0000')) {
+            return ResolvedWindowsPackage(
+                file = null,
+                blockCode = "PATH_UNSAFE",
+                reasons = listOf("Path berkas kosong atau mengandung karakter tidak valid."),
+                alternatives = listOf("Pilih ulang berkas paket Windows langsung dari File Explorer."),
+            )
+        }
+        val normalizedSlashes = cleaned.replace('\\\\', '/')
+        if (normalizedSlashes.split('/').any { it == ".." }) {
+            return ResolvedWindowsPackage(
+                file = null,
+                blockCode = "PATH_UNSAFE",
+                reasons = listOf("Path mengandung traversal direktori (..) yang tidak diizinkan."),
+                alternatives = listOf("Pilih berkas langsung dari folder Download atau penyimpanan internal."),
+            )
+        }
+
+        // Handle SAF content:// URIs safely by streaming into an isolated cache directory.
+        if (cleaned.startsWith("content://", ignoreCase = true)) {
+            return runCatching {
+                val uri = android.net.Uri.parse(cleaned)
+                val importDir = File(cacheDir, "nexora_pkg_import").apply { mkdirs() }
+                val fallbackName = uri.lastPathSegment?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    ?.takeIf { it.isNotBlank() } ?: "package.bin"
+                val destFile = File(importDir, fallbackName)
+                val stream = contentResolver.openInputStream(uri)
+                    ?: return ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = "FILE_ACCESS_DENIED",
+                        reasons = listOf("Tidak dapat membuka aliran data untuk URI: $cleaned"),
+                        alternatives = listOf("Salin berkas ke folder Download lalu berikan izin baca melalui File Explorer SAF."),
+                    )
+                stream.use { input ->
+                    destFile.outputStream().use { output -> input.copyTo(output) }
+                }
+                ResolvedWindowsPackage(file = destFile)
+            }.getOrElse { err ->
+                val isPerm = err is SecurityException
+                ResolvedWindowsPackage(
+                    file = null,
+                    blockCode = if (isPerm) "FILE_ACCESS_DENIED" else "FILE_NOT_FOUND",
+                    reasons = listOf(
+                        if (isPerm) {
+                            "Izin baca URI ditolak oleh Android Scoped Storage: \${err.message ?: "SecurityException"}"
+                        } else {
+                            "Gagal membaca URI paket Windows: \${err.message ?: "kesalahan tidak diketahui"}"
+                        }
+                    ),
+                    alternatives = listOf("Buka ulang folder Download melalui tombol SAF atau salin berkas ke direktori aplikasi."),
+                )
+            }
+        }
+
+        // Build safe candidate paths so both absolute paths and relative SAF/Downloads paths resolve properly.
+        val candidates = mutableListOf<File>()
+        val direct = File(cleaned)
+        if (direct.isAbsolute) {
+            candidates.add(direct)
+            // Handle common Download vs Downloads alias on Android devices.
+            if (normalizedSlashes.contains("/Downloads/")) {
+                candidates.add(File(normalizedSlashes.replaceFirst("/Downloads/", "/Download/")))
+            } else if (normalizedSlashes.contains("/Download/")) {
+                candidates.add(File(normalizedSlashes.replaceFirst("/Download/", "/Downloads/")))
+            }
+        } else {
+            val trimmedRel = normalizedSlashes.trimStart('/')
+            val strippedDownloadPrefix = trimmedRel
+                .removePrefix("Downloads/")
+                .removePrefix("Download/")
+                .removePrefix("download/")
+                .removePrefix("downloads/")
+            @Suppress("DEPRECATION")
+            val publicDownloads = runCatching {
+                android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+            }.getOrNull()
+            @Suppress("DEPRECATION")
+            val externalRoot = runCatching { android.os.Environment.getExternalStorageDirectory() }.getOrNull()
+            val appExtDownloads = runCatching { getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) }.getOrNull()
+            val appExtRoot = runCatching { getExternalFilesDir(null) }.getOrNull()
+
+            if (publicDownloads != null) {
+                candidates.add(File(publicDownloads, strippedDownloadPrefix))
+                candidates.add(File(publicDownloads, trimmedRel))
+            }
+            if (externalRoot != null) {
+                candidates.add(File(externalRoot, trimmedRel))
+                candidates.add(File(File(externalRoot, "Download"), strippedDownloadPrefix))
+                candidates.add(File(File(externalRoot, "Downloads"), strippedDownloadPrefix))
+            }
+            if (appExtDownloads != null) {
+                candidates.add(File(appExtDownloads, strippedDownloadPrefix))
+                candidates.add(File(appExtDownloads, trimmedRel))
+            }
+            if (appExtRoot != null) {
+                candidates.add(File(appExtRoot, trimmedRel))
+            }
+            candidates.add(File(filesDir, trimmedRel))
+        }
+
+        var foundUnreadable: File? = null
+        var foundSensitive: File? = null
+        var foundNotFile: File? = null
+
+        for (candidate in candidates) {
+            val canonical = runCatching { candidate.canonicalFile }.getOrNull() ?: continue
+            if (isSensitiveInternalPath(canonical.path)) {
+                foundSensitive = canonical
+                continue
+            }
+            if (!canonical.exists()) continue
+            if (!canonical.isFile) {
+                foundNotFile = canonical
+                continue
+            }
+            if (!canonical.canRead()) {
+                foundUnreadable = canonical
+                continue
+            }
+            val ext = canonical.name.substringAfterLast('.', "").lowercase(Locale.US)
+            val allowedExt = ext == "exe" || ext == "msi" || ext == "bat" || ext == "cmd"
+            // Never reject a valid OLE CFB / MZ binary solely because of its filename or extension.
+            if (!allowedExt && !hasSupportedBinaryHeader(canonical)) {
+                return ResolvedWindowsPackage(
+                    file = null,
+                    blockCode = "INVALID_FORMAT",
+                    reasons = listOf("Berkas '\${canonical.name}' tidak berekstensi .exe/.msi/.bat/.cmd dan header binernya tidak dikenali sebagai PE atau OLE CFB."),
+                    alternatives = listOf("Pastikan berkas adalah installer/aplikasi Windows (.exe, .msi, .bat, atau .cmd) yang utuh."),
+                )
+            }
+            return ResolvedWindowsPackage(file = canonical)
+        }
+
+        if (foundSensitive != null) {
+            return ResolvedWindowsPackage(
+                file = null,
+                blockCode = "PATH_UNSAFE",
+                reasons = listOf("Akses ditolak karena berkas berada di direktori internal sensitif NEXORA."),
+                alternatives = listOf("Pindahkan berkas ke folder Download lalu pilih kembali."),
+            )
+        }
+        if (foundUnreadable != null) {
+            return ResolvedWindowsPackage(
+                file = null,
+                blockCode = "FILE_ACCESS_DENIED",
+                reasons = listOf("Izin baca ditolak Android pada berkas: \${foundUnreadable.path}"),
+                alternatives = listOf(
+                    "Berikan izin akses penyimpanan/SAF di Android atau buka berkas melalui tombol Buka Folder SAF di File Explorer.",
+                    "Salin berkas ke folder Downloads/ atau penyimpanan internal aplikasi.",
+                ),
+            )
+        }
+        if (foundNotFile != null) {
+            return ResolvedWindowsPackage(
+                file = null,
+                blockCode = "INVALID_FORMAT",
+                reasons = listOf("Lokasi yang dipilih bukan berkas reguler (direktori): \${foundNotFile.path}"),
+                alternatives = listOf("Pilih berkas .EXE, .MSI, .BAT, atau .CMD di dalam folder tersebut."),
+            )
+        }
+
+        return ResolvedWindowsPackage(
+            file = null,
+            blockCode = "FILE_NOT_FOUND",
+            reasons = listOf("Berkas tidak ditemukan di lokasi '\${cleaned}' maupun di direktori Download/Downloads."),
+            alternatives = listOf(
+                "Pastikan berkas selesai diunduh dan berada di folder Download perangkat.",
+                "Gunakan tombol Buka Folder SAF di File Explorer agar lokasi dan izin file terbaca dengan benar.",
+            ),
+        )
     }
 
     private fun inspectWindowsPackage(rawPath: String): String {
@@ -1596,12 +1934,16 @@ class MainActivity : ComponentActivity() {
         val appContainer = (application as? NexoraApplication)?.container
             ?: return obj.put("kind", "UNSUPPORTED")
                 .put("isExecutable", false)
+                .put("blockCode", "MISSING_RUNTIME")
                 .put("reasons", JSONArray(listOf("Container runtime belum siap.")))
                 .toString()
-        val pkgFile = resolveSafeWindowsPackageFile(rawPath)
+        val resolved = resolveSafeWindowsPackageFile(rawPath)
+        val pkgFile = resolved.file
             ?: return obj.put("kind", "UNSUPPORTED")
                 .put("isExecutable", false)
-                .put("reasons", JSONArray(listOf("Berkas paket Windows tidak valid, berada di direktori terlarang, atau tidak dapat dibaca.")))
+                .put("blockCode", resolved.blockCode)
+                .put("reasons", JSONArray(resolved.reasons))
+                .put("alternatives", JSONArray(resolved.alternatives))
                 .toString()
         val info = appContainer.windowsExeLauncher.inspectPackage(pkgFile)
         return obj
@@ -1612,6 +1954,11 @@ class MainActivity : ComponentActivity() {
             .put("guestArch", info.guestArch?.name ?: "UNKNOWN")
             .put("isInstaller", info.isInstaller)
             .put("isExecutable", info.isExecutable)
+            .put("blockCode", info.blockCode)
+            .put("msiTemplate", info.msiTemplate ?: JSONObject.NULL)
+            .put("msiexecAvailable", info.msiexecAvailable ?: JSONObject.NULL)
+            .put("msiexecPath", info.msiexecPath ?: JSONObject.NULL)
+            .put("extensionMismatchNote", info.extensionMismatchNote ?: JSONObject.NULL)
             .put("reasons", JSONArray(info.reasons))
             .toString()
     }
@@ -1620,13 +1967,16 @@ class MainActivity : ComponentActivity() {
         val obj = JSONObject()
         val appContainer = (application as? NexoraApplication)?.container
             ?: return obj.put("status", "blocked")
+                .put("blockCode", "MISSING_RUNTIME")
                 .put("reasons", JSONArray(listOf("Container runtime belum siap.")))
                 .put("alternatives", JSONArray(listOf("Muat ulang aplikasi NEXORA.")))
                 .toString()
-        val pkgFile = resolveSafeWindowsPackageFile(rawPath)
+        val resolved = resolveSafeWindowsPackageFile(rawPath)
+        val pkgFile = resolved.file
             ?: return obj.put("status", "blocked")
-                .put("reasons", JSONArray(listOf("Berkas paket Windows (.exe/.msi/.bat/.cmd) tidak valid, berada di direktori terlarang, atau tidak dapat dibaca.")))
-                .put("alternatives", JSONArray(listOf("Pilih berkas .EXE, .MSI, .BAT, atau .CMD yang valid melalui penyimpanan lokal.")))
+                .put("blockCode", resolved.blockCode)
+                .put("reasons", JSONArray(resolved.reasons))
+                .put("alternatives", JSONArray(resolved.alternatives))
                 .toString()
         val safeInstallId = installId.trim().take(64).ifEmpty { "wininst-default" }
         val safeMode = if (mode.equals("run", ignoreCase = true)) "run" else "install"
@@ -1661,6 +2011,7 @@ class MainActivity : ComponentActivity() {
                 .toString()
             is WindowsInstallOutcome.Blocked -> obj
                 .put("status", "blocked")
+                .put("blockCode", res.blockCode)
                 .put("guestArch", res.guestArch?.name ?: "UNKNOWN")
                 .put("logs", JSONArray(res.logs))
                 .put("reasons", JSONArray(res.reasons))
@@ -1674,14 +2025,17 @@ class MainActivity : ComponentActivity() {
         val appContainer = (application as? NexoraApplication)?.container
         if (appContainer == null) {
             return obj.put("status", "blocked")
+                .put("blockCode", "MISSING_RUNTIME")
                 .put("reasons", JSONArray(listOf("Container runtime belum siap.")))
                 .put("alternatives", JSONArray(listOf("Muat ulang aplikasi NEXORA.")))
                 .toString()
         }
-        val exeFile = resolveSafeWindowsPackageFile(rawPath)
+        val resolved = resolveSafeWindowsPackageFile(rawPath)
+        val exeFile = resolved.file
             ?: return obj.put("status", "blocked")
-                .put("reasons", JSONArray(listOf("Berkas paket Windows tidak valid, berada di direktori terlarang, atau tidak dapat dibaca.")))
-                .put("alternatives", JSONArray(listOf("Pilih berkas .EXE, .MSI, .BAT, atau .CMD yang valid melalui penyimpanan lokal.")))
+                .put("blockCode", resolved.blockCode)
+                .put("reasons", JSONArray(resolved.reasons))
+                .put("alternatives", JSONArray(resolved.alternatives))
                 .toString()
         return when (val res = appContainer.windowsExeLauncher.launch(exeFile, buildDeviceRuntimeProfile())) {
             is ExeLaunchResult.Launched -> obj

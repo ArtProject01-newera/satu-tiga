@@ -1558,7 +1558,7 @@ export default function App() {
         onPointerDown={handleDesktopPointerDown}
       >
       {/* Dynamic Island Pill */}
-      {settings.showDynamicIsland && !isLocked && (
+      {settings.showDynamicIsland && !isLocked && activeWindow?.appId !== 'gaming' && (
         <DynamicIsland
           activeWindowTitle={activeWindow?.title ?? null}
           batteryPercent={battery.percent}

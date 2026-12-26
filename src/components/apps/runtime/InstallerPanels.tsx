@@ -31,13 +31,20 @@ import type { GpuProbeResult } from '../../../data/types';
 import {
   BOX64_ANDROID_CHECKS,
   buildSyntheticPeBytesForTest,
-  inspectPeBytes,
   loadSavedPrefixes,
   sanitizePrefixId,
   savePrefixes,
   type PeInspectionResult,
   type RuntimePrefixConfig,
 } from '../../../utils/peInspector';
+import { buildSyntheticMsiBytesForTest } from '../../../utils/msiInspector';
+import {
+  createInstallId,
+  executeWindowsPackageViaBridge,
+  inspectWindowsPackageBytes,
+  probeWindowsRuntimeAvailability,
+  type WindowsPackageInspection,
+} from '../../../utils/windowsInstaller';
 import { inspectArchiveSafety } from '../../../utils/runtimeInstallerEngine';
 import {
   buildAutoContainerForExe,
@@ -256,36 +263,46 @@ export function WindowsExeLauncherTab({
   autoGraphicsMode?: ContainerGraphicsMode;
   lowMemoryMode?: boolean;
 }) {
-  const [peResult, setPeResult] = useState<PeInspectionResult | null>(null);
-  const [peHash, setPeHash] = useState('');
+  const [pkgResult, setPkgResult] = useState<WindowsPackageInspection | null>(null);
+  const [pkgHash, setPkgHash] = useState('');
   const [hashing, setHashing] = useState(false);
   const [launchNotice, setLaunchNotice] = useState<string | null>(null);
   const [nativeExePath, setNativeExePath] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const hasNativeLauncher =
     typeof window !== 'undefined' &&
-    typeof window.NexoraAndroidBridge?.launchWindowsExe === 'function';
+    (typeof window.NexoraAndroidBridge?.installWindowsPackageJson === 'function' ||
+      typeof window.NexoraAndroidBridge?.launchWindowsExe === 'function');
+
+  const peResult = pkgResult?.pe ?? null;
 
   const autoContainer = useMemo(() => {
-    if (!peResult) return null;
+    if (!pkgResult) return null;
     return buildAutoContainerForExe(
-      peResult.fileName,
-      peResult.architecture,
+      pkgResult.fileName,
+      pkgResult.architecture,
       autoGraphicsMode,
       lowMemoryMode
     );
-  }, [peResult, autoGraphicsMode, lowMemoryMode]);
+  }, [pkgResult, autoGraphicsMode, lowMemoryMode]);
 
   const inspectBuffer = async (bytes: Uint8Array, fileName: string) => {
     setHashing(true);
     setLaunchNotice(null);
     try {
-      const result = inspectPeBytes(bytes, fileName);
-      setPeResult(result);
+      const rt = probeWindowsRuntimeAvailability();
+      const result = inspectWindowsPackageBytes(
+        fileName,
+        bytes.byteLength,
+        bytes,
+        nativeExePath.trim() || fileName,
+        rt
+      );
+      setPkgResult(result);
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
       const digest = await computeSha256Hex(copy.buffer);
-      setPeHash(digest);
+      setPkgHash(digest);
     } finally {
       setHashing(false);
     }
@@ -295,60 +312,94 @@ export function WindowsExeLauncherTab({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const buf = new Uint8Array(await file.arrayBuffer());
-      await inspectBuffer(buf, file.name);
+      const headSize = Math.min(file.size, 2 * 1024 * 1024);
+      const headBuf = new Uint8Array(await file.slice(0, headSize).arrayBuffer());
+      setHashing(true);
+      setLaunchNotice(null);
+      const rt = probeWindowsRuntimeAvailability();
+      const result = inspectWindowsPackageBytes(file.name, file.size, headBuf, file.name, rt);
+      setPkgResult(result);
+      const fullCopy = new Uint8Array(await file.arrayBuffer());
+      setPkgHash(await computeSha256Hex(fullCopy.buffer));
     } finally {
+      setHashing(false);
       e.target.value = '';
     }
   };
 
-  const handleSynthetic = async (kind: 'arm64' | 'x64' | 'x86') => {
+  const handleSynthetic = async (
+    kind: 'arm64' | 'x64' | 'x86' | 'msi-x64' | 'msi-x86' | 'msi-corrupt'
+  ) => {
     if (kind === 'arm64') {
-      await inspectBuffer(buildSyntheticPeBytesForTest(0xaa64, 0x020b, 2, false), 'header-sintetis-arm64.bin');
+      await inspectBuffer(buildSyntheticPeBytesForTest(0xaa64, 0x020b, 2, false), 'header-sintetis-arm64.exe');
     } else if (kind === 'x64') {
-      await inspectBuffer(buildSyntheticPeBytesForTest(0x8664, 0x020b, 2, false), 'header-sintetis-x64.bin');
+      await inspectBuffer(buildSyntheticPeBytesForTest(0x8664, 0x020b, 2, false), 'header-sintetis-x64.exe');
+    } else if (kind === 'x86') {
+      await inspectBuffer(buildSyntheticPeBytesForTest(0x014c, 0x010b, 3, false), 'header-sintetis-x86.exe');
+    } else if (kind === 'msi-x64') {
+      await inspectBuffer(buildSyntheticMsiBytesForTest('x64;1033', 'Sample x64 MSI'), 'sample-x64.msi');
+    } else if (kind === 'msi-x86') {
+      await inspectBuffer(buildSyntheticMsiBytesForTest('Intel;1033', 'Sample x86 MSI'), 'sample-x86.msi');
     } else {
-      await inspectBuffer(buildSyntheticPeBytesForTest(0x014c, 0x010b, 3, false), 'header-sintetis-x86.bin');
+      const corrupt = new Uint8Array(512);
+      corrupt.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], 0);
+      corrupt[26] = 9;
+      await inspectBuffer(corrupt, 'sample-corrupt.msi');
     }
   };
 
   const handleAttemptLaunch = () => {
-    if (!peResult) return;
-    if (!runtimeReady || !peResult.executionPlan.supported) {
+    if (!pkgResult) return;
+    if (pkgResult.compatibilityVerdict === 'MSIEXEC_UNAVAILABLE') {
       setLaunchNotice(
-        `Eksekusi diblokir: ${peResult.executionPlan.reason} Alternatif: pastikan seluruh komponen inti (Wine, Box64, Mesa/Vulkan) terpasang dan terverifikasi pada APK Android 10+ arm64-v8a.`
+        'Fitur Windows Installer (msiexec) belum tersedia pada runtime Wine yang terpasang. ' +
+          pkgResult.alternatives.join(' ')
       );
       return;
     }
-    if (hasNativeLauncher && window.NexoraAndroidBridge?.launchWindowsExe) {
+    if (!runtimeReady || pkgResult.compatibilityVerdict !== 'READY') {
+      const reasons = pkgResult.blockers.join(' ');
+      const alts = pkgResult.alternatives.join(' ');
+      setLaunchNotice(
+        `${pkgResult.compatibilityLabel}: ${reasons || 'runtime belum siap.'}${alts ? ` Solusi: ${alts}` : ''}`
+      );
+      return;
+    }
+    if (hasNativeLauncher) {
       if (!nativeExePath.trim()) {
-        setLaunchNotice('Masukkan path lengkap berkas .EXE di penyimpanan perangkat Android sebelum menjalankan.');
+        setLaunchNotice('Masukkan path lengkap berkas (.exe, .msi, .bat, atau .cmd) di penyimpanan perangkat Android sebelum menjalankan.');
         return;
       }
-      try {
-        const raw = window.NexoraAndroidBridge.launchWindowsExe(nativeExePath.trim());
-        const parsed = JSON.parse(raw) as {
-          status?: string;
-          pid?: number;
-          reasons?: string[];
-          alternatives?: string[];
-        };
-        if (parsed.status === 'launched') {
-          setLaunchNotice(`Proses Wine/Box64 dijalankan (PID ${parsed.pid ?? '-'}).`);
-        } else {
-          const reasons = (parsed.reasons ?? []).join(' ');
-          const alts = (parsed.alternatives ?? []).join(' ');
-          setLaunchNotice(`Eksekusi diblokir: ${reasons || 'runtime belum siap.'} ${alts ? `Alternatif: ${alts}` : ''}`);
-        }
-      } catch {
-        setLaunchNotice('Gagal membaca respons dari native EXE launcher.');
+      const mode = pkgResult.isInstaller ? 'install' : 'run';
+      const outcome = executeWindowsPackageViaBridge(
+        { ...pkgResult, filePath: nativeExePath.trim() },
+        mode,
+        createInstallId()
+      );
+      if (outcome.status === 'running') {
+        setLaunchNotice(`Proses Wine/Box64 dijalankan (PID ${outcome.pid ?? '-'}).`);
+      } else if (outcome.status === 'succeeded') {
+        setLaunchNotice(`Instalasi selesai dengan exit code ${outcome.exitCode ?? 0}.`);
+      } else {
+        const reasons = outcome.errorReasons.join(' ');
+        const alts = outcome.alternatives.join(' ');
+        setLaunchNotice(`${outcome.phaseLabel}: ${reasons || outcome.message}${alts ? ` Solusi: ${alts}` : ''}`);
       }
       return;
     }
     setLaunchNotice(
-      'Eksekusi native tidak tersedia pada browser preview. Jalankan melalui APK Android 10+ arm64-v8a dengan runtime terverifikasi.'
+      'Eksekusi native tidak tersedia pada browser preview. Jalankan melalui APK Android 10+ dengan runtime terverifikasi.'
     );
   };
+
+  const verdictColorClass =
+    !pkgResult
+      ? 'text-slate-500'
+      : pkgResult.compatibilityVerdict === 'READY'
+        ? 'text-emerald-600 dark:text-emerald-400'
+        : pkgResult.compatibilityVerdict === 'UNSUPPORTED'
+          ? 'text-rose-600 dark:text-rose-400'
+          : 'text-amber-700 dark:text-amber-300';
 
   return (
     <div className="space-y-4">
@@ -357,91 +408,115 @@ export function WindowsExeLauncherTab({
           <div>
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
               <Cpu className="w-4 h-4 text-sky-400" />
-              Jalankan Aplikasi Windows (.EXE)
+              Jalankan &amp; Instal Paket Windows (.EXE / .MSI / .BAT / .CMD)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Pilih file .EXE — NEXORA otomatis mendeteksi arsitektur, memilih backend yang kompatibel, dan menyiapkan lingkungan aplikasi terisolasi.
+              NEXORA memeriksa header biner sebenarnya (PE untuk EXE, OLE CFB untuk MSI, dan teks untuk BAT/CMD) serta ketersediaan msiexec di runtime Wine.
             </p>
           </div>
           <label className="artdesk-btn-primary h-9.5 px-4 rounded-xl text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 self-start">
             <FileUp className="w-3.5 h-3.5" />
-            Pilih File .EXE
+            Pilih Paket Windows
             <input
               type="file"
-              accept=".exe,.dll,.sys,.bin"
+              accept=".exe,.msi,.bat,.cmd,.dll,.sys,.bin"
               onChange={handleUpload}
               className="hidden"
             />
           </label>
         </div>
 
-        {peResult ? (
+        {pkgResult ? (
           <div className="rounded-2xl border border-slate-200 dark:border-blue-400/20 bg-slate-50/80 dark:bg-[#070f2b]/75 divide-y divide-slate-200 dark:divide-blue-400/15 overflow-hidden">
             <div className="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
               <div className="min-w-0">
                 <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                  {peResult.fileName}
+                  {pkgResult.fileName}
                 </div>
                 <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
-                  {formatBytes(peResult.sizeBytes)} · {peResult.formatLabel} · Machine {peResult.machineHex}
+                  {formatBytes(pkgResult.sizeBytes)} · {pkgResult.kindLabel}
+                  {peResult ? ` · Machine ${peResult.machineHex}` : ''}
+                  {pkgResult.msi?.templateRaw ? ` · Template ${pkgResult.msi.templateRaw}` : ''}
                 </div>
               </div>
-              <span
-                className={`text-xs font-mono font-semibold whitespace-nowrap ${
-                  peResult.executionPlan.verdict === 'UNSUPPORTED'
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : 'text-amber-700 dark:text-amber-300'
-                }`}
-              >
-                {peResult.executionPlan.verdictLabel}
+              <span className={`text-xs font-mono font-semibold whitespace-nowrap ${verdictColorClass}`}>
+                {pkgResult.compatibilityLabel}
               </span>
             </div>
 
+            {pkgResult.extensionMismatchNote && (
+              <div className="px-4 py-2.5 bg-amber-500/10 text-[11.5px] text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <span>{pkgResult.extensionMismatchNote}</span>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 text-xs">
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Format File</div>
+                <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                  {pkgResult.kindLabel}
+                </div>
+              </div>
               <div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">Arsitektur</div>
                 <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
-                  {peResult.architectureLabel}
+                  {pkgResult.architectureLabel}
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Tipe Image</div>
-                <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
-                  {peResult.isValidPe ? (peResult.isDll ? 'DLL Library' : 'EXE Image') : 'Invalid'}
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Status Kompatibilitas</div>
+                <div className={`font-semibold mt-0.5 ${verdictColorClass}`}>
+                  {pkgResult.compatibilityLabel}
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Subsystem</div>
-                <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
-                  {peResult.subsystemLabel}
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {pkgResult.kind === 'MSI_INSTALLER' ? 'Struktur OLE / msiexec' : 'Detail Image'}
                 </div>
-              </div>
-              <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Sections</div>
-                <div className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white mt-0.5">
-                  {peResult.sectionCount}
+                <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                  {pkgResult.kind === 'MSI_INSTALLER'
+                    ? pkgResult.msi?.isValidCfbStructure
+                      ? `CFB v${pkgResult.msi.cfbMajorVersion ?? '?'} · ${pkgResult.runtime.msiexecReady === true ? 'msiexec OK' : pkgResult.runtime.msiexecReady === false ? 'msiexec N/A' : 'Cek APK'}`
+                      : 'CFB Tidak Valid'
+                    : peResult
+                      ? `${peResult.subsystemLabel} · ${peResult.sectionCount} sec`
+                      : pkgResult.installerFamilyLabel}
                 </div>
               </div>
             </div>
 
             <div className="p-4 space-y-2.5 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div>
-                  <span className="text-slate-500 dark:text-slate-400">Backend: </span>
-                  <span className="font-medium text-slate-900 dark:text-white">
-                    {peResult.executionPlan.requiredBackend}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-500 dark:text-slate-400">Translasi CPU: </span>
-                  <span className="font-medium text-slate-900 dark:text-white">
-                    {peResult.executionPlan.translationAdapter}
-                  </span>
-                </div>
-              </div>
               <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                {peResult.executionPlan.reason}
+                {pkgResult.description}
               </p>
+
+              {pkgResult.blockers.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 space-y-1 text-[11.5px]">
+                  <div className="font-semibold text-amber-800 dark:text-amber-200">
+                    Penyebab Kegagalan
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5 text-amber-900 dark:text-amber-100">
+                    {pkgResult.blockers.map((b, i) => (
+                      <li key={i}>{b}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {pkgResult.alternatives.length > 0 && pkgResult.compatibilityVerdict !== 'READY' && (
+                <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-400/25 space-y-1 text-[11.5px]">
+                  <div className="font-semibold text-sky-800 dark:text-sky-200">
+                    Solusi yang Dapat Dilakukan
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5 text-slate-700 dark:text-sky-100">
+                    {pkgResult.alternatives.map((a, i) => (
+                      <li key={i}>{a}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {autoContainer && (
                 <div className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-400/25 text-[11px] text-slate-700 dark:text-sky-100 flex flex-wrap items-center gap-x-3 gap-y-1">
                   <span className="font-semibold text-sky-700 dark:text-sky-200">
@@ -458,20 +533,20 @@ export function WindowsExeLauncherTab({
               )}
               {showAdvanced && (
                 <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 break-all">
-                  SHA-256: {hashing ? 'Menghitung...' : peHash || '—'}
+                  SHA-256: {hashing ? 'Menghitung...' : pkgHash || '—'}
                 </div>
               )}
 
               {hasNativeLauncher && runtimeReady && showAdvanced && (
                 <label className="block space-y-1 pt-1">
                   <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                    Path Berkas .EXE di Perangkat Android
+                    Path Berkas Paket Windows di Perangkat Android
                   </span>
                   <input
                     type="text"
                     value={nativeExePath}
                     onChange={(e) => setNativeExePath(e.target.value)}
-                    placeholder="/storage/emulated/0/Download/app.exe"
+                    placeholder="/storage/emulated/0/Download/app.msi"
                     className="w-full h-9 px-3 rounded-xl bg-white dark:bg-[#070f2b] border border-slate-300 dark:border-blue-400/25 font-mono text-[11px] text-slate-900 dark:text-white"
                   />
                 </label>
@@ -482,14 +557,18 @@ export function WindowsExeLauncherTab({
                   type="button"
                   onClick={handleAttemptLaunch}
                   className={
-                    runtimeReady && peResult.executionPlan.supported
+                    runtimeReady && pkgResult.compatibilityVerdict === 'READY'
                       ? 'artdesk-btn-open h-9.5 px-4 rounded-xl text-white text-xs font-semibold whitespace-nowrap cursor-pointer'
                       : 'h-9 px-4 rounded-xl border border-rose-400/45 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-200 text-xs font-medium whitespace-nowrap cursor-pointer'
                   }
                 >
-                  {runtimeReady && peResult.executionPlan.supported
-                    ? 'Jalankan Aplikasi'
-                    : 'Belum Dapat Dijalankan'}
+                  {runtimeReady && pkgResult.compatibilityVerdict === 'READY'
+                    ? pkgResult.isInstaller
+                      ? 'Instal Paket'
+                      : 'Jalankan Aplikasi'
+                    : pkgResult.compatibilityVerdict === 'MSIEXEC_UNAVAILABLE'
+                      ? 'msiexec Belum Tersedia'
+                      : 'Belum Dapat Dijalankan'}
                 </button>
               </div>
               {launchNotice && (
@@ -503,10 +582,10 @@ export function WindowsExeLauncherTab({
         ) : (
           <div className="p-7 rounded-2xl border border-dashed border-slate-300 dark:border-blue-400/25 text-center space-y-1.5">
             <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-              Pilih file .EXE untuk mulai
+              Pilih file .EXE, .MSI, .BAT, atau .CMD untuk mulai
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              NEXORA memeriksa kompatibilitas secara otomatis tanpa konfigurasi manual.
+              NEXORA memeriksa header biner, arsitektur, dan ketersediaan runtime/msiexec secara otomatis.
             </p>
           </div>
         )}
@@ -526,24 +605,33 @@ export function WindowsExeLauncherTab({
         <div className="space-y-4">
           <div className="artdesk-card rounded-2xl p-3.5 flex flex-wrap items-center gap-2 text-xs">
             <span className="text-[11px] text-slate-500 dark:text-slate-400 mr-1">
-              Uji header parser sintetis (256 B):
+              Uji parser paket sintetis:
             </span>
-            {(['arm64', 'x64', 'x86'] as const).map((arch) => (
+            {(
+              [
+                { id: 'arm64', label: 'EXE ARM64' },
+                { id: 'x64', label: 'EXE x64' },
+                { id: 'x86', label: 'EXE x86' },
+                { id: 'msi-x64', label: 'MSI x64' },
+                { id: 'msi-x86', label: 'MSI x86' },
+                { id: 'msi-corrupt', label: 'MSI Corrupt' },
+              ] as const
+            ).map((item) => (
               <button
-                key={arch}
+                key={item.id}
                 type="button"
-                onClick={() => handleSynthetic(arch)}
+                onClick={() => handleSynthetic(item.id)}
                 className="h-8 px-3 rounded-xl border border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/12 text-xs font-medium text-slate-800 dark:text-slate-100 whitespace-nowrap cursor-pointer"
               >
-                PE {arch.toUpperCase()}
+                {item.label}
               </button>
             ))}
           </div>
 
           <WindowsContainerManagerSection
             runtimeReady={runtimeReady}
-            exePath={nativeExePath || peResult?.fileName || ''}
-            detectedArch={peResult?.architecture ?? 'UNKNOWN'}
+            exePath={nativeExePath || pkgResult?.fileName || ''}
+            detectedArch={pkgResult?.architecture ?? 'UNKNOWN'}
           />
         </div>
       )}

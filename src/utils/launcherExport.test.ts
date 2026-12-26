@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  classifyApkAssetAbi,
   detectBinaryFormat,
+  downloadAndVerifyApkAsset,
   downloadVerifiedBinaryArtifact,
   fetchLatestExportArtifacts,
   findReleaseAssetForFormat,
+  findReleaseAssetsByAbi,
   formatExportSize,
   sanitizeDownloadFileName,
   type GitHubReleaseRaw,
@@ -112,3 +115,77 @@ test('formatExportSize and sanitizeDownloadFileName handle edge cases cleanly', 
   assert.equal(sanitizeDownloadFileName('../../evil name?.apk', 'fallback.apk'), 'evil_name_.apk');
   assert.equal(sanitizeDownloadFileName('', 'fallback.apk'), 'fallback.apk');
 });
+
+test('findReleaseAssetsByAbi separates ARM64 and ARMv7 debug APKs and blocks untrusted hosts', () => {
+  assert.equal(classifyApkAssetAbi('NEXORA-ARM64-debug.apk'), 'arm64-v8a');
+  assert.equal(classifyApkAssetAbi('NEXORA-ARMv7-32bit-debug.apk'), 'armeabi-v7a');
+  assert.equal(classifyApkAssetAbi('NEXORA-universal.apk'), null);
+
+  const releases: GitHubReleaseRaw[] = [
+    {
+      tag_name: 'v0.2.0-debug',
+      assets: [
+        {
+          name: 'NEXORA-ARM64-debug.apk',
+          size: 24_000_000,
+          browser_download_url:
+            'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.2.0-debug/NEXORA-ARM64-debug.apk',
+        },
+        {
+          name: 'NEXORA-ARMv7-32bit-debug.apk',
+          size: 22_000_000,
+          browser_download_url:
+            'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.2.0-debug/NEXORA-ARMv7-32bit-debug.apk',
+        },
+        {
+          name: 'NEXORA-ARM64-release.apk',
+          size: 19_000_000,
+          browser_download_url: 'https://untrusted.example.com/NEXORA-ARM64-release.apk',
+        },
+      ],
+    },
+  ];
+
+  const map = findReleaseAssetsByAbi(releases, 'debug');
+  assert.equal(map.arm64?.fileName, 'NEXORA-ARM64-debug.apk');
+  assert.equal(map.arm64?.abi, 'arm64-v8a');
+  assert.equal(map.armv7?.fileName, 'NEXORA-ARMv7-32bit-debug.apk');
+  assert.equal(map.armv7?.abi, 'armeabi-v7a');
+});
+
+test('downloadAndVerifyApkAsset blocks untrusted hosts and SHA-256 mismatches', async () => {
+  const untrusted = await downloadAndVerifyApkAsset({
+    format: 'apk',
+    fileName: 'NEXORA-ARM64-debug.apk',
+    sizeBytes: 100,
+    downloadUrl: 'https://evil.example.com/NEXORA-ARM64-debug.apk',
+    releaseTag: 'v1',
+    publishedAt: null,
+    sha256: null,
+    contentType: null,
+    abi: 'arm64-v8a',
+  });
+  assert.equal(untrusted.ok, false);
+  assert.match(untrusted.error ?? '', /HTTPS/i);
+
+  const mismatch = await downloadAndVerifyApkAsset(
+    {
+      format: 'apk',
+      fileName: 'NEXORA-ARM64-debug.apk',
+      sizeBytes: 5,
+      downloadUrl:
+        'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v1/NEXORA-ARM64-debug.apk',
+      releaseTag: 'v1',
+      publishedAt: null,
+      sha256: '0'.repeat(64),
+      contentType: null,
+      abi: 'arm64-v8a',
+    },
+    undefined,
+    async () => new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14]), { status: 200 })
+  );
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.sha256Status, 'MISMATCH');
+  assert.ok(mismatch.computedSha256);
+});
+

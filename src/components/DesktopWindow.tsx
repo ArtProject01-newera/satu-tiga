@@ -212,14 +212,20 @@ export function DesktopWindow({
       }}
       onPointerDown={() => onFocus(win.id)}
       className={`fixed flex flex-col overflow-hidden text-slate-900 dark:text-slate-100 ${
-        win.appId === 'settings' ? 'nexora-settings-window' : 'nexora-glass'
+        win.appId === 'gaming'
+          ? 'nexora-booster-frame bg-[#08040b] text-slate-100'
+          : win.appId === 'settings'
+            ? 'nexora-settings-window'
+            : 'nexora-glass'
       } ${
         isMaximized ? 'rounded-none border-x-0 border-t-0' : 'rounded-2xl'
       } ${
         isActive && lifecycleState === 'resumed'
-          ? win.appId === 'settings'
-            ? 'shadow-[0_24px_60px_rgba(15,23,42,0.22)] ring-1 ring-white/60 dark:ring-sky-300/35'
-            : 'nexora-neon-focus'
+          ? win.appId === 'gaming'
+            ? 'opacity-100'
+            : win.appId === 'settings'
+              ? 'shadow-[0_24px_60px_rgba(15,23,42,0.22)] ring-1 ring-white/60 dark:ring-sky-300/35'
+              : 'nexora-neon-focus'
           : 'opacity-95 shadow-xl shadow-black/30'
       } ${animationsEnabled ? 'animate-nexora-window transition-shadow duration-150' : ''}`}
     >
@@ -232,19 +238,40 @@ export function DesktopWindow({
         onDoubleClick={() => {
           onToggleMaximize(win.id);
         }}
-        className={`h-10 shrink-0 flex items-center justify-between pl-3 pr-1.5 border-b select-none touch-none ${
+        className={`${win.appId === 'gaming' ? 'h-9' : 'h-10'} shrink-0 flex items-center justify-between pl-3 pr-1.5 border-b select-none touch-none ${
           isMaximized ? 'rounded-t-none' : 'rounded-t-2xl'
         } ${
-          win.appId === 'settings'
-            ? 'border-white/40 dark:border-blue-300/15 bg-white/25 dark:bg-[#091532]/38'
-            : isActive
-              ? 'border-blue-400/20 bg-slate-100/80 dark:bg-[#091230]/88'
-              : 'border-blue-400/20 bg-slate-200/65 dark:bg-[#060b20]/82 text-slate-600 dark:text-slate-400'
+          win.appId === 'gaming'
+            ? 'border-fuchsia-500/20 bg-gradient-to-r from-[#13050c] via-[#0c0510] to-[#110619] text-slate-100'
+            : win.appId === 'settings'
+              ? 'border-white/40 dark:border-blue-300/15 bg-white/25 dark:bg-[#091532]/38'
+              : isActive
+                ? 'border-blue-400/20 bg-slate-100/80 dark:bg-[#091230]/88'
+                : 'border-blue-400/20 bg-slate-200/65 dark:bg-[#060b20]/82 text-slate-600 dark:text-slate-400'
         } ${isMaximized ? 'cursor-default' : 'cursor-move'}`}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <AppIcon appId={win.appId} size="sm" />
-          <h2 className="text-xs font-semibold truncate">{win.title}</h2>
+          {win.appId === 'gaming' ? (
+            <>
+              <span className="w-5 h-5 rounded-md bg-gradient-to-br from-red-600 to-rose-800 flex items-center justify-center shrink-0 shadow-[0_0_10px_rgba(220,38,38,0.5)]">
+                <svg viewBox="0 0 24 24" className="w-3 h-3 text-white" fill="currentColor" aria-hidden="true">
+                  <path d="M4 4h4.5l7.5 10.5V4H20v16h-4.5L8 9.5V20H4V4z" />
+                </svg>
+              </span>
+              <span className="text-[11px] font-bold tracking-[0.18em] text-white shrink-0">
+                NEXORA
+              </span>
+              <span className="h-3.5 w-px bg-white/20 shrink-0" aria-hidden="true" />
+              <h2 className="text-[11.5px] font-medium text-slate-200 truncate">
+                {win.title}
+              </h2>
+            </>
+          ) : (
+            <>
+              <AppIcon appId={win.appId} size="sm" />
+              <h2 className="text-xs font-semibold truncate">{win.title}</h2>
+            </>
+          )}
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
@@ -309,7 +336,11 @@ export function DesktopWindow({
       </div>
 
       {/* Window Content */}
-      <div className="flex-1 min-h-0 overflow-hidden bg-white dark:bg-[#060d24]">
+      <div
+        className={`flex-1 min-h-0 overflow-hidden ${
+          win.appId === 'gaming' ? 'bg-[#070409]' : 'bg-white dark:bg-[#060d24]'
+        }`}
+      >
         {children}
       </div>
 

@@ -1126,6 +1126,313 @@ class DualArchitectureEngineTest {
         assertEquals(DualArchStatus.UNSUPPORTED_ARCHITECTURE, decision.status)
         assertNull(decision.selectedAbi)
     }
+
+    @Test
+    fun autoApkDetector_handlesAllThreeArchitectureCasesAndGuards() {
+        val autoDetector = AutoApkDetector()
+
+        // Case A: ARM64 CPU + 64-bit Android OS + Process.is64Bit() == true -> NEXORA-ARM64
+        val caseA = autoDetector.evaluateFromInputs(
+            hardwareCpuArch = "aarch64",
+            supportedAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            supported32BitAbis = listOf("armeabi-v7a"),
+            supported64BitAbis = listOf("arm64-v8a"),
+            processIs64Bit = true,
+            androidApiLevel = 34,
+        )
+        assertEquals(AutoApkCase.ARM64_64BIT_OS, caseA.decisionCase)
+        assertEquals("arm64-v8a", caseA.selectedAbi)
+        assertEquals("NEXORA-ARM64-debug.apk", caseA.selectedApkFileName)
+        assertFalse(caseA.arm64Blocked)
+        assertTrue(autoDetector.guardApkAbiCompatibility(caseA, "arm64-v8a").first)
+        assertFalse(autoDetector.guardApkAbiCompatibility(caseA, "armeabi-v7a").first)
+
+        // Case B: ARMv7-only device -> NEXORA-ARMv7-32bit
+        val caseB = autoDetector.evaluateFromInputs(
+            hardwareCpuArch = "armv7l",
+            supportedAbis = listOf("armeabi-v7a"),
+            supported32BitAbis = listOf("armeabi-v7a"),
+            supported64BitAbis = emptyList(),
+            processIs64Bit = false,
+            androidApiLevel = 29,
+        )
+        assertEquals(AutoApkCase.ARMV7_ONLY, caseB.decisionCase)
+        assertEquals("armeabi-v7a", caseB.selectedAbi)
+        assertEquals("NEXORA-ARMv7-32bit-debug.apk", caseB.selectedApkFileName)
+        assertTrue(caseB.arm64Blocked)
+        assertFalse(autoDetector.guardApkAbiCompatibility(caseB, "arm64-v8a").first)
+
+        // Case C: ARM64 CPU + 32-bit Android OS -> MUST pick ARMv7, NEVER ARM64
+        val caseC = autoDetector.evaluateFromInputs(
+            hardwareCpuArch = "aarch64",
+            supportedAbis = listOf("armeabi-v7a"),
+            supported32BitAbis = listOf("armeabi-v7a"),
+            supported64BitAbis = emptyList(),
+            processIs64Bit = false,
+            androidApiLevel = 31,
+        )
+        assertEquals(AutoApkCase.ARM64_CPU_32BIT_OS, caseC.decisionCase)
+        assertEquals("armeabi-v7a", caseC.selectedAbi)
+        assertEquals("NEXORA-ARMv7-32bit-debug.apk", caseC.selectedApkFileName)
+        assertTrue(caseC.arm64Blocked)
+        assertFalse(autoDetector.guardApkAbiCompatibility(caseC, "arm64-v8a").first)
+        assertTrue(autoDetector.guardApkAbiCompatibility(caseC, "armeabi-v7a").first)
+
+        // Verify SHA-256 constant-time helper
+        val tmp = java.nio.file.Files.createTempFile("nexora-auto-apk", ".bin").toFile()
+        try {
+            tmp.writeBytes("nexora-apk-check".toByteArray())
+            val digest = autoDetector.computeSha256Hex(tmp)
+            assertTrue(autoDetector.verifySha256(tmp, digest).first)
+            assertFalse(autoDetector.verifySha256(tmp, "0".repeat(64)).first)
+        } finally {
+            tmp.delete()
+        }
+
+        // Verify HTTPS download host allowlist
+        assertTrue(autoDetector.isAllowedDownloadUrl("https://github.com/ArtProject01-newera/satu-tiga/releases/download/v1/NEXORA-ARM64-debug.apk"))
+        assertTrue(autoDetector.isAllowedDownloadUrl("https://objects.githubusercontent.com/example/NEXORA-ARMv7-32bit-debug.apk"))
+        assertFalse(autoDetector.isAllowedDownloadUrl("http://github.com/ArtProject01-newera/satu-tiga/releases/download/v1/NEXORA-ARM64-debug.apk"))
+        assertFalse(autoDetector.isAllowedDownloadUrl("https://evil.example.com/fake.apk"))
+    }
+}
+`,
+  },
+  {
+    path: 'runtime/builtin/src/main/java/com/nexora/runtime/builtin/AutoApkDetector.kt',
+    module: ':runtime:builtin',
+    language: 'kotlin',
+    description:
+      'Detektor APK otomatis berbasis Build.SUPPORTED_ABIS, SUPPORTED_32_BIT_ABIS, SUPPORTED_64_BIT_ABIS, dan Process.is64Bit() lengkap dengan validasi SHA-256 dan proteksi ABI.',
+    content: `package com.nexora.runtime.builtin
+
+import android.os.Build
+import android.os.Process
+import java.io.File
+import java.net.URI
+import java.security.MessageDigest
+import java.util.Locale
+
+enum class AutoApkCase {
+    ARM64_64BIT_OS,
+    ARMV7_ONLY,
+    ARM64_CPU_32BIT_OS,
+    UNSUPPORTED,
+}
+
+data class AutoApkDetectionReport(
+    val decisionCase: AutoApkCase,
+    val hardwareCpuArch: String,
+    val androidOsBitness: String,
+    val processIs64Bit: Boolean,
+    val supportedAbis: List<String>,
+    val supported32BitAbis: List<String>,
+    val supported64BitAbis: List<String>,
+    val androidApiLevel: Int,
+    val selectedAbi: String?,
+    val selectedApkFileName: String?,
+    val arm64Blocked: Boolean,
+    val compatible: Boolean,
+    val reason: String,
+) {
+    fun toJsonString(): String {
+        fun quote(value: String?): String =
+            if (value == null) "null"
+            else "\\"" + value.replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"") + "\\""
+        fun jsonList(values: List<String>): String =
+            values.joinToString(prefix = "[", postfix = "]") { quote(it) }
+        return "{" +
+            "\\"decisionCase\\":" + quote(decisionCase.name) + "," +
+            "\\"hardwareCpuArch\\":" + quote(hardwareCpuArch) + "," +
+            "\\"androidOsBitness\\":" + quote(androidOsBitness) + "," +
+            "\\"processIs64Bit\\":" + processIs64Bit + "," +
+            "\\"supportedAbis\\":" + jsonList(supportedAbis) + "," +
+            "\\"supported32BitAbis\\":" + jsonList(supported32BitAbis) + "," +
+            "\\"supported64BitAbis\\":" + jsonList(supported64BitAbis) + "," +
+            "\\"androidApiLevel\\":" + androidApiLevel + "," +
+            "\\"selectedAbi\\":" + quote(selectedAbi) + "," +
+            "\\"selectedApkFileName\\":" + quote(selectedApkFileName) + "," +
+            "\\"arm64Blocked\\":" + arm64Blocked + "," +
+            "\\"compatible\\":" + compatible + "," +
+            "\\"reason\\":" + quote(reason) +
+            "}"
+    }
+}
+
+class AutoApkDetector {
+    fun detectDevice(): AutoApkDetectionReport = evaluateFromInputs(
+        hardwareCpuArch = System.getProperty("os.arch").orEmpty(),
+        supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty(),
+        supported32BitAbis = Build.SUPPORTED_32_BIT_ABIS?.toList().orEmpty(),
+        supported64BitAbis = Build.SUPPORTED_64_BIT_ABIS?.toList().orEmpty(),
+        processIs64Bit = Process.is64Bit(),
+        androidApiLevel = Build.VERSION.SDK_INT,
+    )
+
+    fun evaluateFromInputs(
+        hardwareCpuArch: String,
+        supportedAbis: List<String>,
+        supported32BitAbis: List<String>,
+        supported64BitAbis: List<String>,
+        processIs64Bit: Boolean,
+        androidApiLevel: Int,
+        channel: String = "debug",
+    ): AutoApkDetectionReport {
+        val normAll = supportedAbis.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val norm32 = supported32BitAbis.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val norm64 = supported64BitAbis.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+        val lowerCpu = hardwareCpuArch.lowercase(Locale.US)
+        val cpuIsArm64 = lowerCpu.contains("arm64") || lowerCpu.contains("aarch64") || lowerCpu.contains("armv8") ||
+            normAll.any { it.equals("arm64-v8a", ignoreCase = true) } ||
+            norm64.any { it.equals("arm64-v8a", ignoreCase = true) }
+        val osSupportsArm64 = normAll.any { it.equals("arm64-v8a", ignoreCase = true) } &&
+            norm64.any { it.equals("arm64-v8a", ignoreCase = true) }
+        val supportsArmv7 = normAll.any { it.equals("armeabi-v7a", ignoreCase = true) } ||
+            norm32.any { it.equals("armeabi-v7a", ignoreCase = true) }
+
+        val arm64File = if (channel == "release") "NEXORA-ARM64.apk" else "NEXORA-ARM64-debug.apk"
+        val armv7File = if (channel == "release") "NEXORA-ARMv7-32bit.apk" else "NEXORA-ARMv7-32bit-debug.apk"
+
+        if (androidApiLevel in 1..28) {
+            return AutoApkDetectionReport(
+                decisionCase = AutoApkCase.UNSUPPORTED,
+                hardwareCpuArch = hardwareCpuArch.ifBlank { "unknown" },
+                androidOsBitness = if (osSupportsArm64) "64-bit" else "32-bit",
+                processIs64Bit = processIs64Bit,
+                supportedAbis = normAll,
+                supported32BitAbis = norm32,
+                supported64BitAbis = norm64,
+                androidApiLevel = androidApiLevel,
+                selectedAbi = null,
+                selectedApkFileName = null,
+                arm64Blocked = true,
+                compatible = false,
+                reason = "Android API \$androidApiLevel berada di bawah minimum API 29 (Android 10).",
+            )
+        }
+
+        // Case A: ARM64 CPU + Android OS 64-bit + Process.is64Bit() == true
+        if (osSupportsArm64 && processIs64Bit) {
+            return AutoApkDetectionReport(
+                decisionCase = AutoApkCase.ARM64_64BIT_OS,
+                hardwareCpuArch = hardwareCpuArch.ifBlank { "arm64-v8a" },
+                androidOsBitness = "64-bit",
+                processIs64Bit = true,
+                supportedAbis = normAll,
+                supported32BitAbis = norm32,
+                supported64BitAbis = norm64,
+                androidApiLevel = androidApiLevel,
+                selectedAbi = "arm64-v8a",
+                selectedApkFileName = arm64File,
+                arm64Blocked = false,
+                compatible = true,
+                reason = "CPU & OS Android mendukung 64-bit (arm64-v8a) dan Process.is64Bit() = true.",
+            )
+        }
+
+        // Case C: ARM64 CPU but Android OS is only 32-bit (never select ARM64!)
+        if (cpuIsArm64 && supportsArmv7 && (!osSupportsArm64 || !processIs64Bit)) {
+            return AutoApkDetectionReport(
+                decisionCase = AutoApkCase.ARM64_CPU_32BIT_OS,
+                hardwareCpuArch = hardwareCpuArch.ifBlank { "aarch64" },
+                androidOsBitness = "32-bit",
+                processIs64Bit = processIs64Bit,
+                supportedAbis = normAll,
+                supported32BitAbis = norm32,
+                supported64BitAbis = norm64,
+                androidApiLevel = androidApiLevel,
+                selectedAbi = "armeabi-v7a",
+                selectedApkFileName = armv7File,
+                arm64Blocked = true,
+                compatible = true,
+                reason = "CPU ARM64 terdeteksi, tetapi Android OS hanya 32-bit. Memilih ARMv7 dan memblokir ARM64.",
+            )
+        }
+
+        // Case B: ARMv7-only device
+        if (supportsArmv7) {
+            return AutoApkDetectionReport(
+                decisionCase = AutoApkCase.ARMV7_ONLY,
+                hardwareCpuArch = hardwareCpuArch.ifBlank { "armeabi-v7a" },
+                androidOsBitness = "32-bit",
+                processIs64Bit = processIs64Bit,
+                supportedAbis = normAll,
+                supported32BitAbis = norm32,
+                supported64BitAbis = norm64,
+                androidApiLevel = androidApiLevel,
+                selectedAbi = "armeabi-v7a",
+                selectedApkFileName = armv7File,
+                arm64Blocked = true,
+                compatible = true,
+                reason = "Perangkat hanya mendukung ABI armeabi-v7a (32-bit).",
+            )
+        }
+
+        return AutoApkDetectionReport(
+            decisionCase = AutoApkCase.UNSUPPORTED,
+            hardwareCpuArch = hardwareCpuArch.ifBlank { "unknown" },
+            androidOsBitness = if (osSupportsArm64) "64-bit" else "32-bit",
+            processIs64Bit = processIs64Bit,
+            supportedAbis = normAll,
+            supported32BitAbis = norm32,
+            supported64BitAbis = norm64,
+            androidApiLevel = androidApiLevel,
+            selectedAbi = null,
+            selectedApkFileName = null,
+            arm64Blocked = true,
+            compatible = false,
+            reason = "Perangkat tidak mendukung arm64-v8a maupun armeabi-v7a.",
+        )
+    }
+
+    fun guardApkAbiCompatibility(
+        report: AutoApkDetectionReport,
+        candidateApkAbi: String,
+    ): Pair<Boolean, String> {
+        val target = candidateApkAbi.trim().lowercase(Locale.US)
+        if (!report.compatible || report.selectedAbi == null) {
+            return false to "Perangkat tidak didukung untuk APK NEXORA."
+        }
+        if (target == "arm64-v8a" && report.arm64Blocked) {
+            return false to "APK ARM64 diblokir karena Android OS tidak mendukung 64-bit secara penuh."
+        }
+        if (target != report.selectedAbi.lowercase(Locale.US)) {
+            return false to "APK \$candidateApkAbi tidak cocok dengan arsitektur terpilih (\${report.selectedAbi})."
+        }
+        return true to "APK \$candidateApkAbi cocok dengan perangkat."
+    }
+
+    fun isAllowedDownloadUrl(rawUrl: String): Boolean = runCatching {
+        val uri = URI(rawUrl.trim())
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+        val host = uri.host?.lowercase(Locale.US).orEmpty()
+        host == "github.com" || host == "objects.githubusercontent.com" ||
+            host == "release-assets.githubusercontent.com" || host.endsWith(".githubusercontent.com")
+    }.getOrDefault(false)
+
+    fun computeSha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(16 * 1024)
+            var read = input.read(buf)
+            while (read > 0) {
+                digest.update(buf, 0, read)
+                read = input.read(buf)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun verifySha256(file: File, expectedSha256: String): Pair<Boolean, String> {
+        val expected = expectedSha256.trim().lowercase(Locale.US)
+        if (!Regex("^[0-9a-f]{64}$").matches(expected)) {
+            return false to "Digest SHA-256 pembanding tidak valid."
+        }
+        val actual = computeSha256Hex(file).lowercase(Locale.US)
+        val ok = MessageDigest.isEqual(actual.toByteArray(Charsets.US_ASCII), expected.toByteArray(Charsets.US_ASCII))
+        return if (ok) true to actual else false to "SHA-256 tidak cocok (actual=\$actual)."
+    }
 }
 `,
   },
