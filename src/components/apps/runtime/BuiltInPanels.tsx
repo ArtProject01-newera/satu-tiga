@@ -18,14 +18,20 @@ import type { GpuProbeResult } from '../../../data/types';
 import { formatBytes } from '../../../utils/cryptoAndApk';
 import {
   ANDROID_RUNTIME_ENGINE_AUDIT,
-  BUILT_IN_ENGINE_COMPONENTS,
   UPSTREAM_NOTICES,
   WINLATOR_ARCHITECTURE_REFERENCE,
   evaluateBuiltInCatalogReadiness,
   getComponentVerificationStatus,
   selectAutoGraphicsBackend,
+  type BuiltInEngineComponent,
   type ComponentVerificationStatus,
 } from '../../../utils/builtInRuntimeCatalog';
+import {
+  detectActualRuntimeArchitecture,
+  getEmbeddedManifestForAbi,
+  toBuiltInEngineComponents,
+  type ActualRuntimeArchitecture,
+} from '../../../utils/dynamicRuntimeManifest';
 import {
   inspectElfBytes,
   inspectRuntimeBundleZip,
@@ -49,6 +55,9 @@ const COMPONENT_STATUS_BADGE: Record<ComponentVerificationStatus, string> = {
 
 export interface BuiltInComponentsPanelProps {
   gpu: GpuProbeResult;
+  activeArch?: ActualRuntimeArchitecture;
+  dynamicComponents?: BuiltInEngineComponent[];
+  manifestFileName?: string;
   verifiedIds?: readonly string[];
   failedIds?: readonly string[];
   activeState?: RuntimeInstallState;
@@ -59,6 +68,9 @@ export interface BuiltInComponentsPanelProps {
 
 export function BuiltInComponentsPanel({
   gpu,
+  activeArch,
+  dynamicComponents,
+  manifestFileName,
   verifiedIds = [],
   failedIds = [],
   activeState,
@@ -66,8 +78,29 @@ export function BuiltInComponentsPanel({
   onDownloadComponent,
   onRepairRuntime,
 }: BuiltInComponentsPanelProps) {
+  const resolvedArch = useMemo(
+    () => activeArch ?? detectActualRuntimeArchitecture(),
+    [activeArch]
+  );
+  const isArmv7 = resolvedArch.activeAbi === 'armeabi-v7a';
+  const activeComponents = useMemo(() => {
+    const source =
+      dynamicComponents ??
+      toBuiltInEngineComponents(getEmbeddedManifestForAbi(resolvedArch.activeAbi));
+    return source.filter((c) =>
+      isArmv7
+        ? c.androidAbi === 'armeabi-v7a' &&
+          c.role !== 'cpu_translation_x64' &&
+          !c.id.toLowerCase().includes('box64')
+        : c.androidAbi === 'arm64-v8a'
+    );
+  }, [dynamicComponents, resolvedArch.activeAbi, isArmv7]);
+  const activeManifestLabel = manifestFileName ?? resolvedArch.manifestFileName;
   const autoGpu = useMemo(() => selectAutoGraphicsBackend(gpu), [gpu]);
-  const readiness = useMemo(() => evaluateBuiltInCatalogReadiness(), []);
+  const readiness = useMemo(
+    () => evaluateBuiltInCatalogReadiness(activeComponents),
+    [activeComponents]
+  );
   const verifiedSet = useMemo(() => new Set(verifiedIds), [verifiedIds]);
   const failedSet = useMemo(() => new Set(failedIds), [failedIds]);
 
@@ -130,16 +163,16 @@ export function BuiltInComponentsPanel({
         </p>
       </section>
 
-      {/* Built-In Component Repository Matrix */}
+      {/* Dynamic Architecture-Specific Component Repository Matrix */}
       <section className="artdesk-card rounded-2xl overflow-hidden">
         <div className="p-4 sm:px-5 border-b border-slate-200 dark:border-blue-400/15 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
               <Layers className="w-4 h-4 text-sky-400" />
-              Repositori Komponen Bawaan (Arsitektur Referensi Winlator)
+              Komponen Runtime ({resolvedArch.shortLabel})
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Seluruh komponen dikelola oleh developer NEXORA di dalam proyek — tanpa URL atau checksum manual dari pengguna.
+              Dimuat dinamis dari <span className="font-mono">{activeManifestLabel}</span> — hanya komponen kompatibel <span className="font-mono">{resolvedArch.activeAbi}</span> yang ditampilkan.
             </p>
           </div>
           <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -149,7 +182,7 @@ export function BuiltInComponentsPanel({
         </div>
 
         <div className="divide-y divide-slate-200 dark:divide-blue-400/15">
-          {BUILT_IN_ENGINE_COMPONENTS.map((comp) => {
+          {activeComponents.map((comp) => {
             let status: ComponentVerificationStatus = getComponentVerificationStatus(
               comp,
               verifiedSet,
@@ -227,30 +260,40 @@ export function BuiltInComponentsPanel({
                   </a>
                   <span>{comp.required ? 'Inti (Wajib)' : 'Opsional'}</span>
                   <span className="opacity-80">{comp.availabilityLabel}</span>
-                  {(comp.id === 'wine-arm64' || comp.id === 'box64-dynarec') && onDownloadComponent && (
-                    <span className="ml-auto inline-flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => onDownloadComponent(comp.id)}
-                        className="h-7 px-2.5 rounded-lg border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-800 dark:text-sky-200 text-[10.5px] font-medium inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
-                      >
-                        <Download className="w-3 h-3" />
-                        {comp.id === 'wine-arm64' ? 'Download Wine' : 'Download Box64'}
-                      </button>
-                      {onRepairRuntime && (
+                  {(comp.id === 'wine-arm64' ||
+                    comp.id === 'box64-dynarec' ||
+                    comp.id === 'wine-arm32' ||
+                    comp.id === 'box86-dynarec') &&
+                    onDownloadComponent && (
+                      <span className="ml-auto inline-flex items-center gap-1.5">
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={onRepairRuntime}
-                          className="h-7 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/25 hover:bg-slate-500/10 text-slate-700 dark:text-slate-200 text-[10.5px] font-medium inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                          onClick={() => onDownloadComponent(comp.id)}
+                          className="h-7 px-2.5 rounded-lg border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-800 dark:text-sky-200 text-[10.5px] font-medium inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
                         >
-                          <Wrench className="w-3 h-3" />
-                          Repair
+                          <Download className="w-3 h-3" />
+                          {comp.id === 'wine-arm32'
+                            ? 'Download Wine 32-bit'
+                            : comp.id === 'box86-dynarec'
+                              ? 'Download Box86'
+                              : comp.id === 'wine-arm64'
+                                ? 'Download Wine'
+                                : 'Download Box64'}
                         </button>
-                      )}
-                    </span>
-                  )}
+                        {onRepairRuntime && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={onRepairRuntime}
+                            className="h-7 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/25 hover:bg-slate-500/10 text-slate-700 dark:text-slate-200 text-[10.5px] font-medium inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Wrench className="w-3 h-3" />
+                            Repair
+                          </button>
+                        )}
+                      </span>
+                    )}
                 </div>
               </div>
             );
@@ -270,7 +313,10 @@ export function BuiltInComponentsPanel({
           <ManifestValidatorPanel />
         </div>
       </details>
-      <AndroidRuntimeAuditPanel />
+      <div className="px-1 pt-1 text-[11px] font-mono text-slate-500 dark:text-slate-400 text-center">
+        {resolvedArch.bottomBarLabel}
+      </div>
+      {!isArmv7 && <AndroidRuntimeAuditPanel />}
     </div>
   );
 }
@@ -641,6 +687,7 @@ export function ManifestValidatorPanel() {
 }
 
 export interface ArchitectureMatrixCardProps {
+  activeAbi?: 'arm64-v8a' | 'armeabi-v7a';
   hostCompatible?: boolean;
   guestReady?: boolean;
   translationAvailable?: boolean;
@@ -650,6 +697,7 @@ export interface ArchitectureMatrixCardProps {
 }
 
 export function ArchitectureMatrixCard({
+  activeAbi,
   hostCompatible,
   guestReady,
   translationAvailable,
@@ -657,21 +705,40 @@ export function ArchitectureMatrixCard({
   guestStatusLabel,
   translationStatusLabel,
 }: ArchitectureMatrixCardProps = {}) {
+  const effectiveAbi = activeAbi ?? detectActualRuntimeArchitecture().activeAbi;
+  const isArmv7 = effectiveAbi === 'armeabi-v7a';
   const columns = [
     {
-      title: '1. Host Android: arm64-v8a',
-      body: (
+      title: isArmv7 ? '1. Host Android: armeabi-v7a' : '1. Host Android: arm64-v8a',
+      body: isArmv7 ? (
+        <>
+          Seluruh binary native Android wajib dikompilasi khusus ABI{' '}
+          <span className="font-mono text-sky-600 dark:text-sky-200">armeabi-v7a</span> (ELF32{' '}
+          <span className="font-mono text-sky-600 dark:text-sky-200">EM_ARM=40</span>) untuk Android 10+ 32-bit.
+        </>
+      ) : (
         <>
           Seluruh binary native Android (JNI, Wine host, translator, driver) wajib dikompilasi khusus ABI{' '}
           <span className="font-mono text-sky-600 dark:text-sky-200">arm64-v8a</span> untuk Android 10+ (API 29).
         </>
       ),
       ok: Boolean(hostCompatible),
-      status: hostStatusLabel ?? (hostCompatible ? 'Kompatibel' : 'Perlu perangkat ARM64 Android 10+'),
+      status:
+        hostStatusLabel ??
+        (hostCompatible
+          ? 'Kompatibel'
+          : isArmv7
+            ? 'Perlu perangkat ARMv7 Android 10+'
+            : 'Perlu perangkat ARM64 Android 10+'),
     },
     {
       title: '2. Windows Guest (EXE)',
-      body: (
+      body: isArmv7 ? (
+        <>
+          Mode ARMv7 32-bit memprioritaskan executable Windows{' '}
+          <span className="font-mono text-sky-600 dark:text-sky-200">x86 (32-bit)</span> melalui Wine 32-bit.
+        </>
+      ) : (
         <>
           Arsitektur EXE <span className="font-mono text-sky-600 dark:text-sky-200">x86_64</span>,{' '}
           <span className="font-mono text-sky-600 dark:text-sky-200">ARM64</span>, atau{' '}
@@ -683,7 +750,12 @@ export function ArchitectureMatrixCard({
     },
     {
       title: '3. Translation Layer',
-      body: (
+      body: isArmv7 ? (
+        <>
+          Executable <span className="font-mono text-sky-600 dark:text-sky-200">x86</span> memakai Wine 32-bit dan{' '}
+          <span className="font-mono text-sky-600 dark:text-sky-200">Box86</span> hanya bila dibutuhkan. Box64 tidak digunakan.
+        </>
+      ) : (
         <>
           EXE <span className="font-mono text-sky-600 dark:text-sky-200">x86_64</span> memerlukan Wine +{' '}
           <span className="font-mono text-sky-600 dark:text-sky-200">Box64</span> (uji bionic, seccomp, W^X). EXE{' '}

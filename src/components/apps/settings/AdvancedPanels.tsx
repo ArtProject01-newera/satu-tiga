@@ -42,6 +42,10 @@ import {
   resolveSmartSetupAction,
   savePersistedSmartSetupState,
 } from '../../../utils/smartSetupAction';
+import {
+  detectActualRuntimeArchitecture,
+  formatArchDebugLogs,
+} from '../../../utils/dynamicRuntimeManifest';
 import { Box64SmartValidatorCard } from './Box64SmartValidatorCard';
 import { RuntimeComponentsManageView } from './RuntimeComponentsManageView';
 import {
@@ -81,6 +85,8 @@ export function RuntimePanel({
   const [manageViewOpen, setManageViewOpen] = useState(false);
   const [manageFeedback, setManageFeedback] = useState<string | null>(null);
   const gpu = useMemo(() => probeBrowserGpu(), []);
+  const runtimeArch = useMemo(() => detectActualRuntimeArchitecture(), []);
+  const isArmv7 = runtimeArch.activeAbi === 'armeabi-v7a';
 
   const pushRuntimeLog = useCallback((level: 'INFO' | 'WARN' | 'ERROR', message: string) => {
     const time = new Date().toLocaleTimeString('id-ID', { hour12: false });
@@ -137,8 +143,9 @@ export function RuntimePanel({
         nativeSnapshot,
         box64Status,
         bridgeAvailable,
+        targetAbi: runtimeArch.activeAbi,
       }),
-    [nativeSnapshot, box64Status, bridgeAvailable]
+    [nativeSnapshot, box64Status, bridgeAvailable, runtimeArch.activeAbi]
   );
 
   const managedComponents = useMemo(
@@ -147,9 +154,19 @@ export function RuntimePanel({
         nativeSnapshot,
         box64Status,
         box64Version,
+        targetAbi: runtimeArch.activeAbi,
       }),
-    [nativeSnapshot, box64Status, box64Version]
+    [nativeSnapshot, box64Status, box64Version, runtimeArch.activeAbi]
   );
+
+  useEffect(() => {
+    const lines = formatArchDebugLogs(runtimeArch);
+    const time = new Date().toLocaleTimeString('id-ID', { hour12: false });
+    setRuntimeLogs((prev) => {
+      if (prev.some((l) => l.message.startsWith('[ARCH] Hardware ABI:'))) return prev;
+      return [...lines.map((message) => ({ time, level: 'INFO', message })), ...prev].slice(0, 36);
+    });
+  }, [runtimeArch]);
 
   useEffect(() => {
     const now = new Date().toISOString();
@@ -185,10 +202,10 @@ export function RuntimePanel({
     }
     const msg =
       action === 'update'
-        ? 'Belum ada rilis binary standalone arm64-v8a terbaru untuk diperbarui.'
+        ? `Belum ada rilis binary standalone ${runtimeArch.activeAbi} terbaru untuk diperbarui.`
         : action === 'repair'
-          ? 'Repair native berjalan di APK Android 10+ arm64-v8a setelah komponen terpasang.'
-          : 'Reinstall membutuhkan paket binary resmi arm64-v8a dengan SHA-256 valid dari CI.';
+          ? `Repair native berjalan di APK Android 10+ ${runtimeArch.shortLabel} setelah komponen terpasang.`
+          : `Reinstall membutuhkan paket binary resmi ${runtimeArch.activeAbi} dengan SHA-256 valid dari CI.`;
     setRuntimeActionMsg(msg);
     pushRuntimeLog('WARN', msg);
   };
@@ -209,7 +226,8 @@ export function RuntimePanel({
       verifiedComponents: verifiedIds,
       downloadedBytes,
       storageUsedBytes: storageBytes,
-      targetAbi: 'arm64-v8a',
+      targetAbi: runtimeArch.activeAbi,
+      manifestFile: runtimeArch.manifestFileName,
       minSdk: 29,
       graphicsPreference: gfxPref,
       hostWebGl: `${gpu.apiDetected} · ${gpu.renderer}`,
@@ -264,8 +282,8 @@ export function RuntimePanel({
       return;
     }
     const msg = isId
-      ? 'Validasi binary native hanya dapat dijalankan pada APK Android 10+ arm64-v8a.'
-      : 'Native binary validation requires the Android 10+ arm64-v8a APK.';
+      ? `Validasi binary native hanya dapat dijalankan pada APK Android 10+ ${runtimeArch.shortLabel}.`
+      : `Native binary validation requires the Android 10+ ${runtimeArch.shortLabel} APK.`;
     setManageFeedback(msg);
     pushRuntimeLog('WARN', msg);
   };
@@ -289,8 +307,8 @@ export function RuntimePanel({
       return;
     }
     const msg = isId
-      ? `Pengunduhan & perbaikan ${componentName} membutuhkan APK Android 10+ arm64-v8a dengan SHA-256 valid.`
-      : `Downloading & repairing ${componentName} requires the Android 10+ arm64-v8a APK with valid SHA-256.`;
+      ? `Pengunduhan & perbaikan ${componentName} membutuhkan APK Android 10+ ${runtimeArch.shortLabel} dengan SHA-256 valid.`
+      : `Downloading & repairing ${componentName} requires the Android 10+ ${runtimeArch.shortLabel} APK with valid SHA-256.`;
     setManageFeedback(msg);
     pushRuntimeLog('WARN', msg);
   };
@@ -314,6 +332,8 @@ export function RuntimePanel({
         isId={isId}
         components={managedComponents}
         bridgeAvailable={bridgeAvailable}
+        archLabel={runtimeArch.shortLabel}
+        manifestFileName={runtimeArch.manifestFileName}
         actionFeedback={manageFeedback}
         onBack={() => setManageViewOpen(false)}
         onValidateRuntime={handleValidateAllRuntime}
@@ -370,7 +390,7 @@ export function RuntimePanel({
           <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
             <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Target ABI</div>
             <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
-              arm64-v8a
+              {runtimeArch.activeAbi}
             </div>
           </div>
           <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
@@ -421,7 +441,9 @@ export function RuntimePanel({
         )}
 
         <div className="divide-y divide-slate-200/70 dark:divide-blue-400/15 text-xs mb-4">
-          {RUNTIME_BACKENDS.map((b) => {
+          {RUNTIME_BACKENDS.filter((b) =>
+            isArmv7 ? b.id !== 'box64-android-validator' && !b.name.toLowerCase().includes('box64') : true
+          ).map((b) => {
             const isBox64 = b.id === 'box64-android-validator';
             const box64Meta = BOX64_STATUS_META[box64Status];
             return (
@@ -429,7 +451,7 @@ export function RuntimePanel({
                 <div className="min-w-0">
                   <div className="font-semibold text-slate-900 dark:text-white">{b.name}</div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    {b.layer} · ABI {b.targetAbi} · {b.licenseRequirement}
+                    {b.layer} · ABI {isArmv7 ? 'armeabi-v7a' : b.targetAbi} · {b.licenseRequirement}
                     {isBox64 && box64Version ? ` · v${box64Version}` : ''}
                   </div>
                 </div>
@@ -442,7 +464,10 @@ export function RuntimePanel({
                   </span>
                 ) : (
                   <span className="font-mono text-[11px] text-sky-600 dark:text-sky-300 shrink-0">
-                    {verifiedIds.includes('wine-arm64') && b.id === 'wine-android-contract' ? 'INSTALLED' : b.statusLabel}
+                    {verifiedIds.includes(isArmv7 ? 'wine-arm32' : 'wine-arm64') &&
+                    b.id === 'wine-android-contract'
+                      ? 'INSTALLED'
+                      : b.statusLabel}
                   </span>
                 )}
               </div>
@@ -450,18 +475,26 @@ export function RuntimePanel({
           })}
         </div>
 
-        <Box64SmartValidatorCard
-          settings={settings}
-          nativeSnapshot={nativeSnapshot}
-          graphicsPreference={gfxPref}
-          sessionLogs={runtimeLogs}
-          onUpdateSettings={onUpdateSettings}
-          onUpdateGraphicsPreference={handlePrefChange}
-          onLog={pushRuntimeLog}
-          onStatusChange={handleBox64StatusChange}
-          onReinstallComponents={() => triggerRuntimeAction('reinstall')}
-          onOpenRuntimeInstaller={() => onLaunchApp('runtime')}
-        />
+        {!isArmv7 ? (
+          <Box64SmartValidatorCard
+            settings={settings}
+            nativeSnapshot={nativeSnapshot}
+            graphicsPreference={gfxPref}
+            sessionLogs={runtimeLogs}
+            onUpdateSettings={onUpdateSettings}
+            onUpdateGraphicsPreference={handlePrefChange}
+            onLog={pushRuntimeLog}
+            onStatusChange={handleBox64StatusChange}
+            onReinstallComponents={() => triggerRuntimeAction('reinstall')}
+            onOpenRuntimeInstaller={() => onLaunchApp('runtime')}
+          />
+        ) : (
+          <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-400/30 text-[11.5px] text-sky-900 dark:text-sky-100 leading-relaxed">
+            {isId
+              ? 'Mode ARMv7 32-bit aktif: menggunakan manifest runtime-armv7.json (Wine 32-bit & Box86 opsional). Komponen dan validator Box64 (ARM64) tidak ditampilkan dan tidak akan diunduh.'
+              : 'ARMv7 32-bit mode active: using runtime-armv7.json manifest (Wine 32-bit & optional Box86). Box64 (ARM64) components and validator are excluded.'}
+          </div>
+        )}
       </SettingsCard>
 
       <SettingsCard

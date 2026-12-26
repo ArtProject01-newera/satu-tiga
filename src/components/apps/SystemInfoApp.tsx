@@ -17,6 +17,7 @@ import {
   probeBrowserStorage,
   type BrowserStorageEstimate,
 } from '../../utils/gpuManager';
+import { detectActualRuntimeArchitecture } from '../../utils/dynamicRuntimeManifest';
 
 interface SystemInfoAppProps {
   onOpenSourceFile?: (path: string) => void;
@@ -65,9 +66,13 @@ export function SystemInfoApp({ onOpenSourceFile }: SystemInfoAppProps) {
       ? Math.min(100, Math.round((storage.usageBytes / storage.quotaBytes) * 1000) / 10)
       : 0;
 
+  const runtimeArch = useMemo(() => detectActualRuntimeArchitecture(), []);
   const targetCompatibility = evaluateDeviceCompatibility({
-    sdkInt: 29,
-    supportedAbis: ['arm64-v8a'],
+    sdkInt: runtimeArch.androidApiLevel > 0 ? runtimeArch.androidApiLevel : 29,
+    supportedAbis:
+      runtimeArch.supportedAbis.length > 0
+        ? runtimeArch.supportedAbis
+        : [runtimeArch.activeAbi],
     totalRamMb: deviceMemoryGb ? Math.round(deviceMemoryGb * 1024) : 4096,
     availableStorageMb:
       storage.supported && storage.quotaBytes > 0
@@ -76,14 +81,15 @@ export function SystemInfoApp({ onOpenSourceFile }: SystemInfoAppProps) {
     gpuConfirmed: gpuProbe.apiDetected !== 'Unavailable',
     gpuSummary:
       gpuProbe.apiDetected !== 'Unavailable'
-        ? `WebGL host: ${gpuProbe.apiDetected} (${gpuProbe.renderer}) · Driver Vulkan/GLES native tetap wajib diuji di Android ARM64.`
+        ? `WebGL host: ${gpuProbe.apiDetected} (${gpuProbe.renderer}) · Driver Vulkan/GLES native tetap wajib diuji di Android ${runtimeArch.shortLabel}.`
         : 'Tidak ada GPU terdeteksi pada host browser.',
   });
 
   const handleCopyReport = async () => {
     const lines = [
       '=== NEXORA System Diagnostic Report ===',
-      `Target Android   : Android 10+ (API 29) · Target SDK 35 · arm64-v8a only`,
+      `Target Android   : ${runtimeArch.bottomBarLabel} · Target SDK 35`,
+      `Active Manifest  : ${runtimeArch.manifestFileName}`,
       `Repo Size        : ${stats.fileCount} files · ${stats.moduleCount} modules · ${stats.totalLines} lines`,
       `Graphics Pref    : ${graphicsPref}`,
       `Host Viewport    : ${screenInfo}`,
@@ -208,7 +214,7 @@ export function SystemInfoApp({ onOpenSourceFile }: SystemInfoAppProps) {
           <div className="px-4 py-2.5 flex justify-between gap-4">
             <dt className="text-slate-500">ABI Policy</dt>
             <dd className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-              arm64-v8a only (enforced)
+              {runtimeArch.activeAbi} ({runtimeArch.shortLabel})
             </dd>
           </div>
           <div className="px-4 py-2.5 flex justify-between gap-4">

@@ -540,8 +540,27 @@ export function evaluateBuiltInCatalogReadiness(
     honestState: allRequiredBundled ? 'READY' : 'UNSUPPORTED',
     reason: allRequiredBundled
       ? 'Seluruh komponen inti sudah dibundel, ukuran valid, dan terverifikasi SHA-256.'
-      : `Komponen inti belum dibundel/terverifikasi di artefak build saat ini (${missingRequiredIds.join(', ')}). Status READY ditahan sampai binary arm64-v8a nyata dirilis melalui CI.`,
+      : `Komponen inti belum dibundel/terverifikasi di artefak build saat ini (${missingRequiredIds.join(', ')}). Status READY ditahan sampai binary ${components.every((c) => c.androidAbi === 'armeabi-v7a') ? 'armeabi-v7a' : 'arm64-v8a'} nyata dirilis melalui CI.`,
   };
+}
+
+/**
+ * Strictly filters components for the active Android ABI.
+ * On armeabi-v7a, Box64 and all arm64-v8a components are excluded completely.
+ */
+export function getComponentsForAbi(
+  abi: 'arm64-v8a' | 'armeabi-v7a',
+  components: BuiltInEngineComponent[] = BUILT_IN_ENGINE_COMPONENTS
+): BuiltInEngineComponent[] {
+  if (abi === 'armeabi-v7a') {
+    return components.filter(
+      (c) =>
+        c.androidAbi === 'armeabi-v7a' &&
+        c.role !== 'cpu_translation_x64' &&
+        !c.id.toLowerCase().includes('box64')
+    );
+  }
+  return components.filter((c) => c.androidAbi === 'arm64-v8a');
 }
 
 export const ZERO_CONFIG_PIPELINE_STEPS = [

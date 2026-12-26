@@ -83,7 +83,13 @@ export function resolveSmartSetupAction(input: {
   nativeSnapshot: NativeRuntimeSnapshot | null;
   box64Status: Box64SmartStatus;
   bridgeAvailable: boolean;
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a';
 }): SmartSetupActionDescriptor {
+  const targetAbi = input.targetAbi ?? 'arm64-v8a';
+  const isArmv7 = targetAbi === 'armeabi-v7a';
+  const requiredCoreIds = isArmv7
+    ? (['wine-arm32', 'mesa-fallback-armv7'] as const)
+    : REQUIRED_CORE_IDS;
   const snap = input.nativeSnapshot;
   const rawState = snap?.state || 'NOT_INSTALLED';
   const verified = new Set(Array.isArray(snap?.verifiedComponentIds) ? snap.verifiedComponentIds : []);
@@ -103,23 +109,24 @@ export function resolveSmartSetupAction(input: {
     };
   }
 
-  // 2) Component error / checksum failure / extraction failure / Box64 failed
-  if (ERROR_STATES.has(rawState) || failed.length > 0 || input.box64Status === 'FAILED') {
+  // 2) Component error / checksum failure / extraction failure / Box64 failed (ARM64 only)
+  const translatorFailed = !isArmv7 && input.box64Status === 'FAILED';
+  if (ERROR_STATES.has(rawState) || failed.length > 0 || translatorFailed) {
     return {
       state: 'COMPONENT_ERROR',
       label: 'Perbaiki Runtime',
       labelEn: 'Repair Runtime',
-      description:
-        input.box64Status === 'FAILED'
-          ? 'Validasi Box64 menemukan masalah atau konfigurasi tidak valid.'
-          : snap?.message || 'Ditemukan error komponen runtime yang perlu diperbaiki.',
+      description: translatorFailed
+        ? 'Validasi Box64 menemukan masalah atau konfigurasi tidak valid.'
+        : snap?.message || 'Ditemukan error komponen runtime yang perlu diperbaiki.',
       progressPercent: null,
       buttonClass: 'bg-rose-600 hover:bg-rose-500 text-white',
       wizardCompleted: false,
     };
   }
 
-  const allCoreVerified = REQUIRED_CORE_IDS.every((id) => verified.has(id));
+  const allCoreVerified = requiredCoreIds.every((id) => verified.has(id));
+  const translatorValidated = isArmv7 ? true : input.box64Status === 'VALIDATED';
 
   // 3) All components installed, configured, AND genuinely validated (never in Web Preview!)
   if (
@@ -127,7 +134,7 @@ export function resolveSmartSetupAction(input: {
     rawState === 'READY' &&
     Boolean(snap?.canOpenRuntime) &&
     allCoreVerified &&
-    input.box64Status === 'VALIDATED'
+    translatorValidated
   ) {
     return {
       state: 'READY_MANAGED',
@@ -155,7 +162,7 @@ export function resolveSmartSetupAction(input: {
       label: 'Selesaikan Penyiapan',
       labelEn: 'Finish Setup',
       description:
-        allCoreVerified && input.box64Status !== 'VALIDATED'
+        allCoreVerified && !translatorValidated
           ? 'Komponen terpasang, namun validasi Box64 belum selesai.'
           : 'Sebagian komponen sudah diunduh — selesaikan konfigurasi dan validasi sebelum digunakan.',
       progressPercent: null,
@@ -180,7 +187,9 @@ export function buildManagedRuntimeComponents(input: {
   nativeSnapshot: NativeRuntimeSnapshot | null;
   box64Status: Box64SmartStatus;
   box64Version: string | null;
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a';
 }): ManagedRuntimeComponent[] {
+  const targetAbi = input.targetAbi ?? 'arm64-v8a';
   const snap = input.nativeSnapshot;
   const verified = new Set(Array.isArray(snap?.verifiedComponentIds) ? snap.verifiedComponentIds : []);
   const failed = new Set(Array.isArray(snap?.failedComponentIds) ? snap.failedComponentIds : []);
@@ -199,6 +208,62 @@ export function buildManagedRuntimeComponents(input: {
     if (verified.has(id) && snap?.state === 'READY') return 'VALIDATED';
     return 'NEEDS_VALIDATION';
   };
+
+  if (targetAbi === 'armeabi-v7a') {
+    return [
+      {
+        id: 'wine-arm32',
+        name: 'Wine 32-bit Android Backend',
+        roleLabel: 'Windows x86 32-bit API Translation Layer',
+        version: extractComponentVersionFromLogs(snap, 'wine-arm32'),
+        architecture: 'armeabi-v7a (ELF32 EM_ARM)',
+        license: 'LGPL-2.1',
+        installStatus: statusFor('wine-arm32'),
+        validationStatus: validationForNative('wine-arm32'),
+        sourceNote: 'Manifest runtime-armv7.json — verifikasi SHA-256 & ELF32 EM_ARM (40). Tanpa Box64.',
+        canDownloadIndividually: true,
+        componentIdForBridge: 'wine-arm32',
+      },
+      {
+        id: 'box86-dynarec',
+        name: 'Box86 (Opsional x86 → ARMv7)',
+        roleLabel: 'x86 32-bit Translator (Bila Diperlukan)',
+        version: extractComponentVersionFromLogs(snap, 'box86-dynarec'),
+        architecture: 'x86 → armeabi-v7a',
+        license: 'MIT',
+        installStatus: statusFor('box86-dynarec'),
+        validationStatus: validationForNative('box86-dynarec'),
+        sourceNote: 'Hanya digunakan jika runtime membutuhkan translasi instruksi x86 32-bit pada ARMv7.',
+        canDownloadIndividually: true,
+        componentIdForBridge: 'box86-dynarec',
+      },
+      {
+        id: 'mesa-fallback-armv7',
+        name: 'System Vulkan / OpenGL ES (ARMv7)',
+        roleLabel: '32-bit Graphics Fallback Driver',
+        version: extractComponentVersionFromLogs(snap, 'mesa-fallback-armv7'),
+        architecture: 'armeabi-v7a (Vulkan / GLES 3.0+)',
+        license: 'MIT',
+        installStatus: statusFor('mesa-fallback-armv7'),
+        validationStatus: validationForNative('mesa-fallback-armv7'),
+        sourceNote: 'Driver grafis otomatis 32-bit untuk perangkat ARMv7.',
+        canDownloadIndividually: true,
+        componentIdForBridge: 'mesa-fallback-armv7',
+      },
+      {
+        id: 'cpu-arch-armv7',
+        name: 'CPU Translation Interface (ARMv7)',
+        roleLabel: 'Modular Adapter Contract (32-bit)',
+        version: '1.0',
+        architecture: 'armeabi-v7a (native interface)',
+        license: 'Apache-2.0',
+        installStatus: 'CONTRACT_READY',
+        validationStatus: 'CONTRACT_ONLY',
+        sourceNote: 'Antarmuka modular CpuTranslationAdapter khusus proses 32-bit ARMv7.',
+        canDownloadIndividually: false,
+      },
+    ];
+  }
 
   return [
     {

@@ -311,34 +311,48 @@ export function parseAndValidateReleaseManifest(
   };
 }
 
+function getPreferredManifestAssetNames(targetAbi?: 'arm64-v8a' | 'armeabi-v7a'): string[] {
+  if (targetAbi === 'armeabi-v7a') return ['runtime-armv7.json'];
+  if (targetAbi === 'arm64-v8a') return ['runtime-arm64.json', RUNTIME_MANIFEST_CONFIG.manifestAssetName];
+  return [RUNTIME_MANIFEST_CONFIG.manifestAssetName];
+}
+
 function findManifestAssetInRelease(
-  release: Record<string, unknown>
+  release: Record<string, unknown>,
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a'
 ): { assetUrl: string; tagName: string | null } | null {
   if (release.draft === true) return null;
   if (!Array.isArray(release.assets)) return null;
   const assets = release.assets as Array<Record<string, unknown>>;
-  const manifestAsset = assets.find(
-    (a) =>
-      typeof a.name === 'string' &&
-      a.name.toLowerCase() === RUNTIME_MANIFEST_CONFIG.manifestAssetName &&
-      typeof a.browser_download_url === 'string' &&
-      a.browser_download_url.trim().length > 0
-  );
-  if (!manifestAsset) return null;
-  return {
-    assetUrl: String(manifestAsset.browser_download_url).trim(),
-    tagName: typeof release.tag_name === 'string' ? release.tag_name : null,
-  };
+  const preferredNames = getPreferredManifestAssetNames(targetAbi);
+  for (const name of preferredNames) {
+    const manifestAsset = assets.find(
+      (a) =>
+        typeof a.name === 'string' &&
+        a.name.toLowerCase() === name &&
+        typeof a.browser_download_url === 'string' &&
+        a.browser_download_url.trim().length > 0
+    );
+    if (manifestAsset) {
+      return {
+        assetUrl: String(manifestAsset.browser_download_url).trim(),
+        tagName: typeof release.tag_name === 'string' ? release.tag_name : null,
+      };
+    }
+  }
+  return null;
 }
 
 /**
- * Fetches manifest.json directly from an HTTPS URL, resolves the manifest.json asset
- * from a single GitHub Release API object, or dynamically scans the GitHub Releases
- * list API (/releases?per_page=20) for the newest non-draft release containing manifest.json.
+ * Fetches runtime-armv7.json / runtime-arm64.json / manifest.json directly from an HTTPS URL,
+ * resolves the matching manifest asset from a GitHub Release API object, or dynamically scans
+ * the GitHub Releases list API for the newest non-draft release.
+ * When targetAbi is 'armeabi-v7a', ARM64 manifests are strictly rejected.
  */
 export async function fetchGitHubReleaseManifest(
   sourceUrl: string = RUNTIME_MANIFEST_CONFIG.releasesApiUrl,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a'
 ): Promise<ManifestFetchResult> {
   const lastCheckedAt = new Date().toISOString();
   const diagnostics: string[] = [];
@@ -536,7 +550,7 @@ export async function fetchGitHubReleaseManifest(
           skippedDrafts += 1;
           continue;
         }
-        const found = findManifestAssetInRelease(releaseObj);
+        const found = findManifestAssetInRelease(releaseObj, targetAbi);
         if (found) {
           return await fetchAndValidateAsset(found.assetUrl, found.tagName);
         }
@@ -575,7 +589,7 @@ export async function fetchGitHubReleaseManifest(
 
     // Single GitHub Release API object
     if (Array.isArray(payload.assets) && !Array.isArray(payload.components)) {
-      const found = findManifestAssetInRelease(payload);
+      const found = findManifestAssetInRelease(payload, targetAbi);
       if (!found) {
         diagnostics.push(
           `Asset manifest.json tidak ada (ditemukan ${payload.assets.length} asset lain).`

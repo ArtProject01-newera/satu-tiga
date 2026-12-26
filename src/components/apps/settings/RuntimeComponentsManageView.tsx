@@ -15,6 +15,8 @@ interface RuntimeComponentsManageViewProps {
   isId: boolean;
   components: ManagedRuntimeComponent[];
   bridgeAvailable: boolean;
+  archLabel?: string;
+  manifestFileName?: string;
   actionFeedback: string | null;
   onBack: () => void;
   onValidateRuntime: () => void;
@@ -87,6 +89,8 @@ export function RuntimeComponentsManageView({
   isId,
   components,
   bridgeAvailable,
+  archLabel = 'ARM64 64-bit',
+  manifestFileName,
   actionFeedback,
   onBack,
   onValidateRuntime,
@@ -120,8 +124,8 @@ export function RuntimeComponentsManageView({
       >
         <p className="text-xs text-slate-600 dark:text-slate-300 mb-3 leading-relaxed">
           {isId
-            ? 'Ringkasan status instalasi, versi, arsitektur, dan validasi nyata untuk seluruh komponen inti NEXORA.'
-            : 'Real installation, version, architecture, and validation status for every core NEXORA component.'}
+            ? `Ringkasan status instalasi, versi, arsitektur (${archLabel}), dan validasi nyata${manifestFileName ? ` dari ${manifestFileName}` : ''}.`
+            : `Real installation, version, architecture (${archLabel}), and validation status${manifestFileName ? ` from ${manifestFileName}` : ''}.`}
         </p>
 
         {actionFeedback && (
@@ -197,8 +201,8 @@ export function RuntimeComponentsManageView({
                     {!bridgeAvailable && (
                       <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
                         {isId
-                          ? 'Tersedia penuh di APK Android 10+ arm64-v8a'
-                          : 'Full native control in Android 10+ arm64-v8a APK'}
+                          ? `Tersedia penuh di APK Android 10+ ${archLabel}`
+                          : `Full native control in Android 10+ ${archLabel} APK`}
                       </span>
                     )}
                   </div>

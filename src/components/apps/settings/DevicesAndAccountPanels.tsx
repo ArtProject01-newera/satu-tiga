@@ -26,6 +26,7 @@ import { getSourceProjectStats } from '../../../data/androidProject';
 import type { AppId, AppLanguage, DesktopSettings } from '../../../data/types';
 import type { SettingsUserProfile } from '../../../utils/settingsProfile';
 import { SettingsCard, SettingsRow, SettingsSegmented, SettingsToggle } from './SettingsPrimitives';
+import { detectActualRuntimeArchitecture } from '../../../utils/dynamicRuntimeManifest';
 
 function getFriendlyPlatform(): string {
   if (typeof navigator === 'undefined') return 'Web Desktop Host';
@@ -702,9 +703,7 @@ export function OsUpdatesPanel({
                 ? isId
                   ? `Terakhir diperiksa pukul ${checkedAt}`
                   : `Last checked at ${checkedAt}`
-                : isId
-                  ? 'NEXORA ARM64 Desktop · Android 10+ (API 29 · Target 35)'
-                  : 'NEXORA ARM64 Desktop · Android 10+ (API 29 · Target 35)'}
+                : `${detectActualRuntimeArchitecture().bottomBarLabel} · Target 35`}
             </p>
           </div>
         </div>

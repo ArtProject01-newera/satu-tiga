@@ -34,6 +34,15 @@ import {
   selectAutoGraphicsBackend,
 } from '../../utils/builtInRuntimeCatalog';
 import {
+  detectActualRuntimeArchitecture,
+  formatArchDebugLogs,
+  getEmbeddedManifestForAbi,
+  loadRuntimeManifestForAbi,
+  toBuiltInEngineComponents,
+  validateComponentBeforeInstall,
+  type DynamicRuntimeManifest,
+} from '../../utils/dynamicRuntimeManifest';
+import {
   loadPersistedRuntimeStatus,
   runHostPreflight,
   savePersistedRuntimeStatus,
@@ -210,9 +219,51 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
   const [manifestUrlInput, setManifestUrlInput] = useState<string>(loadSavedManifestUrl);
   const [manifestRefreshing, setManifestRefreshing] = useState(false);
   const [manifestStatus, setManifestStatus] = useState<ManifestFetchResult | null>(null);
+  const [dynamicManifest, setDynamicManifest] = useState<DynamicRuntimeManifest>(() =>
+    getEmbeddedManifestForAbi(detectActualRuntimeArchitecture().activeAbi)
+  );
   const [operationLogs, setOperationLogs] = useState<
     Array<{ id: string; time: string; level: 'INFO' | 'WARN' | 'ERROR'; message: string }>
   >([]);
+
+  const activeRuntimeArch = useMemo(() => {
+    const override = archMode === 'MANUAL' && manualAbi ? manualAbi : null;
+    return detectActualRuntimeArchitecture(override);
+  }, [archMode, manualAbi, deviceReport]);
+  const isArmv7Mode = activeRuntimeArch.activeAbi === 'armeabi-v7a';
+  const activeEngineComponents = useMemo(
+    () => toBuiltInEngineComponents(dynamicManifest),
+    [dynamicManifest]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const abi = activeRuntimeArch.activeAbi;
+    const fallback = getEmbeddedManifestForAbi(abi);
+    setDynamicManifest(fallback);
+    void loadRuntimeManifestForAbi(abi).then((res) => {
+      if (cancelled) return;
+      const resolved = res.ok && res.manifest ? res.manifest : fallback;
+      setDynamicManifest(resolved);
+      const archLines = formatArchDebugLogs(activeRuntimeArch, resolved);
+      const time = new Date().toLocaleTimeString('id-ID', { hour12: false });
+      setOperationLogs((prev) => {
+        const filtered = prev.filter((item) => !item.message.startsWith('[ARCH] '));
+        return [
+          ...archLines.map((message, idx) => ({
+            id: `arch-${abi}-${Date.now()}-${idx}`,
+            time,
+            level: 'INFO' as const,
+            message,
+          })),
+          ...filtered,
+        ].slice(0, 60);
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRuntimeArch.activeAbi, activeRuntimeArch.hardwareAbi, activeRuntimeArch.androidOsBitness, activeRuntimeArch.applicationProcessBitness]);
 
   const handleRefreshManifest = async (urlOverride?: string) => {
     const targetUrl = (urlOverride ?? manifestUrlInput).trim() || RUNTIME_MANIFEST_CONFIG.releasesApiUrl;
@@ -220,7 +271,11 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
     saveManifestUrl(targetUrl);
     setManifestRefreshing(true);
     try {
-      const result = await fetchGitHubReleaseManifest(targetUrl);
+      const result = await fetchGitHubReleaseManifest(
+        targetUrl,
+        fetch,
+        activeRuntimeArch.activeAbi
+      );
       setManifestStatus(result);
       if (result.ok && result.manifest) {
         appendLog(
@@ -426,8 +481,32 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
   const handleDownloadComponent = async (componentId: string) => {
     setComponentActionError(null);
     setStatusMessage(null);
-    const comp = BUILT_IN_ENGINE_COMPONENTS.find((c) => c.id === componentId);
+    const manifestComp = dynamicManifest.components.find((c) => c.id === componentId);
+    const comp =
+      activeEngineComponents.find((c) => c.id === componentId) ??
+      BUILT_IN_ENGINE_COMPONENTS.find((c) => c.id === componentId);
     const label = comp?.name ?? componentId;
+
+    // Pre-install architecture, dependency & Box64-on-ARMv7 guard
+    if (manifestComp) {
+      const preCheck = validateComponentBeforeInstall({
+        component: manifestComp,
+        activeArch: activeRuntimeArch,
+        manifest: dynamicManifest,
+      });
+      if (!preCheck.allowed) {
+        const msg = `Ditolak sebelum instalasi (${activeRuntimeArch.manifestFileName}): ${preCheck.reasons.join(' ')}`;
+        setComponentActionError(msg);
+        appendLog('ERROR', msg);
+        return;
+      }
+    } else if (isArmv7Mode && componentId.toLowerCase().includes('box64')) {
+      const msg = 'Box64 ditolak: tidak kompatibel dengan APK/runtime ARMv7 32-bit.';
+      setComponentActionError(msg);
+      appendLog('ERROR', msg);
+      return;
+    }
+
     if (!consentReady) {
       const msg = `Setujui lisensi (${comp?.license ?? 'LGPL-2.1 / MIT'}) dan berikan izin unduhan pengguna sebelum mengunduh ${label}.`;
       setComponentActionError(msg);
@@ -455,6 +534,9 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
       if (componentId === 'box64-dynarec') {
         reasons.push('Box64 Linux standar menarget glibc — kompatibilitas Android Bionic/seccomp/W^X belum terbukti');
       }
+      if (componentId === 'box86-dynarec') {
+        reasons.push('Box86 Linux ARM32 standar menarget glibc — kompatibilitas Android Bionic belum terverifikasi');
+      }
       const msg = `Unduhan ${label} diblokir secara aman: ${reasons.join('; ')}. Tidak ada placeholder atau binary palsu yang digunakan.`;
       setComponentActionError(msg);
       setStatusMessage(msg);
@@ -468,7 +550,7 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
       return;
     }
 
-    const previewMsg = `${label} memiliki metadata resmi (${formatBytes(comp!.fileSizeBytes!)}), namun eksekusi & ekstraksi binary ARM64 hanya tersedia pada APK Android 10+ native.`;
+    const previewMsg = `${label} memiliki metadata resmi (${formatBytes(comp!.fileSizeBytes!)}), namun eksekusi & ekstraksi binary ${activeRuntimeArch.activeAbi} hanya tersedia pada APK Android 10+ native.`;
     setComponentActionError(previewMsg);
     setStatusMessage(previewMsg);
     appendLog('WARN', previewMsg);
@@ -478,7 +560,9 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
     setComponentActionError(null);
     setStatusMessage(null);
     if (mode === 'install' && !consentReady) {
-      const msg = 'Setujui lisensi upstream (Wine LGPL-2.1, Box64 MIT) dan izin unduhan pengguna sebelum menekan Install.';
+      const msg = isArmv7Mode
+        ? 'Setujui lisensi upstream (Wine 32-bit LGPL-2.1, Box86 opsional MIT) dan izin unduhan pengguna sebelum menekan Install.'
+        : 'Setujui lisensi upstream (Wine LGPL-2.1, Box64 MIT) dan izin unduhan pengguna sebelum menekan Install.';
       setComponentActionError(msg);
       appendLog('WARN', msg);
       return;
@@ -684,14 +768,20 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
         persisted.state === 'UNSUPPORTED' ||
         persisted.state === 'DEVICE_UNSUPPORTED')
     ) {
-      return [
-        'Bangun dan rilis paket biner ARM64-v8a resmi (Wine, Box64, Mesa/Vulkan) melalui GitHub Actions CI dengan checksum SHA-256 asli.',
-        'Jalankan aplikasi melalui APK Android 10+ (arm64-v8a) — web browser preview tidak mengeksekusi ELF64 native.',
-        'Status RUNTIME_MISSING berarti file runtime belum tersedia; DEVICE_UNSUPPORTED hanya dipakai jika perangkat tidak mendukung Android 10+ / arm64-v8a.',
-      ];
+      return isArmv7Mode
+        ? [
+            'Bangun dan rilis paket biner armeabi-v7a resmi (Wine 32-bit, Box86 bila perlu, Mesa/GLES) melalui GitHub Actions CI dengan checksum SHA-256 asli.',
+            'Jalankan aplikasi melalui APK Android 10+ (ARMv7 32-bit) menggunakan manifest runtime-armv7.json.',
+            'Status RUNTIME_MISSING berarti file runtime belum tersedia; DEVICE_UNSUPPORTED hanya dipakai jika perangkat tidak mendukung Android 10+.',
+          ]
+        : [
+            'Bangun dan rilis paket biner ARM64-v8a resmi (Wine, Box64, Mesa/Vulkan) melalui GitHub Actions CI dengan checksum SHA-256 asli.',
+            'Jalankan aplikasi melalui APK Android 10+ (arm64-v8a) — web browser preview tidak mengeksekusi ELF64 native.',
+            'Status RUNTIME_MISSING berarti file runtime belum tersedia; DEVICE_UNSUPPORTED hanya dipakai jika perangkat tidak mendukung Android 10+ / arm64-v8a.',
+          ];
     }
     return Array.from(new Set(items));
-  }, [nativeSnapshot, deviceReport, persisted.state]);
+  }, [nativeSnapshot, deviceReport, persisted.state, isArmv7Mode]);
 
   const detectedAbisLabel =
     deviceReport?.supportedAbis?.length
@@ -1023,11 +1113,13 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
                       'belum terpasang'}
                   </span>
                   <span>
-                    <span className="text-sky-200/65">Box64/Box86:</span>{' '}
-                    {nativeSnapshot?.componentStates?.['box64-dynarec']?.version
-                      ? `Box64 ${nativeSnapshot.componentStates['box64-dynarec'].version}`
-                      : nativeSnapshot?.componentStates?.['box86-dynarec']?.version
+                    <span className="text-sky-200/65">{isArmv7Mode ? 'Translator:' : 'Box64:'}</span>{' '}
+                    {isArmv7Mode
+                      ? nativeSnapshot?.componentStates?.['box86-dynarec']?.version
                         ? `Box86 ${nativeSnapshot.componentStates['box86-dynarec'].version}`
+                        : 'opsional (bila perlu)'
+                      : nativeSnapshot?.componentStates?.['box64-dynarec']?.version
+                        ? `Box64 ${nativeSnapshot.componentStates['box64-dynarec'].version}`
                         : 'belum terpasang'}
                   </span>
                   <span>
@@ -1121,7 +1213,11 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
                   }}
                   className="rounded border-white/40 accent-sky-400"
                 />
-                <span>Setujui lisensi upstream (Wine LGPL-2.1, Box64 MIT)</span>
+                <span>
+                  {isArmv7Mode
+                    ? 'Setujui lisensi upstream (Wine 32-bit LGPL-2.1, Box86 opsional MIT)'
+                    : 'Setujui lisensi upstream (Wine LGPL-2.1, Box64 MIT)'}
+                </span>
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
                 <input
@@ -1137,25 +1233,25 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
               </label>
             </div>
 
-            {/* One-Click Primary CTA + Dedicated Wine/Box64 & Lifecycle Actions */}
+            {/* One-Click Primary CTA + Dedicated Architecture-Matched & Lifecycle Actions */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-0.5">
               <button
                 type="button"
-                onClick={() => void handleDownloadComponent('wine-arm64')}
+                onClick={() => void handleDownloadComponent(isArmv7Mode ? 'wine-arm32' : 'wine-arm64')}
                 disabled={busy}
                 className="artdesk-btn-secondary h-10 px-2.5 rounded-xl text-white text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5 shrink-0" />
-                Download Wine
+                {isArmv7Mode ? 'Download Wine 32' : 'Download Wine'}
               </button>
               <button
                 type="button"
-                onClick={() => void handleDownloadComponent('box64-dynarec')}
+                onClick={() => void handleDownloadComponent(isArmv7Mode ? 'box86-dynarec' : 'box64-dynarec')}
                 disabled={busy}
                 className="artdesk-btn-secondary h-10 px-2.5 rounded-xl text-white text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5 shrink-0" />
-                Download Box64
+                {isArmv7Mode ? 'Download Box86' : 'Download Box64'}
               </button>
               <button
                 type="button"
@@ -1352,7 +1448,7 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
                       Sumber Manifest Runtime (GitHub Releases)
                     </h3>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Resolusi dinamis rilis non-draft terbaru dengan <span className="font-mono">manifest.json</span>.
+                      Manifest aktif: <span className="font-mono font-semibold text-sky-600 dark:text-sky-300">{dynamicManifest.manifestFile}</span> ({activeRuntimeArch.shortLabel})
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -1435,7 +1531,7 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
                       </h3>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                         Pembacaan langsung perangkat host untuk verifikasi syarat Android 10+ (API 29) &amp;{' '}
-                        <span className="font-mono">arm64-v8a</span> ·{' '}
+                        <span className="font-mono">{activeRuntimeArch.activeAbi}</span> ·{' '}
                         <span className="font-mono">
                           {deviceReport ? 'Android JNI' : 'Browser Host Probe'}
                         </span>
@@ -1674,6 +1770,9 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
           {activeTab === 'components' && (
             <BuiltInComponentsPanel
               gpu={gpu}
+              activeArch={activeRuntimeArch}
+              dynamicComponents={activeEngineComponents}
+              manifestFileName={dynamicManifest.manifestFile}
               verifiedIds={nativeSnapshot?.verifiedComponentIds ?? persisted.componentsInstalled}
               failedIds={failedComponentIds}
               activeState={persisted.state}
@@ -1686,7 +1785,8 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
           {activeTab === 'exe' && (
             <div className="space-y-4">
               <ArchitectureMatrixCard
-                hostCompatible={hostIsAndroidArm64}
+                activeAbi={activeRuntimeArch.activeAbi}
+                hostCompatible={hostIsAndroidArm64 || (isArmv7Mode && archBreakdown.source === 'android_native_jni')}
                 guestReady={canOpenRuntime}
                 translationAvailable={
                   persisted.state === 'READY' && displayedVerifiedCount >= displayedRequiredTotal
@@ -1701,6 +1801,12 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
           )}
 
           {activeTab === 'licenses' && <LicensesAndAttributionPanel />}
+        </div>
+
+        {/* Dynamic Architecture Bottom Status Bar */}
+        <div className="px-3 sm:px-4 py-1.5 border-t border-slate-200 dark:border-indigo-300/20 bg-white/80 dark:bg-[#050b1f]/90 flex items-center justify-between gap-2 text-[10.5px] font-mono text-slate-600 dark:text-sky-200/85 shrink-0">
+          <span className="truncate">{activeRuntimeArch.bottomBarLabel}</span>
+          <span className="truncate opacity-80">Manifest: {dynamicManifest.manifestFile}</span>
         </div>
 
         {/* Android Kotlin, License & CI Source Strip (shown only when technical details expanded) */}

@@ -1195,6 +1195,35 @@ class DualArchitectureEngineTest {
         assertFalse(autoDetector.isAllowedDownloadUrl("http://github.com/ArtProject01-newera/satu-tiga/releases/download/v1/NEXORA-ARM64-debug.apk"))
         assertFalse(autoDetector.isAllowedDownloadUrl("https://evil.example.com/fake.apk"))
     }
+
+    @Test
+    fun dynamicRuntimeArchitecture_separatesArmv7AndArm64ManifestsAndBlocksBox64OnArmv7() {
+        val autoDetector = AutoApkDetector()
+        assertEquals("runtime-armv7.json", autoDetector.manifestFileForAbi("armeabi-v7a"))
+        assertEquals("runtime-arm64.json", autoDetector.manifestFileForAbi("arm64-v8a"))
+        assertFalse(autoDetector.isComponentAllowedForAbi("box64-dynarec", "arm64-v8a", "armeabi-v7a"))
+        assertFalse(autoDetector.isComponentAllowedForAbi("wine-arm64", "arm64-v8a", "armeabi-v7a"))
+        assertTrue(autoDetector.isComponentAllowedForAbi("wine-arm32", "armeabi-v7a", "armeabi-v7a"))
+        assertTrue(autoDetector.isComponentAllowedForAbi("box86-dynarec", "armeabi-v7a", "armeabi-v7a"))
+        assertTrue(autoDetector.isComponentAllowedForAbi("box64-dynarec", "arm64-v8a", "arm64-v8a"))
+
+        val armv7Report = autoDetector.evaluateFromInputs(
+            hardwareCpuArch = "armv7l",
+            supportedAbis = listOf("armeabi-v7a"),
+            supported32BitAbis = listOf("armeabi-v7a"),
+            supported64BitAbis = emptyList(),
+            processIs64Bit = false,
+            androidApiLevel = 29,
+        )
+        val logs = autoDetector.formatArchDebugLogs(armv7Report, "3/3 compatible (armeabi-v7a)")
+        assertEquals(6, logs.size)
+        assertTrue(logs.any { it.startsWith("[ARCH] Hardware ABI:") })
+        assertTrue(logs.any { it.startsWith("[ARCH] Android OS: 32-bit") })
+        assertTrue(logs.any { it.startsWith("[ARCH] Application Bitness: 32-bit") })
+        assertTrue(logs.any { it.startsWith("[ARCH] Selected Runtime:") && !it.contains("Box64") })
+        assertTrue(logs.any { it == "[ARCH] Manifest: runtime-armv7.json" })
+        assertTrue(logs.any { it.startsWith("[ARCH] Component Compatibility:") })
+    }
 }
 `,
   },
@@ -1432,6 +1461,34 @@ class AutoApkDetector {
         val actual = computeSha256Hex(file).lowercase(Locale.US)
         val ok = MessageDigest.isEqual(actual.toByteArray(Charsets.US_ASCII), expected.toByteArray(Charsets.US_ASCII))
         return if (ok) true to actual else false to "SHA-256 tidak cocok (actual=\$actual)."
+    }
+
+    fun manifestFileForAbi(abi: String): String =
+        if (abi.equals("armeabi-v7a", ignoreCase = true)) "runtime-armv7.json" else "runtime-arm64.json"
+
+    fun isComponentAllowedForAbi(componentId: String, componentAbi: String, runtimeAbi: String): Boolean {
+        val target = runtimeAbi.trim().lowercase(Locale.US)
+        val compAbi = componentAbi.trim().lowercase(Locale.US)
+        if (target == "armeabi-v7a" && componentId.contains("box64", ignoreCase = true)) return false
+        return compAbi == target
+    }
+
+    fun formatArchDebugLogs(report: AutoApkDetectionReport, compatibilitySummary: String): List<String> {
+        val activeAbi = report.selectedAbi ?: "unsupported"
+        val runtimeLabel = if (activeAbi == "armeabi-v7a") {
+            "NEXORA ARMv7 32-bit Runtime (Wine 32-bit / Box86 opsional)"
+        } else {
+            "NEXORA ARM64 64-bit Runtime (Wine ARM64 / Box64)"
+        }
+        val appBitness = if (report.processIs64Bit) "64-bit" else "32-bit"
+        return listOf(
+            "[ARCH] Hardware ABI: \${report.hardwareCpuArch}",
+            "[ARCH] Android OS: \${report.androidOsBitness} (API \${report.androidApiLevel})",
+            "[ARCH] Application Bitness: \$appBitness",
+            "[ARCH] Selected Runtime: \$runtimeLabel",
+            "[ARCH] Manifest: \${manifestFileForAbi(activeAbi)}",
+            "[ARCH] Component Compatibility: \$compatibilitySummary",
+        )
     }
 }
 `,

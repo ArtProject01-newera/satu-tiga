@@ -2139,16 +2139,33 @@ class RuntimePackageManager(
     }
 
     /**
-     * Fetches manifest.json directly from an HTTPS URL, a single GitHub Release API object,
-     * or the GitHub Releases list API (picking the newest published non-draft release that
-     * actually includes a manifest.json asset), then validates HTTPS + SHA-256 via
-     * fetchOfficialManifest().
+     * Resolves the ABI-specific manifest file:
+     * - armeabi-v7a -> strictly "runtime-armv7.json" (NEVER falls back to ARM64 manifest.json)
+     * - arm64-v8a   -> prefers "runtime-arm64.json" with legacy "manifest.json" fallback
      */
+    fun preferredManifestAssetNames(targetAbi: String): List<String> =
+        if (targetAbi.equals("armeabi-v7a", ignoreCase = true)) {
+            listOf("runtime-armv7.json")
+        } else {
+            listOf("runtime-arm64.json", "manifest.json")
+        }
+
     fun fetchLatestGitHubReleaseManifest(
         manifestOrReleasesUrl: String = DEFAULT_RUNTIME_RELEASES_API_URL,
+        targetAbi: String = if (android.os.Process.is64Bit()) "arm64-v8a" else "armeabi-v7a",
     ): Result<BuiltInRuntimeCatalogDocument> = runCatching {
+        val candidateNames = preferredManifestAssetNames(targetAbi)
+        val primaryName = candidateNames.first()
         val url = validateOfficialHttpsUrl(manifestOrReleasesUrl).getOrThrow()
-        if (url.path.endsWith("/manifest.json", ignoreCase = true)) {
+        if (url.path.endsWith("/runtime-armv7.json", ignoreCase = true) && !targetAbi.equals("armeabi-v7a", ignoreCase = true)) {
+            throw SecurityException("Manifest ARMv7 (runtime-armv7.json) ditolak untuk runtime \$targetAbi.")
+        }
+        if ((url.path.endsWith("/runtime-arm64.json", ignoreCase = true) || url.path.endsWith("/manifest.json", ignoreCase = true)) &&
+            targetAbi.equals("armeabi-v7a", ignoreCase = true)
+        ) {
+            throw SecurityException("Manifest ARM64 ditolak untuk runtime ARMv7 32-bit. Gunakan runtime-armv7.json.")
+        }
+        if (candidateNames.any { url.path.endsWith("/\$it", ignoreCase = true) }) {
             return@runCatching fetchOfficialManifest(url.toString()).getOrThrow()
         }
         val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -2163,7 +2180,7 @@ class RuntimePackageManager(
                 throw IllegalStateException("Akses ditolak (HTTP \${conn.responseCode}): repositori mungkin masih Private.")
             }
             if (conn.responseCode == 404) {
-                throw IllegalStateException("Rilis atau manifest.json belum ditemukan (HTTP 404).")
+                throw IllegalStateException("Rilis atau \$primaryName belum ditemukan (HTTP 404).")
             }
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("HTTP \${conn.responseCode} saat memeriksa GitHub Releases.")
@@ -2183,7 +2200,8 @@ class RuntimePackageManager(
                 var hasManifest = false
                 for (j in 0 until assets.length()) {
                     val asset = assets.optJSONObject(j) ?: continue
-                    if (asset.optString("name").equals("manifest.json", ignoreCase = true) &&
+                    val assetName = asset.optString("name")
+                    if (candidateNames.any { assetName.equals(it, ignoreCase = true) } &&
                         asset.optString("browser_download_url").isNotBlank()
                     ) {
                         hasManifest = true
@@ -2196,11 +2214,15 @@ class RuntimePackageManager(
                 }
             }
             matched ?: throw IllegalStateException(
-                "Tidak ada rilis GitHub (non-draft) yang menyertakan asset manifest.json."
+                "Tidak ada rilis GitHub (non-draft) yang menyertakan asset \$primaryName untuk ABI \$targetAbi."
             )
         } else {
             val json = org.json.JSONObject(trimmed)
             if (json.has("components")) {
+                val manifestArch = json.optString("architecture", "")
+                if (manifestArch.isNotBlank() && !manifestArch.equals(targetAbi, ignoreCase = true)) {
+                    throw SecurityException("Manifest arsitektur \$manifestArch tidak cocok dengan runtime \$targetAbi.")
+                }
                 return@runCatching fetchOfficialManifest(url.toString()).getOrThrow()
             }
             json
@@ -2208,15 +2230,18 @@ class RuntimePackageManager(
         val assets = releaseObj.optJSONArray("assets")
             ?: throw IllegalStateException("Rilis GitHub tidak memiliki daftar asset.")
         var manifestDownloadUrl: String? = null
-        for (i in 0 until assets.length()) {
-            val asset = assets.optJSONObject(i) ?: continue
-            if (asset.optString("name").equals("manifest.json", ignoreCase = true)) {
-                manifestDownloadUrl = asset.optString("browser_download_url").takeIf { it.isNotBlank() }
-                break
+        for (preferred in candidateNames) {
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                if (asset.optString("name").equals(preferred, ignoreCase = true)) {
+                    manifestDownloadUrl = asset.optString("browser_download_url").takeIf { it.isNotBlank() }
+                    break
+                }
             }
+            if (manifestDownloadUrl != null) break
         }
         val resolvedUrl = manifestDownloadUrl
-            ?: throw IllegalStateException("Asset manifest.json tidak ditemukan pada rilis terbaru.")
+            ?: throw IllegalStateException("Asset \$primaryName tidak ditemukan pada rilis terbaru untuk ABI \$targetAbi.")
         fetchOfficialManifest(resolvedUrl).getOrThrow()
     }
 
@@ -3108,16 +3133,48 @@ class RuntimeBootstrapper(
             )
         }
 
+        val activeAbi = if (profile.supported64BitAbis.contains("arm64-v8a") && profile.appProcessIs64Bit) {
+            "arm64-v8a"
+        } else {
+            "armeabi-v7a"
+        }
+        val activeManifestName = if (activeAbi == "armeabi-v7a") "runtime-armv7.json" else "runtime-arm64.json"
+        val osBitnessLabel = if (profile.supported64BitAbis.contains("arm64-v8a")) "64-bit" else "32-bit"
+        val appBitnessLabel = if (profile.appProcessIs64Bit) "64-bit" else "32-bit"
+        val selectedRuntimeLabel = if (activeAbi == "armeabi-v7a") {
+            "NEXORA ARMv7 32-bit Runtime (Wine 32-bit / Box86 opsional)"
+        } else {
+            "NEXORA ARM64 64-bit Runtime (Wine ARM64 / Box64)"
+        }
+        recordLog("INFO", 1, "[ARCH] Hardware ABI: \${profile.primaryAbi} (\${profile.supportedAbis.joinToString(", ")})")
+        recordLog("INFO", 1, "[ARCH] Android OS: \$osBitnessLabel (API \${profile.sdkInt})")
+        recordLog("INFO", 1, "[ARCH] Application Bitness: \$appBitnessLabel")
+        recordLog("INFO", 1, "[ARCH] Selected Runtime: \$selectedRuntimeLabel")
+        recordLog("INFO", 1, "[ARCH] Manifest: \$activeManifestName")
         val manifestUrl = RuntimePackageManager.DEFAULT_RUNTIME_RELEASES_API_URL
-        recordLog("INFO", 1, "Mengambil manifest.json dari \$manifestUrl (mode=\$mode)...")
+        recordLog("INFO", 1, "Mengambil \$activeManifestName dari \$manifestUrl (mode=\$mode, abi=\$activeAbi)...")
         val fetchResult = manifestFetcher?.invoke(manifestUrl)
-            ?: packageManager.fetchLatestGitHubReleaseManifest(manifestUrl)
+            ?: packageManager.fetchLatestGitHubReleaseManifest(manifestUrl, activeAbi)
         var manifestFetchError: String? = null
-        val catalog = fetchResult.getOrElse { err ->
-            manifestFetchError = err.message ?: "Gagal mengambil manifest.json"
+        val rawCatalog = fetchResult.getOrElse { err ->
+            manifestFetchError = err.message ?: "Gagal mengambil \$activeManifestName"
             recordLog("ERROR", 1, "Fetch manifest gagal: \$manifestFetchError")
             repository.loadBuiltInCatalog()
         }
+        val filteredComponents = rawCatalog.components.filter { comp ->
+            if (activeAbi == "armeabi-v7a") {
+                comp.androidAbi.equals("armeabi-v7a", ignoreCase = true) &&
+                    !comp.id.contains("box64", ignoreCase = true)
+            } else {
+                comp.androidAbi.equals("arm64-v8a", ignoreCase = true)
+            }
+        }
+        val catalog = rawCatalog.copy(components = filteredComponents)
+        recordLog(
+            "INFO",
+            1,
+            "[ARCH] Component Compatibility: \${filteredComponents.size}/\${rawCatalog.components.size} kompatibel dengan \$activeAbi"
+        )
         if (fetchResult.isSuccess) {
             recordLog(
                 "INFO",

@@ -23,6 +23,7 @@ import type {
 import { DESKTOP_APPS } from '../data/desktopApps';
 import { AppIcon } from './AppIcon';
 import { NexoraLogo } from './NexoraLogo';
+import { detectActualRuntimeArchitecture } from '../utils/dynamicRuntimeManifest';
 
 interface TaskbarProps {
   windows: WindowInstance[];
@@ -165,7 +166,7 @@ export function Taskbar({
               NEXORA
             </div>
             <div className="text-[9px] font-mono text-sky-600 dark:text-sky-300 truncate">
-              arm64-v8a · API 29
+              {detectActualRuntimeArchitecture().bottomBarLabel}
             </div>
           </div>
         </div>
