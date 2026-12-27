@@ -1,0 +1,267 @@
+name: NEXORA PSP Emulator Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ppsspp_ref:
+        description: "Pinned official hrydgard/ppsspp git tag or commit hash"
+        required: false
+        type: string
+        default: "v1.18.1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexora-psp-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-psp-integrated:
+    name: Build Integrated PPSSPP Dual-ABI Core & NEXORA APKs (arm64-v8a & armeabi-v7a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Prepare PSP build report and artifact directories
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/psp-artifacts/reports"
+          mkdir -p "$GITHUB_WORKSPACE/psp-artifacts/apks"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Resolve Android Gradle project directory & build web UI
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "settings.gradle.kts" ] && [ -f "app/build.gradle.kts" ]; then
+            PROJECT_DIR="$PWD"
+            LAYOUT="standalone-android"
+          elif [ -f "src/data/androidProject/index.ts" ]; then
+            PROJECT_DIR="$RUNNER_TEMP/nexora-psp-android"
+            LAYOUT="hybrid-web-source"
+
+            if [ -f "package-lock.json" ]; then
+              npm ci
+            else
+              npm install --no-audit --no-fund
+            fi
+
+            rm -rf "$PROJECT_DIR"
+            mkdir -p "$PROJECT_DIR"
+            OUT_DIR="$PROJECT_DIR" npx tsx -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              import { ALL_ANDROID_SOURCE_FILES } from "./src/data/androidProject/index.ts";
+              const root = process.env.OUT_DIR!;
+              for (const file of ALL_ANDROID_SOURCE_FILES) {
+                const target = path.join(root, file.path);
+                fs.mkdirSync(path.dirname(target), { recursive: true });
+                fs.writeFileSync(target, file.content, "utf8");
+              }
+              console.log("Materialized " + ALL_ANDROID_SOURCE_FILES.length + " Android project files into " + root);
+            '
+
+            rm -rf dist
+            npm run build
+            test -f dist/index.html
+            rm -rf "$PROJECT_DIR/app/src/main/assets"
+            mkdir -p "$PROJECT_DIR/app/src/main/assets"
+            cp -R dist/. "$PROJECT_DIR/app/src/main/assets/"
+          else
+            echo "ERROR: Android project source not found."
+            exit 1
+          fi
+
+          chmod +x "$PROJECT_DIR/scripts/build_ppsspp_android.sh"
+          chmod +x "$PROJECT_DIR/scripts/verify_apk_arm64.sh"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "layout=$LAYOUT" >> "$GITHUB_OUTPUT"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Install native build dependencies (ninja-build, pkg-config)
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK, NDK r27c, and CMake 3.22.1
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1"
+
+      - name: Add Android build-tools to PATH
+        shell: bash
+        run: echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Cache official PPSSPP source & submodules
+        uses: actions/cache@v4
+        with:
+          path: /tmp/nexora-ppsspp-src
+          key: ppsspp-src-${{ inputs.ppsspp_ref || 'v1.18.1' }}
+
+      - name: Build official PPSSPP native libraries (arm64-v8a & armeabi-v7a)
+        id: build_ppsspp
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          PPSSPP_WORK_DIR: /tmp/nexora-ppsspp-src
+          PPSSPP_REPORT_DIR: ${{ github.workspace }}/psp-artifacts/reports
+        run: |
+          set -euo pipefail
+          PPSSPP_REF="${{ inputs.ppsspp_ref || 'v1.18.1' }}"
+          bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "$PPSSPP_REF" 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-cmake-build.log"
+          test -s "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
+          test -s "$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
+          test -s "$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-build-manifest.json"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.10.2"
+          cache-disabled: false
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          workflow-job-context: "nexora-psp-build"
+
+      - name: Verify policy, compile Kotlin, and run unit tests
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          GRADLE_CMD="gradle"
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          fi
+          $GRADLE_CMD verifyAllowedAbiPolicy verifyNoEmptySourceFiles :core:native:externalNativeBuildDebug :core:system:compileDebugKotlin :app:compileDebugKotlin testDebugUnitTest --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/gradle-checks.log"
+
+      - name: Assemble & verify Debug APKs with embedded libppsspp_jni.so
+        id: build_debug
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          GRADLE_CMD="gradle"
+          if [ -f "./gradlew" ]; then
+            GRADLE_CMD="./gradlew"
+          fi
+          $GRADLE_CMD :app:assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/gradle-debug.log"
+          DEBUG_ARM64="app/build/outputs/apk/debug/app-arm64-v8a-debug.apk"
+          DEBUG_ARM32="app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk"
+          cp "$DEBUG_ARM64" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARM64-debug.apk"
+          cp "$DEBUG_ARM32" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit-debug.apk"
+          unzip -Z1 "$DEBUG_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+          unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+          if unzip -Z1 "$DEBUG_ARM32" "lib/arm64-v8a/*" | grep -q .; then
+            echo "ERROR: Contaminasi arm64-v8a ditemukan di APK ARMv7!" >&2
+            exit 1
+          fi
+          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM64" false "arm64-v8a" | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-arm64.txt"
+          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM32" false "armeabi-v7a" | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-armv7.txt"
+
+      - name: Decode Release Keystore from GitHub Secrets (if configured)
+        id: keystore
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.NEXORA_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.NEXORA_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NEXORA_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.NEXORA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/nexora-release.jks"
+            chmod 600 "$RUNNER_TEMP/nexora-release.jks"
+            if [ ! -s "$RUNNER_TEMP/nexora-release.jks" ]; then
+              echo "ERROR: Decoded release keystore is empty."
+              exit 1
+            fi
+            if ! keytool -list -keystore "$RUNNER_TEMP/nexora-release.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+              echo "ERROR: Failed to verify release keystore alias."
+              rm -f "$RUNNER_TEMP/nexora-release.jks"
+              exit 1
+            fi
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "NEXORA_KEYSTORE_PATH=$RUNNER_TEMP/nexora-release.jks" >> "$GITHUB_ENV"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Unsigned Release APK::Release signing secrets missing; only Debug APKs were produced."
+          fi
+
+      - name: Assemble & verify signed Release APKs with embedded libppsspp_jni.so
+        id: build_release
+        if: steps.keystore.outputs.signed == 'true'
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          NEXORA_KEYSTORE_PASSWORD: ${{ secrets.NEXORA_KEYSTORE_PASSWORD }}
+          NEXORA_KEY_ALIAS: ${{ secrets.NEXORA_KEY_ALIAS }}
+          NEXORA_KEY_PASSWORD: ${{ secrets.NEXORA_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          GRADLE_CMD="gradle"
+          if [ -f "./gradlew" ]; then
+            GRADLE_CMD="./gradlew"
+          fi
+          $GRADLE_CMD :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/gradle-release.log"
+          REL_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
+          REL_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"
+          cp "$REL_ARM64" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARM64.apk"
+          cp "$REL_ARM32" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit.apk"
+          unzip -Z1 "$REL_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+          unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+          bash scripts/verify_apk_arm64.sh "$REL_ARM64" true "arm64-v8a" | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-arm64.txt"
+          bash scripts/verify_apk_arm64.sh "$REL_ARM32" true "armeabi-v7a" | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-armv7.txt"
+
+      - name: Securely delete temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/nexora-release.jks"
+
+      - name: Write PSP build summary & checksums
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/psp-artifacts/reports" "$GITHUB_WORKSPACE/psp-artifacts/apks"
+          {
+            echo "NEXORA Integrated PSP Emulator Build Report"
+            echo "==========================================="
+            echo "Project layout: ${{ steps.project.outputs.layout || 'unknown' }}"
+            echo "Upstream repo: https://github.com/hrydgard/ppsspp"
+            echo "Pinned ref: ${{ inputs.ppsspp_ref || 'v1.18.1' }}"
+            echo "License: GPL-2.0-or-later"
+            echo "PPSSPP native build outcome: ${{ steps.build_ppsspp.outcome }}"
+            echo "Debug APK outcome: ${{ steps.build_debug.outcome }}"
+            echo "Release APK outcome: ${{ steps.build_release.outcome }}"
+            echo "Signed release: ${{ steps.keystore.outputs.signed || 'unknown' }}"
+            echo ""
+            ls -lh "$GITHUB_WORKSPACE/psp-artifacts/apks/" 2>/dev/null || echo "No APKs generated"
+          } > "$GITHUB_WORKSPACE/psp-artifacts/reports/psp-build-status.txt"
+          if ls "$GITHUB_WORKSPACE/psp-artifacts/apks/"*.apk >/dev/null 2>&1; then
+            (cd "$GITHUB_WORKSPACE/psp-artifacts/apks" && sha256sum *.apk > "$GITHUB_WORKSPACE/psp-artifacts/reports/SHA256SUMS.txt")
+          fi
+          cat "$GITHUB_WORKSPACE/psp-artifacts/reports/psp-build-status.txt"
+
+      - name: Upload NEXORA PSP APKs & reports (includes GPL-2.0-or-later manifest)
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-PSP-Integrated-Builds
+          path: psp-artifacts/
+          if-no-files-found: warn
+          retention-days: 30

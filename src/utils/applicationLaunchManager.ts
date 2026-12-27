@@ -163,6 +163,13 @@ export interface NexoraAndroidBridge {
   pshubSaveLibraryJson?: (rawJson: string) => boolean;
   pshubGetSettingsJson?: () => string;
   pshubSaveSettingsJson?: (rawJson: string) => boolean;
+  pshubApplyPresetJson?: (presetId: string) => string;
+  pshubGetControllerProfileJson?: () => string;
+  pshubSaveControllerProfileJson?: (rawJson: string) => boolean;
+  pshubGetSaveOverviewJson?: () => string;
+  pshubDeleteSaveState?: (fileName: string) => boolean;
+  pshubRequestBackupSaf?: () => boolean;
+  pshubRequestRestoreSaf?: () => boolean;
   // Full OTA Auto-Update System (GitHub Releases + SHA-256 + Signer Parity + PackageInstaller)
   otaGetAppInfoJson?: () => string;
   otaGetPrefsJson?: () => string;

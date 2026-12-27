@@ -2075,22 +2075,39 @@ test('Stage 22: NEXORA KEYMAPPER native engine, Room DB, opt-in AccessibilitySer
   }
 });
 
-test('Stage 23: NEXORA PLAYSTATION HUB native PPSSPP integration, SAF scanner, manifest queries, bridge, and UI', async () => {
+test('Stage 23: NEXORA Integrated PSP Emulator native bridge, config, save manager, PspEmulatorActivity, CI workflow, GPL-2.0 notices, and UI', async () => {
   const requiredNativeFiles = [
+    'core/system/src/main/java/com/nexora/system/pshub/PspNativeBridge.kt',
+    'core/system/src/main/java/com/nexora/system/pshub/PspEmulatorConfig.kt',
+    'core/system/src/main/java/com/nexora/system/pshub/PspSaveManager.kt',
     'core/system/src/main/java/com/nexora/system/pshub/PpssppIntegrationManager.kt',
     'core/system/src/main/java/com/nexora/system/pshub/PspSafGameScanner.kt',
     'core/system/src/main/java/com/nexora/system/pshub/PsHubLibraryStore.kt',
+    'app/src/main/java/com/nexora/desktop/psp/PspEmulatorActivity.kt',
+    'scripts/build_ppsspp_android.sh',
   ];
 
   for (const path of requiredNativeFiles) {
-    assert.ok(findSourceFileByPath(path), `Missing PS Hub native file: ${path}`);
+    assert.ok(findSourceFileByPath(path), `Missing PS Hub integrated file: ${path}`);
   }
 
+  const nativeBridge = findSourceFileByPath('core/system/src/main/java/com/nexora/system/pshub/PspNativeBridge.kt')!;
+  assert.ok(nativeBridge.content.includes('System.loadLibrary(PPSSPP_NATIVE_LIB)'));
+  assert.ok(nativeBridge.content.includes('Process.is64Bit()'));
+  assert.ok(nativeBridge.content.includes('GPL-2.0-or-later'));
+  assert.ok(nativeBridge.content.includes('https://github.com/hrydgard/ppsspp'));
+
   const ppssppMgr = findSourceFileByPath('core/system/src/main/java/com/nexora/system/pshub/PpssppIntegrationManager.kt')!;
-  assert.ok(ppssppMgr.content.includes('org.ppsspp.ppsspp'));
-  assert.ok(ppssppMgr.content.includes('org.ppsspp.ppssppgold'));
+  assert.ok(ppssppMgr.content.includes('com.nexora.desktop.psp.PspEmulatorActivity'));
   assert.ok(ppssppMgr.content.includes('FLAG_GRANT_READ_URI_PERMISSION'));
-  assert.ok(ppssppMgr.content.includes('https://www.ppsspp.org/download/'));
+  assert.ok(!ppssppMgr.content.includes('org.ppsspp.ppssppgold'), 'Must not launch external PPSSPP Gold app via Intent');
+
+  const saveMgr = findSourceFileByPath('core/system/src/main/java/com/nexora/system/pshub/PspSaveManager.kt')!;
+  assert.ok(saveMgr.content.includes('PPSSPP_STATE'));
+  assert.ok(saveMgr.content.includes('SAVEDATA'));
+  assert.ok(saveMgr.content.includes('backupToSafUri'));
+  assert.ok(saveMgr.content.includes('restoreFromSafUri'));
+  assert.ok(saveMgr.content.includes('path traversal'));
 
   const scanner = findSourceFileByPath('core/system/src/main/java/com/nexora/system/pshub/PspSafGameScanner.kt')!;
   assert.ok(scanner.content.includes('DocumentsContract'));
@@ -2098,12 +2115,18 @@ test('Stage 23: NEXORA PLAYSTATION HUB native PPSSPP integration, SAF scanner, m
   assert.ok(!scanner.content.includes('"/storage/emulated/0/"'));
 
   const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
-  assert.ok(manifest.content.includes('android:name="org.ppsspp.ppsspp"'));
-  assert.ok(manifest.content.includes('android:name="org.ppsspp.ppssppgold"'));
+  assert.ok(manifest.content.includes('android:name=".psp.PspEmulatorActivity"'));
+  assert.ok(!manifest.content.includes('android:name="org.ppsspp.ppsspp"'), 'Must not depend on external org.ppsspp.ppsspp package');
   assert.ok(!/uses-permission[^>]*QUERY_ALL_PACKAGES/.test(manifest.content));
 
   const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
   assert.ok(proguard.content.includes('com.nexora.system.pshub.**'));
+  assert.ok(proguard.content.includes('com.nexora.desktop.psp.**'));
+  assert.ok(proguard.content.includes('org.ppsspp.ppsspp.**'));
+
+  const notices = findSourceFileByPath('THIRD_PARTY_NOTICES.md')!;
+  assert.ok(notices.content.includes('GPL-2.0-or-later'));
+  assert.ok(notices.content.includes('https://github.com/hrydgard/ppsspp'));
 
   const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
   for (const fn of [
@@ -2117,11 +2140,27 @@ test('Stage 23: NEXORA PLAYSTATION HUB native PPSSPP integration, SAF scanner, m
     'pshubSaveLibraryJson',
     'pshubGetSettingsJson',
     'pshubSaveSettingsJson',
+    'pshubApplyPresetJson',
+    'pshubGetControllerProfileJson',
+    'pshubSaveControllerProfileJson',
+    'pshubGetSaveOverviewJson',
+    'pshubDeleteSaveState',
+    'pshubRequestBackupSaf',
+    'pshubRequestRestoreSaf',
   ]) {
     assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge must expose ${fn}`);
   }
 
   const fs = await import('node:fs');
+  const pspWfPath = '.github/workflows/nexora-psp-build.yml';
+  const diskWf = fs.readFileSync(pspWfPath, 'utf8');
+  const embeddedWf = findSourceFileByPath(pspWfPath);
+  assert.ok(embeddedWf, `${pspWfPath} must be registered in buildAndCiFiles.ts`);
+  assert.equal(embeddedWf!.content, diskWf, `${pspWfPath} must stay byte-for-byte synced with buildAndCiFiles.ts`);
+  assert.ok(diskWf.includes('workflow-job-context: "nexora-psp-build"'));
+  assert.ok(diskWf.includes('build_ppsspp_android.sh'));
+  assert.ok(diskWf.includes('libppsspp_jni.so'));
+
   const hubUi = fs.readFileSync('src/components/apps/PlaystationHubApp.tsx', 'utf8');
   for (const token of [
     'PLAYSTATION HUB',
@@ -2130,6 +2169,7 @@ test('Stage 23: NEXORA PLAYSTATION HUB native PPSSPP integration, SAF scanner, m
     'Recently Played',
     'Favorites',
     'Game Scanner',
+    'Save Manager',
     'Quick Menu',
     'Controller Tips',
     'PPSSPP',
@@ -2137,6 +2177,3 @@ test('Stage 23: NEXORA PLAYSTATION HUB native PPSSPP integration, SAF scanner, m
     assert.ok(hubUi.includes(token), `PlaystationHubApp.tsx must include "${token}"`);
   }
 });
-
-
-

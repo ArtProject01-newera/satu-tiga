@@ -54,28 +54,56 @@ test('generates valid ppsspp.ini snippet across presets', () => {
   assert.ok(ini.includes('GraphicsBackend = 3 (Vulkan)'));
   assert.ok(ini.includes('InternalResolution = 3'));
   assert.ok(ini.includes('AnisotropyLevel = 4'));
+  assert.ok(ini.includes('TexScalingLevel = 2'));
+  assert.ok(ini.includes('TexDeposterize = True'));
+  assert.ok(ini.includes('RenderingMode = 1'));
   assert.ok(ini.includes('[Sound]'));
   assert.ok(ini.includes('GlobalVolume = 7'));
+  assert.ok(ini.includes('[Control]'));
+  assert.ok(ini.includes('ShowTouchControls = True'));
   assert.ok(ini.includes('[General]'));
+
+  const perfIni = generatePpssppIniSnippet({
+    ...DEFAULT_PPSSPP_SETTINGS,
+    ...PPSSPP_PRESETS.performance.patch,
+  });
+  assert.ok(perfIni.includes('RenderingMode = 0'));
+  assert.ok(perfIni.includes('LazyTextureCaching = True'));
+  assert.ok(perfIni.includes('VSyncInterval = False'));
+  assert.notEqual(perfIni, ini);
 });
 
-test('parses official PPSSPP status JSON safely without faking installation', () => {
-  const missing = parsePpssppStatusJson('{"installed":false}');
+test('parses integrated PPSSPP core status JSON safely without faking availability', () => {
+  const missing = parsePpssppStatusJson('{"installed":false,"coreAvailable":false,"coreMode":"integrated"}');
   assert.equal(missing.installed, false);
-  assert.equal(missing.packageName, null);
+  assert.equal(missing.coreAvailable, false);
+  assert.equal(missing.coreMode, 'integrated');
+  assert.equal(missing.loadedAbi, null);
 
-  const installed = parsePpssppStatusJson(
+  const available = parsePpssppStatusJson(
     JSON.stringify({
       installed: true,
-      packageName: 'org.ppsspp.ppsspp',
-      edition: 'PPSSPP',
-      versionName: '1.18.1',
+      coreAvailable: true,
+      coreMode: 'integrated',
+      coreVersion: 'v1.18.1',
+      loadedAbi: 'arm64-v8a',
+      deviceAbi: 'arm64-v8a',
+      vulkanSupported: true,
+      gles3Supported: true,
+      license: 'GPL-2.0-or-later',
+      upstreamRepo: 'https://github.com/hrydgard/ppsspp',
+      packageName: 'com.nexora.desktop',
+      edition: 'PPSSPP Integrated (v1.18.1)',
+      versionName: 'v1.18.1',
       supportedAbis: ['arm64-v8a', 'armeabi-v7a'],
     })
   );
-  assert.equal(installed.installed, true);
-  assert.equal(installed.packageName, 'org.ppsspp.ppsspp');
-  assert.deepEqual(installed.supportedAbis, ['arm64-v8a', 'armeabi-v7a']);
+  assert.equal(available.installed, true);
+  assert.equal(available.coreAvailable, true);
+  assert.equal(available.loadedAbi, 'arm64-v8a');
+  assert.equal(available.vulkanSupported, true);
+  assert.equal(available.license, 'GPL-2.0-or-later');
+  assert.deepEqual(available.supportedAbis, ['arm64-v8a', 'armeabi-v7a']);
 
   assert.equal(parsePpssppStatusJson('broken').installed, false);
 });

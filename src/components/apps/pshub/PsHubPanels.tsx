@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Check,
   Copy,
   Download,
@@ -11,15 +12,19 @@ import {
   Keyboard,
   Plus,
   RefreshCw,
+  Save,
   ShieldCheck,
   Sliders,
   Trash2,
+  Upload,
+  Volume2,
 } from 'lucide-react';
 import type { AppId } from '../../../data/types';
 import {
-  OFFICIAL_PPSSPP_PLAY_STORE,
-  OFFICIAL_PPSSPP_SITE,
+  PPSSPP_LICENSE,
+  PPSSPP_PINNED_VERSION,
   PPSSPP_PRESETS,
+  PPSSPP_UPSTREAM_REPO,
   formatFileSizeBytes,
   generatePpssppIniSnippet,
   type PpssppAudioBackend,
@@ -29,10 +34,12 @@ import {
   type PpssppSettingsConfig,
   type PpssppStatus,
   type PpssppTextureFilter,
+  type PpssppTextureScalingType,
   type PsControllerProfile,
   type PsHubScanSummary,
   type PspGameEntry,
   type PspGameFormat,
+  type PspSaveOverview,
 } from '../../../utils/psHubEngine';
 import { NeonToggle } from '../xgame/XGamePrimitives';
 
@@ -325,6 +332,7 @@ export function PsHubScannerPanel({
 export function PsHubSettingsPanel({
   ppssppStatus,
   settings,
+  controllerProfile,
   onChangeSettings,
   onApplyPreset,
   onOpenOfficialInstall,
@@ -333,19 +341,21 @@ export function PsHubSettingsPanel({
 }: {
   ppssppStatus: PpssppStatus;
   settings: PpssppSettingsConfig;
+  controllerProfile: PsControllerProfile;
   onChangeSettings: (patch: Partial<PpssppSettingsConfig>) => void;
   onApplyPreset: (preset: PpssppPresetId) => void;
   onOpenOfficialInstall: (preferPlayStore: boolean) => void;
   onOpenPpssppApp: () => void;
   onNotify?: (title: string, msg: string) => void;
 }) {
+  const [section, setSection] = useState<'emulator' | 'graphics' | 'audio'>('emulator');
   const [copied, setCopied] = useState(false);
-  const iniContent = generatePpssppIniSnippet(settings);
+  const iniContent = generatePpssppIniSnippet(settings, controllerProfile);
 
   const handleCopyIni = () => {
     void navigator.clipboard?.writeText(iniContent);
     setCopied(true);
-    onNotify?.('PPSSPP Config', 'Snippet ppsspp.ini disalin ke clipboard.');
+    onNotify?.('PPSSPP Config', 'Konfigurasi ppsspp.ini disalin ke clipboard.');
     window.setTimeout(() => setCopied(false), 1800);
   };
 
@@ -357,197 +367,332 @@ export function PsHubSettingsPanel({
     a.download = 'ppsspp.ini';
     a.click();
     URL.revokeObjectURL(url);
-    onNotify?.('PPSSPP Config', 'File ppsspp.ini siap diterapkan di PPSSPP/PSP/SYSTEM/.');
+    onNotify?.('PPSSPP Config', 'File ppsspp.ini diekspor.');
   };
 
   return (
     <div className="space-y-4">
-      {/* Official PPSSPP Status Card */}
+      {/* Honest Integrated PPSSPP Core Status Card */}
       <div className="rounded-2xl border border-sky-400/30 bg-[#081230]/85 backdrop-blur-md p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
             <ShieldCheck
-              className={`w-5 h-5 ${ppssppStatus.installed ? 'text-emerald-400' : 'text-amber-300'}`}
+              className={`w-5 h-5 shrink-0 ${
+                ppssppStatus.coreAvailable ? 'text-emerald-400' : 'text-amber-300'
+              }`}
             />
             <h2 className="text-base font-black text-white">
-              Status Emulator PPSSPP Resmi:{' '}
-              <span className={ppssppStatus.installed ? 'text-emerald-300' : 'text-amber-300'}>
-                {ppssppStatus.installed ? `${ppssppStatus.edition} Terpasang` : 'Belum Terpasang'}
+              Core Emulator PSP Terintegrasi:{' '}
+              <span className={ppssppStatus.coreAvailable ? 'text-emerald-300' : 'text-amber-300'}>
+                {ppssppStatus.coreAvailable
+                  ? `Aktif (${ppssppStatus.coreVersion})`
+                  : 'Belum Dikompilasi di Build Ini'}
               </span>
             </h2>
           </div>
-          <p className="text-xs text-slate-300/80">
-            {ppssppStatus.installed
-              ? `Paket: ${ppssppStatus.packageName} · Versi: ${ppssppStatus.versionName ?? '—'} · ABI: ${ppssppStatus.supportedAbis.join(', ') || 'ARM'}`
-              : 'NEXORA tidak mengunduh binary emulator dari sumber tidak resmi. Pasang PPSSPP resmi melalui Google Play atau situs resmi ppsspp.org.'}
+          <p className="text-xs text-slate-300/85">
+            {ppssppStatus.coreAvailable
+              ? `ABI aktif: ${ppssppStatus.loadedAbi ?? ppssppStatus.deviceAbi ?? 'ARM'} · Vulkan: ${
+                  ppssppStatus.vulkanSupported ? 'Didukung' : 'Fallback OpenGL ES'
+                } · Lisensi: ${ppssppStatus.license}`
+              : `Mode in-process dari source resmi PPSSPP ${PPSSPP_PINNED_VERSION} (${PPSSPP_LICENSE}). Tanpa aplikasi PPSSPP eksternal, tanpa Box64/Box86, tanpa WebView emulation. Kompilasi native libppsspp_jni.so dijalankan lewat workflow GitHub Actions 'NEXORA PSP Emulator Build'.`}
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {ppssppStatus.installed ? (
+          {ppssppStatus.coreAvailable && (
             <button
               type="button"
               onClick={onOpenPpssppApp}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 px-3.5 py-2 text-xs font-bold text-white"
             >
-              <ExternalLink className="w-3.5 h-3.5" /> Buka PPSSPP
+              <Sliders className="w-3.5 h-3.5" /> Menu Core Native
             </button>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() => onOpenOfficialInstall(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-blue-600 to-sky-500 px-3.5 py-2 text-xs font-bold text-white"
-              >
-                <ExternalLink className="w-3.5 h-3.5" /> Google Play (Resmi)
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenOfficialInstall(false)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-100"
-              >
-                ppsspp.org
-              </button>
-            </>
           )}
+          <button
+            type="button"
+            onClick={() => onOpenOfficialInstall(false)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 px-3 py-2 text-xs font-semibold text-sky-100"
+          >
+            <ExternalLink className="w-3.5 h-3.5" /> Source PPSSPP (GPL-2.0)
+          </button>
         </div>
       </div>
 
-      {/* Presets */}
-      <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-2.5">
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <h3 className="text-sm font-bold text-white">Preset Konfigurasi PPSSPP</h3>
-          <span className="text-[10.5px] text-slate-400">
-            Performa aktual bergantung pada GPU/CPU perangkat &amp; kompatibilitas game.
-          </span>
-        </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
-          {(Object.keys(PPSSPP_PRESETS) as PpssppPresetId[]).map((id) => {
-            const p = PPSSPP_PRESETS[id];
-            const active = settings.preset === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => onApplyPreset(id)}
-                className={`rounded-xl border p-3 text-left transition-all ${
-                  active
-                    ? 'border-sky-300 bg-blue-600/30 shadow-[0_0_18px_rgba(56,189,248,0.3)]'
-                    : 'border-white/10 bg-[#04091e]/80 hover:border-sky-400/45'
-                }`}
-              >
-                <div className="text-xs font-black text-white">{p.label}</div>
-                <div className="text-[10.5px] text-slate-300/80 mt-0.5 leading-snug">
-                  {p.subtitle}
-                </div>
-              </button>
-            );
-          })}
-        </div>
+      {/* Sub-navigation: Emulator Settings | Graphics Settings | Audio Settings */}
+      <div className="flex flex-wrap gap-1.5 rounded-xl border border-white/10 bg-[#04091e]/80 p-1 w-fit">
+        {(
+          [
+            ['emulator', 'Emulator Settings', ShieldCheck],
+            ['graphics', 'Graphics Settings', Sliders],
+            ['audio', 'Audio Settings', Volume2],
+          ] as const
+        ).map(([id, label, Icon]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setSection(id)}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
+              section === id
+                ? 'bg-blue-600 text-white shadow-[0_0_12px_rgba(56,189,248,0.35)]'
+                : 'text-slate-300 hover:text-white hover:bg-white/5'
+            }`}
+          >
+            <Icon className="w-3.5 h-3.5" />
+            {label}
+          </button>
+        ))}
       </div>
 
-      {/* Granular Options */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-        <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-3 text-xs">
-          <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
-            <Sliders className="w-4 h-4 text-sky-400" /> Grafis &amp; Rendering
-          </h3>
-          <div className="grid grid-cols-2 gap-2.5">
-            <label className="space-y-1 text-slate-300">
-              <span>Rendering Resolution</span>
-              <select
-                value={settings.renderingResolution}
-                onChange={(e) =>
-                  onChangeSettings({ renderingResolution: Number(e.target.value) as 1 | 2 | 3 | 4 })
-                }
-                className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-              >
-                <option value={1}>1x PSP (480×272)</option>
-                <option value={2}>2x PSP (960×544)</option>
-                <option value={3}>3x PSP (1440×816)</option>
-                <option value={4}>4x PSP (1920×1088)</option>
-              </select>
-            </label>
-            <label className="space-y-1 text-slate-300">
-              <span>Rendering Backend</span>
-              <select
-                value={settings.renderingBackend}
-                onChange={(e) =>
-                  onChangeSettings({ renderingBackend: e.target.value as PpssppBackend })
-                }
-                className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-              >
-                <option value="Vulkan">Vulkan</option>
-                <option value="OpenGL">OpenGL</option>
-              </select>
-            </label>
-            <label className="space-y-1 text-slate-300">
-              <span>Frameskipping</span>
-              <select
-                value={settings.frameskipping}
-                onChange={(e) =>
-                  onChangeSettings({
-                    frameskipping: Number(e.target.value) as 0 | 1 | 2 | 3 | 4 | 5,
-                  })
-                }
-                className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-              >
-                <option value={0}>Off</option>
-                <option value={1}>1</option>
-                <option value={2}>2</option>
-                <option value={3}>3</option>
-                <option value={4}>4</option>
-                <option value={5}>5</option>
-              </select>
-            </label>
-            <label className="space-y-1 text-slate-300">
-              <span>Texture Filtering</span>
-              <select
-                value={settings.textureFiltering}
-                onChange={(e) =>
-                  onChangeSettings({ textureFiltering: e.target.value as PpssppTextureFilter })
-                }
-                className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-              >
-                <option value="Auto">Auto</option>
-                <option value="Nearest">Nearest</option>
-                <option value="Linear">Linear</option>
-              </select>
-            </label>
-            <label className="space-y-1 text-slate-300">
-              <span>Anisotropic Filtering</span>
-              <select
-                value={settings.anisotropicFiltering}
-                onChange={(e) =>
-                  onChangeSettings({
-                    anisotropicFiltering: Number(e.target.value) as 0 | 2 | 4 | 8 | 16,
-                  })
-                }
-                className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-              >
-                <option value={0}>Off</option>
-                <option value={2}>2x</option>
-                <option value={4}>4x</option>
-                <option value={8}>8x</option>
-                <option value={16}>16x</option>
-              </select>
-            </label>
-            <label className="space-y-1 text-slate-300">
-              <span>Display Scaling</span>
-              <select
-                value={settings.displayScaling}
-                onChange={(e) =>
-                  onChangeSettings({ displayScaling: e.target.value as PpssppDisplayScale })
-                }
-                className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-              >
-                <option value="Fit">Fit</option>
-                <option value="16:9">16:9</option>
-                <option value="4:3">4:3</option>
-                <option value="Stretch">Stretch</option>
-              </select>
-            </label>
+      {/* Performance Presets (always visible on Emulator Settings) */}
+      {section === 'emulator' && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-2.5">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <h3 className="text-sm font-bold text-white">Performance Presets</h3>
+              <span className="text-[10.5px] text-slate-400">
+                Setiap preset langsung mengubah kunci nyata ppsspp.ini (resolusi, buffer, AF, texture scaling, lazy cache).
+              </span>
+            </div>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+              {(Object.keys(PPSSPP_PRESETS) as PpssppPresetId[]).map((id) => {
+                const p = PPSSPP_PRESETS[id];
+                const active = settings.preset === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => onApplyPreset(id)}
+                    className={`rounded-xl border p-3 text-left transition-all ${
+                      active
+                        ? 'border-sky-300 bg-blue-600/30 shadow-[0_0_18px_rgba(56,189,248,0.3)]'
+                        : 'border-white/10 bg-[#04091e]/80 hover:border-sky-400/45'
+                    }`}
+                  >
+                    <div className="text-xs font-black text-white">{p.label}</div>
+                    <div className="text-[10.5px] text-slate-300/80 mt-0.5 leading-snug">
+                      {p.subtitle}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <div className="space-y-2 pt-1">
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+            <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-2.5">
+              <h3 className="text-sm font-bold text-white">Konfigurasi ppsspp.ini Aktif</h3>
+              <div className="flex gap-1.5 justify-end">
+                <button
+                  type="button"
+                  onClick={handleCopyIni}
+                  className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-100"
+                >
+                  {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  {copied ? 'Disalin' : 'Copy'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadIni}
+                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 hover:bg-blue-500 px-2.5 py-1 text-[11px] font-bold text-white"
+                >
+                  <Download className="w-3 h-3" /> Export ppsspp.ini
+                </button>
+              </div>
+              <pre className="rounded-lg bg-[#030614] border border-white/10 p-2.5 text-[10px] text-sky-200/90 max-h-48 overflow-auto font-mono">
+                {iniContent}
+              </pre>
+            </div>
+
+            <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-2 text-slate-300">
+              <h3 className="text-sm font-bold text-white">Lisensi &amp; Kepatuhan Open-Source</h3>
+              <p className="leading-relaxed">
+                Emulator terintegrasi menggunakan source code resmi <strong>PPSSPP</strong> ({PPSSPP_PINNED_VERSION}) oleh Henrik Rydgård dan kontributor di bawah lisensi{' '}
+                <strong className="text-sky-300">{PPSSPP_LICENSE}</strong>.
+              </p>
+              <ul className="list-disc pl-4 space-y-1 text-[11px] text-slate-300/90">
+                <li>Distribusi APK yang menyertakan <code>libppsspp_jni.so</code> wajib menyertakan teks lisensi GPL-2.0-or-later &amp; akses source code yang sesuai.</li>
+                <li>Target ABI: <code>arm64-v8a</code> (ELF64) &amp; <code>armeabi-v7a</code> (ELF32), terpisah per APK.</li>
+                <li>NEXORA tidak menyertakan game berhak cipta, ROM, atau file BIOS PSP.</li>
+                <li className="break-all">Source resmi: {PPSSPP_UPSTREAM_REPO}</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {section === 'graphics' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+          <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-3">
+            <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
+              <Sliders className="w-4 h-4 text-sky-400" /> Rendering &amp; Tekstur
+            </h3>
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="space-y-1 text-slate-300">
+                <span>Rendering Resolution</span>
+                <select
+                  value={settings.renderingResolution}
+                  onChange={(e) =>
+                    onChangeSettings({ renderingResolution: Number(e.target.value) as 1 | 2 | 3 | 4 })
+                  }
+                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                >
+                  <option value={1}>1x PSP (480×272)</option>
+                  <option value={2}>2x PSP (960×544)</option>
+                  <option value={3}>3x PSP (1440×816)</option>
+                  <option value={4}>4x PSP (1920×1088)</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-slate-300">
+                <span>Graphics Backend</span>
+                <select
+                  value={settings.renderingBackend}
+                  onChange={(e) =>
+                    onChangeSettings({ renderingBackend: e.target.value as PpssppBackend })
+                  }
+                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                >
+                  <option value="Vulkan">Vulkan {ppssppStatus.vulkanSupported ? '(Supported)' : '(Auto-fallback GLES)'}</option>
+                  <option value="OpenGL">OpenGL ES 3.0</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-slate-300">
+                <span>Texture Filtering</span>
+                <select
+                  value={settings.textureFiltering}
+                  onChange={(e) =>
+                    onChangeSettings({ textureFiltering: e.target.value as PpssppTextureFilter })
+                  }
+                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                >
+                  <option value="Auto">Auto</option>
+                  <option value="Nearest">Nearest</option>
+                  <option value="Linear">Linear</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-slate-300">
+                <span>Anisotropic Filtering</span>
+                <select
+                  value={settings.anisotropicFiltering}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      anisotropicFiltering: Number(e.target.value) as 0 | 2 | 4 | 8 | 16,
+                    })
+                  }
+                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                >
+                  <option value={0}>Off</option>
+                  <option value={2}>2x</option>
+                  <option value={4}>4x</option>
+                  <option value={8}>8x</option>
+                  <option value={16}>16x</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-slate-300">
+                <span>Texture Scaling</span>
+                <select
+                  value={settings.textureScalingLevel}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      textureScalingLevel: Number(e.target.value) as 1 | 2 | 3 | 4 | 5,
+                    })
+                  }
+                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                >
+                  <option value={1}>Off (1x)</option>
+                  <option value={2}>2x</option>
+                  <option value={3}>3x</option>
+                  <option value={4}>4x</option>
+                  <option value={5}>5x</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-slate-300">
+                <span>Scaling Algorithm</span>
+                <select
+                  value={settings.textureScalingType}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      textureScalingType: e.target.value as PpssppTextureScalingType,
+                    })
+                  }
+                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                >
+                  <option value="xBRZ">xBRZ</option>
+                  <option value="Hybrid">Hybrid</option>
+                  <option value="Bicubic">Bicubic</option>
+                  <option value="HybridBicubic">Hybrid + Bicubic</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-slate-300">
+                <span>Frame Skipping</span>
+                <select
+                  value={settings.frameskipping}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      frameskipping: Number(e.target.value) as 0 | 1 | 2 | 3 | 4 | 5,
+                    })
+                  }
+                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                >
+                  <option value={0}>Off</option>
+                  <option value={1}>1</option>
+                  <option value={2}>2</option>
+                  <option value={3}>3</option>
+                  <option value={4}>4</option>
+                  <option value={5}>5</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-slate-300">
+                <span>Display Scaling</span>
+                <select
+                  value={settings.displayScaling}
+                  onChange={(e) =>
+                    onChangeSettings({ displayScaling: e.target.value as PpssppDisplayScale })
+                  }
+                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                >
+                  <option value="Fit">Fit</option>
+                  <option value="16:9">16:9</option>
+                  <option value="4:3">4:3</option>
+                  <option value="Stretch">Stretch</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-2.5">
+            <h3 className="text-sm font-bold text-white">Rendering Compatibility &amp; Display</h3>
+            <div className="flex items-center justify-between text-slate-200">
+              <span>Buffered Rendering (Matikan = Skip Buffer Effects)</span>
+              <NeonToggle
+                checked={settings.bufferedRendering}
+                onChange={(next) => onChangeSettings({ bufferedRendering: next })}
+                label="Buffered Rendering"
+              />
+            </div>
+            <div className="flex items-center justify-between text-slate-200">
+              <span>Software Skinning</span>
+              <NeonToggle
+                checked={settings.softwareSkinning}
+                onChange={(next) => onChangeSettings({ softwareSkinning: next })}
+                label="Software Skinning"
+              />
+            </div>
+            <div className="flex items-center justify-between text-slate-200">
+              <span>Lazy Texture Caching (Hemat CPU)</span>
+              <NeonToggle
+                checked={settings.lazyTextureCaching}
+                onChange={(next) => onChangeSettings({ lazyTextureCaching: next })}
+                label="Lazy Texture Caching"
+              />
+            </div>
+            <div className="flex items-center justify-between text-slate-200">
+              <span>Deposterize Texture</span>
+              <NeonToggle
+                checked={settings.deposterize}
+                onChange={(next) => onChangeSettings({ deposterize: next })}
+                label="Deposterize"
+              />
+            </div>
             <div className="flex items-center justify-between text-slate-200">
               <span>Auto Frameskip</span>
               <NeonToggle
@@ -565,18 +710,36 @@ export function PsHubSettingsPanel({
               />
             </div>
             <div className="flex items-center justify-between text-slate-200">
-              <span>Tampilkan FPS Counter di PPSSPP</span>
+              <span>FPS Display (Core Native)</span>
               <NeonToggle
                 checked={settings.showFpsCounter}
                 onChange={(next) => onChangeSettings({ showFpsCounter: next })}
-                label="Show FPS Counter"
+                label="FPS Display"
               />
             </div>
+            <label className="block space-y-1 text-slate-300 pt-1">
+              <span>Spline / Bezier Curves Quality</span>
+              <select
+                value={settings.splineBezierQuality}
+                onChange={(e) =>
+                  onChangeSettings({ splineBezierQuality: Number(e.target.value) as 0 | 1 | 2 })
+                }
+                className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+              >
+                <option value={0}>Low (Cepat)</option>
+                <option value={1}>Medium (Seimbang)</option>
+                <option value={2}>High (Detail)</option>
+              </select>
+            </label>
           </div>
         </div>
+      )}
 
-        <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-3 text-xs">
-          <h3 className="text-sm font-bold text-white">Audio &amp; Save State</h3>
+      {section === 'audio' && (
+        <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-3 text-xs max-w-xl">
+          <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
+            <Volume2 className="w-4 h-4 text-sky-400" /> Audio Settings
+          </h3>
           <div className="flex items-center justify-between text-slate-200">
             <span>Aktifkan Audio</span>
             <NeonToggle
@@ -630,66 +793,9 @@ export function PsHubSettingsPanel({
                 <option value="High">High</option>
               </select>
             </label>
-            <label className="space-y-1 text-slate-300">
-              <span>Save State Slot</span>
-              <select
-                value={settings.saveStateSlot}
-                onChange={(e) =>
-                  onChangeSettings({
-                    saveStateSlot: Number(e.target.value) as 0 | 1 | 2 | 3 | 4,
-                  })
-                }
-                className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-              >
-                {[0, 1, 2, 3, 4].map((slot) => (
-                  <option key={slot} value={slot}>
-                    Slot {slot + 1}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <div className="flex items-end pb-1">
-              <div className="flex items-center justify-between w-full text-slate-200">
-                <span>Auto Save State</span>
-                <NeonToggle
-                  checked={settings.autoSaveState}
-                  onChange={(next) => onChangeSettings({ autoSaveState: next })}
-                  label="Auto Save State"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="pt-2 border-t border-white/10 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-sky-200">Export ppsspp.ini</span>
-              <div className="flex gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleCopyIni}
-                  className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-100"
-                >
-                  {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  {copied ? 'Disalin' : 'Copy'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDownloadIni}
-                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 hover:bg-blue-500 px-2.5 py-1 text-[11px] font-bold text-white"
-                >
-                  <Download className="w-3 h-3" /> Download
-                </button>
-              </div>
-            </div>
-            <pre className="rounded-lg bg-[#030614] border border-white/10 p-2 text-[10px] text-sky-200/90 max-h-28 overflow-auto font-mono">
-              {iniContent}
-            </pre>
-            <div className="text-[10px] text-slate-400">
-              Sumber resmi: {OFFICIAL_PPSSPP_PLAY_STORE} · {OFFICIAL_PPSSPP_SITE}
-            </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -819,6 +925,28 @@ export function PsHubControllerPanel({
               <option value="minimal">Minimal</option>
             </select>
           </div>
+          <label className="block space-y-1 text-slate-300">
+            <div className="flex justify-between">
+              <span>Opasitas Tombol Sentuh</span>
+              <span className="font-bold text-white tabular-nums">{profile.touchOpacityPct}%</span>
+            </div>
+            <input
+              type="range"
+              min={10}
+              max={100}
+              value={profile.touchOpacityPct}
+              onChange={(e) => onChangeProfile({ touchOpacityPct: Number(e.target.value) })}
+              className="w-full accent-sky-400 h-1.5"
+            />
+          </label>
+          <div className="flex items-center justify-between text-slate-200">
+            <span>Hide On-screen Controls</span>
+            <NeonToggle
+              checked={profile.hideTouchControls}
+              onChange={(next) => onChangeProfile({ hideTouchControls: next })}
+              label="Hide On-screen Controls"
+            />
+          </div>
           <div className="flex items-center justify-between text-slate-200">
             <span>Getar / Haptic Feedback</span>
             <NeonToggle
@@ -866,6 +994,164 @@ export function PsHubControllerPanel({
               </label>
             ))}
           </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function PsHubSaveManagerPanel({
+  settings,
+  saveOverview,
+  onChangeSettings,
+  onRefreshSaves,
+  onDeleteSaveState,
+  onBackupSaves,
+  onRestoreSaves,
+}: {
+  settings: PpssppSettingsConfig;
+  saveOverview: PspSaveOverview;
+  onChangeSettings: (patch: Partial<PpssppSettingsConfig>) => void;
+  onRefreshSaves: () => void;
+  onDeleteSaveState: (fileName: string) => void;
+  onBackupSaves: () => void;
+  onRestoreSaves: () => void;
+}) {
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl border border-sky-400/25 bg-[#081230]/80 p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-black text-white flex items-center gap-2">
+            <Save className="w-4 h-4 text-sky-400" />
+            Save Manager
+          </h2>
+          <p className="text-xs text-slate-300/80">
+            Kelola Save State (Slot 1–5), Save Data (<code>PSP/SAVEDATA</code>), Auto Save, serta Backup &amp; Restore ZIP via Android SAF.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={onRefreshSaves}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 py-2 text-xs font-semibold text-sky-100"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Refresh
+          </button>
+          <button
+            type="button"
+            onClick={onBackupSaves}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 px-3 py-2 text-xs font-bold text-white"
+          >
+            <Download className="w-3.5 h-3.5" /> Backup
+          </button>
+          <button
+            type="button"
+            onClick={onRestoreSaves}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3 py-2 text-xs font-bold text-emerald-100"
+          >
+            <Upload className="w-3.5 h-3.5" /> Restore
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+        <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-3">
+          <h3 className="text-sm font-bold text-white">Save State &amp; Auto Save</h3>
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="space-y-1 text-slate-300">
+              <span>Slot Save State Aktif</span>
+              <select
+                value={settings.saveStateSlot}
+                onChange={(e) =>
+                  onChangeSettings({
+                    saveStateSlot: Number(e.target.value) as 0 | 1 | 2 | 3 | 4,
+                  })
+                }
+                className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+              >
+                {[0, 1, 2, 3, 4].map((slot) => (
+                  <option key={slot} value={slot}>
+                    Slot {slot + 1}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="flex items-end pb-1">
+              <div className="flex items-center justify-between w-full text-slate-200">
+                <span>Auto Save</span>
+                <NeonToggle
+                  checked={settings.autoSaveState}
+                  onChange={(next) => onChangeSettings({ autoSaveState: next })}
+                  label="Auto Save"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-white/10 space-y-1.5">
+            <div className="font-bold text-sky-200">
+              Daftar Save State ({saveOverview.saveStates.length})
+            </div>
+            {saveOverview.saveStates.length === 0 ? (
+              <p className="text-slate-400">
+                Belum ada file <code>.ppst</code> di perangkat ini. Save State tersedia saat core PPSSPP native berjalan pada APK Android.
+              </p>
+            ) : (
+              <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                {saveOverview.saveStates.map((st) => (
+                  <div
+                    key={st.name}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#04091e]/80 px-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white truncate">{st.name}</div>
+                      <div className="text-[10.5px] text-slate-400">
+                        {formatFileSizeBytes(st.sizeBytes)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteSaveState(st.name)}
+                      className="p-1.5 rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/20"
+                      aria-label={`Hapus ${st.name}`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-3">
+          <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
+            <Archive className="w-4 h-4 text-sky-400" /> Save Data (<code>PSP/SAVEDATA</code>)
+          </h3>
+          {saveOverview.saveDataFolders.length === 0 ? (
+            <p className="text-slate-400">
+              Belum ada folder Save Data PSP yang terdeteksi. Saat bermain di APK terintegrasi, data tersimpan otomatis di penyimpanan privat aplikasi dan dapat dibackup sebagai file ZIP via SAF.
+            </p>
+          ) : (
+            <div className="space-y-1.5 max-h-64 overflow-y-auto">
+              {saveOverview.saveDataFolders.map((folder) => (
+                <div
+                  key={folder.folderName}
+                  className="flex items-center justify-between rounded-xl border border-white/10 bg-[#04091e]/80 px-3 py-2"
+                >
+                  <span className="font-mono text-white truncate">{folder.folderName}</span>
+                  <span className="text-[10.5px] text-slate-400 shrink-0">
+                    {formatFileSizeBytes(folder.sizeBytes)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          {saveOverview.storagePath && (
+            <div className="text-[10px] text-slate-400 break-all pt-2 border-t border-white/10">
+              Direktori: {saveOverview.storagePath}
+            </div>
+          )}
         </div>
       </div>
     </div>

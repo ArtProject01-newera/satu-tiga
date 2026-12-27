@@ -205,6 +205,8 @@ dependencies {
 -keep class com.nexora.system.keymapper.** { *; }
 -keep class com.nexora.data.keymapper.** { *; }
 -keep class com.nexora.system.pshub.** { *; }
+-keep class com.nexora.desktop.psp.** { *; }
+-keep class org.ppsspp.ppsspp.** { *; }
 -keep class com.nexora.system.apk.PackageInstallResultReceiver { *; }
 -keep class com.nexora.desktop.di.** { *; }
 
@@ -300,8 +302,6 @@ dependencies {
         <package android:name="com.discord" />
         <package android:name="org.mozilla.firefox" />
         <package android:name="com.microsoft.emmx" />
-        <package android:name="org.ppsspp.ppsspp" />
-        <package android:name="org.ppsspp.ppssppgold" />
     </queries>
 
     <uses-feature
@@ -398,6 +398,17 @@ dependencies {
                 android:name="android.accessibilityservice"
                 android:resource="@xml/keymapper_accessibility_service" />
         </service>
+
+        <!-- NEXORA Integrated PSP Emulator Activity (in-process host for official PPSSPP GPL-2.0-or-later core) -->
+        <activity
+            android:name=".psp.PspEmulatorActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|fontScale|keyboard|keyboardHidden|uiMode|navigation"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTop"
+            android:resizeableActivity="false"
+            android:screenOrientation="landscape"
+            android:theme="@style/Theme.NexoraDesktop" />
     </application>
 </manifest>
 `,
@@ -850,7 +861,9 @@ import com.nexora.system.keymapper.InputDeviceManager
 import com.nexora.system.keymapper.KeyboardEventManager
 import com.nexora.system.keymapper.MouseEventManager
 import com.nexora.system.pshub.PpssppIntegrationManager
+import com.nexora.system.pshub.PspEmulatorConfig
 import com.nexora.system.pshub.PspSafGameScanner
+import com.nexora.system.pshub.PspSaveManager
 import com.nexora.system.pshub.PsHubLibraryStore
 import com.nexora.system.launcher.ApplicationLaunchManager
 import com.nexora.system.logging.NexoraLogger
@@ -878,6 +891,7 @@ class MainActivity : ComponentActivity() {
     private var keymapperProfileManager: GameProfileManager? = null
     private var ppssppManager: PpssppIntegrationManager? = null
     private var pspScanner: PspSafGameScanner? = null
+    private var pspSaveManager: PspSaveManager? = null
     private var psHubStore: PsHubLibraryStore? = null
     private var otaUpdateManager: NexoraOtaUpdateManager? = null
     private var originalWindowCallback: Window.Callback? = null
@@ -1007,6 +1021,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pspBackupCreateLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { destUri ->
+        if (destUri == null) {
+            dispatchSafEvent(
+                "nexora:pshub-save-event",
+                JSONObject().put("ok", false).put("action", "backup").put("message", "Backup dibatalkan.").toString()
+            )
+            return@registerForActivityResult
+        }
+        val mgr = pspSaveManager ?: PspSaveManager(this).also { pspSaveManager = it }
+        if (!runtimeExecutor.isShutdown) {
+            runtimeExecutor.execute {
+                val res = JSONObject(mgr.backupToSafUri(destUri)).put("action", "backup").toString()
+                dispatchSafEvent("nexora:pshub-save-event", res)
+            }
+        }
+    }
+
+    private val pspRestoreOpenLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { srcUri ->
+        if (srcUri == null) {
+            dispatchSafEvent(
+                "nexora:pshub-save-event",
+                JSONObject().put("ok", false).put("action", "restore").put("message", "Restore dibatalkan.").toString()
+            )
+            return@registerForActivityResult
+        }
+        val mgr = pspSaveManager ?: PspSaveManager(this).also { pspSaveManager = it }
+        if (!runtimeExecutor.isShutdown) {
+            runtimeExecutor.execute {
+                val res = JSONObject(mgr.restoreFromSafUri(srcUri)).put("action", "restore").toString()
+                dispatchSafEvent("nexora:pshub-save-event", res)
+            }
+        }
+    }
+
     private val assetLoader: WebViewAssetLoader by lazy {
         WebViewAssetLoader.Builder()
             .setDomain(ASSET_HOST)
@@ -1106,6 +1158,7 @@ class MainActivity : ComponentActivity() {
         runCatching {
             ppssppManager = PpssppIntegrationManager(this)
             pspScanner = PspSafGameScanner(this)
+            pspSaveManager = PspSaveManager(this)
             psHubStore = PsHubLibraryStore(this)
         }.onFailure { err ->
             NexoraLogger.error("Startup", "Inisialisasi PlayStation Hub gagal (non-fatal)", err)
@@ -1468,10 +1521,17 @@ class MainActivity : ComponentActivity() {
                         else KeymapperOverlayService.stop(this@MainActivity)
                     },
                     onKeymapperIsOverlayRunning = { KeymapperOverlayService.isRunning },
-                    onPshubGetPpssppStatusJson = { ppssppManager?.getStatusJson() ?: """{"installed":false}""" },
-                    onPshubLaunchGameUriJson = { uri, pkg -> ppssppManager?.launchGameUri(uri, pkg) ?: """{"ok":false,"reason":"unavailable"}""" },
-                    onPshubOpenOfficialInstall = { preferStore -> ppssppManager?.openOfficialInstallPage(preferStore) ?: false },
-                    onPshubOpenPpssppSettings = { ppssppManager?.openPpssppSettings() ?: false },
+                    onPshubGetPpssppStatusJson = { ppssppManager?.getStatusJson() ?: """{"installed":false,"coreAvailable":false,"coreMode":"integrated"}""" },
+                    onPshubLaunchGameUriJson = { uri, titleOrPkg ->
+                        val settingsJson = psHubStore?.getSettingsJson()
+                        ppssppManager?.launchGameUri(
+                            rawUri = uri,
+                            gameTitle = titleOrPkg,
+                            settingsJson = settingsJson,
+                        ) ?: """{"ok":false,"reason":"unavailable"}"""
+                    },
+                    onPshubOpenOfficialInstall = { _ -> ppssppManager?.openSourceRepository() ?: false },
+                    onPshubOpenPpssppSettings = { ppssppManager?.openCoreSettings() ?: false },
                     onPshubOpenSafFolderPicker = {
                         runCatching {
                             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
@@ -1506,7 +1566,33 @@ class MainActivity : ComponentActivity() {
                     onPshubGetLibraryJson = { psHubStore?.getLibraryJson() ?: "[]" },
                     onPshubSaveLibraryJson = { raw -> psHubStore?.saveLibraryJson(raw) ?: false },
                     onPshubGetSettingsJson = { psHubStore?.getSettingsJson() ?: "{}" },
-                    onPshubSaveSettingsJson = { raw -> psHubStore?.saveSettingsJson(raw) ?: false },
+                    onPshubSaveSettingsJson = { raw ->
+                        val saved = psHubStore?.saveSettingsJson(raw) ?: false
+                        if (saved) PspEmulatorConfig.writeToPspSystemDir(this@MainActivity, raw)
+                        saved
+                    },
+                    onPshubApplyPresetJson = { presetId ->
+                        val updated = PspEmulatorConfig.applyPresetToJson(psHubStore?.getSettingsJson(), presetId)
+                        psHubStore?.saveSettingsJson(updated)
+                        PspEmulatorConfig.writeToPspSystemDir(this@MainActivity, updated)
+                        updated
+                    },
+                    onPshubGetControllerProfileJson = { psHubStore?.getControllerProfileJson() ?: "{}" },
+                    onPshubSaveControllerProfileJson = { raw -> psHubStore?.saveControllerProfileJson(raw) ?: false },
+                    onPshubGetSaveOverviewJson = { pspSaveManager?.listSaveOverviewJson() ?: """{"ok":false,"saveStates":[],"saveDataFolders":[]}""" },
+                    onPshubDeleteSaveState = { fileName -> pspSaveManager?.deleteSaveState(fileName) ?: false },
+                    onPshubRequestBackupSaf = {
+                        runCatching {
+                            pspBackupCreateLauncher.launch("nexora-psp-saves-backup.zip")
+                            true
+                        }.getOrDefault(false)
+                    },
+                    onPshubRequestRestoreSaf = {
+                        runCatching {
+                            pspRestoreOpenLauncher.launch(arrayOf("application/zip"))
+                            true
+                        }.getOrDefault(false)
+                    },
                 ),
                 "NexoraAndroidBridge"
             )

@@ -7909,6 +7909,18 @@ All upstream projects remain the work of their respective authors and licenses:
    - Repository: https://github.com/HansKristian-Work/vkd3d-proton
    - License: LGPL-2.1
    - Obligation: Include LGPL-2.1 text, attribution, and corresponding source code.
+
+8. **PPSSPP (Integrated PSP Emulator Core)**
+   - Repository: https://github.com/hrydgard/ppsspp
+   - Pinned Tag: \`v1.18.1\` (fetched with full Git submodules via \`scripts/build_ppsspp_android.sh\`)
+   - Copyright: Henrik Rydgård and PPSSPP contributors
+   - License: **GPL-2.0-or-later** (GNU General Public License v2.0 or later)
+   - Obligations when distributing APKs that link or bundle \`libppsspp_jni.so\`:
+     - Retain original copyright notices and include the full GPL-2.0-or-later license text (\`assets/ppsspp/LICENSE.TXT\`).
+     - Prominently state that NEXORA integrates PPSSPP under GPL-2.0-or-later.
+     - Provide complete corresponding source code (or a valid written offer) for the combined work / modifications in accordance with GPL-2.0-or-later Section 3.
+     - Record exact upstream commit hash in \`ppsspp-build-manifest.json\` generated during CI.
+   - Content Policy: NEXORA does **not** bundle copyrighted PSP games, ISO/CSO ROM images, or PlayStation BIOS files. Users must supply their own legally owned game backups via Android SAF.
 `,
   },
 ];

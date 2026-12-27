@@ -410,6 +410,13 @@ class NexoraWebViewBridge(
     private val onPshubSaveLibraryJson: (String) -> Boolean = { false },
     private val onPshubGetSettingsJson: () -> String = { "{}" },
     private val onPshubSaveSettingsJson: (String) -> Boolean = { false },
+    private val onPshubApplyPresetJson: (String) -> String = { "{}" },
+    private val onPshubGetControllerProfileJson: () -> String = { "{}" },
+    private val onPshubSaveControllerProfileJson: (String) -> Boolean = { false },
+    private val onPshubGetSaveOverviewJson: () -> String = { """{"ok":false,"saveStates":[],"saveDataFolders":[]}""" },
+    private val onPshubDeleteSaveState: (String) -> Boolean = { false },
+    private val onPshubRequestBackupSaf: () -> Boolean = { false },
+    private val onPshubRequestRestoreSaf: () -> Boolean = { false },
 ) {
     @JavascriptInterface
     fun isAppInstalled(packageName: String): Boolean =
@@ -960,6 +967,34 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun pshubSaveSettingsJson(rawJson: String): Boolean =
         onPshubSaveSettingsJson(rawJson)
+
+    @JavascriptInterface
+    fun pshubApplyPresetJson(presetId: String): String =
+        onPshubApplyPresetJson(presetId)
+
+    @JavascriptInterface
+    fun pshubGetControllerProfileJson(): String =
+        onPshubGetControllerProfileJson()
+
+    @JavascriptInterface
+    fun pshubSaveControllerProfileJson(rawJson: String): Boolean =
+        onPshubSaveControllerProfileJson(rawJson)
+
+    @JavascriptInterface
+    fun pshubGetSaveOverviewJson(): String =
+        onPshubGetSaveOverviewJson()
+
+    @JavascriptInterface
+    fun pshubDeleteSaveState(fileName: String): Boolean =
+        onPshubDeleteSaveState(fileName)
+
+    @JavascriptInterface
+    fun pshubRequestBackupSaf(): Boolean =
+        onPshubRequestBackupSaf()
+
+    @JavascriptInterface
+    fun pshubRequestRestoreSaf(): Boolean =
+        onPshubRequestRestoreSaf()
 }
 `,
   },

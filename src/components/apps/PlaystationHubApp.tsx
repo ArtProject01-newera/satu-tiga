@@ -16,6 +16,7 @@ import {
   MonitorCog,
   Play,
   RefreshCw,
+  Save,
   Search,
   Settings2,
   ShieldCheck,
@@ -35,6 +36,7 @@ import {
   loadPpssppSettings,
   loadPsControllerProfile,
   loadPsHubLibrary,
+  parsePspSaveOverviewJson,
   parsePpssppStatusJson,
   parsePsHubScanEventJson,
   PPSSPP_PRESETS,
@@ -50,15 +52,25 @@ import {
   type PsInputMode,
   type PspGameEntry,
   type PspGameFormat,
+  type PspSaveOverview,
 } from '../../utils/psHubEngine';
 import { PsHubCoverTile, PsHubHeroBackdrop } from './pshub/PsHubArt';
 import {
   PsHubControllerPanel,
+  PsHubSaveManagerPanel,
   PsHubScannerPanel,
   PsHubSettingsPanel,
 } from './pshub/PsHubPanels';
 
-type HubNavTab = 'home' | 'library' | 'favorites' | 'recent' | 'scanner' | 'controller' | 'settings';
+type HubNavTab =
+  | 'home'
+  | 'library'
+  | 'favorites'
+  | 'recent'
+  | 'scanner'
+  | 'saves'
+  | 'controller'
+  | 'settings';
 type LibraryFilter = 'all' | 'recent' | 'favorites' | 'installed' | 'psp';
 type LibrarySort = 'title' | 'recent' | 'playtime' | 'size';
 
@@ -76,6 +88,9 @@ const LEFT_RAIL_ITEMS: Array<{ id: HubNavTab; label: string; icon: typeof Disc3 
   { id: 'favorites', label: 'Favorites', icon: Star },
   { id: 'recent', label: 'Recently Played', icon: Clock },
   { id: 'scanner', label: 'Game Scanner', icon: FolderOpen },
+  { id: 'saves', label: 'Save Manager', icon: Save },
+  { id: 'controller', label: 'Controller', icon: Gamepad2 },
+  { id: 'settings', label: 'Settings', icon: Settings2 },
 ];
 
 export function PlaystationHubApp({
@@ -98,8 +113,14 @@ export function PlaystationHubApp({
     loadPsControllerProfile()
   );
   const [ppssppStatus, setPpssppStatus] = useState<PpssppStatus>(() =>
-    parsePpssppStatusJson('{"installed":false}')
+    parsePpssppStatusJson('{"installed":false,"coreAvailable":false,"coreMode":"integrated"}')
   );
+  const [saveOverview, setSaveOverview] = useState<PspSaveOverview>({
+    ok: false,
+    saveStates: [],
+    saveDataFolders: [],
+    storagePath: null,
+  });
   const [lastScan, setLastScan] = useState<PsHubScanSummary | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [connectedGamepads, setConnectedGamepads] = useState<string[]>([]);
@@ -136,8 +157,20 @@ export function PlaystationHubApp({
     }
   }, []);
 
+  const refreshSaveOverview = useCallback(() => {
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge && typeof bridge.pshubGetSaveOverviewJson === 'function') {
+      try {
+        setSaveOverview(parsePspSaveOverviewJson(bridge.pshubGetSaveOverviewJson()));
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
   useEffect(() => {
     refreshPpssppStatus();
+    refreshSaveOverview();
     const onScanEvent = (e: Event) => {
       setIsScanning(false);
       const summary = parsePsHubScanEventJson((e as CustomEvent).detail);
@@ -156,18 +189,36 @@ export function PlaystationHubApp({
         notify('Game Scanner', summary.message);
       }
     };
+    const onSaveEvent = (e: Event) => {
+      try {
+        const raw = (e as CustomEvent).detail;
+        const parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as {
+          ok?: boolean;
+          action?: string;
+          message?: string;
+        };
+        if (parsed?.message) {
+          notify(parsed.action === 'restore' ? 'Restore Save' : 'Backup Save', parsed.message);
+        }
+        if (parsed?.ok) refreshSaveOverview();
+      } catch {
+        // ignore
+      }
+    };
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
 
     window.addEventListener('nexora:pshub-scan-event', onScanEvent as EventListener);
+    window.addEventListener('nexora:pshub-save-event', onSaveEvent as EventListener);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     return () => {
       window.removeEventListener('nexora:pshub-scan-event', onScanEvent as EventListener);
+      window.removeEventListener('nexora:pshub-save-event', onSaveEvent as EventListener);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [refreshPpssppStatus, notify]);
+  }, [refreshPpssppStatus, refreshSaveOverview, notify]);
 
   // Real browser Gamepad API detection (no fake controllers)
   useEffect(() => {
@@ -375,7 +426,7 @@ export function PlaystationHubApp({
       if (bridge && typeof bridge.pshubLaunchGameUriJson === 'function') {
         try {
           const res = JSON.parse(
-            bridge.pshubLaunchGameUriJson(game.uri, ppssppStatus.packageName ?? '')
+            bridge.pshubLaunchGameUriJson(game.uri, game.title)
           ) as { ok?: boolean; message?: string; reason?: string };
           setLaunchingGame(null);
           if (res.ok) {
@@ -388,12 +439,14 @@ export function PlaystationHubApp({
             );
             setSessionStartMs(Date.now());
             setOverlayOpen(true);
-            notify('Meluncurkan PPSSPP', res.message || `Membuka ${game.title}...`);
-          } else if (res.reason === 'ppsspp_not_installed') {
-            setTab('settings');
-            notify('PPSSPP Belum Terpasang', res.message || 'Pasang PPSSPP resmi terlebih dahulu.');
+            notify('Emulator Terintegrasi', res.message || `Membuka ${game.title}...`);
           } else {
-            notify('Gagal Meluncurkan', res.message || 'Periksa izin SAF atau file game.');
+            setTab('settings');
+            notify(
+              'Core Native Belum Tersedia',
+              res.message ||
+                'Jalankan workflow GitHub Actions "NEXORA PSP Emulator Build" untuk mengompilasi libppsspp_jni.so.'
+            );
           }
           return;
         } catch {
@@ -403,10 +456,10 @@ export function PlaystationHubApp({
       setLaunchingGame(null);
       setTab('settings');
       notify(
-        'PPSSPP Diperlukan',
-        `Peluncuran nyata "${game.title}" membutuhkan APK Android dengan emulator PPSSPP resmi terpasang. Tidak ada emulator palsu yang dijalankan.`
+        'Pratinjau Web',
+        `Peluncuran "${game.title}" membutuhkan APK Android hasil build GitHub Actions 'NEXORA PSP Emulator Build' dengan libppsspp_jni.so. Tidak ada emulator palsu yang dijalankan di WebView.`
       );
-    }, 650);
+    }, 500);
   };
 
   const handleChangeSettings = (patch: Partial<PpssppSettingsConfig>) => {
@@ -414,21 +467,81 @@ export function PlaystationHubApp({
   };
 
   const handleApplyPreset = (preset: PpssppPresetId) => {
-    setSettings((prev) => ({ ...prev, ...PPSSPP_PRESETS[preset].patch }));
-    notify('Preset PPSSPP', `${PPSSPP_PRESETS[preset].label} diterapkan.`);
+    const patch = PPSSPP_PRESETS[preset].patch;
+    setSettings((prev) => ({ ...prev, ...patch }));
+    const bridge = window.NexoraAndroidBridge;
+    if (bridge && typeof bridge.pshubApplyPresetJson === 'function') {
+      try {
+        bridge.pshubApplyPresetJson(preset);
+      } catch {
+        // ignore
+      }
+    }
+    notify('Preset PPSSPP', `${PPSSPP_PRESETS[preset].label} diterapkan ke ppsspp.ini.`);
   };
 
-  const handleOpenOfficialInstall = (preferPlayStore: boolean) => {
+  const handleOpenOfficialInstall = (_preferPlayStore: boolean) => {
     const bridge = window.NexoraAndroidBridge;
     if (bridge && typeof bridge.pshubOpenOfficialInstall === 'function') {
-      bridge.pshubOpenOfficialInstall(preferPlayStore);
+      bridge.pshubOpenOfficialInstall(false);
     } else {
       notify(
-        'Unduh PPSSPP Resmi',
-        preferPlayStore
-          ? 'Buka Google Play Store dan cari "PPSSPP - PSP emulator" (org.ppsspp.ppsspp).'
-          : 'Kunjungi https://www.ppsspp.org/download/ untuk instalasi resmi.'
+        'Source Resmi PPSSPP (GPL-2.0-or-later)',
+        'Repository resmi: https://github.com/hrydgard/ppsspp (di-pin ke tag v1.18.1 pada skrip build CI).'
       );
+    }
+  };
+
+  const handleBackupSaves = () => {
+    const bridge = window.NexoraAndroidBridge;
+    if (bridge && typeof bridge.pshubRequestBackupSaf === 'function') {
+      bridge.pshubRequestBackupSaf();
+      return;
+    }
+    // Web preview fallback: backup metadata konfigurasi & library (bukan save state biner).
+    const payload = JSON.stringify(
+      {
+        schema: 'nexora-pshub-backup-meta-v1',
+        exportedAt: new Date().toISOString(),
+        settings,
+        controllerProfile,
+        libraryCount: games.length,
+      },
+      null,
+      2
+    );
+    const blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'nexora-psp-config-backup.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    notify(
+      'Backup Konfigurasi (Web)',
+      'Konfigurasi diekspor. Backup penuh Save State & SAVEDATA (.zip) berjalan melalui SAF di APK Android.'
+    );
+  };
+
+  const handleRestoreSaves = () => {
+    const bridge = window.NexoraAndroidBridge;
+    if (bridge && typeof bridge.pshubRequestRestoreSaf === 'function') {
+      bridge.pshubRequestRestoreSaf();
+      return;
+    }
+    notify(
+      'Restore Save (Android SAF)',
+      'Pemulihan arsip backup ZIP save data PSP tersedia pada APK Android melalui pemilih dokumen SAF.'
+    );
+  };
+
+  const handleDeleteSaveState = (fileName: string) => {
+    const bridge = window.NexoraAndroidBridge;
+    if (bridge && typeof bridge.pshubDeleteSaveState === 'function') {
+      if (bridge.pshubDeleteSaveState(fileName)) {
+        refreshSaveOverview();
+        notify('Save Manager', `${fileName} dihapus.`);
+      }
     }
   };
 
@@ -457,7 +570,9 @@ export function PlaystationHubApp({
             <div className="text-xs sm:text-[14px] font-black tracking-wide text-white truncate">
               NEXORA <span className="text-sky-300">PLAYSTATION HUB</span>
             </div>
-            <div className="text-[10px] text-sky-200/70 truncate">Play PSP Games via PPSSPP</div>
+            <div className="text-[10px] text-sky-200/70 truncate">
+              Integrated PSP Emulator (PPSSPP GPL-2.0)
+            </div>
           </div>
         </div>
 
@@ -785,10 +900,12 @@ export function PlaystationHubApp({
                     </span>
                     <span
                       className={`text-[10px] font-bold ${
-                        ppssppStatus.installed ? 'text-emerald-300' : 'text-amber-300'
+                        ppssppStatus.coreAvailable ? 'text-emerald-300' : 'text-amber-300'
                       }`}
                     >
-                      {ppssppStatus.installed ? ppssppStatus.edition : 'PPSSPP Missing'}
+                      {ppssppStatus.coreAvailable
+                        ? `Core ${ppssppStatus.loadedAbi ?? ppssppStatus.coreVersion}`
+                        : 'Core CI Pending'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[11px] text-slate-300">
@@ -965,6 +1082,18 @@ export function PlaystationHubApp({
             />
           )}
 
+          {tab === 'saves' && (
+            <PsHubSaveManagerPanel
+              settings={settings}
+              saveOverview={saveOverview}
+              onChangeSettings={handleChangeSettings}
+              onRefreshSaves={refreshSaveOverview}
+              onDeleteSaveState={handleDeleteSaveState}
+              onBackupSaves={handleBackupSaves}
+              onRestoreSaves={handleRestoreSaves}
+            />
+          )}
+
           {tab === 'controller' && (
             <PsHubControllerPanel
               profile={controllerProfile}
@@ -984,6 +1113,7 @@ export function PlaystationHubApp({
             <PsHubSettingsPanel
               ppssppStatus={ppssppStatus}
               settings={settings}
+              controllerProfile={controllerProfile}
               onChangeSettings={handleChangeSettings}
               onApplyPreset={handleApplyPreset}
               onOpenOfficialInstall={handleOpenOfficialInstall}
@@ -1067,7 +1197,7 @@ export function PlaystationHubApp({
         <div className="fixed inset-0 z-[60] bg-[#030716]/95 backdrop-blur-xl flex flex-col items-center justify-center gap-4">
           <Disc3 className="w-16 h-16 text-sky-400 animate-spin" />
           <div className="text-lg font-black text-white">{launchingGame.title}</div>
-          <div className="text-xs text-sky-200">Menghubungkan ke emulator PPSSPP resmi...</div>
+          <div className="text-xs text-sky-200">Menyiapkan core native PPSSPP terintegrasi...</div>
         </div>
       )}
 

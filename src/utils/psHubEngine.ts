@@ -4,6 +4,7 @@ export type PspGameFormat = 'ISO' | 'CSO' | 'PBP' | 'ELF' | 'PRX';
 export type PpssppPresetId = 'battery_saver' | 'balanced' | 'performance' | 'high_graphics';
 export type PpssppBackend = 'Vulkan' | 'OpenGL';
 export type PpssppTextureFilter = 'Auto' | 'Nearest' | 'Linear';
+export type PpssppTextureScalingType = 'xBRZ' | 'Hybrid' | 'Bicubic' | 'HybridBicubic';
 export type PpssppDisplayScale = 'Stretch' | 'Fit' | '16:9' | '4:3';
 export type PpssppAudioBackend = 'Auto' | 'OpenSL ES' | 'AAudio';
 export type PsInputMode = 'touch' | 'gamepad' | 'keyboard';
@@ -31,12 +32,41 @@ export interface PspGameEntry {
 
 export interface PpssppStatus {
   installed: boolean;
+  coreAvailable: boolean;
+  coreMode: 'integrated' | 'external_legacy';
+  coreVersion: string;
+  loadedAbi: string | null;
+  deviceAbi: string | null;
+  vulkanSupported: boolean;
+  gles3Supported: boolean;
+  license: string;
+  upstreamRepo: string;
+  reason: string | null;
   packageName: string | null;
   edition: string;
   versionName: string | null;
   supportedAbis: string[];
   officialSiteUrl: string;
   playStoreUrl: string;
+}
+
+export interface PspSaveStateFile {
+  name: string;
+  sizeBytes: number;
+  updatedAtMs: number;
+}
+
+export interface PspSaveDataFolder {
+  folderName: string;
+  sizeBytes: number;
+  updatedAtMs: number;
+}
+
+export interface PspSaveOverview {
+  ok: boolean;
+  saveStates: PspSaveStateFile[];
+  saveDataFolders: PspSaveDataFolder[];
+  storagePath: string | null;
 }
 
 export interface PpssppSettingsConfig {
@@ -46,9 +76,16 @@ export interface PpssppSettingsConfig {
   autoFrameskip: boolean;
   textureFiltering: PpssppTextureFilter;
   anisotropicFiltering: 0 | 2 | 4 | 8 | 16;
+  textureScalingLevel: 1 | 2 | 3 | 4 | 5;
+  textureScalingType: PpssppTextureScalingType;
+  deposterize: boolean;
   vsyncEnabled: boolean;
   renderingBackend: PpssppBackend;
   displayScaling: PpssppDisplayScale;
+  bufferedRendering: boolean;
+  softwareSkinning: boolean;
+  lazyTextureCaching: boolean;
+  splineBezierQuality: 0 | 1 | 2;
   audioEnabled: boolean;
   audioVolume: number;
   audioBackend: PpssppAudioBackend;
@@ -64,6 +101,8 @@ export interface PsControllerProfile {
   analogSensitivity: number;
   deadzonePct: number;
   touchLayout: 'standard' | 'compact' | 'minimal';
+  touchOpacityPct: number;
+  hideTouchControls: boolean;
   vibrationEnabled: boolean;
   buttonMap: Record<
     'cross' | 'circle' | 'square' | 'triangle' | 'l' | 'r' | 'start' | 'select',
@@ -94,6 +133,10 @@ export const SUPPORTED_PSP_EXTENSIONS = new Set<string>(['iso', 'cso', 'pbp', 'e
 const DISC_ID_PATTERN =
   /(?:^|[^A-Z0-9])((?:ULUS|ULES|UCUS|UCES|ULJM|NPJH|NPUG|NPUH|NPEG|NPEZ|NPUZ|UCAS|ULAS)-?\d{5})(?=[^A-Z0-9]|$)/i;
 
+export const PPSSPP_UPSTREAM_REPO = 'https://github.com/hrydgard/ppsspp';
+export const PPSSPP_PINNED_VERSION = 'v1.18.1';
+export const PPSSPP_LICENSE = 'GPL-2.0-or-later';
+
 export const DEFAULT_PPSSPP_SETTINGS: PpssppSettingsConfig = {
   preset: 'balanced',
   renderingResolution: 2,
@@ -101,9 +144,16 @@ export const DEFAULT_PPSSPP_SETTINGS: PpssppSettingsConfig = {
   autoFrameskip: true,
   textureFiltering: 'Auto',
   anisotropicFiltering: 4,
+  textureScalingLevel: 1,
+  textureScalingType: 'xBRZ',
+  deposterize: false,
   vsyncEnabled: true,
   renderingBackend: 'Vulkan',
   displayScaling: 'Fit',
+  bufferedRendering: true,
+  softwareSkinning: true,
+  lazyTextureCaching: false,
+  splineBezierQuality: 1,
   audioEnabled: true,
   audioVolume: 85,
   audioBackend: 'Auto',
@@ -119,6 +169,8 @@ export const DEFAULT_CONTROLLER_PROFILE: PsControllerProfile = {
   analogSensitivity: 1.0,
   deadzonePct: 12,
   touchLayout: 'standard',
+  touchOpacityPct: 70,
+  hideTouchControls: false,
   vibrationEnabled: true,
   buttonMap: {
     cross: 'K / Button A',
@@ -142,7 +194,7 @@ export const PPSSPP_PRESETS: Record<
 > = {
   battery_saver: {
     label: 'Battery Saver',
-    subtitle: 'Resolusi 1x PSP, frameskip otomatis, hemat daya.',
+    subtitle: '1x PSP, frameskip otomatis, lazy texture caching, hemat daya.',
     patch: {
       preset: 'battery_saver',
       renderingResolution: 1,
@@ -150,12 +202,18 @@ export const PPSSPP_PRESETS: Record<
       autoFrameskip: true,
       textureFiltering: 'Nearest',
       anisotropicFiltering: 0,
+      textureScalingLevel: 1,
+      deposterize: false,
       vsyncEnabled: true,
+      bufferedRendering: true,
+      softwareSkinning: true,
+      lazyTextureCaching: true,
+      splineBezierQuality: 0,
     },
   },
   balanced: {
     label: 'Balanced',
-    subtitle: 'Seimbang antara ketajaman visual 2x dan suhu stabil.',
+    subtitle: 'Seimbang antara visual 2x PSP dan stabilitas suhu perangkat.',
     patch: {
       preset: 'balanced',
       renderingResolution: 2,
@@ -163,12 +221,18 @@ export const PPSSPP_PRESETS: Record<
       autoFrameskip: true,
       textureFiltering: 'Auto',
       anisotropicFiltering: 4,
+      textureScalingLevel: 1,
+      deposterize: false,
       vsyncEnabled: true,
+      bufferedRendering: true,
+      softwareSkinning: true,
+      lazyTextureCaching: false,
+      splineBezierQuality: 1,
     },
   },
   performance: {
     label: 'Performance',
-    subtitle: 'Prioritas kelancaran di perangkat kelas menengah/rendah.',
+    subtitle: 'Prioritas FPS tinggi: skip buffer effects, AF off, lazy cache.',
     patch: {
       preset: 'performance',
       renderingResolution: 1,
@@ -176,12 +240,18 @@ export const PPSSPP_PRESETS: Record<
       autoFrameskip: true,
       textureFiltering: 'Linear',
       anisotropicFiltering: 0,
+      textureScalingLevel: 1,
+      deposterize: false,
       vsyncEnabled: false,
+      bufferedRendering: false,
+      softwareSkinning: true,
+      lazyTextureCaching: true,
+      splineBezierQuality: 0,
     },
   },
   high_graphics: {
     label: 'High Graphics',
-    subtitle: 'Resolusi 3x–4x & AF 16x (tergantung kemampuan GPU).',
+    subtitle: 'Resolusi 3x PSP, AF 16x, xBRZ 2x & deposterize (GPU kuat).',
     patch: {
       preset: 'high_graphics',
       renderingResolution: 3,
@@ -189,7 +259,14 @@ export const PPSSPP_PRESETS: Record<
       autoFrameskip: false,
       textureFiltering: 'Linear',
       anisotropicFiltering: 16,
+      textureScalingLevel: 2,
+      textureScalingType: 'xBRZ',
+      deposterize: true,
       vsyncEnabled: true,
+      bufferedRendering: true,
+      softwareSkinning: true,
+      lazyTextureCaching: false,
+      splineBezierQuality: 2,
     },
   },
 };
@@ -245,7 +322,10 @@ export function detectDuplicatePspGames(games: PspGameEntry[]): {
   return { marked, duplicateCount };
 }
 
-export function generatePpssppIniSnippet(cfg: PpssppSettingsConfig): string {
+export function generatePpssppIniSnippet(
+  cfg: PpssppSettingsConfig,
+  controller: PsControllerProfile = DEFAULT_CONTROLLER_PROFILE
+): string {
   const backendCode = cfg.renderingBackend === 'Vulkan' ? 3 : 0;
   const filterCode =
     cfg.textureFiltering === 'Auto' ? 1 : cfg.textureFiltering === 'Nearest' ? 2 : 3;
@@ -259,21 +339,36 @@ export function generatePpssppIniSnippet(cfg: PpssppSettingsConfig): string {
           : cfg.anisotropicFiltering === 8
             ? 3
             : 4;
+  const texScaleTypeCode =
+    cfg.textureScalingType === 'xBRZ'
+      ? 0
+      : cfg.textureScalingType === 'Hybrid'
+        ? 1
+        : cfg.textureScalingType === 'Bicubic'
+          ? 2
+          : 3;
   const audioBackendCode =
     cfg.audioBackend === 'Auto' ? 0 : cfg.audioBackend === 'OpenSL ES' ? 1 : 2;
   const audioLatencyCode = cfg.audioLatency === 'Low' ? 0 : cfg.audioLatency === 'Medium' ? 1 : 2;
 
   return [
-    '# Generated by NEXORA PLAYSTATION HUB',
-    '# Apply inside official PPSSPP Settings or import into PSP/SYSTEM/ppsspp.ini',
+    '# Generated by NEXORA Integrated PSP Emulator (PPSSPP GPL-2.0-or-later)',
+    `# Preset: ${cfg.preset}`,
     '[Graphics]',
     `GraphicsBackend = ${backendCode} (${cfg.renderingBackend})`,
     `InternalResolution = ${cfg.renderingResolution}`,
+    `RenderingMode = ${cfg.bufferedRendering ? 1 : 0}`,
     `FrameSkip = ${cfg.frameskipping}`,
     `AutoFrameSkip = ${cfg.autoFrameskip ? 'True' : 'False'}`,
     `TextureFiltering = ${filterCode}`,
     `AnisotropyLevel = ${afLevel}`,
+    `TexScalingLevel = ${cfg.textureScalingLevel}`,
+    `TexScalingType = ${texScaleTypeCode}`,
+    `TexDeposterize = ${cfg.deposterize ? 'True' : 'False'}`,
     `VSyncInterval = ${cfg.vsyncEnabled ? 'True' : 'False'}`,
+    `SoftwareSkinning = ${cfg.softwareSkinning ? 'True' : 'False'}`,
+    `LazyTextureCaching = ${cfg.lazyTextureCaching ? 'True' : 'False'}`,
+    `SplineBezierQuality = ${cfg.splineBezierQuality}`,
     `ShowFPSCounter = ${cfg.showFpsCounter ? 1 : 0}`,
     `DisplayStretch = ${cfg.displayScaling === 'Stretch' ? 'True' : 'False'}`,
     '',
@@ -282,6 +377,13 @@ export function generatePpssppIniSnippet(cfg: PpssppSettingsConfig): string {
     `GlobalVolume = ${Math.round(Math.max(0, Math.min(100, cfg.audioVolume)) * 0.1)}`,
     `AudioBackend = ${audioBackendCode}`,
     `AudioLatency = ${audioLatencyCode}`,
+    '',
+    '[Control]',
+    `ShowTouchControls = ${controller.hideTouchControls ? 'False' : 'True'}`,
+    `TouchButtonOpacity = ${Math.max(10, Math.min(100, Math.round(controller.touchOpacityPct)))}`,
+    `AnalogDeadzone = ${(controller.deadzonePct / 100).toFixed(2)}`,
+    `AnalogSensitivity = ${controller.analogSensitivity.toFixed(2)}`,
+    `HapticFeedback = ${controller.vibrationEnabled ? 'True' : 'False'}`,
     '',
     '[General]',
     `StateSlot = ${cfg.saveStateSlot}`,
@@ -317,30 +419,86 @@ export function formatLastPlayed(ms: number | null): string {
 export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
   const fallback: PpssppStatus = {
     installed: false,
+    coreAvailable: false,
+    coreMode: 'integrated',
+    coreVersion: PPSSPP_PINNED_VERSION,
+    loadedAbi: null,
+    deviceAbi: null,
+    vulkanSupported: false,
+    gles3Supported: true,
+    license: PPSSPP_LICENSE,
+    upstreamRepo: PPSSPP_UPSTREAM_REPO,
+    reason: 'native_core_not_bundled',
     packageName: null,
-    edition: 'Belum Terpasang',
-    versionName: null,
+    edition: 'Core Belum Dikompilasi',
+    versionName: PPSSPP_PINNED_VERSION,
     supportedAbis: [],
-    officialSiteUrl: OFFICIAL_PPSSPP_SITE,
+    officialSiteUrl: PPSSPP_UPSTREAM_REPO,
     playStoreUrl: OFFICIAL_PPSSPP_PLAY_STORE,
   };
   try {
     const obj = JSON.parse(rawJson) as Record<string, unknown>;
+    const coreAvailable =
+      typeof obj.coreAvailable === 'boolean' ? obj.coreAvailable : Boolean(obj.installed);
     return {
-      installed: Boolean(obj.installed),
+      installed: Boolean(obj.installed) || coreAvailable,
+      coreAvailable,
+      coreMode: obj.coreMode === 'external_legacy' ? 'external_legacy' : 'integrated',
+      coreVersion:
+        typeof obj.coreVersion === 'string' ? obj.coreVersion : PPSSPP_PINNED_VERSION,
+      loadedAbi: typeof obj.loadedAbi === 'string' ? obj.loadedAbi : null,
+      deviceAbi: typeof obj.deviceAbi === 'string' ? obj.deviceAbi : null,
+      vulkanSupported: Boolean(obj.vulkanSupported),
+      gles3Supported: obj.gles3Supported !== false,
+      license: typeof obj.license === 'string' ? obj.license : PPSSPP_LICENSE,
+      upstreamRepo:
+        typeof obj.upstreamRepo === 'string' ? obj.upstreamRepo : PPSSPP_UPSTREAM_REPO,
+      reason: typeof obj.reason === 'string' ? obj.reason : null,
       packageName: typeof obj.packageName === 'string' ? obj.packageName : null,
       edition: typeof obj.edition === 'string' ? obj.edition : fallback.edition,
-      versionName: typeof obj.versionName === 'string' ? obj.versionName : null,
+      versionName: typeof obj.versionName === 'string' ? obj.versionName : PPSSPP_PINNED_VERSION,
       supportedAbis: Array.isArray(obj.supportedAbis)
         ? obj.supportedAbis.filter((s): s is string => typeof s === 'string')
         : [],
       officialSiteUrl:
-        typeof obj.officialSiteUrl === 'string' ? obj.officialSiteUrl : OFFICIAL_PPSSPP_SITE,
+        typeof obj.officialSiteUrl === 'string' ? obj.officialSiteUrl : PPSSPP_UPSTREAM_REPO,
       playStoreUrl:
         typeof obj.playStoreUrl === 'string' ? obj.playStoreUrl : OFFICIAL_PPSSPP_PLAY_STORE,
     };
   } catch {
     return fallback;
+  }
+}
+
+export function parsePspSaveOverviewJson(rawJson: string): PspSaveOverview {
+  try {
+    const obj = JSON.parse(rawJson) as Record<string, unknown>;
+    const saveStates = Array.isArray(obj.saveStates)
+      ? obj.saveStates
+          .filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null)
+          .map((x) => ({
+            name: typeof x.name === 'string' ? x.name : 'state.ppst',
+            sizeBytes: typeof x.sizeBytes === 'number' ? x.sizeBytes : 0,
+            updatedAtMs: typeof x.updatedAtMs === 'number' ? x.updatedAtMs : 0,
+          }))
+      : [];
+    const saveDataFolders = Array.isArray(obj.saveDataFolders)
+      ? obj.saveDataFolders
+          .filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null)
+          .map((x) => ({
+            folderName: typeof x.folderName === 'string' ? x.folderName : 'SAVEDATA',
+            sizeBytes: typeof x.sizeBytes === 'number' ? x.sizeBytes : 0,
+            updatedAtMs: typeof x.updatedAtMs === 'number' ? x.updatedAtMs : 0,
+          }))
+      : [];
+    return {
+      ok: Boolean(obj.ok),
+      saveStates,
+      saveDataFolders,
+      storagePath: typeof obj.storagePath === 'string' ? obj.storagePath : null,
+    };
+  } catch {
+    return { ok: false, saveStates: [], saveDataFolders: [], storagePath: null };
   }
 }
 
@@ -622,28 +780,62 @@ export function savePpssppSettings(cfg: PpssppSettingsConfig, bridge?: NexoraAnd
   }
 }
 
-export function loadPsControllerProfile(): PsControllerProfile {
+export function loadPsControllerProfile(bridge?: NexoraAndroidBridge): PsControllerProfile {
+  const activeBridge =
+    bridge ?? (typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined);
+  const parse = (raw: string | null | undefined): PsControllerProfile | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<PsControllerProfile>;
+      if (!parsed || typeof parsed !== 'object') return null;
+      return {
+        ...DEFAULT_CONTROLLER_PROFILE,
+        ...parsed,
+        buttonMap: {
+          ...DEFAULT_CONTROLLER_PROFILE.buttonMap,
+          ...(parsed.buttonMap ?? {}),
+        },
+      };
+    } catch {
+      return null;
+    }
+  };
+  if (activeBridge && typeof activeBridge.pshubGetControllerProfileJson === 'function') {
+    const nativeProfile = parse(activeBridge.pshubGetControllerProfileJson());
+    if (nativeProfile) return nativeProfile;
+  }
   try {
-    const raw = localStorage.getItem(PSHUB_CONTROLLER_KEY);
-    if (!raw) return { ...DEFAULT_CONTROLLER_PROFILE, buttonMap: { ...DEFAULT_CONTROLLER_PROFILE.buttonMap } };
-    const parsed = JSON.parse(raw) as Partial<PsControllerProfile>;
+    return (
+      parse(localStorage.getItem(PSHUB_CONTROLLER_KEY)) ?? {
+        ...DEFAULT_CONTROLLER_PROFILE,
+        buttonMap: { ...DEFAULT_CONTROLLER_PROFILE.buttonMap },
+      }
+    );
+  } catch {
     return {
       ...DEFAULT_CONTROLLER_PROFILE,
-      ...parsed,
-      buttonMap: {
-        ...DEFAULT_CONTROLLER_PROFILE.buttonMap,
-        ...(parsed.buttonMap ?? {}),
-      },
+      buttonMap: { ...DEFAULT_CONTROLLER_PROFILE.buttonMap },
     };
-  } catch {
-    return { ...DEFAULT_CONTROLLER_PROFILE, buttonMap: { ...DEFAULT_CONTROLLER_PROFILE.buttonMap } };
   }
 }
 
-export function savePsControllerProfile(profile: PsControllerProfile): void {
+export function savePsControllerProfile(
+  profile: PsControllerProfile,
+  bridge?: NexoraAndroidBridge
+): void {
+  const serialized = JSON.stringify(profile);
   try {
-    localStorage.setItem(PSHUB_CONTROLLER_KEY, JSON.stringify(profile));
+    localStorage.setItem(PSHUB_CONTROLLER_KEY, serialized);
   } catch {
     // ignore
+  }
+  const activeBridge =
+    bridge ?? (typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined);
+  if (activeBridge && typeof activeBridge.pshubSaveControllerProfileJson === 'function') {
+    try {
+      activeBridge.pshubSaveControllerProfileJson(serialized);
+    } catch {
+      // ignore
+    }
   }
 }
