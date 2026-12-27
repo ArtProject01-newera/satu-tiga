@@ -1282,7 +1282,8 @@ class MainActivity : ComponentActivity() {
 
         return WebView(this).apply {
             setBackgroundColor(BACKGROUND_COLOR)
-            overScrollMode = View.OVER_SCROLL_NEVER
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isNestedScrollingEnabled = true
             isHorizontalScrollBarEnabled = false
             isVerticalScrollBarEnabled = false
 

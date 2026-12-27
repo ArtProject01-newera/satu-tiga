@@ -12,8 +12,11 @@ import {
   Info,
   Keyboard,
   Layers,
+  Menu,
   Mouse,
   Move,
+  PanelLeftClose,
+  PanelLeftOpen,
   RotateCcw,
   Save,
   Settings2,
@@ -118,6 +121,11 @@ export function KeymapperApp({
   const [floatingPos, setFloatingPos] = useState<{ x: number; y: number }>({ x: 24, y: 74 });
   const floatingDragRef = useRef<{ dx: number; dy: number } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const lastWheelTsRef = useRef<number>(0);
+  const wheelClearTimerRef = useRef<number | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
 
   const [devices, setDevices] = useState<DetectedInputDevice[]>([]);
   const [pressedKeys, setPressedKeys] = useState<Set<string>>(() => new Set());
@@ -258,6 +266,19 @@ export function KeymapperApp({
       saveActiveKeymapProfileId(activeProfileId);
     }
   }, [activeProfileId]);
+
+  // Smoothly reset main content scroll when switching tabs
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [tab]);
+
+  useEffect(() => {
+    return () => {
+      if (wheelClearTimerRef.current !== null) {
+        window.clearTimeout(wheelClearTimerRef.current);
+      }
+    };
+  }, []);
 
   const updateActiveProfile = useCallback(
     (updater: (prev: KeymapProfile) => KeymapProfile) => {
@@ -622,15 +643,26 @@ export function KeymapperApp({
   };
 
   const handleCanvasWheel = (e: React.WheelEvent) => {
+    // Never preventDefault here — normal mouse wheel / trackpad scrolling must remain completely smooth.
+    // Only record wheel telemetry when binding a key or viewing the Advanced Live Tester tab, throttled.
+    if (!bindingNodeId && tab !== 'advanced') return;
+    const now = performance.now();
+    if (now - lastWheelTsRef.current < 120) return;
+    lastWheelTsRef.current = now;
     const dir = e.deltaY < 0 ? 'ScrollUp' : 'ScrollDown';
     setLastMouseLog(`${dir === 'ScrollUp' ? 'Scroll Up' : 'Scroll Down'} (deltaY: ${Math.round(e.deltaY)})`);
     setPressedKeys((prev) => new Set(prev).add(dir));
-    window.setTimeout(() => {
+    if (wheelClearTimerRef.current !== null) {
+      window.clearTimeout(wheelClearTimerRef.current);
+    }
+    wheelClearTimerRef.current = window.setTimeout(() => {
       setPressedKeys((prev) => {
         const next = new Set(prev);
-        next.delete(dir);
+        next.delete('ScrollUp');
+        next.delete('ScrollDown');
         return next;
       });
+      wheelClearTimerRef.current = null;
     }, 180);
   };
 
@@ -704,11 +736,25 @@ export function KeymapperApp({
         </div>
       </header>
 
-      {/* Main Layout */}
-      <div className="flex flex-1 min-h-0 flex-col md:flex-row">
-        {/* Sidebar */}
-        <aside className="shrink-0 md:w-52 border-b md:border-b-0 md:border-r border-purple-500/20 bg-[#060716]/95 p-2 sm:p-3 flex md:flex-col gap-1.5 overflow-x-auto md:overflow-y-auto justify-between">
-          <nav className="flex md:flex-col gap-1 min-w-max md:min-w-0">
+      {/* Main Layout — independent scroll containers for sidebar & content */}
+      <div className="flex flex-1 min-h-0 min-w-0 flex-col md:flex-row">
+        {/* Compact Mobile Navigation Toggle Bar (< md) */}
+        <div className="md:hidden shrink-0 border-b border-purple-500/20 bg-[#060716]/95 px-2.5 py-2 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            aria-expanded={mobileMenuOpen}
+            className="inline-flex items-center gap-2 rounded-lg border border-purple-400/35 bg-purple-950/40 hover:bg-purple-900/50 px-2.5 py-1.5 text-xs font-bold text-white shrink-0"
+          >
+            {mobileMenuOpen ? <X className="w-3.5 h-3.5 text-sky-300" /> : <Menu className="w-3.5 h-3.5 text-sky-300" />}
+            <span>{SIDEBAR_ITEMS.find((i) => i.id === tab)?.label ?? 'Menu'}</span>
+          </button>
+
+          {/* Quick compact horizontal pill-free nav strip when collapsed */}
+          <nav
+            aria-label="Quick navigation"
+            className="nexora-keymapper-sidebar-scroll flex items-center gap-1 min-w-0 pb-0.5"
+          >
             {SIDEBAR_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = tab === item.id;
@@ -716,41 +762,150 @@ export function KeymapperApp({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setTab(item.id)}
-                  className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold transition-all text-left whitespace-nowrap ${
+                  onClick={() => {
+                    setTab(item.id);
+                    setMobileMenuOpen(false);
+                  }}
+                  title={item.label}
+                  aria-label={item.label}
+                  className={`shrink-0 rounded-lg p-1.5 border transition-colors ${
                     active
-                      ? 'bg-gradient-to-r from-purple-600/90 to-indigo-600/80 text-white shadow-[0_0_18px_rgba(139,92,246,0.45)] border border-purple-400/50'
-                      : 'text-slate-300 hover:text-white hover:bg-purple-950/40 border border-transparent'
+                      ? 'bg-gradient-to-r from-purple-600/90 to-indigo-600/80 text-white border-purple-400/60 shadow-[0_0_12px_rgba(139,92,246,0.4)]'
+                      : 'text-slate-300 border-transparent hover:bg-purple-950/40'
                   }`}
                 >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span>{item.label}</span>
+                  <Icon className="w-4 h-4" />
                 </button>
               );
             })}
           </nav>
+        </div>
 
-          {/* Engine badge matching reference left-bottom card */}
-          <div className="hidden md:flex flex-col items-center text-center rounded-2xl border border-purple-500/30 bg-gradient-to-b from-purple-950/40 to-[#060716] p-3 mt-3 space-y-1">
-            <Gamepad2 className="w-8 h-8 text-sky-400 drop-shadow-[0_0_10px_rgba(56,189,248,0.65)]" />
-            <div className="text-xs font-black tracking-wide text-white">NEXORA</div>
-            <div className="text-[10.5px] text-slate-400 leading-tight">
-              Keymapper Engine
-              <br />
-              Android 10+
-            </div>
+        {/* Collapsible Mobile Menu Drawer */}
+        {mobileMenuOpen && (
+          <nav
+            aria-label="NEXORA Keymapper Menu"
+            className="md:hidden shrink-0 max-h-56 nexora-keymapper-scroll border-b border-purple-500/25 bg-[#060716] p-2 space-y-1"
+          >
+            {SIDEBAR_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setTab(item.id);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold transition-all text-left ${
+                    active
+                      ? 'bg-gradient-to-r from-purple-600/90 to-indigo-600/80 text-white shadow-[0_0_16px_rgba(139,92,246,0.4)] border border-purple-400/50'
+                      : 'text-slate-300 hover:text-white hover:bg-purple-950/40 border border-transparent'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        )}
+
+        {/* Desktop / Tablet Sidebar (md+) — independently vertically scrollable & collapsible */}
+        <aside
+          className={`hidden md:flex flex-col shrink-0 min-h-0 border-r border-purple-500/20 bg-[#060716]/95 transition-[width] duration-200 ${
+            sidebarCollapsed ? 'w-[68px]' : 'w-52'
+          }`}
+        >
+          <div className={`shrink-0 flex items-center border-b border-purple-500/15 p-2.5 ${sidebarCollapsed ? 'justify-center' : 'justify-between'}`}>
+            {!sidebarCollapsed && (
+              <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-purple-300/90 truncate">
+                Navigation
+              </span>
+            )}
             <button
               type="button"
-              onClick={() => setFloatingVisible((v) => !v)}
-              className="mt-1.5 w-full rounded-lg border border-sky-400/35 bg-sky-500/10 hover:bg-sky-500/20 py-1 text-[10.5px] font-semibold text-sky-200"
+              onClick={() => setSidebarCollapsed((c) => !c)}
+              title={sidebarCollapsed ? 'Perluas sidebar' : 'Ciutkan sidebar'}
+              aria-label={sidebarCollapsed ? 'Perluas sidebar' : 'Ciutkan sidebar'}
+              className="inline-flex items-center justify-center rounded-lg border border-purple-500/25 bg-slate-900/70 hover:bg-purple-900/40 p-1.5 text-slate-300 hover:text-white"
             >
-              {floatingVisible ? 'Tutup Overlay' : 'Floating Overlay'}
+              {sidebarCollapsed ? (
+                <PanelLeftOpen className="w-3.5 h-3.5 text-sky-300" />
+              ) : (
+                <PanelLeftClose className="w-3.5 h-3.5 text-sky-300" />
+              )}
             </button>
+          </div>
+
+          <div className="nexora-keymapper-sidebar-scroll flex-1 min-h-0 p-2.5 flex flex-col justify-between gap-3">
+            <nav aria-label="Sidebar navigation" className="flex flex-col gap-1">
+              {SIDEBAR_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = tab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setTab(item.id)}
+                    title={sidebarCollapsed ? item.label : undefined}
+                    className={`relative flex items-center rounded-xl py-2.5 text-xs font-semibold transition-all whitespace-nowrap ${
+                      sidebarCollapsed ? 'justify-center px-2' : 'gap-2.5 px-3 text-left'
+                    } ${
+                      active
+                        ? 'bg-gradient-to-r from-purple-600/90 to-indigo-600/80 text-white shadow-[0_0_18px_rgba(139,92,246,0.45)] border border-purple-400/50'
+                        : 'text-slate-300 hover:text-white hover:bg-purple-950/40 border border-transparent'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Engine badge matching reference left-bottom card */}
+            {!sidebarCollapsed ? (
+              <div className="shrink-0 flex flex-col items-center text-center rounded-2xl border border-purple-500/30 bg-gradient-to-b from-purple-950/40 to-[#060716] p-3 space-y-1">
+                <Gamepad2 className="w-7 h-7 text-sky-400 drop-shadow-[0_0_10px_rgba(56,189,248,0.65)]" />
+                <div className="text-xs font-black tracking-wide text-white">NEXORA</div>
+                <div className="text-[10.5px] text-slate-400 leading-tight">
+                  Keymapper Engine
+                  <br />
+                  Android 10+
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFloatingVisible((v) => !v)}
+                  className="mt-1.5 w-full rounded-lg border border-sky-400/35 bg-sky-500/10 hover:bg-sky-500/20 py-1.5 text-[10.5px] font-semibold text-sky-200"
+                >
+                  {floatingVisible ? 'Tutup Overlay' : 'Floating Overlay'}
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setFloatingVisible((v) => !v)}
+                title={floatingVisible ? 'Tutup Overlay' : 'Floating Overlay'}
+                aria-label={floatingVisible ? 'Tutup Overlay' : 'Floating Overlay'}
+                className={`shrink-0 mx-auto w-10 h-10 rounded-xl border flex items-center justify-center transition-colors ${
+                  floatingVisible
+                    ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                    : 'border-purple-500/30 bg-purple-950/40 text-sky-300 hover:bg-purple-900/50'
+                }`}
+              >
+                <Layers className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </aside>
 
-        {/* Main Content Workspace */}
-        <main className="flex-1 min-w-0 overflow-y-auto p-3 sm:p-4 space-y-3">
+        {/* Main Content Workspace — smooth vertical scroll, mouse wheel, touch & inertia */}
+        <main
+          ref={mainRef}
+          className="nexora-keymapper-scroll flex-1 min-w-0 min-h-0 p-3 sm:p-4 pb-16 sm:pb-10 space-y-3"
+        >
           {/* Active Conflict Banner */}
           {pendingConflict && (
             <div className="rounded-xl border border-amber-400/60 bg-amber-950/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -980,7 +1135,7 @@ export function KeymapperApp({
                           },
                         }))
                       }
-                      className="w-full accent-purple-500 h-1.5"
+                      className="nexora-range"
                     />
                   </div>
 
@@ -1174,11 +1329,11 @@ export function KeymapperApp({
                               ),
                             }))
                           }
-                          className="w-full accent-sky-400 h-1.5"
+                          className="nexora-range"
                         />
                       </label>
 
-                      <label className="block space-y-0.5 text-slate-300">
+                      <label className="block space-y-1 text-slate-300">
                         <div className="flex justify-between">
                           <span>Opacity</span>
                           <span className="tabular-nums">{Math.round(selectedNode.opacity * 100)}%</span>
@@ -1198,7 +1353,7 @@ export function KeymapperApp({
                               ),
                             }))
                           }
-                          className="w-full accent-purple-400 h-1.5"
+                          className="nexora-range"
                         />
                       </label>
 
@@ -1270,7 +1425,7 @@ export function KeymapperApp({
                   <h3 className="text-xs font-bold text-white flex items-center gap-1.5">
                     <Zap className="w-3.5 h-3.5 text-sky-400" /> Quick Presets
                   </h3>
-                  <div className="grid grid-cols-5 gap-1.5">
+                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
                     {QUICK_PRESETS.map((preset) => {
                       const Icon = preset.icon;
                       const active = activeProfile.presetMode === preset.id;
@@ -1372,6 +1527,9 @@ export function KeymapperApp({
               overlayRunning={overlayRunning}
               accessibilityEnabled={accessibilityEnabled}
               keymappingArmed={keymappingArmed}
+              floatingPos={floatingPos}
+              onChangeFloatingPos={setFloatingPos}
+              onResetFloatingPos={() => setFloatingPos({ x: 24, y: 74 })}
               onPatchSettings={(patch) =>
                 updateActiveProfile((prof) => ({
                   ...prof,
@@ -1520,8 +1678,8 @@ export function KeymapperApp({
         </div>
       )}
 
-      {/* Bottom Status Bar */}
-      <footer className="nexora-booster-status-bar shrink-0 h-8 px-3 sm:px-4 flex items-center justify-between gap-2 text-[10.5px] text-slate-300">
+      {/* Bottom Status Bar with Android navigation bar safe-area inset */}
+      <footer className="nexora-booster-status-bar nexora-safe-bottom-pad shrink-0 min-h-8 py-1 px-3 sm:px-4 flex items-center justify-between gap-2 text-[10.5px] text-slate-300">
         <div className="flex items-center gap-2 min-w-0">
           <span className="w-4 h-4 rounded bg-gradient-to-br from-purple-600 to-sky-500 flex items-center justify-center text-[9px] font-black text-white shrink-0">
             N
