@@ -1664,3 +1664,133 @@ export function cancelWindowsPackageExecution(installId: string): boolean {
     return false;
   }
 }
+
+export interface RetryRevalidationResult {
+  ok: boolean;
+  needsRepick: boolean;
+  clearStaleStagedPath: boolean;
+  blockCode?: WindowsBlockCode;
+  userMessage: string;
+  logs: string[];
+  runtimeReady: boolean;
+  runtimeStatusLabel: string;
+}
+
+/**
+ * Real Retry re-validation pipeline:
+ * 1) Re-checks file extension, size > 0, and safe path rules.
+ * 2) Re-checks Android SAF permission if the file originated from a content:// URI.
+ * 3) Re-probes live Wine Runtime availability (never executes if runtime is missing).
+ * 4) Flags stale/revoked URIs so the caller never reuses an invalid path or URI.
+ */
+export function revalidateWindowsInstallAttempt(
+  inspection: WindowsPackageInspection
+): RetryRevalidationResult {
+  const logs: string[] = [];
+  const runtime = probeWindowsRuntimeAvailability();
+  const runtimeReady = (runtime.wineReady && runtime.box64Ready) || Boolean(runtime.wine32Ready && runtime.box86Ready);
+  const runtimeStatusLabel = runtimeReady
+    ? 'Wine Runtime siap'
+    : runtime.environment === 'web_preview'
+      ? 'Memerlukan APK Android dengan Wine Runtime'
+      : 'Wine Runtime belum terpasang';
+
+  // 1. Validate extension & non-empty file size
+  if (!isWindowsExecutableFileName(inspection.fileName)) {
+    logs.push(`[RETRY] INVALID_FORMAT: Ekstensi file tidak didukung (${inspection.fileName}).`);
+    return {
+      ok: false,
+      needsRepick: true,
+      clearStaleStagedPath: true,
+      blockCode: 'INVALID_FORMAT',
+      userMessage: 'Format file tidak didukung. Silakan pilih file .exe atau .msi yang valid.',
+      logs,
+      runtimeReady,
+      runtimeStatusLabel,
+    };
+  }
+  if (!Number.isFinite(inspection.sizeBytes) || inspection.sizeBytes <= 0) {
+    logs.push(`[RETRY] INVALID_FILE: Ukuran file ${inspection.sizeBytes} byte (kosong/tidak terbaca).`);
+    return {
+      ok: false,
+      needsRepick: true,
+      clearStaleStagedPath: true,
+      blockCode: 'FILE_NOT_FOUND',
+      userMessage: 'File tidak dapat dibaca atau berukuran kosong. Pilih ulang file melalui tombol Pilih File.',
+      logs,
+      runtimeReady,
+      runtimeStatusLabel,
+    };
+  }
+
+  // 2. Re-check SAF permission when Android native bridge is available
+  const safCaps = getNativeSafBridgeCapabilities();
+  const hasContentUri = Boolean(inspection.sourceUri && inspection.sourceUri.toLowerCase().startsWith('content://'));
+  if (safCaps.canListPersisted && hasContentUri) {
+    const persisted = listPersistedSafUrisViaBridge();
+    const stillPersisted = persisted.some((entry) => entry.uri === inspection.sourceUri);
+    logs.push(
+      stillPersisted
+        ? '[RETRY][SAF] Izin persistable URI masih aktif.'
+        : '[RETRY][SAF] Izin persistable URI tidak ditemukan (dicabut atau sementara).'
+    );
+    if (!stillPersisted && !inspection.stagedPath) {
+      return {
+        ok: false,
+        needsRepick: true,
+        clearStaleStagedPath: true,
+        blockCode: 'FILE_ACCESS_DENIED',
+        userMessage: 'Izin akses file telah berakhir atau dicabut. Tekan Pilih File untuk memberikan izin ulang.',
+        logs,
+        runtimeReady,
+        runtimeStatusLabel,
+      };
+    }
+  } else if (hasContentUri) {
+    logs.push('[RETRY][SAF] URI dokumen Android aktif, akan divalidasi ulang saat penyalinan.');
+  }
+
+  // 3. Re-check safe path if no content URI
+  if (!hasContentUri && inspection.stagedPath && !hasSafeWindowsPackagePath(inspection.stagedPath)) {
+    logs.push(`[RETRY] INVALID_STAGED_PATH: Path internal tidak aman (${inspection.stagedPath}).`);
+    return {
+      ok: false,
+      needsRepick: true,
+      clearStaleStagedPath: true,
+      blockCode: 'FILE_ACCESS_DENIED',
+      userMessage: 'Lokasi salinan sementara tidak lagi valid. Pilih ulang file melalui tombol Pilih File.',
+      logs,
+      runtimeReady,
+      runtimeStatusLabel,
+    };
+  }
+
+  // 4. Re-check Wine Runtime readiness honestly
+  logs.push(`[RETRY][RUNTIME] environment=${runtime.environment}, wine=${runtime.wineReady}, box64=${runtime.box64Ready}`);
+  if (!runtimeReady) {
+    return {
+      ok: false,
+      needsRepick: false,
+      clearStaleStagedPath: false,
+      blockCode: 'MISSING_RUNTIME',
+      userMessage:
+        runtime.environment === 'web_preview'
+          ? 'Instalasi EXE nyata memerlukan APK Android NEXORA dengan Wine Runtime.'
+          : 'Wine Runtime belum siap. Pasang atau perbaiki komponen di Runtime Manager terlebih dahulu.',
+      logs,
+      runtimeReady,
+      runtimeStatusLabel,
+    };
+  }
+
+  logs.push('[RETRY] Validasi ulang file, izin SAF, dan Wine Runtime berhasil.');
+  return {
+    ok: true,
+    needsRepick: false,
+    clearStaleStagedPath: false,
+    userMessage: 'Validasi ulang berhasil. Memulai ulang instalasi...',
+    logs,
+    runtimeReady,
+    runtimeStatusLabel,
+  };
+}

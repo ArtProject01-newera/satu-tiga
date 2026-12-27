@@ -738,3 +738,173 @@ test('async Windows install pipeline and SAF staging cancel handle spaced filena
   }
 });
 
+
+// === Mandatory 8-Scenario EXE Installation & SAF Retry Tests ===
+import { revalidateWindowsInstallAttempt } from './windowsInstaller.ts';
+import { findSourceFileByPath } from '../data/androidProject/index.ts';
+
+function makeInspection(overrides: Partial<import('./windowsInstaller.ts').WindowsPackageInspection> = {}) {
+  const baseBytes = new Uint8Array(256);
+  baseBytes[0] = 0x4d;
+  baseBytes[1] = 0x5a;
+  baseBytes[0x3c] = 0x80;
+  baseBytes[0x80] = 0x50;
+  baseBytes[0x81] = 0x45;
+  baseBytes[0x84] = 0x64;
+  baseBytes[0x85] = 0x86;
+  baseBytes[0x94] = 0xf0;
+  baseBytes[0x98] = 0x0b;
+  baseBytes[0x99] = 0x02;
+  const base = inspectWindowsPackageBytes('setup.exe', baseBytes.byteLength, baseBytes);
+  return { ...base, ...overrides };
+}
+
+test('EXE fix audit: SafFileManager.kt & MainActivity.kt prevent tree-URI overwrite, false canRead denial, and MIME hiding', () => {
+  const saf = findSourceFileByPath('core/system/src/main/java/com/nexora/system/files/SafFileManager.kt')!;
+  assert.ok(saf.content.includes('fun isTreeUriSafe('), 'SafFileManager must separate tree URIs from single document URIs');
+  assert.ok(saf.content.includes('fun isUriStillReadable('), 'SafFileManager must expose isUriStillReadable');
+  assert.ok(saf.content.includes('includeInitialDownloadsHint'), 'SafFileManager must support OEM fallback without EXTRA_INITIAL_URI');
+  assert.ok(!saf.content.includes('if (!metadata.canRead) {\n            return SafResult.PermissionDenied'), 'Must not falsely reject Downloads URI solely on DocumentFile.canRead()==false');
+  assert.ok(!saf.content.includes('"/sdcard/Download"'), 'Must not hardcode /sdcard/Download');
+
+  const mainKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  assert.ok(mainKt.content.includes('includeInitialDownloadsHint = false'), 'MainActivity must fall back without EXTRA_INITIAL_URI');
+  assert.ok(mainKt.content.includes('"isDownloads"'), 'safDocumentLauncher must emit isDownloads flag');
+  assert.ok(mainKt.content.includes('"readable"'), 'safDocumentLauncher must emit readable flag');
+});
+
+test('Scenario 1 & 2: EXE from Downloads or another SAF folder passes validation when runtime is available', () => {
+  const prevWin = (globalThis as { window?: unknown }).window;
+  const downloadsUri = 'content://com.android.providers.downloads.documents/document/42';
+  const otherUri = 'content://com.android.externalstorage.documents/document/primary%3AApps%2Ftool.exe';
+  (globalThis as { window?: unknown }).window = {
+    NexoraAndroidBridge: {
+      listPersistedSafUrisJson: () => JSON.stringify([{ uri: downloadsUri, name: 'Downloads' }, { uri: otherUri, name: 'Apps' }]),
+      getRuntimeSnapshotJson: () => JSON.stringify({
+        state: 'READY',
+        exeLauncherEnabled: true,
+        verifiedComponentIds: ['wine-arm64', 'box64-dynarec'],
+        detectedAbis: ['arm64-v8a'],
+        missingRequired: [],
+        componentStates: {},
+      }),
+      getRuntimeDeviceReportJson: () => JSON.stringify({ isArm64: true }),
+    },
+  };
+  try {
+    const r1 = revalidateWindowsInstallAttempt(makeInspection({ fileName: 'app.exe', sourceUri: downloadsUri, sizeBytes: 4096 }));
+    assert.equal(r1.ok, true);
+    assert.equal(r1.needsRepick, false);
+
+    const r2 = revalidateWindowsInstallAttempt(makeInspection({ fileName: 'tool.exe', sourceUri: otherUri, sizeBytes: 4096 }));
+    assert.equal(r2.ok, true);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWin;
+  }
+});
+
+test('Scenario 3 & 4: Invalid EXE extension or unreadable 0-byte file rejected and flagged for re-pick', () => {
+  const invalidExt = revalidateWindowsInstallAttempt(makeInspection({ fileName: 'readme.txt', sizeBytes: 200 }));
+  assert.equal(invalidExt.ok, false);
+  assert.equal(invalidExt.needsRepick, true);
+  assert.equal(invalidExt.clearStaleStagedPath, true);
+
+  const emptyFile = revalidateWindowsInstallAttempt(makeInspection({ fileName: 'broken.exe', sizeBytes: 0 }));
+  assert.equal(emptyFile.ok, false);
+  assert.equal(emptyFile.needsRepick, true);
+  assert.equal(emptyFile.clearStaleStagedPath, true);
+});
+
+test('Scenario 5: Revoked SAF permission detected on Retry and never reuses stale URI', () => {
+  const prevWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    NexoraAndroidBridge: {
+      listPersistedSafUrisJson: () => JSON.stringify([]),
+      getRuntimeSnapshotJson: () => JSON.stringify({
+        state: 'READY',
+        exeLauncherEnabled: true,
+        verifiedComponentIds: ['wine-arm64', 'box64-dynarec'],
+        detectedAbis: ['arm64-v8a'],
+        missingRequired: [],
+        componentStates: {},
+      }),
+    },
+  };
+  try {
+    const res = revalidateWindowsInstallAttempt(
+      makeInspection({
+        fileName: 'revoked.exe',
+        sourceUri: 'content://com.android.providers.downloads.documents/document/999',
+        stagedPath: undefined,
+        sizeBytes: 2048,
+      })
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.blockCode, 'FILE_ACCESS_DENIED');
+    assert.equal(res.needsRepick, true);
+    assert.equal(res.clearStaleStagedPath, true);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWin;
+  }
+});
+
+test('Scenario 6: Missing Wine Runtime blocks execution honestly without faking success', () => {
+  const prevWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    NexoraAndroidBridge: {
+      listPersistedSafUrisJson: () =>
+        JSON.stringify([{ uri: 'content://com.android.providers.downloads.documents/document/55', name: 'setup.exe' }]),
+      getRuntimeSnapshotJson: () => JSON.stringify({ state: 'NOT_INSTALLED', exeLauncherEnabled: false, verifiedComponentIds: [], missingRequired: ['wine-arm64', 'box64-dynarec'], componentStates: {} }),
+    },
+  };
+  try {
+    const res = revalidateWindowsInstallAttempt(
+      makeInspection({
+        fileName: 'setup.exe',
+        sourceUri: 'content://com.android.providers.downloads.documents/document/55',
+        stagedPath: undefined,
+        sizeBytes: 2048,
+      })
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.blockCode, 'MISSING_RUNTIME');
+    assert.equal(res.runtimeReady, false);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWin;
+  }
+});
+
+test('Scenario 7 & 8: Retry after failure/cancel clears invalid staged traversal path and succeeds once fixed', () => {
+  const prevWin = (globalThis as { window?: unknown }).window;
+  // First attempt: unsafe stale staged path
+  const bad = revalidateWindowsInstallAttempt(
+    makeInspection({ fileName: 'setup.exe', stagedPath: '/data/user/0/../../etc/passwd', sizeBytes: 1024 })
+  );
+  assert.equal(bad.ok, false);
+  assert.equal(bad.clearStaleStagedPath, true);
+
+  // Second attempt: valid SAF URI + Wine Runtime ready
+  const okUri = 'content://com.android.providers.downloads.documents/document/77';
+  (globalThis as { window?: unknown }).window = {
+    NexoraAndroidBridge: {
+      listPersistedSafUrisJson: () => JSON.stringify([{ uri: okUri, name: 'setup.exe' }]),
+      getRuntimeSnapshotJson: () => JSON.stringify({
+        state: 'READY',
+        exeLauncherEnabled: true,
+        verifiedComponentIds: ['wine-arm64', 'box64-dynarec'],
+        detectedAbis: ['arm64-v8a'],
+        missingRequired: [],
+        componentStates: {},
+      }),
+      getRuntimeDeviceReportJson: () => JSON.stringify({ isArm64: true }),
+    },
+  };
+  try {
+    const good = revalidateWindowsInstallAttempt(
+      makeInspection({ fileName: 'setup.exe', sourceUri: okUri, sizeBytes: 1024 })
+    );
+    assert.equal(good.ok, true);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWin;
+  }
+});

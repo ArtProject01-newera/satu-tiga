@@ -1014,14 +1014,32 @@ class MainActivity : ComponentActivity() {
             )
             return@registerForActivityResult
         }
-        val persisted = getSafFileManager().takePersistableReadPermission(uri, data.flags)
+        val saf = getSafFileManager()
+        val persisted = try {
+            saf.takePersistableReadPermission(uri, data.flags)
+        } catch (sec: SecurityException) {
+            NexoraLogger.warn("SAF", "SecurityException persist read permission: \${sec.message}")
+            false
+        }
+        val readable = try {
+            saf.isUriStillReadable(uri)
+        } catch (io: java.io.IOException) {
+            NexoraLogger.warn("SAF", "IOException cek keterbacaan URI: \${io.message}")
+            false
+        } catch (sec: SecurityException) {
+            NexoraLogger.warn("SAF", "SecurityException cek keterbacaan URI: \${sec.message}")
+            false
+        }
+        val isDownloads = saf.isDownloadsTreeUri(uri)
         dispatchSafEvent(
             "nexora:saf-file-event",
             JSONObject()
                 .put("status", "selected")
                 .put("uri", uri.toString())
                 .put("persisted", persisted)
-                .put("message", "File berhasil dipilih.")
+                .put("readable", readable)
+                .put("isDownloads", isDownloads)
+                .put("message", if (readable) "File berhasil dipilih." else "File dipilih, namun izin baca belum terverifikasi.")
                 .toString()
         )
         if (!runtimeExecutor.isShutdown) {
@@ -2314,18 +2332,30 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchSafDocumentPicker(): Boolean = runCatching {
-        val intent = getSafFileManager().buildOpenWindowsDocumentIntent(allowMultiple = false)
+        val saf = getSafFileManager()
+        val primaryIntent = saf.buildOpenWindowsDocumentIntent(
+            allowMultiple = false,
+            includeInitialDownloadsHint = true
+        )
         runOnUiThread {
-            runCatching { safDocumentLauncher.launch(intent) }.onFailure { err ->
-                NexoraLogger.error("SAF", "Gagal membuka ACTION_OPEN_DOCUMENT", err)
-                dispatchSafEvent(
-                    "nexora:saf-file-event",
-                    JSONObject()
-                        .put("status", "error")
-                        .put("blockCode", "FILE_ACCESS_DENIED")
-                        .put("message", "Akses file ditolak: pemilih dokumen sistem tidak tersedia.")
-                        .toString()
+            runCatching { safDocumentLauncher.launch(primaryIntent) }.onFailure { firstErr ->
+                NexoraLogger.warn("SAF", "Fallback ACTION_OPEN_DOCUMENT tanpa EXTRA_INITIAL_URI: \${firstErr.message}")
+                val fallbackIntent = saf.buildOpenWindowsDocumentIntent(
+                    allowMultiple = false,
+                    includeInitialDownloadsHint = false
                 )
+                runCatching { safDocumentLauncher.launch(fallbackIntent) }.onFailure { err ->
+                    NexoraLogger.error("SAF", "Gagal membuka ACTION_OPEN_DOCUMENT", err)
+                    dispatchSafEvent(
+                        "nexora:saf-file-event",
+                        JSONObject()
+                            .put("status", "error")
+                            .put("blockCode", "FILE_ACCESS_DENIED")
+                            .put("message", "Pemilih file Android tidak dapat dibuka pada perangkat ini.")
+                            .put("detail", err.message ?: err.javaClass.simpleName)
+                            .toString()
+                    )
+                }
             }
         }
         true
@@ -3360,6 +3390,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val pkgFile = resolved.file
                 if (pkgFile == null) {
+                    activeStagingCancels.remove(safeInstallId)
                     dispatchWindowsInstallEvent(
                         JSONObject()
                             .put("installId", safeInstallId)

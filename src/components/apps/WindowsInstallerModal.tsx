@@ -13,6 +13,7 @@ import {
   Play,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Terminal,
   X,
   XCircle,
@@ -27,6 +28,7 @@ import {
   executeWindowsPackageViaBridge,
   getNativeSafBridgeCapabilities,
   registerInstalledWindowsApp,
+  revalidateWindowsInstallAttempt,
   stageWindowsPackageViaBridge,
   startWindowsPackageInstallAsyncViaBridge,
   type InstalledWindowsApp,
@@ -46,6 +48,7 @@ interface WindowsInstallerModalProps {
   onPickFile?: () => void;
   onOpenFolder?: () => void;
   stagingNotice?: string | null;
+  onNotify?: (title: string, message: string) => void;
 }
 
 export function WindowsInstallerModal({
@@ -58,6 +61,7 @@ export function WindowsInstallerModal({
   onPickFile,
   onOpenFolder,
   stagingNotice,
+  onNotify,
 }: WindowsInstallerModalProps) {
   const [minimized, setMinimized] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
@@ -129,6 +133,7 @@ export function WindowsInstallerModal({
             typeof detail.containerId === 'string' ? detail.containerId : 'default';
           const installedApp = registerInstalledWindowsApp(inspection, installPath, containerId);
           onInstalledApp?.(installedApp);
+          onNotify?.('Instalasi Selesai', `${inspection.fileName} berhasil dipasang.`);
           return {
             ...prev,
             status: 'succeeded',
@@ -177,6 +182,7 @@ export function WindowsInstallerModal({
           };
         }
         if (rawStatus === 'failed') {
+          onNotify?.('Instalasi Gagal', typeof detail.message === 'string' ? detail.message : 'Proses instalasi Wine tidak selesai.');
           setIsProcessing(false);
           setShowLogs(true);
           setStagingMessage('Instalasi gagal.');
@@ -273,7 +279,7 @@ export function WindowsInstallerModal({
   const handleStart = (mode: WindowsInstallMode) => {
     const installId = createInstallId();
     setIsProcessing(true);
-    setShowLogs(true);
+    setShowLogs(false);
     setStagingMessage('Sedang membaca file.');
 
     // Prefer non-blocking async native pipeline with throttled copy progress & live Wine logs.
@@ -362,11 +368,44 @@ export function WindowsInstallerModal({
         : mergedResult.phaseLabel
     );
     if (mergedResult.status === 'failed' || mergedResult.status === 'blocked') {
-      setShowLogs(true);
+      setShowLogs(false);
     }
-    if (mergedResult.status === 'succeeded' && mergedResult.installedApp && onInstalledApp) {
-      onInstalledApp(mergedResult.installedApp);
+    if (mergedResult.status === 'succeeded') {
+      if (mergedResult.installedApp && onInstalledApp) {
+        onInstalledApp(mergedResult.installedApp);
+      }
+      onNotify?.('Instalasi Selesai', `${activeInspection.fileName} berhasil dipasang.`);
+    } else if (mergedResult.status === 'failed' || mergedResult.status === 'blocked') {
+      onNotify?.('Instalasi Belum Berhasil', mergedResult.phaseLabel);
     }
+  };
+
+  const handleRetry = () => {
+    if (!inspection) return;
+    const recheck = revalidateWindowsInstallAttempt(inspection);
+    if (!recheck.ok) {
+      setSession({
+        installId: createInstallId(),
+        status: recheck.needsRepick ? 'blocked' : 'blocked',
+        blockCode: recheck.blockCode ?? 'FILE_ACCESS_DENIED',
+        phaseLabel: recheck.needsRepick ? 'Perlu Pilih Ulang File' : 'Wine Runtime Belum Siap',
+        message: recheck.userMessage,
+        logs: recheck.logs,
+        errorReasons: [recheck.userMessage],
+        alternatives: recheck.needsRepick
+          ? ['Tekan tombol Pilih File untuk memilih kembali file .exe yang valid.']
+          : ['Buka Runtime Manager untuk memeriksa atau memasang Wine Runtime.'],
+        startedAtMs: Date.now(),
+        finishedAtMs: Date.now(),
+      });
+      setStagingMessage(recheck.userMessage);
+      setShowLogs(false);
+      onNotify?.('Perlu Tindakan', recheck.userMessage);
+      return;
+    }
+    // Passed SAF, file, and runtime re-validation — restart cleanly with fresh installId
+    setSession(null);
+    handleStart(defaultMode);
   };
 
   const handleCancel = () => {
@@ -521,6 +560,44 @@ export function WindowsInstallerModal({
             </div>
           )}
 
+          {/* Validation & Wine Runtime status summary */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11.5px]">
+            <div className="px-3 py-2 rounded-[7px] bg-white/[0.04] border border-white/[0.08] flex items-center justify-between gap-2">
+              <span className="text-white/60 inline-flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-[#5bb6ff]" />
+                Validasi File
+              </span>
+              <span
+                className={`font-medium truncate ${
+                  inspection.isExecutable && inspection.sizeBytes > 0
+                    ? 'text-emerald-300'
+                    : 'text-rose-300'
+                }`}
+              >
+                {inspection.isExecutable && inspection.sizeBytes > 0 ? 'Valid' : 'Tidak Valid'}
+              </span>
+            </div>
+            <div className="px-3 py-2 rounded-[7px] bg-white/[0.04] border border-white/[0.08] flex items-center justify-between gap-2">
+              <span className="text-white/60 inline-flex items-center gap-1.5">
+                <Settings className="w-3.5 h-3.5 text-[#7cc4fa]" />
+                Wine Runtime
+              </span>
+              <span
+                className={`font-medium truncate ${
+                  inspection.compatibilityVerdict === 'READY'
+                    ? 'text-emerald-300'
+                    : 'text-amber-300'
+                }`}
+              >
+                {inspection.compatibilityVerdict === 'READY'
+                  ? 'Siap'
+                  : inspection.compatibilityVerdict === 'WEB_PREVIEW'
+                    ? 'Khusus APK Android'
+                    : 'Belum Terpasang'}
+              </span>
+            </div>
+          </div>
+
           {/* Status line + crisp thin progress bar */}
           <div className="space-y-2 pt-1">
             <div className="flex items-center justify-between gap-2">
@@ -652,7 +729,7 @@ export function WindowsInstallerModal({
               ) : (
                 <ChevronDown className="w-3.5 h-3.5" />
               )}
-              {showLogs ? 'Sembunyikan detail teknis & log' : 'Lihat detail teknis & log'}
+              {showLogs ? 'Sembunyikan Detail Log' : 'Lihat Detail Log'}
             </button>
 
             {showLogs && (
@@ -680,7 +757,7 @@ export function WindowsInstallerModal({
 
         {/* Separated darker footer bar */}
         <div className="px-7 py-4 bg-[#191a1e] border-t border-white/[0.06] flex flex-wrap items-center justify-end gap-2.5 shrink-0">
-          {onPickFile && (isFileAccessIssue || status === 'blocked' || status === 'failed') && (
+          {onPickFile && !isProcessing && (
             <button
               type="button"
               onClick={onPickFile}
@@ -742,10 +819,10 @@ export function WindowsInstallerModal({
             </button>
           )}
 
-          {(status === 'failed' || status === 'cancelled' || isFileAccessIssue) && (
+          {(status === 'failed' || status === 'cancelled' || status === 'blocked' || isFileAccessIssue) && (
             <button
               type="button"
-              onClick={() => handleStart(defaultMode)}
+              onClick={handleRetry}
               disabled={isProcessing}
               className="h-8 px-4 rounded-[5px] bg-[#0078d4] hover:bg-[#1a86d9] disabled:opacity-50 text-[12.5px] font-medium text-white inline-flex items-center gap-1.5 transition-colors"
             >

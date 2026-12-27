@@ -842,33 +842,26 @@ class SafFileManager(private val context: Context) {
      * Uses wildcard primary MIME type (all types) because Android document providers often report
      * generic MIME types for .exe/.msi files.
      */
-    fun buildOpenWindowsDocumentIntent(allowMultiple: Boolean = false): Intent =
+    fun buildOpenWindowsDocumentIntent(
+        allowMultiple: Boolean = false,
+        includeInitialDownloadsHint: Boolean = true
+    ): Intent =
         Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
+            // Keep wildcard type WITHOUT mixing "*/*" inside EXTRA_MIME_TYPES so Android 10-15
+            // DocumentsUI / HyperOS / OneUI never hide or gray out .exe/.msi files in Downloads.
             type = "*/*"
-            putExtra(
-                Intent.EXTRA_MIME_TYPES,
-                arrayOf(
-                    "application/x-msdownload",
-                    "application/x-ms-installer",
-                    "application/vnd.microsoft.portable-executable",
-                    "application/x-msi",
-                    "application/zip",
-                    "application/x-zip-compressed",
-                    "application/x-bat",
-                    "application/octet-stream",
-                    "*/*"
-                )
-            )
             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val downloadsInitialUri = DocumentsContract.buildDocumentUri(
-                    "com.android.externalstorage.documents",
-                    "primary:Download"
-                )
-                putExtra(DocumentsContract.EXTRA_INITIAL_URI, downloadsInitialUri)
+            if (includeInitialDownloadsHint && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    val downloadsInitialUri = DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents",
+                        "primary:Download"
+                    )
+                    putExtra(DocumentsContract.EXTRA_INITIAL_URI, downloadsInitialUri)
+                }
             }
         }
 
@@ -909,30 +902,58 @@ class SafFileManager(private val context: Context) {
         return takePersistablePermission(uri, intentFlags)
     }
 
+    fun isTreeUriSafe(uri: Uri): Boolean = runCatching {
+        DocumentsContract.isTreeUri(uri)
+    }.getOrElse {
+        uri.toString().contains("/tree/")
+    }
+
+    fun isUriStillReadable(uri: Uri): Boolean = runCatching {
+        if (!uri.scheme.equals("content", ignoreCase = true)) return@runCatching false
+        context.contentResolver.openInputStream(uri)?.use { true } ?: false
+    }.getOrDefault(false)
+
     fun takePersistablePermission(uri: Uri, intentFlags: Int = 0): Boolean {
-        if (intentFlags != 0 && (intentFlags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) == 0) {
-            return false
+        val flagMask = if (intentFlags != 0 && (intentFlags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) == 0) {
+            // Provider did not advertise persistable grant; still attempt read-only persist safely
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
+        } else if (isTreeUriSafe(uri)) {
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        } else {
+            Intent.FLAG_GRANT_READ_URI_PERMISSION
         }
-        val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        val persisted = runCatching {
-            context.contentResolver.takePersistableUriPermission(uri, rwFlags)
-            true
-        }.getOrElse {
-            runCatching {
+        val persisted = try {
+            context.contentResolver.takePersistableUriPermission(uri, flagMask)
+            hasPersistedReadPermission(uri)
+        } catch (_: SecurityException) {
+            try {
                 context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                true
-            }.onFailure { err ->
-                NexoraLogger.warn("SafFileManager", "Provider tidak mendukung persistable permission: \${err.message}")
-            }.getOrDefault(false)
+                hasPersistedReadPermission(uri)
+            } catch (err: SecurityException) {
+                NexoraLogger.warn("SafFileManager", "SecurityException persistable permission: \${err.message}")
+                false
+            } catch (err: IllegalArgumentException) {
+                NexoraLogger.warn("SafFileManager", "IllegalArgumentException persistable permission: \${err.message}")
+                false
+            }
+        } catch (err: IllegalArgumentException) {
+            NexoraLogger.warn("SafFileManager", "Provider tidak mendukung persistable URI: \${err.message}")
+            false
         }
         if (persisted) {
-            val isDl = isDownloadsTreeUri(uri)
+            val isTree = isTreeUriSafe(uri)
+            val isDl = isTree && isDownloadsTreeUri(uri)
             val editor = prefs.edit()
-                .putBoolean(KEY_ONBOARDING_COMPLETED, true)
-                .putBoolean(KEY_ONBOARDING_SKIPPED, false)
-                .putString(KEY_PRIMARY_TREE_URI, uri.toString())
                 .putLong("granted_\${uri.toString().hashCode()}", System.currentTimeMillis())
-            if (isDl) editor.putString(KEY_DOWNLOADS_TREE_URI, uri.toString())
+            if (isTree) {
+                // Only save folder TREE URIs into KEY_PRIMARY_TREE_URI — never overwrite with a single file doc URI!
+                editor.putBoolean(KEY_ONBOARDING_COMPLETED, true)
+                    .putBoolean(KEY_ONBOARDING_SKIPPED, false)
+                    .putString(KEY_PRIMARY_TREE_URI, uri.toString())
+                if (isDl) editor.putString(KEY_DOWNLOADS_TREE_URI, uri.toString())
+            } else {
+                editor.putString("last_document_uri", uri.toString())
+            }
             editor.apply()
         }
         return persisted
@@ -1383,7 +1404,9 @@ class SafFileManager(private val context: Context) {
             val mime = runCatching { context.contentResolver.getType(fileUri) }.getOrNull()
                 ?: doc?.type
             val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
-            val canRead = doc?.canRead() ?: true
+            // Android 10-15 DownloadsProvider/third-party providers often report DocumentFile.canRead()=false
+            // even when ContentResolver.openInputStream(uri) succeeds; keep authoritative check at openInputStream().
+            val canRead = (doc?.canRead() == true) || (queriedName != null) || isUriStillReadable(fileUri)
             SafResult.Success(
                 SafFileMetadata(
                     name = name,
@@ -1413,7 +1436,7 @@ class SafFileManager(private val context: Context) {
     fun findFileByNameInPersistedTrees(fileName: String, maxDepth: Int = 2): Uri? {
         val needle = fileName.trim().substringAfterLast('/').substringAfterLast('\\\\')
         if (needle.isEmpty()) return null
-        for (treeUri in listPersistedReadUris()) {
+        for (treeUri in listPersistedReadUris().filter { isTreeUriSafe(it) }) {
             val found = runCatching {
                 val root = DocumentFile.fromTreeUri(context, treeUri) ?: return@runCatching null
                 if (!root.exists() || !root.canRead()) return@runCatching null
@@ -1475,9 +1498,8 @@ class SafFileManager(private val context: Context) {
         if (metadata.isDirectory) {
             return SafResult.IoError("Lokasi yang dipilih adalah folder, bukan file executable.")
         }
-        if (!metadata.canRead) {
-            return SafResult.PermissionDenied("Akses file ditolak. Berikan ulang izin akses melalui Pilih File atau Buka Folder.")
-        }
+        // Proceed to ContentResolver.openInputStream() as the authoritative readability check
+        // so valid Downloads/provider URIs where DocumentFile.canRead() is false are not falsely rejected.
 
         val uriHash = sha256Hex(uri.toString().toByteArray(Charsets.UTF_8)).take(12)
         val safeName = sanitizeAndShortenFileName(metadata.name, uriHash, maxBytes = 180)
