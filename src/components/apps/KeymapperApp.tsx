@@ -6,17 +6,23 @@ import {
   Check,
   Copy,
   Crosshair,
+  Edit3,
+  Eye,
+  EyeOff,
   Gamepad2,
   Hand,
   Home,
   Info,
   Keyboard,
   Layers,
+  Lock,
   Menu,
   Mouse,
   Move,
   PanelLeftClose,
   PanelLeftOpen,
+  Play,
+  Plus,
   RotateCcw,
   Save,
   Settings2,
@@ -24,6 +30,7 @@ import {
   Sliders,
   Sparkles,
   Trash2,
+  Unlock,
   Wifi,
   WifiOff,
   X,
@@ -32,25 +39,37 @@ import {
 import type { AppId } from '../../data/types';
 import { parseInstalledGamesJson } from '../../utils/gameBoosterEngine';
 import {
+  JOYSTICK_DEADZONE_DEFAULT,
+  JOYSTICK_DEADZONE_MAX,
+  JOYSTICK_DEADZONE_MIN,
   NODE_COLOR_PALETTE,
+  RAPID_TAP_DEFAULT_MS,
+  RAPID_TAP_MAX_MS,
+  RAPID_TAP_MIN_MS,
   buildPresetNodes,
   clampButtonSize,
   clampCoordPercent,
+  clampDeadZone,
   clampOpacity,
+  clampRapidTapIntervalMs,
+  clampSensitivity,
   createNodeByType,
   createStarterProfiles,
   detectKeyConflicts,
   duplicateNode,
   formatKeyBadge,
+  getDefaultCompatibilityInfo,
   loadActiveKeymapProfileId,
   loadKeymapProfiles,
   normalizeKeyboardEventKey,
+  parseCompatibilityInfoJson,
   parseDetectedInputDevicesJson,
   reorderNodeLayer,
   saveActiveKeymapProfileId,
   saveKeymapProfiles,
   type DetectedInputDevice,
   type KeyMappingType,
+  type KeymapperCompatibilityInfo,
   type KeymapPresetId,
   type KeymapProfile,
 } from '../../utils/keymapperEngine';
@@ -116,10 +135,12 @@ export function KeymapperApp({
   } | null>(null);
 
   const [keymappingArmed, setKeymappingArmed] = useState<boolean>(false);
+  const [editMode, setEditMode] = useState<boolean>(true);
   const [floatingVisible, setFloatingVisible] = useState<boolean>(false);
-  const [floatingCollapsed, setFloatingCollapsed] = useState<boolean>(false);
+  const [floatingCollapsed, setFloatingCollapsed] = useState<boolean>(true);
   const [floatingPos, setFloatingPos] = useState<{ x: number; y: number }>({ x: 24, y: 74 });
-  const floatingDragRef = useRef<{ dx: number; dy: number } | null>(null);
+  const floatingDragRef = useRef<{ dx: number; dy: number; startX: number; startY: number; moved: boolean } | null>(null);
+  const [rapidPulseCounts, setRapidPulseCounts] = useState<Record<string, number>>({});
   const rootRef = useRef<HTMLDivElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const lastWheelTsRef = useRef<number>(0);
@@ -132,6 +153,9 @@ export function KeymapperApp({
   const [lastMouseLog, setLastMouseLog] = useState<string>('');
   const [overlayRunning, setOverlayRunning] = useState<boolean>(false);
   const [accessibilityEnabled, setAccessibilityEnabled] = useState<boolean>(false);
+  const [compatibility, setCompatibility] = useState<KeymapperCompatibilityInfo>(() =>
+    getDefaultCompatibilityInfo()
+  );
   const [backdropDataUrl, setBackdropDataUrl] = useState<string | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -178,6 +202,16 @@ export function KeymapperApp({
       }
       if (typeof bridge.keymapperIsOverlayRunning === 'function') {
         setOverlayRunning(Boolean(bridge.keymapperIsOverlayRunning()));
+      }
+      if (typeof bridge.keymapperGetCompatibilityJson === 'function') {
+        setCompatibility(parseCompatibilityInfoJson(bridge.keymapperGetCompatibilityJson()));
+      } else if (typeof bridge.keymapperHasOverlayPermission === 'function') {
+        const granted = Boolean(bridge.keymapperHasOverlayPermission());
+        setCompatibility((prev) => ({
+          ...prev,
+          overlayPermissionGranted: granted,
+          isNativeAndroid: true,
+        }));
       }
     } catch {
       // ignore preview errors
@@ -266,6 +300,47 @@ export function KeymapperApp({
       saveActiveKeymapProfileId(activeProfileId);
     }
   }, [activeProfileId]);
+
+  // Sync live active profile, editMode, and lockButtons to Android native overlay when running
+  useEffect(() => {
+    if (!overlayRunning || !activeProfile) return;
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (!bridge) return;
+    try {
+      bridge.keymapperUpdateOverlayConfigJson?.(JSON.stringify(activeProfile));
+      bridge.keymapperSetOverlayEditMode?.(editMode);
+      bridge.keymapperSetOverlayLocked?.(activeProfile.settings.lockButtons);
+    } catch {
+      // ignore preview errors
+    }
+  }, [overlayRunning, activeProfile, editMode]);
+
+  // Live Rapid Tap pulse simulation while in Play Mode and key is held
+  useEffect(() => {
+    if (editMode || !activeProfile) {
+      setRapidPulseCounts({});
+      return;
+    }
+    const activeRapidNodes = activeProfile.nodes.filter(
+      (n) => n.type === 'rapid_tap' && pressedKeys.has(n.keyBinding)
+    );
+    if (activeRapidNodes.length === 0) {
+      setRapidPulseCounts({});
+      return;
+    }
+    const timers: number[] = [];
+    for (const node of activeRapidNodes) {
+      const intervalMs = clampRapidTapIntervalMs(node.rapidTapIntervalMs ?? RAPID_TAP_DEFAULT_MS);
+      setRapidPulseCounts((prev) => ({ ...prev, [node.id]: (prev[node.id] ?? 0) + 1 }));
+      const timerId = window.setInterval(() => {
+        setRapidPulseCounts((prev) => ({ ...prev, [node.id]: (prev[node.id] ?? 0) + 1 }));
+      }, intervalMs);
+      timers.push(timerId);
+    }
+    return () => {
+      for (const t of timers) window.clearInterval(t);
+    };
+  }, [editMode, activeProfile, pressedKeys]);
 
   // Smoothly reset main content scroll when switching tabs
   useEffect(() => {
@@ -404,17 +479,25 @@ export function KeymapperApp({
     };
   }, [bindingNodeId, bindingTargetSlot, commitBindingWithConflictCheck]);
 
-  // Floating overlay drag
+  // Floating bubble drag (distinguishes tap vs drag cleanly)
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       if (!floatingDragRef.current || !rootRef.current) return;
+      const dist = Math.hypot(
+        e.clientX - floatingDragRef.current.startX,
+        e.clientY - floatingDragRef.current.startY
+      );
+      if (dist > 4) floatingDragRef.current.moved = true;
       const rect = rootRef.current.getBoundingClientRect();
       setFloatingPos({
-        x: Math.max(8, Math.min(rect.width - 240, e.clientX - rect.left - floatingDragRef.current.dx)),
-        y: Math.max(48, Math.min(rect.height - 80, e.clientY - rect.top - floatingDragRef.current.dy)),
+        x: Math.max(8, Math.min(rect.width - 64, e.clientX - rect.left - floatingDragRef.current.dx)),
+        y: Math.max(48, Math.min(rect.height - 64, e.clientY - rect.top - floatingDragRef.current.dy)),
       });
     };
     const onUp = () => {
+      if (floatingDragRef.current && !floatingDragRef.current.moved) {
+        setFloatingCollapsed((c) => !c);
+      }
       floatingDragRef.current = null;
     };
     window.addEventListener('pointermove', onMove);
@@ -1035,6 +1118,11 @@ export function KeymapperApp({
                     buttonSizeScale={activeProfile.settings.buttonSizeScale}
                     globalOpacity={activeProfile.settings.buttonOpacity}
                     showOverlay={activeProfile.settings.showOverlay}
+                    editMode={editMode}
+                    lockButtons={activeProfile.settings.lockButtons}
+                    orientation={activeProfile.settings.orientation}
+                    movementSensitivity={activeProfile.settings.movementSensitivity}
+                    rapidPulseCounts={rapidPulseCounts}
                     uiFps={uiFps}
                     batteryPercent={batteryPercent}
                     ramText={ramText}
@@ -1042,6 +1130,26 @@ export function KeymapperApp({
                     onSelectNode={setSelectedNodeId}
                     onMoveNode={handleMoveNode}
                     onUploadBackdrop={setBackdropDataUrl}
+                    onToggleEditMode={() => setEditMode((v) => !v)}
+                    onToggleLock={() =>
+                      updateActiveProfile((prof) => ({
+                        ...prof,
+                        settings: {
+                          ...prof.settings,
+                          lockButtons: !prof.settings.lockButtons,
+                        },
+                      }))
+                    }
+                    onToggleOrientation={() =>
+                      updateActiveProfile((prof) => ({
+                        ...prof,
+                        settings: {
+                          ...prof.settings,
+                          orientation:
+                            prof.settings.orientation === 'landscape' ? 'portrait' : 'landscape',
+                        },
+                      }))
+                    }
                     onDeleteSelected={handleDeleteSelected}
                     compact={tab === 'home'}
                   />
@@ -1070,16 +1178,17 @@ export function KeymapperApp({
                     </span>
                   </div>
 
-                  {/* 3x3 Tool Palette matching reference */}
+                  {/* Tool Palette including Rapid Tap */}
                   <div className="grid grid-cols-3 gap-1.5">
                     {[
                       { label: 'WASD\nMovement', icon: Move, onClick: () => handleAddTool('wasd') },
                       { label: 'Tap\nButton', icon: Hand, onClick: () => handleAddTool('tap') },
-                      { label: 'Mouse\nControl', icon: Mouse, onClick: () => handleAddTool('mouse') },
-                      { label: 'Action\nButton', icon: Zap, onClick: () => handleAddTool('action') },
+                      { label: 'Rapid\nTap', icon: Zap, onClick: () => handleAddTool('rapid_tap') },
                       { label: 'Hold\nButton', icon: Crosshair, onClick: () => handleAddTool('hold') },
-                      { label: 'Scroll\nMapping', icon: ArrowUp, onClick: () => handleAddTool('scroll') },
                       { label: 'Joystick', icon: Gamepad2, onClick: () => handleAddTool('joystick') },
+                      { label: 'Mouse\nControl', icon: Mouse, onClick: () => handleAddTool('mouse') },
+                      { label: 'Action\nButton', icon: Sparkles, onClick: () => handleAddTool('action') },
+                      { label: 'Scroll\nMapping', icon: ArrowUp, onClick: () => handleAddTool('scroll') },
                       {
                         label: 'Custom\nKey',
                         icon: Keyboard,
@@ -1175,6 +1284,25 @@ export function KeymapperApp({
                           </button>
                           <button
                             type="button"
+                            title={selectedNode.locked ? 'Buka Kunci Tombol' : 'Kunci Tombol'}
+                            onClick={() =>
+                              updateActiveProfile((prof) => ({
+                                ...prof,
+                                nodes: prof.nodes.map((n) =>
+                                  n.id === selectedNode.id ? { ...n, locked: !n.locked } : n
+                                ),
+                              }))
+                            }
+                            className={`p-1 rounded ${
+                              selectedNode.locked
+                                ? 'bg-amber-500/25 text-amber-300'
+                                : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                            }`}
+                          >
+                            {selectedNode.locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                          </button>
+                          <button
+                            type="button"
                             title="Duplicate Node"
                             onClick={() => {
                               const copy = duplicateNode(selectedNode, activeProfile.nodes.length + 1);
@@ -1260,6 +1388,107 @@ export function KeymapperApp({
                           <option value="long_press">Long Press</option>
                           <option value="hold_release">Hold &amp; Release</option>
                         </select>
+                      )}
+
+                      {/* Rapid Tap Interval Slider */}
+                      {selectedNode.type === 'rapid_tap' && (
+                        <label className="block space-y-1 text-slate-300">
+                          <div className="flex justify-between">
+                            <span>Interval Rapid Tap</span>
+                            <span className="tabular-nums font-bold text-amber-300">
+                              {selectedNode.rapidTapIntervalMs ?? RAPID_TAP_DEFAULT_MS} ms
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={RAPID_TAP_MIN_MS}
+                            max={RAPID_TAP_MAX_MS}
+                            step={10}
+                            value={selectedNode.rapidTapIntervalMs ?? RAPID_TAP_DEFAULT_MS}
+                            onChange={(e) =>
+                              updateActiveProfile((prof) => ({
+                                ...prof,
+                                nodes: prof.nodes.map((n) =>
+                                  n.id === selectedNode.id
+                                    ? {
+                                        ...n,
+                                        rapidTapIntervalMs: clampRapidTapIntervalMs(
+                                          Number(e.target.value)
+                                        ),
+                                      }
+                                    : n
+                                ),
+                              }))
+                            }
+                            className="nexora-range"
+                          />
+                        </label>
+                      )}
+
+                      {/* Joystick / WASD Dead Zone & Sensitivity */}
+                      {(selectedNode.type === 'wasd' || selectedNode.type === 'joystick') && (
+                        <div className="space-y-2 rounded-lg border border-purple-500/20 bg-slate-950/60 p-2">
+                          <label className="block space-y-0.5 text-slate-300">
+                            <div className="flex justify-between">
+                              <span>Dead Zone</span>
+                              <span className="tabular-nums text-sky-300">
+                                {Math.round(
+                                  (selectedNode.deadZone ?? JOYSTICK_DEADZONE_DEFAULT) * 100
+                                )}
+                                %
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={Math.round(JOYSTICK_DEADZONE_MIN * 100)}
+                              max={Math.round(JOYSTICK_DEADZONE_MAX * 100)}
+                              value={Math.round(
+                                (selectedNode.deadZone ?? JOYSTICK_DEADZONE_DEFAULT) * 100
+                              )}
+                              onChange={(e) =>
+                                updateActiveProfile((prof) => ({
+                                  ...prof,
+                                  nodes: prof.nodes.map((n) =>
+                                    n.id === selectedNode.id
+                                      ? { ...n, deadZone: clampDeadZone(Number(e.target.value) / 100) }
+                                      : n
+                                  ),
+                                }))
+                              }
+                              className="nexora-range"
+                            />
+                          </label>
+                          <label className="block space-y-0.5 text-slate-300">
+                            <div className="flex justify-between">
+                              <span>Sensitivitas Joystick</span>
+                              <span className="tabular-nums text-purple-200">
+                                {Math.round((selectedNode.sensitivity ?? 1) * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={30}
+                              max={250}
+                              value={Math.round((selectedNode.sensitivity ?? 1) * 100)}
+                              onChange={(e) =>
+                                updateActiveProfile((prof) => ({
+                                  ...prof,
+                                  nodes: prof.nodes.map((n) =>
+                                    n.id === selectedNode.id
+                                      ? {
+                                          ...n,
+                                          sensitivity: clampSensitivity(
+                                            Number(e.target.value) / 100
+                                          ),
+                                        }
+                                      : n
+                                  ),
+                                }))
+                              }
+                              className="nexora-range"
+                            />
+                          </label>
+                        </div>
                       )}
 
                       {/* X / Y Coordinates */}
@@ -1527,6 +1756,7 @@ export function KeymapperApp({
               overlayRunning={overlayRunning}
               accessibilityEnabled={accessibilityEnabled}
               keymappingArmed={keymappingArmed}
+              compatibility={compatibility}
               floatingPos={floatingPos}
               onChangeFloatingPos={setFloatingPos}
               onResetFloatingPos={() => setFloatingPos({ x: 24, y: 74 })}
@@ -1538,6 +1768,15 @@ export function KeymapperApp({
               }
               onToggleFloatingOverlay={() => setFloatingVisible((v) => !v)}
               onToggleNativeOverlay={handleToggleNativeOverlay}
+              onOpenOverlaySettings={() => {
+                const opened = window.NexoraAndroidBridge?.keymapperOpenOverlaySettings?.();
+                notify(
+                  'Izin Overlay (SYSTEM_ALERT_WINDOW)',
+                  opened
+                    ? 'Aktifkan opsi "Display over other apps" untuk NEXORA.'
+                    : 'Pengaturan izin overlay sistem hanya tersedia pada APK Android.'
+                );
+              }}
               onOpenAccessibilitySettings={() => {
                 window.NexoraAndroidBridge?.keymapperOpenAccessibilitySettings?.();
                 notify(
@@ -1553,6 +1792,7 @@ export function KeymapperApp({
           {tab === 'advanced' && (
             <KeymapperAdvancedPanel
               devices={devices}
+              compatibility={compatibility}
               pressedKeys={pressedKeys}
               lastMouseLog={lastMouseLog}
               pointerLockEnabled={activeProfile.settings.pointerLockEnabled}
@@ -1580,7 +1820,7 @@ export function KeymapperApp({
         </main>
       </div>
 
-      {/* Draggable In-App Floating Gaming Overlay */}
+      {/* Draggable Octopus-Style Floating Control Bubble */}
       {floatingVisible && (
         <div
           style={{
@@ -1588,70 +1828,94 @@ export function KeymapperApp({
             top: `${floatingPos.y}px`,
             opacity: activeProfile.settings.overlayTransparency,
           }}
-          className="absolute z-50 w-60 rounded-2xl border border-purple-400/60 bg-[#07091e]/95 backdrop-blur-xl shadow-[0_0_28px_rgba(139,92,246,0.45)] overflow-hidden"
+          className="absolute z-50 flex flex-col items-start gap-2"
         >
-          <div
+          <button
+            type="button"
             onPointerDown={(e) => {
+              e.stopPropagation();
+              const rect = rootRef.current?.getBoundingClientRect();
               floatingDragRef.current = {
-                dx: e.clientX - (rootRef.current?.getBoundingClientRect().left ?? 0) - floatingPos.x,
-                dy: e.clientY - (rootRef.current?.getBoundingClientRect().top ?? 0) - floatingPos.y,
+                dx: e.clientX - (rect?.left ?? 0) - floatingPos.x,
+                dy: e.clientY - (rect?.top ?? 0) - floatingPos.y,
+                startX: e.clientX,
+                startY: e.clientY,
+                moved: false,
               };
             }}
-            className="flex items-center justify-between px-3 py-2 bg-purple-950/60 border-b border-purple-500/30 cursor-move"
+            aria-label="Floating Control Bubble"
+            title="Geser bubble atau ketuk untuk membuka kontrol cepat"
+            className="w-12 h-12 rounded-full border-2 border-purple-200/80 bg-gradient-to-br from-purple-600 via-indigo-600 to-sky-500 text-white font-black text-xs shadow-[0_0_24px_rgba(139,92,246,0.7)] flex items-center justify-center cursor-move hover:scale-105 transition-transform"
           >
-            <span className="text-[11px] font-black text-white flex items-center gap-1.5">
-              <Gamepad2 className="w-3.5 h-3.5 text-sky-400" />
-              Keymapper Panel
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setFloatingCollapsed((c) => !c)}
-                className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-200"
-              >
-                {floatingCollapsed ? '+' : '–'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setFloatingVisible(false)}
-                className="p-0.5 rounded hover:bg-rose-500/30 text-slate-300"
-                aria-label="Tutup Overlay"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
+            KM
+          </button>
 
           {!floatingCollapsed && (
-            <div className="p-2.5 space-y-2 text-[11px]">
-              <div className="text-slate-300 flex justify-between">
-                <span className="text-slate-400">Profile:</span>
-                <span className="font-bold text-white truncate max-w-[130px]">
-                  {activeProfile.gameName}
-                </span>
+            <div className="w-56 rounded-2xl border border-purple-400/60 bg-[#07091e]/95 backdrop-blur-xl shadow-[0_0_28px_rgba(139,92,246,0.45)] p-2.5 space-y-2 text-[11px]">
+              <div className="flex items-center justify-between gap-2 pb-1 border-b border-purple-500/25">
+                <div className="min-w-0">
+                  <div className="font-black text-white truncate">{activeProfile.gameName}</div>
+                  <div className="text-[9.5px] text-slate-400">
+                    {editMode ? 'Edit Mode' : 'Play Mode'} · {activeProfile.nodes.length} tombol
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFloatingVisible(false)}
+                  className="p-1 rounded hover:bg-rose-500/30 text-slate-300"
+                  aria-label="Tutup Overlay"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <div className="text-slate-300 flex justify-between">
-                <span className="text-slate-400">Devices:</span>
-                <span className="font-semibold text-sky-300">{devices.length} connected</span>
-              </div>
+
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
-                  onClick={handleToggleArmed}
-                  className={`rounded-lg py-1.5 font-bold border ${
-                    keymappingArmed
+                  onClick={() => {
+                    setTab('mapping');
+                    setEditMode((v) => !v);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-bold border ${
+                    editMode
                       ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
-                      : 'bg-slate-800 border-slate-600 text-slate-200'
+                      : 'bg-purple-600/25 border-purple-400/50 text-purple-100'
                   }`}
                 >
-                  {keymappingArmed ? 'Disable' : 'Enable'}
+                  {editMode ? <Play className="w-3 h-3" /> : <Edit3 className="w-3 h-3" />}
+                  {editMode ? 'Play' : 'Edit'}
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTab('mapping')}
-                  className="rounded-lg py-1.5 font-semibold border border-purple-400/40 bg-purple-600/25 text-purple-100"
+                  onClick={() =>
+                    updateActiveProfile((prof) => ({
+                      ...prof,
+                      settings: { ...prof.settings, lockButtons: !prof.settings.lockButtons },
+                    }))
+                  }
+                  className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-semibold border ${
+                    activeProfile.settings.lockButtons
+                      ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                      : 'bg-slate-900 border-slate-600 text-slate-200'
+                  }`}
                 >
-                  Edit Layout
+                  {activeProfile.settings.lockButtons ? (
+                    <Unlock className="w-3 h-3" />
+                  ) : (
+                    <Lock className="w-3 h-3" />
+                  )}
+                  {activeProfile.settings.lockButtons ? 'Unlock' : 'Lock'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTab('mapping');
+                    setEditMode(true);
+                    handleAddTool('tap');
+                  }}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-semibold border border-sky-400/45 bg-sky-500/15 text-sky-100"
+                >
+                  <Plus className="w-3 h-3" /> Add Key
                 </button>
                 <button
                   type="button"
@@ -1661,14 +1925,26 @@ export function KeymapperApp({
                       settings: { ...prof.settings, showOverlay: !prof.settings.showOverlay },
                     }))
                   }
-                  className="rounded-lg py-1.5 font-semibold border border-slate-600 bg-slate-900 text-slate-200"
+                  className="inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-semibold border border-slate-600 bg-slate-900 text-slate-200"
                 >
-                  {activeProfile.settings.showOverlay ? 'Hide Keys' : 'Show Keys'}
+                  {activeProfile.settings.showOverlay ? (
+                    <EyeOff className="w-3 h-3" />
+                  ) : (
+                    <Eye className="w-3 h-3" />
+                  )}
+                  {activeProfile.settings.showOverlay ? 'Hide' : 'Show'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveProfile}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-bold border border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+                >
+                  <Save className="w-3 h-3" /> Save
                 </button>
                 <button
                   type="button"
                   onClick={handleEmergencyStop}
-                  className="rounded-lg py-1.5 font-bold border border-rose-500/60 bg-rose-600/25 text-rose-100"
+                  className="inline-flex items-center justify-center gap-1 rounded-lg py-1.5 font-bold border border-rose-500/60 bg-rose-600/25 text-rose-100"
                 >
                   Stop
                 </button>

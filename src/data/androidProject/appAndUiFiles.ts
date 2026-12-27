@@ -1522,6 +1522,12 @@ class MainActivity : ComponentActivity() {
                         else KeymapperOverlayService.stop(this@MainActivity)
                     },
                     onKeymapperIsOverlayRunning = { KeymapperOverlayService.isRunning },
+                    onKeymapperGetCompatibilityJson = { TouchMappingService.getCompatibilityInfoJson(this@MainActivity) },
+                    onKeymapperHasOverlayPermission = { KeymapperOverlayService.hasOverlayPermission(this@MainActivity) },
+                    onKeymapperOpenOverlaySettings = { KeymapperOverlayService.openOverlayPermissionSettings(this@MainActivity) },
+                    onKeymapperUpdateOverlayConfigJson = { profileJson -> KeymapperOverlayService.updateProfileJson(this@MainActivity, profileJson) },
+                    onKeymapperSetOverlayEditMode = { editing -> KeymapperOverlayService.setEditMode(this@MainActivity, editing) },
+                    onKeymapperSetOverlayLocked = { locked -> KeymapperOverlayService.setLocked(this@MainActivity, locked) },
                     onPshubGetPpssppStatusJson = { ppssppManager?.getStatusJson() ?: """{"installed":false,"coreAvailable":false,"coreMode":"integrated"}""" },
                     onPshubLaunchGameUriJson = { uri, titleOrPkg ->
                         val settingsJson = psHubStore?.getSettingsJson()

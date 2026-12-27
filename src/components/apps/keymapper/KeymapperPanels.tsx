@@ -25,6 +25,7 @@ import {
   exportProfileJson,
   importProfileJson,
   type DetectedInputDevice,
+  type KeymapperCompatibilityInfo,
   type KeymapPresetId,
   type KeymapProfile,
 } from '../../../utils/keymapperEngine';
@@ -421,12 +422,14 @@ export function KeymapperOverlaySettingsPanel({
   overlayRunning,
   accessibilityEnabled,
   keymappingArmed,
+  compatibility,
   floatingPos,
   onChangeFloatingPos,
   onResetFloatingPos,
   onPatchSettings,
   onToggleFloatingOverlay,
   onToggleNativeOverlay,
+  onOpenOverlaySettings,
   onOpenAccessibilitySettings,
   onToggleArmed,
   onEmergencyStop,
@@ -435,12 +438,14 @@ export function KeymapperOverlaySettingsPanel({
   overlayRunning: boolean;
   accessibilityEnabled: boolean;
   keymappingArmed: boolean;
+  compatibility: KeymapperCompatibilityInfo;
   floatingPos: { x: number; y: number };
   onChangeFloatingPos: (pos: { x: number; y: number }) => void;
   onResetFloatingPos: () => void;
   onPatchSettings: (patch: Partial<KeymapProfile['settings']>) => void;
   onToggleFloatingOverlay: () => void;
   onToggleNativeOverlay: () => void;
+  onOpenOverlaySettings: () => void;
   onOpenAccessibilitySettings: () => void;
   onToggleArmed: () => void;
   onEmergencyStop: () => void;
@@ -451,8 +456,8 @@ export function KeymapperOverlaySettingsPanel({
       <div>
         <h2 className="text-lg font-bold text-white">Overlay Settings &amp; Permissions</h2>
         <p className="text-xs text-slate-400">
-          Atur opasitas, ukuran tombol, transparansi, posisi panel, dan visibilitas overlay. Seluruh
-          pengaturan responsif dan dapat di-scroll dengan nyaman.
+          Atur bubble overlay Octopus, opasitas, ukuran tombol, kunci posisi, orientasi layar, dan
+          izin Android (<code>SYSTEM_ALERT_WINDOW</code> &amp; <code>AccessibilityService</code>).
         </p>
       </div>
 
@@ -464,11 +469,33 @@ export function KeymapperOverlaySettingsPanel({
           <div className="space-y-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-900/70 border border-purple-500/20 p-2.5">
               <div className="min-w-0 flex-1">
+                <div className="font-semibold text-white">
+                  Izin Overlay (SYSTEM_ALERT_WINDOW)
+                </div>
+                <div className="text-[10.5px] text-slate-400 leading-relaxed">
+                  {compatibility.isNativeAndroid
+                    ? compatibility.overlayPermissionGranted
+                      ? 'Diizinkan — floating bubble & tombol mapping dapat tampil di atas game.'
+                      : 'Belum diizinkan — diperlukan agar bubble & tombol tampil di atas aplikasi game.'
+                    : 'Mode preview web: izin SYSTEM_ALERT_WINDOW hanya dapat diberikan pada APK Android.'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenOverlaySettings}
+                className="rounded-lg border border-purple-400/45 bg-purple-600/20 hover:bg-purple-600/35 px-2.5 py-1.5 text-[11px] font-semibold text-purple-100 shrink-0"
+              >
+                Izin Overlay
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-900/70 border border-purple-500/20 p-2.5">
+              <div className="min-w-0 flex-1">
                 <div className="font-semibold text-white">AccessibilityService (dispatchGesture)</div>
                 <div className="text-[10.5px] text-slate-400">
                   {accessibilityEnabled
-                    ? 'Terhubung & diizinkan pengguna'
-                    : 'Belum aktif (opsional untuk game touchscreen)'}
+                    ? 'Terhubung & diizinkan pengguna (opt-in)'
+                    : 'Belum aktif (opsional untuk game touchscreen, API 24+)'}
                 </div>
               </div>
               <button
@@ -479,6 +506,7 @@ export function KeymapperOverlaySettingsPanel({
                 Buka Izin
               </button>
             </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-900/70 border border-purple-500/20 p-2.5">
               <div className="min-w-0 flex-1">
                 <div className="font-semibold text-white">Floating Overlay (WindowManager)</div>
@@ -501,7 +529,8 @@ export function KeymapperOverlaySettingsPanel({
             {(
               [
                 ['showOverlay', 'Tampilkan Tombol Overlay'],
-                ['autoStart', 'Auto Start Saat Game'],
+                ['lockButtons', 'Kunci Posisi Tombol'],
+                ['autoStart', 'Auto Load Saat Game'],
                 ['disableDuringChat', 'Sembunyikan Saat Chat'],
                 ['vibrationFeedback', 'Umpan Balik Getar'],
               ] as const
@@ -518,6 +547,21 @@ export function KeymapperOverlaySettingsPanel({
                 />
               </div>
             ))}
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-950/60 border border-purple-500/15 px-2.5 py-2">
+              <span className="truncate">Orientasi Layar</span>
+              <select
+                value={s.orientation}
+                onChange={(e) =>
+                  onPatchSettings({
+                    orientation: e.target.value === 'portrait' ? 'portrait' : 'landscape',
+                  })
+                }
+                className="rounded bg-[#05060f] border border-purple-500/40 px-1.5 py-0.5 text-[11px] text-white"
+              >
+                <option value="landscape">Landscape</option>
+                <option value="portrait">Portrait</option>
+              </select>
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-2 pt-1">
@@ -641,6 +685,57 @@ export function KeymapperOverlaySettingsPanel({
           ))}
         </div>
       </div>
+
+      {/* Android OS Compatibility Matrix (Honest & transparent) */}
+      <div className="nexora-booster-panel rounded-xl p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-white flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-sky-400" /> Kompatibilitas Versi Android
+          </h3>
+          <span className="text-[10.5px] font-semibold text-purple-200 tabular-nums">
+            {compatibility.androidVersion}
+            {compatibility.sdkInt > 0 ? ` (API ${compatibility.sdkInt})` : ''}
+          </span>
+        </div>
+        <p className="text-[11px] text-slate-300 leading-relaxed">
+          {compatibility.architectureNote}
+        </p>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+          {[
+            {
+              ver: 'Android 5.0–6.x (API 21–23)',
+              desc: 'Overlay WindowManager visual (TYPE_PHONE); gesture sintetis belum tersedia di OS.',
+              ok: false,
+            },
+            {
+              ver: 'Android 7.x (API 24–25)',
+              desc: 'Tap, Rapid Tap, dan Swipe via dispatchGesture; Hold berkelanjutan terbatas.',
+              ok: true,
+            },
+            {
+              ver: 'Android 8.0–9.0 (API 26–28)',
+              desc: 'TYPE_APPLICATION_OVERLAY + Hold berkelanjutan (willContinue=true) tanpa root.',
+              ok: true,
+            },
+            {
+              ver: 'Android 10+ (API 29+)',
+              desc: 'Target penuh NEXORA: overlay pass-through, auto-load profil, & USB/BT HID.',
+              ok: true,
+            },
+          ].map((row) => (
+            <div
+              key={row.ver}
+              className="rounded-lg border border-purple-500/20 bg-slate-950/65 p-2.5 space-y-1"
+            >
+              <div className="font-bold text-white">{row.ver}</div>
+              <div className="text-[10.5px] text-slate-400 leading-relaxed">{row.desc}</div>
+              <div className={row.ok ? 'text-[10px] text-emerald-300 font-semibold' : 'text-[10px] text-amber-300 font-semibold'}>
+                {row.ok ? 'Didukung (izin opt-in)' : 'Overlay saja'}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
@@ -700,6 +795,7 @@ function CollapsibleSection({
 
 export function KeymapperAdvancedPanel({
   devices,
+  compatibility,
   pressedKeys,
   lastMouseLog,
   pointerLockEnabled,
@@ -708,6 +804,7 @@ export function KeymapperAdvancedPanel({
   onResetDefaults,
 }: {
   devices: DetectedInputDevice[];
+  compatibility: KeymapperCompatibilityInfo;
   pressedKeys: Set<string>;
   lastMouseLog: string;
   pointerLockEnabled: boolean;
@@ -857,6 +954,60 @@ export function KeymapperAdvancedPanel({
             <code>WindowInsets</code> untuk taskbar/navigation bar.
           </li>
         </ul>
+      </CollapsibleSection>
+
+      <CollapsibleSection
+        title="Checklist Pengujian & Batasan Sistem"
+        subtitle="Transparansi antara fitur terverifikasi lokal vs fitur yang wajib diuji di perangkat Android nyata"
+      >
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 text-[11px]">
+          {[
+            {
+              label: 'Editor layout, drag & drop, lock posisi, landscape/portrait',
+              status: 'Terverifikasi di Web & Unit Test',
+              verified: true,
+            },
+            {
+              label: 'Rapid Tap (40–1000ms), Dead Zone & Sensitivitas Joystick',
+              status: 'Terverifikasi di Web & Unit Test',
+              verified: true,
+            },
+            {
+              label: 'Simpan/muat profil, duplikat, JSON import/export, persistensi restart',
+              status: 'Terverifikasi di Web & Unit Test',
+              verified: true,
+            },
+            {
+              label: 'Overlay WindowManager SYSTEM_ALERT_WINDOW di atas game lain',
+              status: 'Perlu uji pada APK Android nyata',
+              verified: false,
+            },
+            {
+              label: 'Touch injection AccessibilityService & auto-load paket game',
+              status: 'Perlu uji pada APK Android nyata',
+              verified: false,
+            },
+            {
+              label: 'Keyboard/Mouse fisik USB OTG & Bluetooth HID',
+              status: 'Perlu uji pada perangkat fisik',
+              verified: false,
+            },
+          ].map((item) => (
+            <div
+              key={item.label}
+              className="rounded-lg border border-purple-500/20 bg-slate-950/60 p-2.5 space-y-0.5"
+            >
+              <div className="font-semibold text-white">{item.label}</div>
+              <div className={item.verified ? 'text-emerald-300 text-[10px]' : 'text-amber-300 text-[10px]'}>
+                {item.status}
+              </div>
+            </div>
+          ))}
+        </div>
+        <p className="pt-2.5 text-[10.5px] text-slate-400">
+          Status runtime saat ini: <strong>{compatibility.androidVersion}</strong> · Root tidak
+          diperlukan ({compatibility.rootRequired ? 'Ya' : 'Tidak'}).
+        </p>
       </CollapsibleSection>
 
       <CollapsibleSection

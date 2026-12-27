@@ -152,6 +152,12 @@ export interface NexoraAndroidBridge {
   keymapperEmergencyStop?: () => boolean;
   keymapperSetOverlayEnabled?: (enabled: boolean, profileName: string) => boolean;
   keymapperIsOverlayRunning?: () => boolean;
+  keymapperGetCompatibilityJson?: () => string;
+  keymapperHasOverlayPermission?: () => boolean;
+  keymapperOpenOverlaySettings?: () => boolean;
+  keymapperUpdateOverlayConfigJson?: (profileJson: string) => boolean;
+  keymapperSetOverlayEditMode?: (editing: boolean) => boolean;
+  keymapperSetOverlayLocked?: (locked: boolean) => boolean;
   // NEXORA PLAYSTATION HUB (Official PPSSPP integration + SAF ISO/CSO scanner + local store)
   pshubGetPpssppStatusJson?: () => string;
   pshubLaunchGameUriJson?: (uri: string, preferredPackage: string) => string;

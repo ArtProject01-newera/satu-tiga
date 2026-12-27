@@ -400,6 +400,12 @@ class NexoraWebViewBridge(
     private val onKeymapperEmergencyStop: () -> Boolean = { false },
     private val onKeymapperSetOverlayEnabled: (Boolean, String) -> Boolean = { _, _ -> false },
     private val onKeymapperIsOverlayRunning: () -> Boolean = { false },
+    private val onKeymapperGetCompatibilityJson: () -> String = { "{}" },
+    private val onKeymapperHasOverlayPermission: () -> Boolean = { false },
+    private val onKeymapperOpenOverlaySettings: () -> Boolean = { false },
+    private val onKeymapperUpdateOverlayConfigJson: (String) -> Boolean = { false },
+    private val onKeymapperSetOverlayEditMode: (Boolean) -> Boolean = { false },
+    private val onKeymapperSetOverlayLocked: (Boolean) -> Boolean = { false },
     private val onPshubGetPpssppStatusJson: () -> String = { """{"installed":false}""" },
     private val onPshubLaunchGameUriJson: (String, String?) -> String = { _, _ -> """{"ok":false,"reason":"unavailable"}""" },
     private val onPshubOpenOfficialInstall: (Boolean) -> Boolean = { false },
@@ -927,6 +933,30 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun keymapperIsOverlayRunning(): Boolean =
         onKeymapperIsOverlayRunning()
+
+    @JavascriptInterface
+    fun keymapperGetCompatibilityJson(): String =
+        onKeymapperGetCompatibilityJson()
+
+    @JavascriptInterface
+    fun keymapperHasOverlayPermission(): Boolean =
+        onKeymapperHasOverlayPermission()
+
+    @JavascriptInterface
+    fun keymapperOpenOverlaySettings(): Boolean =
+        onKeymapperOpenOverlaySettings()
+
+    @JavascriptInterface
+    fun keymapperUpdateOverlayConfigJson(profileJson: String): Boolean =
+        onKeymapperUpdateOverlayConfigJson(profileJson)
+
+    @JavascriptInterface
+    fun keymapperSetOverlayEditMode(editing: Boolean): Boolean =
+        onKeymapperSetOverlayEditMode(editing)
+
+    @JavascriptInterface
+    fun keymapperSetOverlayLocked(locked: Boolean): Boolean =
+        onKeymapperSetOverlayLocked(locked)
 
     @JavascriptInterface
     fun pshubGetPpssppStatusJson(): String =

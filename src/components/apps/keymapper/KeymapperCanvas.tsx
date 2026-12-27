@@ -2,21 +2,31 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Crosshair,
+  Edit3,
   Hand,
   ImagePlus,
+  Lock,
   Maximize2,
   Mouse,
   Move,
+  Play,
   RotateCcw,
+  Smartphone,
   Trash2,
+  Unlock,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import {
   clampCoordPercent,
+  computeJoystickVector,
   formatKeyBadge,
+  JOYSTICK_DEADZONE_DEFAULT,
+  RAPID_TAP_DEFAULT_MS,
   type KeyBindingConflict,
   type KeymapNode,
+  type KeymapOrientation,
 } from '../../../utils/keymapperEngine';
 
 interface KeymapperCanvasProps {
@@ -27,6 +37,11 @@ interface KeymapperCanvasProps {
   buttonSizeScale: number;
   globalOpacity: number;
   showOverlay: boolean;
+  editMode: boolean;
+  lockButtons: boolean;
+  orientation: KeymapOrientation;
+  movementSensitivity?: number;
+  rapidPulseCounts?: Record<string, number>;
   uiFps: number | null;
   batteryPercent: number | null;
   ramText: string;
@@ -34,6 +49,9 @@ interface KeymapperCanvasProps {
   onSelectNode: (nodeId: string | null) => void;
   onMoveNode: (nodeId: string, xPercent: number, yPercent: number) => void;
   onUploadBackdrop: (dataUrl: string | null) => void;
+  onToggleEditMode?: () => void;
+  onToggleLock?: () => void;
+  onToggleOrientation?: () => void;
   onDeleteSelected?: () => void;
   compact?: boolean;
 }
@@ -51,6 +69,11 @@ export function KeymapperCanvas({
   buttonSizeScale,
   globalOpacity,
   showOverlay,
+  editMode,
+  lockButtons,
+  orientation,
+  movementSensitivity = 1,
+  rapidPulseCounts = {},
   uiFps,
   batteryPercent,
   ramText,
@@ -58,6 +81,9 @@ export function KeymapperCanvas({
   onSelectNode,
   onMoveNode,
   onUploadBackdrop,
+  onToggleEditMode,
+  onToggleLock,
+  onToggleOrientation,
   onDeleteSelected,
   compact = false,
 }: KeymapperCanvasProps) {
@@ -206,6 +232,63 @@ export function KeymapperCanvas({
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
+          {/* Edit Mode vs Play Mode toggle */}
+          {onToggleEditMode && (
+            <button
+              type="button"
+              onClick={onToggleEditMode}
+              title={
+                editMode
+                  ? 'Mode Edit aktif — seret tombol untuk mengatur posisi'
+                  : 'Mode Main aktif — tombol terkunci & menampilkan respon input live'
+              }
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-bold transition-colors ${
+                editMode
+                  ? 'border-purple-400 bg-purple-600/30 text-purple-100 shadow-[0_0_10px_rgba(168,85,247,0.3)]'
+                  : 'border-emerald-400 bg-emerald-500/20 text-emerald-100 shadow-[0_0_10px_rgba(16,185,129,0.3)]'
+              }`}
+            >
+              {editMode ? <Edit3 className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+              <span>{editMode ? 'Edit Mode' : 'Play Mode'}</span>
+            </button>
+          )}
+
+          {/* Lock / Unlock positions */}
+          {onToggleLock && (
+            <button
+              type="button"
+              onClick={onToggleLock}
+              title={lockButtons ? 'Posisi tombol terkunci' : 'Kunci semua posisi tombol'}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-bold transition-colors ${
+                lockButtons
+                  ? 'border-amber-400/75 bg-amber-500/20 text-amber-100'
+                  : 'border-purple-400/30 bg-slate-900/80 text-slate-200 hover:border-purple-400/60'
+              }`}
+            >
+              {lockButtons ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+              <span className="hidden sm:inline">{lockButtons ? 'Locked' : 'Lock'}</span>
+            </button>
+          )}
+
+          {/* Landscape / Portrait toggle */}
+          {onToggleOrientation && (
+            <button
+              type="button"
+              onClick={onToggleOrientation}
+              title={`Orientasi canvas: ${orientation === 'landscape' ? 'Landscape (16:9)' : 'Portrait (9:16)'}`}
+              className="inline-flex items-center gap-1 rounded-lg border border-purple-400/30 bg-slate-900/80 hover:border-sky-400/60 px-2 py-1 text-[10px] font-bold text-slate-200"
+            >
+              <Smartphone
+                className={`w-3 h-3 text-sky-300 transition-transform ${
+                  orientation === 'landscape' ? 'rotate-90' : ''
+                }`}
+              />
+              <span className="hidden sm:inline">
+                {orientation === 'landscape' ? 'Landscape' : 'Portrait'}
+              </span>
+            </button>
+          )}
+
           {/* Scroll vs Pan gesture toggle */}
           <button
             type="button"
@@ -222,7 +305,7 @@ export function KeymapperCanvas({
             }`}
           >
             <Hand className="w-3 h-3" />
-            <span>{panMode ? 'Pan Canvas' : 'Scroll Aman'}</span>
+            <span className="hidden md:inline">{panMode ? 'Pan Canvas' : 'Scroll Aman'}</span>
           </button>
 
           {/* Zoom Controls */}
@@ -320,11 +403,15 @@ export function KeymapperCanvas({
         className={`relative w-full overflow-hidden rounded-2xl border bg-[#06081a] select-none transition-colors ${
           panMode
             ? `border-sky-400/70 ${isPanning ? 'cursor-grabbing' : 'cursor-grab'}`
-            : 'border-purple-400/35'
+            : !editMode
+              ? 'border-emerald-400/50'
+              : 'border-purple-400/35'
         } ${
-          compact
-            ? 'aspect-[16/9] min-h-[210px] sm:min-h-[250px] max-h-[62vh]'
-            : 'aspect-[16/9] min-h-[240px] sm:min-h-[320px] max-h-[68vh]'
+          orientation === 'portrait'
+            ? 'aspect-[9/16] max-w-[340px] mx-auto min-h-[380px] max-h-[72vh]'
+            : compact
+              ? 'aspect-[16/9] min-h-[210px] sm:min-h-[250px] max-h-[62vh]'
+              : 'aspect-[16/9] min-h-[240px] sm:min-h-[320px] max-h-[68vh]'
         }`}
       >
         {/* Transformable inner stage — zoom & pan affect ONLY the view, never node xPercent/yPercent */}
@@ -386,12 +473,15 @@ export function KeymapperCanvas({
               const scaledSize = Math.round(node.sizePx * buttonSizeScale);
               const nodeOpacity = Math.max(0.2, Math.min(1, node.opacity * globalOpacity));
 
+              const canDragNode = editMode && !lockButtons && !node.locked && !panMode;
+
               const startDrag = (e: React.PointerEvent<HTMLElement>) => {
                 // If user is in Pan Canvas mode, let pan happen without moving mapping buttons!
                 if (panMode) return;
                 if (e.pointerType === 'mouse' && e.button !== 0) return;
                 e.stopPropagation();
                 onSelectNode(node.id);
+                if (!editMode || lockButtons || node.locked) return;
                 e.currentTarget.setPointerCapture?.(e.pointerId);
                 nodeDragRef.current = {
                   nodeId: node.id,
@@ -408,11 +498,12 @@ export function KeymapperCanvas({
                 const down = node.secondaryKeys?.down ?? 'S';
                 const right = node.secondaryKeys?.right ?? 'D';
                 const ringPx = Math.round((node.radiusPx ?? 72) * 2 * buttonSizeScale * 0.85);
-                const isAnyPressed =
-                  pressedKeys.has(up) ||
-                  pressedKeys.has(left) ||
-                  pressedKeys.has(down) ||
-                  pressedKeys.has(right);
+                const vec = computeJoystickVector(node, pressedKeys, movementSensitivity);
+                const dzPercent = Math.round((node.deadZone ?? JOYSTICK_DEADZONE_DEFAULT) * 100);
+                const maxOffsetPx = Math.round(ringPx * 0.28);
+                const knobX = vec.x * maxOffsetPx;
+                const knobY = vec.y * maxOffsetPx;
+                const isAnyPressed = vec.active;
 
                 return (
                   <div
@@ -429,64 +520,75 @@ export function KeymapperCanvas({
                       width: `${ringPx}px`,
                       height: `${ringPx}px`,
                       opacity: nodeOpacity,
-                      touchAction: panMode ? 'none' : 'none',
+                      touchAction: 'none',
                       zIndex: isSelected ? 35 : 10 + node.layerOrder,
                       borderColor: isSelected ? '#38bdf8' : node.colorHex,
                       boxShadow:
                         isSelected || isAnyPressed
-                          ? `0 0 22px ${isSelected ? 'rgba(56,189,248,0.65)' : `${node.colorHex}aa`}`
+                          ? `0 0 24px ${isSelected ? 'rgba(56,189,248,0.65)' : `${node.colorHex}bb`}`
                           : `0 0 12px ${node.colorHex}44`,
                     }}
                     className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full border-2 bg-slate-950/60 flex items-center justify-center transition-shadow ${
-                      panMode ? 'cursor-grab' : 'cursor-move'
+                      panMode ? 'cursor-grab' : canDragNode ? 'cursor-move' : 'cursor-pointer'
                     } ${isDragging ? 'scale-[1.03]' : ''}`}
                     aria-label={`${node.label} ${node.type}`}
                   >
-                    <div className="grid grid-cols-3 grid-rows-3 gap-1 w-[82%] h-[82%] items-center justify-items-center text-[11px] font-bold text-white pointer-events-none">
-                      <span />
-                      <span
-                        className={`w-full h-full rounded-lg border flex items-center justify-center ${
-                          pressedKeys.has(up)
-                            ? 'bg-purple-500 border-sky-300 shadow-[0_0_12px_rgba(168,85,247,0.9)]'
-                            : 'bg-[#0b0e24]/85 border-purple-400/55'
-                        }`}
-                      >
-                        {formatKeyBadge(up)}
-                      </span>
-                      <span />
-                      <span
-                        className={`w-full h-full rounded-lg border flex items-center justify-center ${
-                          pressedKeys.has(left)
-                            ? 'bg-purple-500 border-sky-300 shadow-[0_0_12px_rgba(168,85,247,0.9)]'
-                            : 'bg-[#0b0e24]/85 border-purple-400/55'
-                        }`}
-                      >
-                        {formatKeyBadge(left)}
-                      </span>
-                      <span
-                        className={`w-full h-full rounded-lg border flex items-center justify-center ${
-                          pressedKeys.has(down)
-                            ? 'bg-purple-500 border-sky-300 shadow-[0_0_12px_rgba(168,85,247,0.9)]'
-                            : 'bg-[#0b0e24]/85 border-purple-400/55'
-                        }`}
-                      >
-                        {formatKeyBadge(down)}
-                      </span>
-                      <span
-                        className={`w-full h-full rounded-lg border flex items-center justify-center ${
-                          pressedKeys.has(right)
-                            ? 'bg-purple-500 border-sky-300 shadow-[0_0_12px_rgba(168,85,247,0.9)]'
-                            : 'bg-[#0b0e24]/85 border-purple-400/55'
-                        }`}
-                      >
-                        {formatKeyBadge(right)}
-                      </span>
-                      <span />
-                      <span className="text-[8.5px] font-semibold text-slate-300">
+                    {/* Dead zone inner ring */}
+                    <div
+                      style={{
+                        width: `${Math.max(18, dzPercent)}%`,
+                        height: `${Math.max(18, dzPercent)}%`,
+                      }}
+                      className="pointer-events-none absolute rounded-full border border-dashed border-sky-300/45 bg-sky-400/5"
+                    />
+                    {/* Directional badges */}
+                    <span
+                      className={`pointer-events-none absolute top-1 text-[9px] font-black ${
+                        pressedKeys.has(up) ? 'text-sky-300' : 'text-slate-300/85'
+                      }`}
+                    >
+                      {formatKeyBadge(up)}
+                    </span>
+                    <span
+                      className={`pointer-events-none absolute bottom-1 text-[9px] font-black ${
+                        pressedKeys.has(down) ? 'text-sky-300' : 'text-slate-300/85'
+                      }`}
+                    >
+                      {formatKeyBadge(down)}
+                    </span>
+                    <span
+                      className={`pointer-events-none absolute left-1.5 text-[9px] font-black ${
+                        pressedKeys.has(left) ? 'text-sky-300' : 'text-slate-300/85'
+                      }`}
+                    >
+                      {formatKeyBadge(left)}
+                    </span>
+                    <span
+                      className={`pointer-events-none absolute right-1.5 text-[9px] font-black ${
+                        pressedKeys.has(right) ? 'text-sky-300' : 'text-slate-300/85'
+                      }`}
+                    >
+                      {formatKeyBadge(right)}
+                    </span>
+                    {/* Analog floating joystick knob */}
+                    <div
+                      style={{
+                        transform: `translate3d(${knobX}px, ${knobY}px, 0)`,
+                        borderColor: isAnyPressed ? '#38bdf8' : node.colorHex,
+                      }}
+                      className={`pointer-events-none w-9 h-9 rounded-full border-2 flex flex-col items-center justify-center transition-transform duration-75 ${
+                        isAnyPressed
+                          ? 'bg-gradient-to-br from-purple-500 to-sky-500 shadow-[0_0_16px_rgba(56,189,248,0.85)]'
+                          : 'bg-[#0b0e24]/90'
+                      }`}
+                    >
+                      <span className="text-[8px] font-black text-white">
                         {node.type === 'joystick' ? 'JOY' : 'MOVE'}
                       </span>
-                      <span />
                     </div>
+                    {(lockButtons || node.locked) && (
+                      <Lock className="absolute -bottom-1.5 -right-1.5 w-3.5 h-3.5 text-amber-300 bg-slate-950 rounded-full p-0.5 border border-amber-400/50" />
+                    )}
                     {isConflict && (
                       <AlertTriangle className="absolute -top-2 -right-2 w-4 h-4 text-amber-400 fill-amber-950" />
                     )}
@@ -499,6 +601,9 @@ export function KeymapperCanvas({
                   ? pressedKeys.has(node.secondaryKeys?.scrollUp ?? 'ScrollUp') ||
                     pressedKeys.has(node.secondaryKeys?.scrollDown ?? 'ScrollDown')
                   : pressedKeys.has(node.keyBinding);
+              const isRapid = node.type === 'rapid_tap';
+              const pulseCount = rapidPulseCounts[node.id] ?? 0;
+              const isPulsing = isRapid && activeKey && !editMode;
               const isWide =
                 node.keyBinding === 'Space' || node.keyBinding === 'Shift' || node.keyBinding === 'Ctrl';
 
@@ -516,31 +621,45 @@ export function KeymapperCanvas({
                     touchAction: 'none',
                     zIndex: isSelected ? 35 : 10 + node.layerOrder,
                     borderColor: isSelected ? '#38bdf8' : node.colorHex,
-                    backgroundColor: activeKey ? `${node.colorHex}aa` : 'rgba(9, 11, 28, 0.84)',
+                    backgroundColor: activeKey ? `${node.colorHex}bb` : 'rgba(9, 11, 28, 0.86)',
                     boxShadow:
                       isSelected || activeKey
-                        ? `0 0 22px ${isSelected ? 'rgba(56,189,248,0.7)' : `${node.colorHex}bb`}`
+                        ? `0 0 22px ${isSelected ? 'rgba(56,189,248,0.7)' : `${node.colorHex}cc`}`
                         : `0 0 10px ${node.colorHex}40`,
                   }}
                   className={`absolute -translate-x-1/2 -translate-y-1/2 border-2 flex flex-col items-center justify-center text-white transition-transform ${
-                    panMode ? 'cursor-grab' : 'cursor-move'
+                    panMode ? 'cursor-grab' : canDragNode ? 'cursor-move' : 'cursor-pointer'
                   } ${
-                    node.type === 'mouse' || node.type === 'tap' || node.type === 'action'
+                    node.type === 'mouse' ||
+                    node.type === 'tap' ||
+                    node.type === 'action' ||
+                    node.type === 'rapid_tap'
                       ? 'rounded-full'
                       : 'rounded-xl'
-                  } ${isDragging ? 'scale-105' : ''}`}
+                  } ${isDragging || isPulsing ? 'scale-110' : ''}`}
                   aria-label={`${node.label} (${formatKeyBadge(node.keyBinding)})`}
                 >
                   {node.type === 'mouse' ? (
                     <Mouse className="w-5 h-5 text-sky-300 pointer-events-none" />
                   ) : (
-                    <span className="text-[11px] font-black leading-none truncate max-w-[90%] pointer-events-none">
+                    <span className="text-[11px] font-black leading-none truncate max-w-[90%] pointer-events-none inline-flex items-center gap-0.5">
+                      {isRapid && <Zap className="w-2.5 h-2.5 text-amber-300 shrink-0" />}
                       {formatKeyBadge(node.keyBinding)}
                     </span>
                   )}
-                  <span className="text-[8.5px] font-medium text-slate-300 leading-none mt-0.5 truncate max-w-[90%] pointer-events-none">
-                    {node.label}
+                  <span className="text-[8px] font-semibold text-slate-200 leading-none mt-0.5 truncate max-w-[90%] pointer-events-none tabular-nums">
+                    {isRapid
+                      ? `${node.rapidTapIntervalMs ?? RAPID_TAP_DEFAULT_MS}ms`
+                      : node.label}
                   </span>
+                  {isRapid && !editMode && pulseCount > 0 && activeKey && (
+                    <span className="pointer-events-none absolute -top-2.5 left-1/2 -translate-x-1/2 rounded bg-amber-500 px-1 text-[8.5px] font-black text-slate-950 tabular-nums">
+                      ×{pulseCount}
+                    </span>
+                  )}
+                  {(lockButtons || node.locked) && (
+                    <Lock className="absolute -bottom-1.5 -right-1.5 w-3.5 h-3.5 text-amber-300 bg-slate-950 rounded-full p-0.5 border border-amber-400/50" />
+                  )}
                   {isConflict && (
                     <AlertTriangle className="absolute -top-2 -right-2 w-4 h-4 text-amber-400 fill-amber-950" />
                   )}
@@ -555,7 +674,11 @@ export function KeymapperCanvas({
           <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 z-20 max-w-[92%] truncate rounded-lg bg-black/60 border border-purple-500/20 px-2.5 py-0.5 text-[10px] font-medium text-slate-300">
             {panMode
               ? 'Geser area kosong untuk pan canvas · Tombol mapping terkunci aman'
-              : 'Seret tombol langsung untuk ubah posisi · Swipe area kosong untuk scroll halaman'}
+              : !editMode
+                ? 'Play Mode aktif — tekan keyboard / klik mouse untuk menguji respon tombol & joystick'
+                : lockButtons
+                  ? 'Semua tombol terkunci — buka Lock untuk menggeser posisi'
+                  : 'Seret tombol langsung untuk ubah posisi · Swipe area kosong untuk scroll halaman'}
           </div>
         )}
 

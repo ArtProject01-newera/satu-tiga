@@ -365,15 +365,18 @@ class MouseEventManager(
     module: ':core:system',
     language: 'kotlin',
     description:
-      'Engine inti mapping keyboard/mouse ke koordinat sentuh layar dengan validasi, deteksi konflik binding, dan sintesis arah WASD/Joystick.',
+      'Engine inti mapping keyboard/mouse ke koordinat sentuh layar dengan validasi, deteksi konflik binding, Rapid Tap, dead zone/sensitivitas joystick, dan sintesis arah WASD/Joystick.',
     content: `package com.nexora.system.keymapper
 
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.min
+import kotlin.math.sqrt
 
 enum class MappingType {
     TAP,
     HOLD,
+    RAPID_TAP,
     WASD,
     JOYSTICK,
     MOUSE_AIM,
@@ -394,6 +397,10 @@ data class KeymapNode(
     val opacity: Float = 0.85f,
     val colorHex: String = "#a855f7",
     val layerOrder: Int = 1,
+    val rapidTapIntervalMs: Int = 120,
+    val deadZone: Float = 0.15f,
+    val sensitivity: Float = 1.0f,
+    val locked: Boolean = false,
 )
 
 data class KeymapConflict(
@@ -402,11 +409,21 @@ data class KeymapConflict(
 )
 
 /**
- * Pure Kotlin mapping resolver used by both UI preview validation and [TouchMappingService].
+ * Pure Kotlin mapping resolver used by both UI preview validation, [OverlayManager],
+ * and [TouchMappingService].
  */
 class KeyMappingEngine {
 
     fun clampPercent(value: Float): Float = value.coerceIn(0f, 100f)
+
+    fun clampRapidTapIntervalMs(value: Int): Int =
+        value.coerceIn(RAPID_TAP_MIN_MS, RAPID_TAP_MAX_MS)
+
+    fun clampDeadZone(value: Float): Float =
+        value.coerceIn(JOYSTICK_DEADZONE_MIN, JOYSTICK_DEADZONE_MAX)
+
+    fun clampSensitivity(value: Float): Float =
+        value.coerceIn(0.3f, 2.5f)
 
     fun toScreenPoint(
         node: KeymapNode,
@@ -418,6 +435,39 @@ class KeyMappingEngine {
         return Pair(x, y)
     }
 
+    /**
+     * Computes normalized analog joystick vector in [-1f, 1f] applying dead zone and sensitivity.
+     * Returns null when the input falls inside the dead zone or no directional key is active.
+     */
+    fun computeJoystickVector(
+        node: KeymapNode,
+        pressedKeys: Set<String>,
+        globalSensitivity: Float = 1.0f,
+    ): Pair<Float, Float>? {
+        val up = node.secondaryKeys["up"] ?: "W"
+        val down = node.secondaryKeys["down"] ?: "S"
+        val left = node.secondaryKeys["left"] ?: "A"
+        val right = node.secondaryKeys["right"] ?: "D"
+
+        var rawX = 0f
+        var rawY = 0f
+        if (pressedKeys.contains(up)) rawY -= 1f
+        if (pressedKeys.contains(down)) rawY += 1f
+        if (pressedKeys.contains(left)) rawX -= 1f
+        if (pressedKeys.contains(right)) rawX += 1f
+
+        val rawMag = sqrt(rawX * rawX + rawY * rawY)
+        val dz = clampDeadZone(node.deadZone)
+        if (rawMag <= dz) return null
+
+        val dirX = rawX / rawMag
+        val dirY = rawY / rawMag
+        val effectiveSens = clampSensitivity(node.sensitivity) * clampSensitivity(globalSensitivity)
+        val scaledMag = min(1f, ((rawMag - dz) / (1f - dz).coerceAtLeast(0.05f)) * effectiveSens)
+        if (scaledMag <= 0f) return null
+        return Pair(dirX * scaledMag, dirY * scaledMag)
+    }
+
     fun computeWasdTarget(
         node: KeymapNode,
         pressedKeys: Set<String>,
@@ -425,23 +475,25 @@ class KeyMappingEngine {
         screenHeightPx: Int,
         sensitivity: Float = 1.0f,
     ): Pair<Float, Float>? {
-        val up = node.secondaryKeys["up"] ?: "W"
-        val down = node.secondaryKeys["down"] ?: "S"
-        val left = node.secondaryKeys["left"] ?: "A"
-        val right = node.secondaryKeys["right"] ?: "D"
-
-        var vx = 0f
-        var vy = 0f
-        if (pressedKeys.contains(up)) vy -= 1f
-        if (pressedKeys.contains(down)) vy += 1f
-        if (pressedKeys.contains(left)) vx -= 1f
-        if (pressedKeys.contains(right)) vx += 1f
-
-        if (vx == 0f && vy == 0f) return null
-        val mag = kotlin.math.sqrt(vx * vx + vy * vy)
-        val radius = (node.radiusPx * sensitivity.coerceIn(0.3f, 2.0f)).coerceIn(24f, 260f)
+        val vec = computeJoystickVector(node, pressedKeys, sensitivity) ?: return null
+        val radius = node.radiusPx.coerceIn(24f, 260f)
         val (cx, cy) = toScreenPoint(node, screenWidthPx, screenHeightPx)
-        return Pair(cx + (vx / mag) * radius, cy + (vy / mag) * radius)
+        return Pair(
+            (cx + vec.first * radius).coerceIn(1f, screenWidthPx.coerceAtLeast(2).toFloat() - 1f),
+            (cy + vec.second * radius).coerceIn(1f, screenHeightPx.coerceAtLeast(2).toFloat() - 1f),
+        )
+    }
+
+    fun findMatchingNodesForKey(nodes: List<KeymapNode>, key: String): List<KeymapNode> {
+        val norm = key.trim()
+        if (norm.isEmpty()) return emptyList()
+        return nodes.filter { node ->
+            if (node.type == MappingType.WASD || node.type == MappingType.JOYSTICK) {
+                node.secondaryKeys.values.any { it.trim().equals(norm, ignoreCase = true) }
+            } else {
+                node.keyBinding.trim().equals(norm, ignoreCase = true)
+            }
+        }
     }
 
     fun detectConflicts(nodes: List<KeymapNode>): List<KeymapConflict> {
@@ -496,11 +548,30 @@ class KeyMappingEngine {
                     opacity = obj.optDouble("opacity", 0.85).toFloat().coerceIn(0.15f, 1.0f),
                     colorHex = obj.optString("colorHex", "#a855f7"),
                     layerOrder = obj.optInt("layerOrder", i + 1),
+                    rapidTapIntervalMs = clampRapidTapIntervalMs(
+                        obj.optInt("rapidTapIntervalMs", RAPID_TAP_DEFAULT_MS)
+                    ),
+                    deadZone = clampDeadZone(
+                        obj.optDouble("deadZone", JOYSTICK_DEADZONE_DEFAULT.toDouble()).toFloat()
+                    ),
+                    sensitivity = clampSensitivity(
+                        obj.optDouble("sensitivity", 1.0).toFloat()
+                    ),
+                    locked = obj.optBoolean("locked", false),
                 )
             )
         }
         out.sortedBy { it.layerOrder }
     }.getOrDefault(emptyList())
+
+    companion object {
+        const val RAPID_TAP_MIN_MS = 40
+        const val RAPID_TAP_MAX_MS = 1000
+        const val RAPID_TAP_DEFAULT_MS = 120
+        const val JOYSTICK_DEADZONE_MIN = 0.05f
+        const val JOYSTICK_DEADZONE_MAX = 0.45f
+        const val JOYSTICK_DEADZONE_DEFAULT = 0.15f
+    }
 }
 `,
   },
@@ -696,7 +767,7 @@ class GameProfileManager(context: Context) {
     module: ':app',
     language: 'kotlin',
     description:
-      'AccessibilityService resmi Android 10+ (izin eksplisit pengguna) untuk dispatchGesture sentuh pada game yang hanya menerima touchscreen, lengkap dengan Emergency Disable.',
+      'AccessibilityService resmi Android 7.0+ (izin eksplisit pengguna) untuk dispatchGesture Tap, Hold (API 26+), Rapid Tap, Joystick analog, auto-load profil game, dan laporan kompatibilitas OS.',
     content: `package com.nexora.desktop.keymapper
 
 import android.accessibilityservice.AccessibilityService
@@ -705,17 +776,31 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
+import com.nexora.system.keymapper.GameProfileManager
+import com.nexora.system.keymapper.KeyMappingEngine
+import com.nexora.system.keymapper.KeymapNode
 import com.nexora.system.logging.NexoraLogger
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Explicit opt-in Android AccessibilityService for NEXORA KEYMAPPER touch dispatch.
  *
  * Strictly uses public Android [dispatchGesture] APIs — no root, no hidden APIs.
- * Multi-touch limits depend on Android OS/game input handling; users are informed honestly.
+ * Note: Synthetic gesture limits (multi-touch concurrency, continuous hold on API 24-25,
+ * and anti-cheat restrictions in some games) depend on the Android OS version and game.
  */
 class TouchMappingService : AccessibilityService() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mappingEngine = KeyMappingEngine()
+    private val rapidTapRunnables = ConcurrentHashMap<String, Runnable>()
+    private val activeHoldStrokes = ConcurrentHashMap<String, Any>()
+    private var lastForegroundPackage: String = ""
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -725,7 +810,27 @@ class TouchMappingService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Least-privilege: we do not inspect screen content or keystrokes in other apps.
+        // Least-privilege: canRetrieveWindowContent is false; inspect ONLY foreground package name
+        // on TYPE_WINDOW_STATE_CHANGED to auto-load matching game profiles.
+        if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString()?.trim().orEmpty()
+        if (pkg.isEmpty() || pkg == packageName || pkg == lastForegroundPackage) return
+        lastForegroundPackage = pkg
+
+        runCatching {
+            val manager = GameProfileManager(this)
+            val matchedJson = manager.findProfileJsonForPackage(pkg) ?: return
+            val obj = JSONObject(matchedJson)
+            val settings = obj.optJSONObject("settings")
+            val autoStart = settings?.optBoolean("autoStart", false) ?: false
+            if (autoStart) {
+                manager.setActiveProfileId(obj.optString("id"))
+                if (OverlayManager.hasOverlayPermission(this)) {
+                    OverlayManager.updateProfileJson(this, matchedJson)
+                }
+                NexoraLogger.info("Keymapper", "Profil otomatis dimuat untuk paket: \$pkg")
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -749,6 +854,65 @@ class TouchMappingService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    fun dispatchHoldStart(key: String, x: Float, y: Float): Boolean {
+        if (!keymappingArmed || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val safeX = x.coerceAtLeast(1f)
+        val safeY = y.coerceAtLeast(1f)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val path = Path().apply { moveTo(safeX, safeY) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, HOLD_CHUNK_MS, true)
+            activeHoldStrokes[key] = stroke
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            return dispatchGesture(gesture, null, null)
+        }
+        // API 24-25 does not support continuing strokes; fall back honestly to a longer tap.
+        return dispatchTap(safeX, safeY, 220L)
+    }
+
+    fun dispatchHoldEnd(key: String, x: Float, y: Float): Boolean {
+        val prev = activeHoldStrokes.remove(key) ?: return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        val stroke = prev as? GestureDescription.StrokeDescription ?: return false
+        val path = Path().apply { moveTo(x.coerceAtLeast(1f), y.coerceAtLeast(1f)) }
+        val endStroke = stroke.continueStroke(path, 0L, 20L, false)
+        val gesture = GestureDescription.Builder().addStroke(endStroke).build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    fun startRapidTap(key: String, x: Float, y: Float, intervalMs: Int): Boolean {
+        if (!keymappingArmed || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        stopRapidTap(key)
+        val safeInterval = mappingEngine.clampRapidTapIntervalMs(intervalMs).toLong()
+        val runnable = object : Runnable {
+            override fun run() {
+                if (!keymappingArmed || !rapidTapRunnables.containsKey(key)) return
+                dispatchTap(x, y, 28L.coerceAtMost(safeInterval / 2L).coerceAtLeast(15L))
+                mainHandler.postDelayed(this, safeInterval)
+            }
+        }
+        rapidTapRunnables[key] = runnable
+        mainHandler.post(runnable)
+        return true
+    }
+
+    fun stopRapidTap(key: String) {
+        rapidTapRunnables.remove(key)?.let { mainHandler.removeCallbacks(it) }
+    }
+
+    fun dispatchJoystickMove(
+        node: KeymapNode,
+        pressedKeys: Set<String>,
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        sensitivity: Float = 1.0f,
+    ): Boolean {
+        if (!keymappingArmed || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val (cx, cy) = mappingEngine.toScreenPoint(node, screenWidthPx, screenHeightPx)
+        val target = mappingEngine.computeWasdTarget(node, pressedKeys, screenWidthPx, screenHeightPx, sensitivity)
+            ?: return false
+        return dispatchSwipe(cx, cy, target.first, target.second, 95L)
+    }
+
     fun dispatchSwipe(
         startX: Float,
         startY: Float,
@@ -766,7 +930,17 @@ class TouchMappingService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
+    fun cancelAllActiveInputs() {
+        for (entry in rapidTapRunnables.values) {
+            mainHandler.removeCallbacks(entry)
+        }
+        rapidTapRunnables.clear()
+        activeHoldStrokes.clear()
+    }
+
     companion object {
+        private const val HOLD_CHUNK_MS = 1200L
+
         @Volatile
         var instance: TouchMappingService? = null
             private set
@@ -798,9 +972,38 @@ class TouchMappingService : AccessibilityService() {
             true
         }.getOrDefault(false)
 
+        fun getCompatibilityInfoJson(context: Context): String {
+            val sdk = Build.VERSION.SDK_INT
+            val overlaySupported = sdk >= Build.VERSION_CODES.LOLLIPOP
+            val overlayGranted = OverlayManager.hasOverlayPermission(context)
+            val gestureSupported = sdk >= Build.VERSION_CODES.N
+            val holdSupported = sdk >= Build.VERSION_CODES.O
+            val a11yEnabled = isAccessibilityServiceGranted(context)
+            val note = when {
+                sdk < Build.VERSION_CODES.N ->
+                    "Android 5.0-6.x: overlay visual tersedia, tetapi API sentuh sintetis dispatchGesture membutuhkan Android 7.0+ (API 24)."
+                sdk < Build.VERSION_CODES.O ->
+                    "Android 7.x: Tap, Rapid Tap, dan Swipe tersedia; Hold berkelanjutan membutuhkan Android 8.0+ (API 26)."
+                else ->
+                    "Android 8.0+ (API \$sdk): Overlay WindowManager, Tap, Hold berkelanjutan, Rapid Tap, dan Joystick tersedia tanpa root (tunduk pada batasan anti-cheat game)."
+            }
+            return JSONObject()
+                .put("androidRelease", Build.VERSION.RELEASE ?: "Unknown")
+                .put("sdkInt", sdk)
+                .put("overlaySupported", overlaySupported)
+                .put("overlayPermissionGranted", overlayGranted)
+                .put("gestureDispatchSupported", gestureSupported)
+                .put("continuousHoldSupported", holdSupported)
+                .put("accessibilityEnabled", a11yEnabled)
+                .put("rootRequired", false)
+                .put("architectureNote", note)
+                .toString()
+        }
+
         fun emergencyDisable() {
             keymappingArmed = false
-            NexoraLogger.warn("Keymapper", "Emergency Disable aktif — dispatch sentuh dihentikan.")
+            instance?.cancelAllActiveInputs()
+            NexoraLogger.warn("Keymapper", "Emergency Disable aktif — seluruh input sentuh dihentikan.")
         }
     }
 }
@@ -811,15 +1014,17 @@ class TouchMappingService : AccessibilityService() {
     module: ':app',
     language: 'kotlin',
     description:
-      'Floating overlay WindowManager opsional untuk NEXORA KEYMAPPER (Enable/Disable, Edit Layout, Hide/Show, Profile, Device Status, Emergency Stop).',
+      'Floating overlay engine bergaya Octopus menggunakan Android WindowManager: control bubble yang bisa digeser, tombol mapping bulat, joystick ring, drag & drop, edit/play pass-through, lock posisi, landscape/portrait, dan simpan ke GameProfileManager.',
     content: `package com.nexora.desktop.keymapper
 
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
@@ -831,20 +1036,38 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.nexora.desktop.MainActivity
+import com.nexora.system.keymapper.GameProfileManager
+import com.nexora.system.keymapper.KeyMappingEngine
+import com.nexora.system.keymapper.KeymapNode
+import com.nexora.system.keymapper.MappingType
 import com.nexora.system.logging.NexoraLogger
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.abs
 
 /**
- * Optional draggable WindowManager overlay for NEXORA KEYMAPPER.
- * Guarded by explicit user consent via Settings.canDrawOverlays(this).
+ * Octopus-style WindowManager floating overlay service for NEXORA KEYMAPPER.
+ * Guarded by explicit user consent via Settings.canDrawOverlays(this) on Android 6.0+.
  */
 class OverlayManager : Service() {
 
     private var windowManager: WindowManager? = null
-    private var rootView: View? = null
-    private var params: WindowManager.LayoutParams? = null
-    private var statusLabel: TextView? = null
-    private var controlsContainer: LinearLayout? = null
-    private var collapsed = false
+    private val mappingEngine = KeyMappingEngine()
+
+    private var bubbleView: View? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+    private var panelView: LinearLayout? = null
+    private var panelExpanded = false
+
+    private val mappingViews = mutableListOf<Pair<View, WindowManager.LayoutParams>>()
+    private val currentNodes = mutableListOf<KeymapNode>()
+    private var activeProfileJson: String = ""
+    private var activeProfileName: String = "Custom"
+    private var activeProfileId: String = ""
+
+    private var editMode: Boolean = false
+    private var locked: Boolean = false
+    private var overlaysVisible: Boolean = true
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -855,157 +1078,222 @@ class OverlayManager : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_SET_EDIT_MODE -> {
+                editMode = intent.getBooleanExtra(EXTRA_EDIT_MODE, false)
+                rebuildMappingOverlays()
+                refreshPanelButtons()
+                return START_STICKY
+            }
+            ACTION_SET_LOCKED -> {
+                locked = intent.getBooleanExtra(EXTRA_LOCKED, false)
+                rebuildMappingOverlays()
+                refreshPanelButtons()
+                return START_STICKY
+            }
+            ACTION_UPDATE_PROFILE_JSON -> {
+                val json = intent.getStringExtra(EXTRA_PROFILE_JSON).orEmpty()
+                if (json.isNotBlank()) {
+                    loadProfileJson(json)
+                    rebuildMappingOverlays()
+                    refreshPanelButtons()
+                }
+                if (bubbleView == null && hasOverlayPermission(this)) {
+                    attachBubble()
+                }
+                return START_STICKY
+            }
             ACTION_UPDATE_PROFILE -> {
                 val profileName = intent.getStringExtra(EXTRA_PROFILE_NAME).orEmpty()
-                statusLabel?.text = buildStatusText(profileName)
+                if (profileName.isNotBlank()) activeProfileName = profileName
+                refreshPanelButtons()
                 return START_STICKY
             }
         }
-        if (!Settings.canDrawOverlays(this)) {
+
+        if (!hasOverlayPermission(this)) {
             NexoraLogger.warn("KeymapperOverlay", "Izin SYSTEM_ALERT_WINDOW belum diberikan.")
             isRunning = false
             stopSelf()
             return START_NOT_STICKY
         }
+
         val profileName = intent?.getStringExtra(EXTRA_PROFILE_NAME).orEmpty()
-        if (rootView == null) {
-            attachPanel(profileName)
-        } else {
-            statusLabel?.text = buildStatusText(profileName)
+        if (profileName.isNotBlank()) activeProfileName = profileName
+        val profileJson = intent?.getStringExtra(EXTRA_PROFILE_JSON).orEmpty()
+        if (profileJson.isNotBlank()) {
+            loadProfileJson(profileJson)
+        } else if (activeProfileJson.isBlank()) {
+            runCatching {
+                val manager = GameProfileManager(this)
+                val targetId = manager.getActiveProfileId()
+                val arr = JSONArray(manager.loadAllProfilesJson())
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    if (targetId.isEmpty() || item.optString("id") == targetId) {
+                        loadProfileJson(item.toString())
+                        break
+                    }
+                }
+            }
         }
+
+        if (bubbleView == null) {
+            attachBubble()
+        }
+        rebuildMappingOverlays()
         return START_STICKY
     }
 
-    private fun buildStatusText(profileName: String): String {
-        val armed = if (TouchMappingService.keymappingArmed) "ON" else "OFF"
-        val label = profileName.ifBlank { "Custom" }
-        return "KM $armed · $label"
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        rebuildMappingOverlays()
     }
 
-    private fun attachPanel(profileName: String) {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: run {
-            stopSelf()
-            return
+    private fun loadProfileJson(raw: String) {
+        runCatching {
+            val obj = JSONObject(raw)
+            activeProfileJson = obj.toString()
+            activeProfileId = obj.optString("id", "")
+            activeProfileName = obj.optString("profileName", activeProfileName).ifBlank { "Custom" }
+            val settings = obj.optJSONObject("settings")
+            if (settings != null) {
+                locked = settings.optBoolean("lockButtons", locked)
+            }
+            val nodesArr = obj.optJSONArray("nodes") ?: JSONArray()
+            currentNodes.clear()
+            currentNodes.addAll(mappingEngine.parseNodesJson(nodesArr.toString()))
+        }.onFailure { err ->
+            NexoraLogger.warn("KeymapperOverlay", "Gagal mem-parsing profil overlay: \${err.message}")
         }
-        windowManager = wm
+    }
 
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    private fun saveUpdatedPositionsToProfile() {
+        if (activeProfileJson.isBlank() || activeProfileId.isBlank()) return
+        runCatching {
+            val obj = JSONObject(activeProfileJson)
+            val arr = obj.optJSONArray("nodes") ?: JSONArray()
+            val byId = currentNodes.associateBy { it.id }
+            val updatedArr = JSONArray()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("id")
+                val node = byId[id]
+                if (node != null) {
+                    item.put("xPercent", node.xPercent.toDouble())
+                    item.put("yPercent", node.yPercent.toDouble())
+                }
+                updatedArr.put(item)
+            }
+            obj.put("nodes", updatedArr)
+            val settings = obj.optJSONObject("settings") ?: JSONObject()
+            settings.put("lockButtons", locked)
+            obj.put("settings", settings)
+            activeProfileJson = obj.toString()
+            GameProfileManager(this).upsertProfileJson(activeProfileJson)
+        }
+    }
+
+    private fun overlayWindowType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+    private fun attachBubble() {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: run {
+            stopSelf()
+            return
+        }
+        windowManager = wm
+
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            type,
+            overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(14)
-            y = dp(128)
+            x = dp(12)
+            y = dp(120)
         }
-        params = lp
+        bubbleParams = lp
 
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            gravity = Gravity.START
+        }
+
+        val bubble = TextView(this).apply {
+            text = "KM"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            width = dp(46)
+            height = dp(46)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                colors = intArrayOf(
+                    Color.parseColor("#D97C3AED"),
+                    Color.parseColor("#D90EA5E9")
+                )
+                setStroke(dp(2), Color.parseColor("#E9D5FF"))
+            }
+            elevation = dp(10).toFloat()
+        }
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(16).toFloat()
+                cornerRadius = dp(14).toFloat()
                 setColor(Color.parseColor("#EB090B1C"))
                 setStroke(dp(1), Color.parseColor("#CCA855F7"))
             }
             elevation = dp(10).toFloat()
         }
+        panelView = panel
 
-        val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val status = TextView(this).apply {
-            text = buildStatusText(profileName)
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(0, 0, dp(8), 0)
-        }
-        statusLabel = status
-
-        val foldBtn = TextView(this).apply {
-            text = "▾"
-            setTextColor(Color.parseColor("#C084FC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(4), 0, dp(4), 0)
-            setOnClickListener {
-                collapsed = !collapsed
-                controlsContainer?.visibility = if (collapsed) View.GONE else View.VISIBLE
-                text = if (collapsed) "▸" else "▾"
-            }
-        }
-
-        headerRow.addView(status)
-        headerRow.addView(foldBtn)
-
-        val controls = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, 0)
-        }
-        controlsContainer = controls
-
-        fun makeAction(label: String, colorHex: String, onClick: () -> Unit): TextView =
-            TextView(this).apply {
-                text = label
-                setTextColor(Color.parseColor(colorHex))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                setPadding(dp(8), dp(4), dp(8), dp(4))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(8).toFloat()
-                    setColor(Color.parseColor("#26A855F7"))
-                }
-                setOnClickListener { onClick() }
-            }
-
-        controls.addView(makeAction("Toggle", "#38BDF8") {
-            TouchMappingService.keymappingArmed = !TouchMappingService.keymappingArmed
-            statusLabel?.text = buildStatusText(profileName)
-        })
-        controls.addView(makeAction("Edit", "#C084FC") {
-            val intent = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-            }
-            runCatching { startActivity(intent) }
-        })
-        controls.addView(makeAction("STOP", "#FB7185") {
-            TouchMappingService.emergencyDisable()
-            stopSelf()
-        })
-
-        outer.addView(headerRow)
-        outer.addView(controls)
+        outer.addView(bubble)
+        outer.addView(panel)
+        refreshPanelButtons()
 
         var startX = 0
         var startY = 0
         var touchX = 0f
         var touchY = 0f
-        outer.setOnTouchListener { _, event ->
-            val currentParams = params ?: return@setOnTouchListener false
+        var moved = false
+        bubble.setOnTouchListener { _, event ->
+            val currentParams = bubbleParams ?: return@setOnTouchListener false
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     startX = currentParams.x
                     startY = currentParams.y
                     touchX = event.rawX
                     touchY = event.rawY
+                    moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    currentParams.x = startX + (event.rawX - touchX).toInt()
-                    currentParams.y = startY + (event.rawY - touchY).toInt()
+                    val dx = event.rawX - touchX
+                    val dy = event.rawY - touchY
+                    if (abs(dx) > dp(4) || abs(dy) > dp(4)) moved = true
+                    currentParams.x = startX + dx.toInt()
+                    currentParams.y = startY + dy.toInt()
                     runCatching { wm.updateViewLayout(outer, currentParams) }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        panelExpanded = !panelExpanded
+                        panel.visibility = if (panelExpanded) View.VISIBLE else View.GONE
+                        refreshPanelButtons()
+                    }
                     true
                 }
                 else -> false
@@ -1014,12 +1302,189 @@ class OverlayManager : Service() {
 
         runCatching {
             wm.addView(outer, lp)
-            rootView = outer
+            bubbleView = outer
             isRunning = true
         }.onFailure { err ->
-            NexoraLogger.error("KeymapperOverlay", "Gagal memasang overlay Keymapper", err)
+            NexoraLogger.error("KeymapperOverlay", "Gagal memasang bubble Keymapper", err)
             isRunning = false
             stopSelf()
+        }
+    }
+
+    private fun refreshPanelButtons() {
+        val panel = panelView ?: return
+        panel.removeAllViews()
+
+        val title = TextView(this).apply {
+            val modeTxt = if (editMode) "EDIT" else "PLAY"
+            val armTxt = if (TouchMappingService.keymappingArmed) "ARMED" else "IDLE"
+            text = "$activeProfileName · $modeTxt · $armTxt"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dp(4), 0, dp(4), dp(6))
+        }
+        panel.addView(title)
+
+        fun addBtn(label: String, colorHex: String, onClick: () -> Unit) {
+            val btn = TextView(this).apply {
+                text = label
+                setTextColor(Color.parseColor(colorHex))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setColor(Color.parseColor("#26A855F7"))
+                }
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(4) }
+                layoutParams = lp
+                setOnClickListener { onClick() }
+            }
+            panel.addView(btn)
+        }
+
+        addBtn(if (editMode) "Mode Main (Pass-through)" else "Mode Edit (Geser Tombol)", "#38BDF8") {
+            editMode = !editMode
+            rebuildMappingOverlays()
+            refreshPanelButtons()
+        }
+        addBtn(if (locked) "Buka Kunci Posisi" else "Kunci Posisi", "#C084FC") {
+            locked = !locked
+            rebuildMappingOverlays()
+            refreshPanelButtons()
+        }
+        addBtn(if (overlaysVisible) "Sembunyikan Tombol" else "Tampilkan Tombol", "#94A3B8") {
+            overlaysVisible = !overlaysVisible
+            rebuildMappingOverlays()
+            refreshPanelButtons()
+        }
+        addBtn("Simpan Posisi Profil", "#34D399") {
+            saveUpdatedPositionsToProfile()
+            panelExpanded = false
+            panel.visibility = View.GONE
+        }
+        addBtn("Buka Editor NEXORA", "#A78BFA") {
+            val launch = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            }
+            runCatching { startActivity(launch) }
+        }
+        addBtn("STOP Darurat", "#FB7185") {
+            TouchMappingService.emergencyDisable()
+            stopSelf()
+        }
+    }
+
+    private fun clearMappingOverlays() {
+        val wm = windowManager ?: return
+        for ((view, _) in mappingViews) {
+            runCatching { wm.removeView(view) }
+        }
+        mappingViews.clear()
+    }
+
+    private fun rebuildMappingOverlays() {
+        clearMappingOverlays()
+        if (!overlaysVisible) return
+        val wm = windowManager ?: return
+
+        val screenW = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+        val screenH = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+
+        for (i in currentNodes.indices) {
+            val node = currentNodes[i]
+            val isStick = node.type == MappingType.WASD || node.type == MappingType.JOYSTICK
+            val sizePx = if (isStick) {
+                dp((node.radiusPx * 1.4f).toInt().coerceIn(72, 168))
+            } else {
+                dp(node.sizePx.toInt().coerceIn(36, 96))
+            }
+
+            val interactive = editMode && !locked && !node.locked
+            val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            val flags = if (interactive) {
+                baseFlags
+            } else {
+                baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
+
+            val center = mappingEngine.toScreenPoint(node, screenW, screenH)
+            val lp = WindowManager.LayoutParams(
+                sizePx,
+                sizePx,
+                overlayWindowType(),
+                flags,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = (center.first - sizePx / 2f).toInt().coerceIn(0, (screenW - sizePx).coerceAtLeast(0))
+                y = (center.second - sizePx / 2f).toInt().coerceIn(0, (screenH - sizePx).coerceAtLeast(0))
+            }
+
+            val parsedColor = runCatching { Color.parseColor(node.colorHex) }
+                .getOrDefault(Color.parseColor("#A855F7"))
+
+            val view = TextView(this).apply {
+                text = when {
+                    isStick -> "WASD"
+                    node.type == MappingType.RAPID_TAP -> "\${node.keyBinding}×"
+                    node.keyBinding.isNotBlank() -> node.keyBinding
+                    else -> node.label.take(3)
+                }
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isStick) 10f else 11.5f)
+                alpha = node.opacity.coerceIn(0.15f, 1.0f)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(if (isStick) Color.parseColor("#44090B1C") else Color.parseColor("#88090B1C"))
+                    setStroke(dp(if (interactive) 2 else 1), parsedColor)
+                }
+            }
+
+            if (interactive) {
+                val nodeIndex = i
+                var startX = 0
+                var startY = 0
+                var touchX = 0f
+                var touchY = 0f
+                view.setOnTouchListener { _, event ->
+                    when (event.action) {
+                        MotionEvent.ACTION_DOWN -> {
+                            startX = lp.x
+                            startY = lp.y
+                            touchX = event.rawX
+                            touchY = event.rawY
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val nx = (startX + (event.rawX - touchX).toInt())
+                                .coerceIn(0, (screenW - sizePx).coerceAtLeast(0))
+                            val ny = (startY + (event.rawY - touchY).toInt())
+                                .coerceIn(0, (screenH - sizePx).coerceAtLeast(0))
+                            lp.x = nx
+                            lp.y = ny
+                            runCatching { wm.updateViewLayout(view, lp) }
+                            val xPct = ((nx + sizePx / 2f) / screenW.toFloat()) * 100f
+                            val yPct = ((ny + sizePx / 2f) / screenH.toFloat()) * 100f
+                            currentNodes[nodeIndex] = currentNodes[nodeIndex].copy(
+                                xPercent = mappingEngine.clampPercent(xPct),
+                                yPercent = mappingEngine.clampPercent(yPct),
+                            )
+                            true
+                        }
+                        else -> false
+                    }
+                }
+            }
+
+            runCatching {
+                wm.addView(view, lp)
+                mappingViews.add(view to lp)
+            }
         }
     }
 
@@ -1031,12 +1496,12 @@ class OverlayManager : Service() {
         ).toInt()
 
     override fun onDestroy() {
-        rootView?.let { v -> runCatching { windowManager?.removeView(v) } }
-        rootView = null
-        statusLabel = null
-        controlsContainer = null
+        clearMappingOverlays()
+        bubbleView?.let { v -> runCatching { windowManager?.removeView(v) } }
+        bubbleView = null
+        panelView = null
+        bubbleParams = null
         windowManager = null
-        params = null
         isRunning = false
         super.onDestroy()
     }
@@ -1044,16 +1509,81 @@ class OverlayManager : Service() {
     companion object {
         private const val ACTION_STOP = "com.nexora.desktop.keymapper.STOP"
         private const val ACTION_UPDATE_PROFILE = "com.nexora.desktop.keymapper.UPDATE_PROFILE"
+        private const val ACTION_UPDATE_PROFILE_JSON = "com.nexora.desktop.keymapper.UPDATE_PROFILE_JSON"
+        private const val ACTION_SET_EDIT_MODE = "com.nexora.desktop.keymapper.SET_EDIT_MODE"
+        private const val ACTION_SET_LOCKED = "com.nexora.desktop.keymapper.SET_LOCKED"
         private const val EXTRA_PROFILE_NAME = "profile_name"
+        private const val EXTRA_PROFILE_JSON = "profile_json"
+        private const val EXTRA_EDIT_MODE = "edit_mode"
+        private const val EXTRA_LOCKED = "locked"
 
         @Volatile
         var isRunning: Boolean = false
             private set
 
-        fun start(context: Context, profileName: String): Boolean {
-            if (!Settings.canDrawOverlays(context)) return false
+        fun hasOverlayPermission(context: Context): Boolean =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Settings.canDrawOverlays(context)
+            } else {
+                true
+            }
+
+        fun openOverlayPermissionSettings(context: Context): Boolean = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:\${context.packageName}")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                true
+            } else {
+                true
+            }
+        }.getOrDefault(false)
+
+        fun start(context: Context, profileName: String, profileJson: String = ""): Boolean {
+            if (!hasOverlayPermission(context)) return false
             val intent = Intent(context, OverlayManager::class.java).apply {
                 putExtra(EXTRA_PROFILE_NAME, profileName)
+                if (profileJson.isNotBlank()) putExtra(EXTRA_PROFILE_JSON, profileJson)
+            }
+            return runCatching {
+                context.startService(intent)
+                true
+            }.getOrDefault(false)
+        }
+
+        fun updateProfileJson(context: Context, profileJson: String): Boolean {
+            if (!hasOverlayPermission(context)) return false
+            val intent = Intent(context, OverlayManager::class.java).apply {
+                action = ACTION_UPDATE_PROFILE_JSON
+                putExtra(EXTRA_PROFILE_JSON, profileJson)
+            }
+            return runCatching {
+                context.startService(intent)
+                true
+            }.getOrDefault(false)
+        }
+
+        fun setEditMode(context: Context, editing: Boolean): Boolean {
+            if (!isRunning) return false
+            val intent = Intent(context, OverlayManager::class.java).apply {
+                action = ACTION_SET_EDIT_MODE
+                putExtra(EXTRA_EDIT_MODE, editing)
+            }
+            return runCatching {
+                context.startService(intent)
+                true
+            }.getOrDefault(false)
+        }
+
+        fun setLocked(context: Context, locked: Boolean): Boolean {
+            if (!isRunning) return false
+            val intent = Intent(context, OverlayManager::class.java).apply {
+                action = ACTION_SET_LOCKED
+                putExtra(EXTRA_LOCKED, locked)
             }
             return runCatching {
                 context.startService(intent)

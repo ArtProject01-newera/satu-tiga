@@ -3,11 +3,14 @@ import type { NexoraAndroidBridge } from './applicationLaunchManager';
 export type KeyMappingType =
   | 'tap'
   | 'hold'
+  | 'rapid_tap'
   | 'wasd'
   | 'joystick'
   | 'mouse'
   | 'action'
   | 'scroll';
+
+export type KeymapOrientation = 'landscape' | 'portrait';
 
 export type KeymapPresetId = 'fps' | 'moba' | 'rpg' | 'racing' | 'custom';
 
@@ -32,6 +35,10 @@ export interface KeymapNode {
   colorHex: string;
   layerOrder: number;
   holdMode?: 'tap' | 'long_press' | 'hold_release';
+  rapidTapIntervalMs?: number;
+  deadZone?: number;
+  sensitivity?: number;
+  locked?: boolean;
 }
 
 export interface KeymapGameSettings {
@@ -46,6 +53,8 @@ export interface KeymapGameSettings {
   overlayTransparency: number;
   autoSave: boolean;
   pointerLockEnabled: boolean;
+  lockButtons: boolean;
+  orientation: KeymapOrientation;
 }
 
 export interface KeymapProfile {
@@ -59,6 +68,19 @@ export interface KeymapProfile {
   isTemplate?: boolean;
   inputCompatibilityNote?: string;
   updatedAtMs: number;
+}
+
+export interface KeymapperCompatibilityInfo {
+  androidVersion: string;
+  sdkInt: number;
+  overlaySupported: boolean;
+  overlayPermissionGranted: boolean;
+  gestureDispatchSupported: boolean;
+  continuousHoldSupported: boolean;
+  accessibilityEnabled: boolean;
+  rootRequired: boolean;
+  architectureNote: string;
+  isNativeAndroid: boolean;
 }
 
 export interface DetectedInputDevice {
@@ -92,7 +114,16 @@ export const DEFAULT_KEYMAP_SETTINGS: KeymapGameSettings = {
   overlayTransparency: 0.9,
   autoSave: true,
   pointerLockEnabled: false,
+  lockButtons: false,
+  orientation: 'landscape',
 };
+
+export const RAPID_TAP_MIN_MS = 40;
+export const RAPID_TAP_MAX_MS = 1000;
+export const RAPID_TAP_DEFAULT_MS = 120;
+export const JOYSTICK_DEADZONE_MIN = 0.05;
+export const JOYSTICK_DEADZONE_MAX = 0.45;
+export const JOYSTICK_DEADZONE_DEFAULT = 0.15;
 
 export const NODE_COLOR_PALETTE = [
   '#a855f7', // Neon Purple
@@ -116,6 +147,57 @@ export function clampButtonSize(value: number): number {
 export function clampOpacity(value: number): number {
   if (!Number.isFinite(value)) return 0.88;
   return Math.max(0.2, Math.min(1, Math.round(value * 100) / 100));
+}
+
+export function clampRapidTapIntervalMs(value: number): number {
+  if (!Number.isFinite(value)) return RAPID_TAP_DEFAULT_MS;
+  return Math.max(RAPID_TAP_MIN_MS, Math.min(RAPID_TAP_MAX_MS, Math.round(value)));
+}
+
+export function clampDeadZone(value: number): number {
+  if (!Number.isFinite(value)) return JOYSTICK_DEADZONE_DEFAULT;
+  return Math.max(
+    JOYSTICK_DEADZONE_MIN,
+    Math.min(JOYSTICK_DEADZONE_MAX, Math.round(value * 100) / 100)
+  );
+}
+
+export function clampSensitivity(value: number): number {
+  if (!Number.isFinite(value)) return 1.0;
+  return Math.max(0.3, Math.min(2.5, Math.round(value * 100) / 100));
+}
+
+export function computeJoystickVector(
+  node: KeymapNode,
+  pressedKeys: Set<string>,
+  globalSensitivity = 1.0
+): { x: number; y: number; active: boolean; magnitude: number } {
+  const up = node.secondaryKeys?.up ?? 'W';
+  const down = node.secondaryKeys?.down ?? 'S';
+  const left = node.secondaryKeys?.left ?? 'A';
+  const right = node.secondaryKeys?.right ?? 'D';
+
+  let rawX = 0;
+  let rawY = 0;
+  if (pressedKeys.has(up)) rawY -= 1;
+  if (pressedKeys.has(down)) rawY += 1;
+  if (pressedKeys.has(left)) rawX -= 1;
+  if (pressedKeys.has(right)) rawX += 1;
+
+  const mag = Math.hypot(rawX, rawY);
+  const deadZone = clampDeadZone(node.deadZone ?? JOYSTICK_DEADZONE_DEFAULT);
+  if (mag === 0 || mag < deadZone) {
+    return { x: 0, y: 0, active: false, magnitude: 0 };
+  }
+
+  const sens = clampSensitivity((node.sensitivity ?? 1.0) * globalSensitivity);
+  const scaled = Math.min(1, ((mag - deadZone) / (1 - deadZone)) * sens);
+  return {
+    x: (rawX / mag) * scaled,
+    y: (rawY / mag) * scaled,
+    active: true,
+    magnitude: scaled,
+  };
 }
 
 export function normalizeKeyboardEventKey(e: {
@@ -674,6 +756,21 @@ export function createNodeByType(
         layerOrder: baseOrder,
         holdMode: 'hold_release',
       };
+    case 'rapid_tap':
+      return {
+        id,
+        type,
+        label: 'Rapid Tap',
+        keyBinding: 'J',
+        xPercent: jitterX,
+        yPercent: jitterY,
+        sizePx: 54,
+        opacity: 0.9,
+        colorHex: '#f59e0b',
+        layerOrder: baseOrder,
+        holdMode: 'tap',
+        rapidTapIntervalMs: RAPID_TAP_DEFAULT_MS,
+      };
     case 'scroll':
       return {
         id,
@@ -721,7 +818,16 @@ export function createNodeByType(
 export function sanitizeKeymapNode(raw: unknown, idx: number): KeymapNode | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const obj = raw as Record<string, unknown>;
-  const validTypes: KeyMappingType[] = ['tap', 'hold', 'wasd', 'joystick', 'mouse', 'action', 'scroll'];
+  const validTypes: KeyMappingType[] = [
+    'tap',
+    'hold',
+    'rapid_tap',
+    'wasd',
+    'joystick',
+    'mouse',
+    'action',
+    'scroll',
+  ];
   const type = validTypes.includes(obj.type as KeyMappingType) ? (obj.type as KeyMappingType) : 'tap';
   const colorRaw = typeof obj.colorHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(obj.colorHex)
     ? obj.colorHex
@@ -762,6 +868,17 @@ export function sanitizeKeymapNode(raw: unknown, idx: number): KeymapNode | null
       obj.holdMode === 'long_press' || obj.holdMode === 'hold_release' || obj.holdMode === 'tap'
         ? obj.holdMode
         : 'tap',
+    rapidTapIntervalMs:
+      type === 'rapid_tap' || obj.rapidTapIntervalMs !== undefined
+        ? clampRapidTapIntervalMs(Number(obj.rapidTapIntervalMs ?? RAPID_TAP_DEFAULT_MS))
+        : undefined,
+    deadZone:
+      type === 'wasd' || type === 'joystick' || obj.deadZone !== undefined
+        ? clampDeadZone(Number(obj.deadZone ?? JOYSTICK_DEADZONE_DEFAULT))
+        : undefined,
+    sensitivity:
+      obj.sensitivity !== undefined ? clampSensitivity(Number(obj.sensitivity)) : undefined,
+    locked: Boolean(obj.locked),
   };
 }
 
@@ -822,6 +939,8 @@ export function sanitizeKeymapProfile(raw: unknown): KeymapProfile | null {
       overlayTransparency: clampOpacity(Number(rawSettings.overlayTransparency ?? 0.9)),
       autoSave: rawSettings.autoSave !== false,
       pointerLockEnabled: Boolean(rawSettings.pointerLockEnabled),
+      lockButtons: Boolean(rawSettings.lockButtons),
+      orientation: rawSettings.orientation === 'portrait' ? 'portrait' : 'landscape',
     },
     isTemplate: Boolean(obj.isTemplate),
     inputCompatibilityNote:
@@ -895,6 +1014,54 @@ export function parseDetectedInputDevicesJson(rawJson: string): DetectedInputDev
     return results;
   } catch {
     return [];
+  }
+}
+
+export function getDefaultCompatibilityInfo(): KeymapperCompatibilityInfo {
+  return {
+    androidVersion: 'Browser Preview (non-Android)',
+    sdkInt: 0,
+    overlaySupported: false,
+    overlayPermissionGranted: false,
+    gestureDispatchSupported: false,
+    continuousHoldSupported: false,
+    accessibilityEnabled: false,
+    rootRequired: false,
+    architectureNote:
+      'Pratinjau web mendukung editor layout, drag-and-drop, keyboard/mouse tester, dan penyimpanan profil. Overlay WindowManager (Android 5.0+/8.0+) dan dispatchGesture AccessibilityService (Android 7.0+) berjalan penuh pada APK Android nyata.',
+    isNativeAndroid: false,
+  };
+}
+
+export function parseCompatibilityInfoJson(rawJson: string): KeymapperCompatibilityInfo {
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<KeymapperCompatibilityInfo> & {
+      androidRelease?: unknown;
+    };
+    if (!parsed || typeof parsed !== 'object') return getDefaultCompatibilityInfo();
+    const version =
+      typeof parsed.androidVersion === 'string'
+        ? parsed.androidVersion
+        : typeof parsed.androidRelease === 'string'
+          ? `Android ${parsed.androidRelease}`
+          : 'Unknown';
+    return {
+      androidVersion: version,
+      sdkInt: typeof parsed.sdkInt === 'number' && Number.isFinite(parsed.sdkInt) ? parsed.sdkInt : 0,
+      overlaySupported: Boolean(parsed.overlaySupported),
+      overlayPermissionGranted: Boolean(parsed.overlayPermissionGranted),
+      gestureDispatchSupported: Boolean(parsed.gestureDispatchSupported),
+      continuousHoldSupported: Boolean(parsed.continuousHoldSupported),
+      accessibilityEnabled: Boolean(parsed.accessibilityEnabled),
+      rootRequired: Boolean(parsed.rootRequired),
+      architectureNote:
+        typeof parsed.architectureNote === 'string'
+          ? parsed.architectureNote
+          : getDefaultCompatibilityInfo().architectureNote,
+      isNativeAndroid: Boolean(parsed.isNativeAndroid ?? true),
+    };
+  } catch {
+    return getDefaultCompatibilityInfo();
   }
 }
 

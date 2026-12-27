@@ -1,18 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  RAPID_TAP_DEFAULT_MS,
+  RAPID_TAP_MAX_MS,
+  RAPID_TAP_MIN_MS,
   buildPresetNodes,
   clampButtonSize,
   clampCoordPercent,
+  clampDeadZone,
   clampOpacity,
+  clampRapidTapIntervalMs,
+  clampSensitivity,
+  computeJoystickVector,
   createNodeByType,
   createStarterProfiles,
   detectKeyConflicts,
   duplicateNode,
   exportProfileJson,
   formatKeyBadge,
+  getDefaultCompatibilityInfo,
   importProfileJson,
   normalizeKeyboardEventKey,
+  parseCompatibilityInfoJson,
   parseDetectedInputDevicesJson,
   reorderNodeLayer,
   sanitizeKeymapProfile,
@@ -176,3 +185,111 @@ test('parses real detected input devices JSON without inventing fake devices', (
   assert.equal(devices[0].name, 'USB Gaming Keyboard');
   assert.equal(devices[0].transport, 'USB OTG');
 });
+
+test('creates rapid_tap node and clamps interval safely to [40, 1000] ms', () => {
+  const rapid = createNodeByType('rapid_tap', 0);
+  assert.equal(rapid.type, 'rapid_tap');
+  assert.equal(rapid.keyBinding, 'J');
+  assert.equal(rapid.rapidTapIntervalMs, RAPID_TAP_DEFAULT_MS);
+  assert.equal(clampRapidTapIntervalMs(5), RAPID_TAP_MIN_MS);
+  assert.equal(clampRapidTapIntervalMs(5000), RAPID_TAP_MAX_MS);
+  assert.equal(clampRapidTapIntervalMs(250), 250);
+});
+
+test('computes normalized analog joystick vector with dead zone and sensitivity', () => {
+  assert.equal(clampDeadZone(0.001), 0.05);
+  assert.equal(clampDeadZone(0.9), 0.45);
+  assert.equal(clampSensitivity(0.05), 0.3);
+  assert.equal(clampSensitivity(10), 2.5);
+
+  const stick = { ...createNodeByType('joystick', 0), deadZone: 0.15, sensitivity: 1.0 };
+
+  const idle = computeJoystickVector(stick, new Set());
+  assert.equal(idle.active, false);
+  assert.equal(idle.magnitude, 0);
+
+  const up = computeJoystickVector(stick, new Set(['W']));
+  assert.equal(up.active, true);
+  assert.ok(up.y < -0.95);
+  assert.equal(up.x, 0);
+
+  const diag = computeJoystickVector(stick, new Set(['W', 'D']));
+  assert.equal(diag.active, true);
+  assert.ok(diag.x > 0.65 && diag.x < 0.75);
+  assert.ok(diag.y < -0.65 && diag.y > -0.75);
+  assert.ok(Math.abs(Math.hypot(diag.x, diag.y) - 1) < 0.01);
+});
+
+test('preserves and sanitizes orientation, lockButtons, rapidTapIntervalMs, and per-node lock', () => {
+  const clean = sanitizeKeymapProfile({
+    id: 'octo-1',
+    gameName: 'Octopus Test',
+    presetMode: 'fps',
+    settings: {
+      lockButtons: true,
+      orientation: 'portrait',
+    },
+    nodes: [
+      {
+        id: 'rt1',
+        type: 'rapid_tap',
+        label: 'Fire',
+        keyBinding: 'J',
+        xPercent: 80,
+        yPercent: 70,
+        sizePx: 54,
+        opacity: 0.9,
+        colorHex: '#f59e0b',
+        rapidTapIntervalMs: 10,
+        locked: true,
+      },
+      {
+        id: 'joy1',
+        type: 'joystick',
+        label: 'Stick',
+        keyBinding: 'WASD',
+        xPercent: 20,
+        yPercent: 70,
+        sizePx: 56,
+        opacity: 0.9,
+        colorHex: '#6366f1',
+        deadZone: 0.8,
+        sensitivity: 4.5,
+      },
+    ],
+  });
+  assert.ok(clean);
+  assert.equal(clean.settings.lockButtons, true);
+  assert.equal(clean.settings.orientation, 'portrait');
+  assert.equal(clean.nodes[0].rapidTapIntervalMs, RAPID_TAP_MIN_MS);
+  assert.equal(clean.nodes[0].locked, true);
+  assert.equal(clean.nodes[1].deadZone, 0.45);
+  assert.equal(clean.nodes[1].sensitivity, 2.5);
+});
+
+test('parses Android compatibility JSON from Kotlin (androidRelease) and falls back safely', () => {
+  const fallback = parseCompatibilityInfoJson('invalid-json');
+  assert.deepEqual(fallback, getDefaultCompatibilityInfo());
+
+  const parsed = parseCompatibilityInfoJson(
+    JSON.stringify({
+      androidRelease: '14',
+      sdkInt: 34,
+      overlaySupported: true,
+      overlayPermissionGranted: true,
+      gestureDispatchSupported: true,
+      continuousHoldSupported: true,
+      accessibilityEnabled: false,
+      rootRequired: false,
+      architectureNote: 'Android 14 OK',
+    })
+  );
+  assert.equal(parsed.androidVersion, 'Android 14');
+  assert.equal(parsed.sdkInt, 34);
+  assert.equal(parsed.overlayPermissionGranted, true);
+  assert.equal(parsed.continuousHoldSupported, true);
+  assert.equal(parsed.accessibilityEnabled, false);
+  assert.equal(parsed.rootRequired, false);
+  assert.equal(parsed.isNativeAndroid, true);
+});
+
