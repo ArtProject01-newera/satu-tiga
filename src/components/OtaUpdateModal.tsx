@@ -57,13 +57,15 @@ export function getInstallStatusLabel(
 ): string {
   switch (phase) {
     case 'checking':
-      return isId ? 'Memeriksa pembaruan...' : 'Checking for updates...';
+      return isId
+        ? 'Memeriksa Debug Build di GitHub Actions Artifacts...'
+        : 'Checking GitHub Actions Artifacts for Debug Builds...';
     case 'up_to_date':
-      return isId ? 'Sudah versi terbaru' : 'Up to date';
+      return isId ? 'Sudah Debug Build terbaru' : 'Latest Debug Build installed';
     case 'update_available':
-      return isId ? 'Siap diunduh' : 'Ready to download';
+      return isId ? 'Debug Build siap diunduh' : 'Debug Build ready to download';
     case 'downloading':
-      return isId ? 'Mengunduh APK di latar belakang...' : 'Downloading APK in background...';
+      return isId ? 'Mengunduh APK debug...' : 'Downloading debug APK...';
     case 'paused':
       return isId ? 'Unduhan dijeda' : 'Download paused';
     case 'cancelled':
@@ -72,32 +74,50 @@ export function getInstallStatusLabel(
       return isId ? 'Unduhan selesai' : 'Download complete';
     case 'verifying':
       return isId
-        ? 'Memverifikasi SHA-256 & tanda tangan digital...'
-        : 'Verifying SHA-256 & signing certificate...';
+        ? 'Memverifikasi ukuran, SHA-256, applicationId & signing certificate...'
+        : 'Verifying size, SHA-256, applicationId & signing certificate...';
     case 'verified':
       return isId ? 'Verifikasi keamanan lolos' : 'Security verification passed';
     case 'permission_required':
-      return isId ? 'Perlu izin Install Unknown Apps' : 'Install Unknown Apps permission required';
+      return isId
+        ? 'Perlu izin Install Unknown Apps'
+        : 'Install Unknown Apps permission required';
     case 'awaiting_confirmation':
       return isId
-        ? 'Menunggu konfirmasi dialog resmi Android'
-        : 'Awaiting official Android install confirmation';
+        ? 'Menunggu konfirmasi Android PackageInstaller'
+        : 'Awaiting Android PackageInstaller confirmation';
     case 'installing':
-      return isId ? 'Memasang pembaruan...' : 'Installing update...';
+      return isId ? 'Memasang Debug APK...' : 'Installing Debug APK...';
     case 'installed':
       return isId
-        ? 'Pembaruan berhasil dipasang (data pengguna aman)'
-        : 'Update installed (user data preserved)';
+        ? 'Debug Update berhasil dipasang (data pengguna aman)'
+        : 'Debug Update installed (user data preserved)';
     case 'install_cancelled':
       return isId ? 'Instalasi dibatalkan oleh pengguna' : 'Installation cancelled by user';
     case 'install_failed':
       return isId ? 'Pemasangan gagal' : 'Installation failed';
     case 'error':
+      if (event?.errorCode === 'NOT_FOUND') {
+        return 'Debug Build belum tersedia';
+      }
+      if (event?.errorCode === 'ARTIFACT_EXPIRED') {
+        return isId ? 'Artifact sudah kedaluwarsa' : 'Artifact expired';
+      }
+      if (event?.errorCode === 'AUTH_REQUIRED') {
+        return isId
+          ? 'Autentikasi proxy diperlukan'
+          : 'Backend proxy authentication required';
+      }
       if (event?.errorCode === 'SHA256_MISMATCH') {
         return isId ? 'SHA-256 tidak cocok (file ditolak)' : 'SHA-256 mismatch (rejected)';
       }
       if (event?.errorCode === 'SIGNATURE_MISMATCH') {
-        return isId ? 'Tanda tangan APK berbeda (ditolak)' : 'Signing certificate mismatch (rejected)';
+        return isId
+          ? 'Signing certificate berbeda (ditolak)'
+          : 'Signing certificate mismatch (rejected)';
+      }
+      if (event?.errorCode === 'PACKAGE_MISMATCH') {
+        return isId ? 'applicationId tidak cocok' : 'applicationId mismatch';
       }
       if (event?.errorCode === 'INSUFFICIENT_STORAGE') {
         return isId ? 'Penyimpanan tidak cukup' : 'Insufficient storage';
@@ -105,22 +125,19 @@ export function getInstallStatusLabel(
       if (event?.errorCode === 'OFFLINE') {
         return isId ? 'Tidak ada koneksi internet' : 'No internet connection';
       }
-      if (event?.errorCode === 'NOT_FOUND') {
-        return isId ? 'Rilis publik belum tersedia' : 'Public release unavailable';
-      }
       if (event?.errorCode === 'RATE_LIMITED') {
-        return isId ? 'Batas GitHub API tercapai' : 'GitHub API rate limit reached';
+        return isId ? 'Batas GitHub Actions API tercapai' : 'GitHub Actions API rate limit reached';
       }
       if (event?.errorCode === 'ABI_MISMATCH') {
-        return isId ? 'APK tidak cocok dengan arsitektur perangkat' : 'APK ABI mismatch';
+        return isId ? 'APK tidak cocok dengan Device ABI' : 'APK ABI mismatch';
       }
       if (event?.errorCode === 'INVALID_APK' || event?.errorCode === 'INVALID_METADATA') {
-        return isId ? 'Aset/metadata rilis tidak valid' : 'Invalid release asset/metadata';
+        return isId ? 'Metadata version.json / APK tidak valid' : 'Invalid version.json / APK';
       }
       if (event?.errorCode === 'SHA256_MISSING') {
         return isId ? 'Checksum SHA-256 tidak tersedia' : 'SHA-256 checksum missing';
       }
-      return isId ? 'Terjadi kendala pembaruan' : 'Update error';
+      return isId ? 'Terjadi kendala Debug OTA' : 'Debug OTA error';
     default:
       return isId ? 'Menunggu tindakan' : 'Idle';
   }
@@ -130,7 +147,6 @@ export function OtaUpdateModal({
   isOpen,
   language,
   appInfo,
-  channel,
   phase,
   versionRelation,
   update,
@@ -176,14 +192,16 @@ export function OtaUpdateModal({
       : progress.totalBytes > 0
         ? formatBytes(progress.totalBytes)
         : '—';
-  const releaseDateLabel = formatReleaseDate(update?.publishedAt, language);
+  const buildDateLabel = formatReleaseDate(update?.buildDate, language);
+  const expiresLabel = update?.expiresAt ? formatReleaseDate(update.expiresAt, language) : '—';
   const isDowngrade = versionRelation === 'downgrade';
+  const noArtifact = phase === 'error' && errorCode === 'NOT_FOUND';
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="NEXORA Update Available"
+      aria-label="NEXORA Debug OTA Update"
       onClick={() => {
         if (!isMandatory && !isBusy) onClose();
       }}
@@ -191,7 +209,7 @@ export function OtaUpdateModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[520px] max-h-[90vh] overflow-y-auto rounded-3xl nexora-glass border border-white/25 dark:border-sky-300/25 shadow-2xl p-5 sm:p-6 text-slate-900 dark:text-slate-100 animate-nexora-pop"
+        className="w-full max-w-[540px] max-h-[90vh] overflow-y-auto rounded-3xl nexora-glass border border-white/25 dark:border-sky-300/25 shadow-2xl p-5 sm:p-6 text-slate-900 dark:text-slate-100 animate-nexora-pop"
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-3">
@@ -207,23 +225,24 @@ export function OtaUpdateModal({
             </div>
             <div className="min-w-0">
               <h2 className="text-base sm:text-lg font-bold leading-tight text-slate-900 dark:text-white">
-                {phase === 'up_to_date' && isDowngrade
-                  ? isId
-                    ? 'Versi Server Lebih Lama'
-                    : 'Server Version Is Older'
-                  : phase === 'up_to_date'
+                {noArtifact
+                  ? 'Debug Build belum tersedia'
+                  : phase === 'up_to_date' && isDowngrade
                     ? isId
-                      ? 'Sudah Versi Terbaru'
-                      : 'NEXORA Is Up to Date'
-                    : phase === 'installed'
+                      ? 'Debug Build Artifact Lebih Lama'
+                      : 'Artifact Debug Build Is Older'
+                    : phase === 'up_to_date'
                       ? isId
-                        ? 'NEXORA Berhasil Diperbarui'
-                        : 'NEXORA Update Installed'
-                      : 'NEXORA Update Available'}
+                        ? 'Sudah Debug Build Terbaru'
+                        : 'Up to Date'
+                      : phase === 'installed'
+                        ? isId
+                          ? 'Debug Update Berhasil Dipasang'
+                          : 'Debug Update Installed'
+                        : 'NEXORA Debug OTA Update'}
               </h2>
               <p className="text-[11.5px] text-slate-600 dark:text-slate-300 mt-0.5">
-                {channel === 'beta' ? 'Beta Channel' : 'Stable Channel'} · GitHub Releases
-                {isMandatory ? (isId ? ' · Pembaruan Wajib' : ' · Mandatory') : ''}
+                GitHub Actions Artifacts · {appInfo.repository}
               </p>
             </div>
           </div>
@@ -240,8 +259,8 @@ export function OtaUpdateModal({
           )}
         </div>
 
-        {/* Version Comparison & Size Cards */}
-        <div className="mt-4 grid grid-cols-3 gap-2.5 text-xs">
+        {/* Version Comparison Grid */}
+        <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
           <div className="rounded-2xl bg-white/55 dark:bg-slate-900/50 border border-slate-200/70 dark:border-white/10 p-3">
             <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
               Current Version
@@ -256,56 +275,65 @@ export function OtaUpdateModal({
 
           <div className="rounded-2xl bg-sky-500/10 dark:bg-sky-400/10 border border-sky-400/30 p-3">
             <div className="text-[10.5px] text-sky-700 dark:text-sky-300">
-              Latest Version
+              Latest Debug Version
             </div>
             <div className="font-mono font-semibold text-sky-900 dark:text-sky-100 mt-0.5 truncate">
               {update ? update.versionName : '—'}
             </div>
             <div className="text-[10px] font-mono text-sky-700/80 dark:text-sky-300/80">
-              {update ? `code ${update.versionCode}` : isId ? 'Belum tersedia' : 'Unavailable'}
+              {update ? `code ${update.versionCode}` : 'Debug Build belum tersedia'}
             </div>
           </div>
 
-          <div className="rounded-2xl bg-white/55 dark:bg-slate-900/50 border border-slate-200/70 dark:border-white/10 p-3">
+          <div className="rounded-2xl bg-white/55 dark:bg-slate-900/50 border border-slate-200/70 dark:border-white/10 p-3 col-span-2 sm:col-span-1">
             <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-              Ukuran APK
+              APK Size
             </div>
             <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5 truncate">
               {totalLabel}
             </div>
             <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
-              {update?.selectedAbi ?? appInfo.primaryAbi}
+              {update?.artifactName ?? 'NEXORA-debug'}
             </div>
           </div>
         </div>
 
-        {/* Device Architecture & Release Date */}
-        <div className="mt-2.5 grid grid-cols-2 gap-2.5 text-[11px]">
+        {/* Build Number, Build Date, Device ABI */}
+        <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
           <div className="rounded-xl bg-white/45 dark:bg-slate-900/40 border border-slate-200/60 dark:border-white/10 px-3 py-2 flex items-center justify-between gap-2">
-            <span className="text-slate-500 dark:text-slate-400">
-              {isId ? 'Arsitektur' : 'Architecture'}
+            <span className="text-slate-500 dark:text-slate-400">Build Number</span>
+            <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+              {update && update.buildNumber > 0 ? `#${update.buildNumber}` : '—'}
             </span>
+          </div>
+          <div className="rounded-xl bg-white/45 dark:bg-slate-900/40 border border-slate-200/60 dark:border-white/10 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-slate-500 dark:text-slate-400">Build Date</span>
+            <span className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
+              {buildDateLabel}
+            </span>
+          </div>
+          <div className="rounded-xl bg-white/45 dark:bg-slate-900/40 border border-slate-200/60 dark:border-white/10 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-slate-500 dark:text-slate-400">Device ABI</span>
             <span className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
               {appInfo.primaryAbi}
             </span>
           </div>
-          <div className="rounded-xl bg-white/45 dark:bg-slate-900/40 border border-slate-200/60 dark:border-white/10 px-3 py-2 flex items-center justify-between gap-2">
-            <span className="text-slate-500 dark:text-slate-400">
-              {isId ? 'Tanggal Rilis' : 'Release Date'}
-            </span>
-            <span className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
-              {releaseDateLabel}
-            </span>
-          </div>
         </div>
+
+        {update?.expiresAt && (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-1 text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+            <span>Commit metadata: {update.commitSHA ? update.commitSHA.slice(0, 7) : '—'}</span>
+            <span>Artifact expires: {expiresLabel}</span>
+          </div>
+        )}
 
         {isDowngrade && update && (
           <div className="mt-3 rounded-2xl border border-amber-400/45 bg-amber-500/12 px-3.5 py-2.5 text-[11.5px] text-amber-950 dark:text-amber-100 flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-300" />
             <span>
               {isId
-                ? `Peringatan downgrade: rilis ${update.versionName} (code ${update.versionCode}) lebih lama dari aplikasi terpasang (${appInfo.versionName}, code ${appInfo.versionCode}). Instalasi diblokir untuk menjaga data.`
-                : `Downgrade warning: release ${update.versionName} (code ${update.versionCode}) is older than the installed version (${appInfo.versionName}, code ${appInfo.versionCode}).`}
+                ? `Peringatan downgrade: Debug Build ${update.versionName} (code ${update.versionCode}) lebih lama dari aplikasi terpasang (${appInfo.versionName}, code ${appInfo.versionCode}). Instalasi diblokir agar data aman.`
+                : `Downgrade blocked: artifact version ${update.versionName} (code ${update.versionCode}) is older than installed (${appInfo.versionName}, code ${appInfo.versionCode}).`}
             </span>
           </div>
         )}
@@ -332,7 +360,7 @@ export function OtaUpdateModal({
           <div className="mt-4 rounded-2xl bg-white/60 dark:bg-slate-900/55 border border-slate-200/70 dark:border-white/10 p-3.5 space-y-2">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-slate-900 dark:text-white">
-                Progress Download
+                Download Progress
               </span>
               <span className="font-mono tabular-nums font-semibold text-sky-600 dark:text-sky-300">
                 {Math.min(100, Math.max(0, Math.round(progress.percent)))}%
@@ -371,7 +399,7 @@ export function OtaUpdateModal({
           <div className="flex items-center justify-between gap-2 font-semibold">
             <span className="inline-flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 shrink-0" />
-              Status Instalasi: {statusLabel}
+              {statusLabel}
             </span>
           </div>
           {statusMessage && <p className="text-[11.5px] leading-relaxed">{statusMessage}</p>}
@@ -385,12 +413,12 @@ export function OtaUpdateModal({
           )}
         </div>
 
-        {/* Non-native preview honesty note */}
+        {/* Honesty note */}
         {!appInfo.isNativeAndroid && (
           <p className="mt-3 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
             {isId
-              ? 'Mode preview web memeriksa metadata rilis GitHub secara langsung. Unduhan APK latar belakang, verifikasi tanda tangan, dan instalasi PackageInstaller dijalankan penuh di APK Android 10+.'
-              : 'Web preview checks live GitHub Release metadata. Background APK download, signing certificate verification, and PackageInstaller confirmation execute natively on Android 10+ APKs.'}
+              ? 'Mode preview web memeriksa GitHub Actions Artifacts melalui backend proxy aman (tanpa token di frontend/APK). Verifikasi signature & instalasi PackageInstaller dijalankan penuh di APK Android.'
+              : 'Web preview checks GitHub Actions Artifacts via the secure backend proxy (no token in frontend/APK). Signature verification & PackageInstaller execute natively on Android APKs.'}
           </p>
         )}
 
@@ -477,7 +505,7 @@ export function OtaUpdateModal({
                 className="h-9 px-4 rounded-xl nexora-accent-btn text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                {phase === 'update_available' ? 'Download Update' : 'Update Now'}
+                Download Debug Update
               </button>
             )}
 

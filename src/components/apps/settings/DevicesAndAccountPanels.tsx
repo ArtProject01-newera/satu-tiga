@@ -807,8 +807,8 @@ export function OsUpdatesPanel({
             title="Last Checked"
             description={
               isId
-                ? 'Sumber resmi: GitHub Releases (ArtProject01-newera/satu-tiga)'
-                : 'Official source: GitHub Releases (ArtProject01-newera/satu-tiga)'
+                ? 'Sumber resmi: GitHub Actions Artifacts (ArtProject01-newera/satu-tiga · tanpa GitHub Release)'
+                : 'Official source: GitHub Actions Artifacts (ArtProject01-newera/satu-tiga · no GitHub Release)'
             }
             right={
               <span className="font-mono text-[11.5px] text-slate-700 dark:text-slate-200">
@@ -820,8 +820,8 @@ export function OsUpdatesPanel({
             title="Auto Check Updates"
             description={
               isId
-                ? 'Periksa versi terbaru secara otomatis saat aplikasi dimulai tanpa mengunduh otomatis.'
-                : 'Automatically check for new releases at startup without downloading silently.'
+                ? 'Periksa Debug Build terbaru secara otomatis saat aplikasi dimulai tanpa mengunduh otomatis.'
+                : 'Automatically check for new Debug Builds at startup without downloading silently.'
             }
             right={
               <SettingsToggle
@@ -835,8 +835,8 @@ export function OsUpdatesPanel({
             title="Update Channel"
             description={
               isId
-                ? 'Pilih Stable untuk rilis terverifikasi atau Beta untuk prarilis terbaru.'
-                : 'Choose Stable for verified releases or Beta for early prereleases.'
+                ? 'Semua Debug OTA build diambil langsung dari artifact workflow NEXORA Debug OTA Build.'
+                : 'All Debug OTA builds come directly from NEXORA Debug OTA Build workflow artifacts.'
             }
             right={
               <SettingsSegmented<OtaChannel>
@@ -860,14 +860,14 @@ export function OsUpdatesPanel({
               {(
                 ota?.latestUpdate?.changelog ?? [
                   isId
-                    ? 'Sistem pembaruan OTA otomatis berbasis GitHub Releases dengan verifikasi SHA-256 & tanda tangan APK.'
-                    : 'Automatic OTA update system powered by GitHub Releases with SHA-256 & signing cert verification.',
+                    ? 'Sistem Debug OTA Updater berbasis GitHub Actions Artifacts tanpa GitHub Release (verifikasi SHA-256, applicationId & signing cert).'
+                    : 'Debug OTA Updater powered by GitHub Actions Artifacts without GitHub Releases (SHA-256, applicationId & signing cert verification).',
                   isId
-                    ? 'Browser Desktop paksa (Chrome Windows 11 UA & viewport >= 1280px).'
-                    : 'Force Desktop Browser mode (Chrome Windows 11 UA & >= 1280px viewport).',
+                    ? 'Akses artifact melalui backend proxy aman (tanpa menyimpan token GitHub di dalam APK).'
+                    : 'Artifact access via secure backend proxy (no GitHub token stored inside APK).',
                   isId
-                    ? 'Perbaikan akses file SAF Android 10+ dan dukungan instalasi PackageInstaller resmi.'
-                    : 'Android 10+ SAF file access fixes and official PackageInstaller session support.',
+                    ? 'Perbaikan akses file SAF Android 10+ dan instalasi PackageInstaller resmi tanpa menghapus data pengguna.'
+                    : 'Android 10+ SAF file access fixes and official PackageInstaller preserving user data.',
                 ]
               ).map((entry, idx) => (
                 <li key={idx}>{entry}</li>

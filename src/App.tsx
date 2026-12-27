@@ -752,8 +752,8 @@ export default function App() {
       setOtaRecoveryHint(undefined);
       setOtaStatusMsg(
         settings.language === 'id'
-          ? 'Memeriksa pembaruan terbaru dari GitHub Releases...'
-          : 'Checking GitHub Releases for updates...'
+          ? 'Memeriksa Debug Build terbaru dari GitHub Actions Artifacts...'
+          : 'Checking GitHub Actions Artifacts for Debug Builds...'
       );
       if (hasNativeOtaBridge()) {
         const started = window.NexoraAndroidBridge?.otaCheckForUpdates?.(targetChannel);
@@ -886,15 +886,30 @@ export default function App() {
       window.NexoraAndroidBridge.otaStartDownload(JSON.stringify(otaUpdate));
       return;
     }
+    if (!hasNativeOtaBridge() && otaUpdate.downloadUrl && /^\/api\/ota\/download\/\d+$/.test(otaUpdate.downloadUrl)) {
+      const a = document.createElement('a');
+      a.href = otaUpdate.downloadUrl;
+      a.download = otaUpdate.fileName || 'NEXORA-debug.apk';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setOtaStatusMsg(
+        settings.language === 'id'
+          ? 'Unduhan APK debug diminta melalui backend proxy aman. Verifikasi SHA-256, applicationId, signing certificate, dan instalasi PackageInstaller dijalankan penuh di APK Android.'
+          : 'Debug APK download requested via the secure backend proxy. SHA-256, applicationId, signing cert verification, and PackageInstaller execute natively on Android.'
+      );
+      return;
+    }
     setOtaPhase('error');
     setOtaErrorCode('DOWNLOAD_FAILED');
     setOtaStatusMsg(
       settings.language === 'id'
-        ? 'Unduhan & instalasi APK otomatis hanya tersedia di aplikasi Android NEXORA. Anda dapat mengunduh APK dari halaman GitHub Releases.'
-        : 'Automatic APK download & PackageInstaller run natively inside the NEXORA Android app. Download APKs directly from GitHub Releases in browser mode.'
+        ? 'Unduhan & instalasi Debug APK otomatis membutuhkan APK Android NEXORA yang terhubung ke backend proxy aman (tanpa token di APK).'
+        : 'Automatic Debug APK download & PackageInstaller run natively inside the NEXORA Android app connected to the secure backend proxy.'
     );
-    if (otaUpdate.htmlUrl) {
-      setOtaRecoveryHint(`GitHub Releases: ${otaUpdate.htmlUrl}`);
+    if (otaUpdate.runUrl) {
+      setOtaRecoveryHint(`GitHub Actions Run: ${otaUpdate.runUrl}`);
     }
   }, [otaUpdate, settings.language]);
 
@@ -913,7 +928,12 @@ export default function App() {
 
   const handleOtaLater = useCallback(() => {
     if (otaUpdate && !otaUpdate.mandatory) {
-      setOtaPrefs(saveOtaPrefs({ dismissedVersionCode: otaUpdate.versionCode }));
+      setOtaPrefs(
+        saveOtaPrefs({
+          dismissedVersionCode: otaUpdate.versionCode,
+          dismissedBuildNumber: otaUpdate.buildNumber,
+        })
+      );
     }
     setOtaModalOpen(false);
   }, [otaUpdate]);

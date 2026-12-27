@@ -1,28 +1,38 @@
 /**
- * NEXORA Full OTA Auto-Update Engine (shared Web Preview + Android WebView Bridge).
+ * NEXORA Debug OTA Updater Engine (GitHub Actions Artifacts — No GitHub Releases).
  *
- * Connected strictly to the real GitHub repository ArtProject01-newera/satu-tiga.
- * Enforces HTTPS-only GitHub hosts, SHA-256 verification, packageName & signing
- * certificate parity checks, storage safety reserve, and official Android
- * PackageInstaller confirmation (never silent install).
+ * Connected strictly to GitHub Actions Artifacts for ArtProject01-newera/satu-tiga
+ * through a secure backend proxy (/api/ota/*) so no GitHub Personal Access Token
+ * is ever embedded in the APK or frontend bundle.
  */
 
 export const NEXORA_OTA_REPO = 'ArtProject01-newera/satu-tiga';
-export const NEXORA_LATEST_RELEASE_API_URL = `https://api.github.com/repos/${NEXORA_OTA_REPO}/releases/latest`;
-export const NEXORA_ALL_RELEASES_API_URL = `https://api.github.com/repos/${NEXORA_OTA_REPO}/releases?per_page=15`;
+export const NEXORA_DEBUG_WORKFLOW_FILE = 'nexora-debug-ota.yml';
+export const NEXORA_DEBUG_WORKFLOW_NAME = 'NEXORA Debug OTA Build';
+export const NEXORA_ACTIONS_RUNS_API_URL = `https://api.github.com/repos/${NEXORA_OTA_REPO}/actions/workflows/${NEXORA_DEBUG_WORKFLOW_FILE}/runs?status=completed&per_page=15`;
+export const NEXORA_OTA_PROXY_LATEST_PATH = '/api/ota/latest-debug';
+export const NEXORA_OTA_PROXY_DOWNLOAD_PREFIX = '/api/ota/download/';
+
+export const NEXORA_DEBUG_ARTIFACT_NAMES = {
+  arm64: 'NEXORA-debug-arm64',
+  armv7: 'NEXORA-debug-armv7',
+  metadata: 'NEXORA-debug-metadata',
+} as const;
 
 export const DEFAULT_APP_PACKAGE_NAME = 'com.nexora.desktop';
+export const DEFAULT_DEBUG_PACKAGE_NAME = 'com.nexora.desktop.debug';
 export const DEFAULT_APP_VERSION_NAME = '0.2.0-desktop';
 export const DEFAULT_APP_VERSION_CODE = 2;
 
 export const OTA_STORAGE_RESERVE_BYTES = 32 * 1024 * 1024; // 32 MB reserve
-export const OTA_PREFS_STORAGE_KEY = 'nexora.ota.prefs.v1';
+export const OTA_PREFS_STORAGE_KEY = 'nexora.ota.debug.prefs.v2';
 
 export const ALLOWED_OTA_HOSTS = new Set<string>([
   'api.github.com',
   'github.com',
   'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
+  'pipelines.actions.githubusercontent.com',
+  'productionresultssa0.blob.core.windows.net',
 ]);
 
 export type OtaChannel = 'stable' | 'beta';
@@ -31,6 +41,8 @@ export type OtaErrorCode =
   | 'OFFLINE'
   | 'NETWORK_ERROR'
   | 'RATE_LIMITED'
+  | 'AUTH_REQUIRED'
+  | 'ARTIFACT_EXPIRED'
   | 'NOT_FOUND'
   | 'INVALID_METADATA'
   | 'BLOCKED_URL'
@@ -71,29 +83,39 @@ export type OtaPhase =
 
 export interface OtaAbiAsset {
   fileName: string;
+  artifactName?: string;
+  artifactId?: number;
   downloadUrl: string;
   sha256: string;
   sizeBytes: number;
+  expiresAt?: string;
 }
 
 export interface OtaUpdateMetadata {
   versionName: string;
   versionCode: number;
+  buildNumber: number;
+  commitSHA: string;
+  buildDate: string;
+  supportedABIs: string[];
+  artifactName: string;
+  artifactId?: number;
   downloadUrl: string;
   changelog: string[];
   mandatory: boolean;
   minSupportedVersion: number;
-  // Additive release metadata
   fileName?: string;
   sizeBytes?: number;
   sha256?: string;
   signatureSha256?: string;
-  channel?: OtaChannel;
+  applicationId?: string;
   selectedAbi?: string;
-  abis?: string[];
-  publishedAt?: string;
-  releaseName?: string;
-  htmlUrl?: string;
+  expiresAt?: string;
+  runId?: number;
+  runUrl?: string;
+  downloadAuthRequired?: boolean;
+  source?: 'github_actions_artifacts';
+  channel?: OtaChannel;
   assets?: Record<string, OtaAbiAsset>;
 }
 
@@ -101,12 +123,14 @@ export interface OtaAppInfo {
   packageName: string;
   versionName: string;
   versionCode: number;
+  buildNumber?: number;
   primaryAbi: string;
   supportedAbis: string[];
   signingCertSha256: string;
   availableStorageBytes: number;
   canRequestPackageInstalls: boolean;
   repository: string;
+  proxyUrl?: string;
   isNativeAndroid: boolean;
 }
 
@@ -115,6 +139,8 @@ export interface OtaPrefs {
   channel: OtaChannel;
   lastCheckedAt: string;
   dismissedVersionCode: number;
+  dismissedBuildNumber: number;
+  proxyUrl: string;
 }
 
 export interface OtaEventPayload {
@@ -180,6 +206,8 @@ export const DEFAULT_OTA_PREFS: OtaPrefs = {
   channel: 'stable',
   lastCheckedAt: '',
   dismissedVersionCode: -1,
+  dismissedBuildNumber: -1,
+  proxyUrl: '',
 };
 
 export function hasNativeOtaBridge(): boolean {
@@ -195,9 +223,10 @@ export function getOtaAppInfo(): OtaAppInfo {
       const parsed = JSON.parse(window.NexoraAndroidBridge.otaGetAppInfoJson()) as Partial<OtaAppInfo>;
       if (parsed && typeof parsed.versionName === 'string' && typeof parsed.versionCode === 'number') {
         return {
-          packageName: parsed.packageName || DEFAULT_APP_PACKAGE_NAME,
+          packageName: parsed.packageName || DEFAULT_DEBUG_PACKAGE_NAME,
           versionName: parsed.versionName,
           versionCode: parsed.versionCode,
+          buildNumber: typeof parsed.buildNumber === 'number' ? parsed.buildNumber : 0,
           primaryAbi: parsed.primaryAbi || 'arm64-v8a',
           supportedAbis: Array.isArray(parsed.supportedAbis) ? parsed.supportedAbis : ['arm64-v8a'],
           signingCertSha256: parsed.signingCertSha256 || '',
@@ -205,6 +234,7 @@ export function getOtaAppInfo(): OtaAppInfo {
             typeof parsed.availableStorageBytes === 'number' ? parsed.availableStorageBytes : 0,
           canRequestPackageInstalls: Boolean(parsed.canRequestPackageInstalls),
           repository: parsed.repository || NEXORA_OTA_REPO,
+          proxyUrl: typeof parsed.proxyUrl === 'string' ? parsed.proxyUrl : '',
           isNativeAndroid: true,
         };
       }
@@ -213,15 +243,17 @@ export function getOtaAppInfo(): OtaAppInfo {
     }
   }
   return {
-    packageName: DEFAULT_APP_PACKAGE_NAME,
+    packageName: DEFAULT_DEBUG_PACKAGE_NAME,
     versionName: DEFAULT_APP_VERSION_NAME,
     versionCode: DEFAULT_APP_VERSION_CODE,
+    buildNumber: 0,
     primaryAbi: 'arm64-v8a',
     supportedAbis: ['arm64-v8a', 'armeabi-v7a'],
     signingCertSha256: '',
     availableStorageBytes: 0,
     canRequestPackageInstalls: false,
     repository: NEXORA_OTA_REPO,
+    proxyUrl: '',
     isNativeAndroid: false,
   };
 }
@@ -270,17 +302,51 @@ function normalizeOtaPrefs(raw: Partial<OtaPrefs> | null | undefined): OtaPrefs 
       typeof raw?.dismissedVersionCode === 'number' && Number.isFinite(raw.dismissedVersionCode)
         ? raw.dismissedVersionCode
         : -1,
+    dismissedBuildNumber:
+      typeof raw?.dismissedBuildNumber === 'number' && Number.isFinite(raw.dismissedBuildNumber)
+        ? raw.dismissedBuildNumber
+        : -1,
+    proxyUrl: typeof raw?.proxyUrl === 'string' ? raw.proxyUrl.trim() : '',
   };
 }
 
-export function isAllowedOtaDownloadUrl(rawUrl: string): boolean {
+export function isAllowedOtaDownloadUrl(rawUrl: string, proxyBaseUrl?: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  // Safe same-origin backend proxy download route
+  if (/^\/api\/ota\/download\/\d{1,20}$/.test(trimmed)) {
+    return true;
+  }
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:') return false;
     const host = parsed.hostname.toLowerCase();
-    if (!ALLOWED_OTA_HOSTS.has(host)) return false;
-    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return false;
-    return true;
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '169.254.169.254' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return false;
+    }
+    if (proxyBaseUrl) {
+      try {
+        const proxyParsed = new URL(proxyBaseUrl);
+        if (proxyParsed.protocol === 'https:' && host === proxyParsed.hostname.toLowerCase()) {
+          return true;
+        }
+      } catch {
+        // ignore invalid proxy URL
+      }
+    }
+    if (ALLOWED_OTA_HOSTS.has(host)) return true;
+    if (host.endsWith('.actions.githubusercontent.com')) return true;
+    if (host.endsWith('.githubusercontent.com')) return true;
+    if (host.startsWith('productionresultssa') && host.endsWith('.blob.core.windows.net')) return true;
+    return false;
   } catch {
     return false;
   }
@@ -301,32 +367,31 @@ export function compareSemver(a: string, b: string): number {
 }
 
 export function compareOtaVersions(
-  current: { versionCode: number; versionName: string },
-  remote: { versionCode: number; versionName: string }
+  current: { versionCode: number; versionName: string; buildNumber?: number },
+  remote: { versionCode: number; versionName: string; buildNumber?: number }
 ): OtaVersionRelation {
-  if (!Number.isFinite(remote.versionCode) || remote.versionCode <= 0) return 'same';
+  if (!Number.isFinite(remote.versionCode) || remote.versionCode <= 0) {
+    return 'same';
+  }
   if (remote.versionCode > current.versionCode) return 'upgrade';
   if (remote.versionCode < current.versionCode) return 'downgrade';
   const sem = compareSemver(remote.versionName, current.versionName);
   if (sem > 0) return 'upgrade';
   if (sem < 0) return 'downgrade';
+  const curBuild = typeof current.buildNumber === 'number' ? current.buildNumber : 0;
+  const remBuild = typeof remote.buildNumber === 'number' ? remote.buildNumber : 0;
+  if (remBuild > 0 && curBuild > 0 && remBuild !== curBuild) {
+    return remBuild > curBuild ? 'upgrade' : 'downgrade';
+  }
+  if (remBuild > 0 && curBuild === 0) return 'upgrade';
   return 'same';
 }
 
 export function isRemoteVersionNewer(
-  current: { versionCode: number; versionName: string },
-  remote: { versionCode: number; versionName: string }
+  current: { versionCode: number; versionName: string; buildNumber?: number },
+  remote: { versionCode: number; versionName: string; buildNumber?: number }
 ): boolean {
   return compareOtaVersions(current, remote) === 'upgrade';
-}
-
-export function estimateVersionCodeFromTag(tag: string): number {
-  const clean = tag.replace(/^v/i, '').split('-')[0] || '0';
-  const parts = clean.split('.').map((n) => Number.parseInt(n, 10) || 0);
-  const major = parts[0] ?? 0;
-  const minor = parts[1] ?? 0;
-  const patch = parts[2] ?? 0;
-  return major * 10_000 + minor * 100 + patch;
 }
 
 export function formatReleaseDate(isoDate?: string, language: 'id' | 'en' = 'id'): string {
@@ -344,78 +409,135 @@ export function formatReleaseDate(isoDate?: string, language: 'id' | 'en' = 'id'
   }
 }
 
-export function parseUpdateMetadata(
+export function parseDebugVersionManifest(
   raw: unknown,
   preferredAbi = 'arm64-v8a',
-  fallbackChannel: OtaChannel = 'stable'
+  proxyBaseUrl?: string
 ): OtaUpdateMetadata | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
+  const abiKey = preferredAbi.toLowerCase().includes('v7') ? 'armeabi-v7a' : 'arm64-v8a';
+
   const versionName = typeof obj.versionName === 'string' ? obj.versionName.trim() : '';
-  const versionCode =
+  const rawCode =
     typeof obj.versionCode === 'number' && Number.isFinite(obj.versionCode)
       ? Math.floor(obj.versionCode)
       : Number.parseInt(String(obj.versionCode ?? ''), 10);
-  const baseUrl = typeof obj.downloadUrl === 'string' ? obj.downloadUrl.trim() : '';
+  const buildNumber =
+    typeof obj.buildNumber === 'number' && Number.isFinite(obj.buildNumber)
+      ? Math.floor(obj.buildNumber)
+      : Number.parseInt(String(obj.buildNumber ?? ''), 10);
+  const commitSHA = typeof obj.commitSHA === 'string' ? obj.commitSHA.trim() : '';
+  const buildDate = typeof obj.buildDate === 'string' ? obj.buildDate.trim() : '';
 
-  if (!versionName || !Number.isFinite(versionCode) || versionCode <= 0) return null;
+  // Reject commit SHA disguised as versionName or invalid versionCode/buildNumber
+  if (!versionName || /^[0-9a-f]{7,40}$/i.test(versionName)) return null;
+  if (!Number.isFinite(rawCode) || rawCode <= 0) return null;
+  if (!Number.isFinite(buildNumber) || buildNumber <= 0) return null;
 
-  const abiKey = preferredAbi.toLowerCase().includes('v7') ? 'armeabi-v7a' : 'arm64-v8a';
-  const rawAssets = obj.assets && typeof obj.assets === 'object' ? (obj.assets as Record<string, unknown>) : undefined;
+  const supportedABIs = Array.isArray(obj.supportedABIs)
+    ? obj.supportedABIs.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+    : ['arm64-v8a', 'armeabi-v7a'];
+
+  const rawArtifactName = obj.artifactName;
+  const artifactName =
+    typeof rawArtifactName === 'string' && rawArtifactName.trim()
+      ? rawArtifactName.trim()
+      : rawArtifactName && typeof rawArtifactName === 'object'
+        ? String(
+            (rawArtifactName as Record<string, unknown>)[abiKey] ||
+              (abiKey === 'armeabi-v7a' ? NEXORA_DEBUG_ARTIFACT_NAMES.armv7 : NEXORA_DEBUG_ARTIFACT_NAMES.arm64)
+          )
+        : abiKey === 'armeabi-v7a'
+          ? NEXORA_DEBUG_ARTIFACT_NAMES.armv7
+          : NEXORA_DEBUG_ARTIFACT_NAMES.arm64;
+
+  const rawAssets =
+    obj.artifacts && typeof obj.artifacts === 'object'
+      ? (obj.artifacts as Record<string, unknown>)
+      : obj.assets && typeof obj.assets === 'object'
+        ? (obj.assets as Record<string, unknown>)
+        : undefined;
   const normalizedAssets: Record<string, OtaAbiAsset> = {};
   if (rawAssets) {
     for (const [key, val] of Object.entries(rawAssets)) {
       if (!val || typeof val !== 'object') continue;
       const entry = val as Record<string, unknown>;
-      const url = typeof entry.downloadUrl === 'string' ? entry.downloadUrl.trim() : '';
-      if (!isAllowedOtaDownloadUrl(url)) continue;
+      const dl = typeof entry.downloadUrl === 'string' ? entry.downloadUrl.trim() : '';
+      if (dl && !isAllowedOtaDownloadUrl(dl, proxyBaseUrl)) continue;
       normalizedAssets[key] = {
-        fileName: typeof entry.fileName === 'string' ? entry.fileName : `NEXORA-${key}.apk`,
-        downloadUrl: url,
+        fileName:
+          typeof entry.fileName === 'string' && entry.fileName.trim()
+            ? entry.fileName.trim()
+            : key === 'armeabi-v7a'
+              ? 'NEXORA-debug-armv7.apk'
+              : 'NEXORA-debug-arm64.apk',
+        artifactName: typeof entry.artifactName === 'string' ? entry.artifactName : undefined,
+        artifactId: typeof entry.artifactId === 'number' ? entry.artifactId : undefined,
+        downloadUrl: dl,
         sha256: typeof entry.sha256 === 'string' ? entry.sha256.trim().toLowerCase() : '',
         sizeBytes: typeof entry.sizeBytes === 'number' && Number.isFinite(entry.sizeBytes) ? entry.sizeBytes : 0,
+        expiresAt: typeof entry.expiresAt === 'string' ? entry.expiresAt : undefined,
       };
     }
   }
 
-  const chosenAsset = normalizedAssets[abiKey];
-  const finalDownloadUrl = chosenAsset?.downloadUrl || baseUrl;
-  if (!isAllowedOtaDownloadUrl(finalDownloadUrl)) return null;
+  const chosen = normalizedAssets[abiKey];
+  const rawDownloadUrl = typeof obj.downloadUrl === 'string' ? obj.downloadUrl.trim() : '';
+  const finalDownloadUrl = chosen?.downloadUrl || rawDownloadUrl;
+  if (finalDownloadUrl && !isAllowedOtaDownloadUrl(finalDownloadUrl, proxyBaseUrl)) {
+    return null;
+  }
 
   const changelog = Array.isArray(obj.changelog)
     ? obj.changelog.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
     : [];
 
-  const minSupportedVersion =
-    typeof obj.minSupportedVersion === 'number' && Number.isFinite(obj.minSupportedVersion)
-      ? Math.floor(obj.minSupportedVersion)
-      : 1;
-
   return {
     versionName,
-    versionCode,
+    versionCode: rawCode,
+    buildNumber,
+    commitSHA,
+    buildDate,
+    supportedABIs,
+    artifactName: chosen?.artifactName || artifactName,
+    artifactId:
+      chosen?.artifactId ??
+      (typeof obj.artifactId === 'number' && Number.isFinite(obj.artifactId) ? obj.artifactId : undefined),
     downloadUrl: finalDownloadUrl,
-    changelog: changelog.length > 0 ? changelog : ['Perbaikan bug dan peningkatan stabilitas NEXORA.'],
-    mandatory: Boolean(obj.mandatory),
-    minSupportedVersion,
-    fileName: chosenAsset?.fileName || (typeof obj.fileName === 'string' ? obj.fileName : `NEXORA-${versionName}.apk`),
+    fileName:
+      chosen?.fileName ||
+      (typeof obj.fileName === 'string' && obj.fileName.trim()
+        ? obj.fileName.trim()
+        : abiKey === 'armeabi-v7a'
+          ? 'NEXORA-debug-armv7.apk'
+          : 'NEXORA-debug-arm64.apk'),
     sizeBytes:
-      chosenAsset?.sizeBytes ||
+      chosen?.sizeBytes ||
       (typeof obj.sizeBytes === 'number' && Number.isFinite(obj.sizeBytes) ? obj.sizeBytes : undefined),
     sha256:
-      chosenAsset?.sha256 ||
+      chosen?.sha256 ||
       (typeof obj.sha256 === 'string' ? obj.sha256.trim().toLowerCase() : undefined),
     signatureSha256:
       typeof obj.signatureSha256 === 'string'
         ? obj.signatureSha256.replace(/:/g, '').trim().toLowerCase()
         : undefined,
-    channel: obj.channel === 'beta' ? 'beta' : obj.channel === 'stable' ? 'stable' : fallbackChannel,
+    applicationId:
+      typeof obj.applicationId === 'string' && obj.applicationId.trim()
+        ? obj.applicationId.trim()
+        : DEFAULT_DEBUG_PACKAGE_NAME,
     selectedAbi: abiKey,
-    abis: Array.isArray(obj.abis)
-      ? obj.abis.filter((a): a is string => typeof a === 'string')
-      : ['arm64-v8a', 'armeabi-v7a'],
-    publishedAt: typeof obj.publishedAt === 'string' ? obj.publishedAt : undefined,
-    htmlUrl: typeof obj.htmlUrl === 'string' && isAllowedOtaDownloadUrl(obj.htmlUrl) ? obj.htmlUrl : undefined,
+    expiresAt: chosen?.expiresAt || (typeof obj.expiresAt === 'string' ? obj.expiresAt : undefined),
+    runId: typeof obj.runId === 'number' ? obj.runId : undefined,
+    runUrl: typeof obj.runUrl === 'string' && isAllowedOtaDownloadUrl(obj.runUrl) ? obj.runUrl : undefined,
+    downloadAuthRequired: Boolean(obj.downloadAuthRequired),
+    source: 'github_actions_artifacts',
+    mandatory: Boolean(obj.mandatory),
+    minSupportedVersion:
+      typeof obj.minSupportedVersion === 'number' && Number.isFinite(obj.minSupportedVersion)
+        ? Math.floor(obj.minSupportedVersion)
+        : 1,
+    changelog: changelog.length > 0 ? changelog : ['Debug build terbaru dari GitHub Actions Artifacts.'],
     assets: Object.keys(normalizedAssets).length > 0 ? normalizedAssets : undefined,
   };
 }
@@ -432,7 +554,7 @@ export function verifyOtaApkChecks(input: OtaVerificationInput): OtaVerification
       return {
         ok: false,
         errorCode: 'INSUFFICIENT_STORAGE',
-        message: 'Ruang penyimpanan tidak cukup untuk memasang pembaruan APK.',
+        message: 'Ruang penyimpanan tidak cukup untuk memasang pembaruan APK debug.',
       };
     }
   }
@@ -449,7 +571,7 @@ export function verifyOtaApkChecks(input: OtaVerificationInput): OtaVerification
     return {
       ok: false,
       errorCode: 'SIZE_MISMATCH',
-      message: 'Ukuran file APK tidak sesuai dengan metadata rilis.',
+      message: 'Ukuran file APK tidak sesuai dengan metadata version.json.',
     };
   }
 
@@ -459,7 +581,7 @@ export function verifyOtaApkChecks(input: OtaVerificationInput): OtaVerification
     return {
       ok: false,
       errorCode: 'SHA256_MISSING',
-      message: 'Digest SHA-256 tidak tersedia pada metadata rilis.',
+      message: 'Checksum SHA-256 tidak tersedia pada metadata version.json.',
     };
   }
   if (!actualSha || actualSha !== expectedSha) {
@@ -474,7 +596,7 @@ export function verifyOtaApkChecks(input: OtaVerificationInput): OtaVerification
     return {
       ok: false,
       errorCode: 'PACKAGE_MISMATCH',
-      message: `Package name tidak cocok (${input.apkPackageName} != ${input.expectedPackageName}).`,
+      message: `applicationId tidak cocok (${input.apkPackageName} != ${input.expectedPackageName}).`,
     };
   }
 
@@ -486,14 +608,14 @@ export function verifyOtaApkChecks(input: OtaVerificationInput): OtaVerification
     return {
       ok: false,
       errorCode: 'SIGNATURE_MISMATCH',
-      message: 'Sertifikat tanda tangan APK berbeda dengan aplikasi terpasang. Pembaruan ditolak.',
+      message: 'Signing certificate APK berbeda dengan aplikasi terpasang. Pembaruan ditolak.',
     };
   }
   if (expectedCert && (!apkCert || apkCert !== expectedCert)) {
     return {
       ok: false,
       errorCode: 'SIGNATURE_MISMATCH',
-      message: 'Sertifikat tanda tangan APK tidak cocok dengan rilis resmi.',
+      message: 'Signing certificate APK tidak cocok dengan build-info.json.',
     };
   }
 
@@ -501,18 +623,17 @@ export function verifyOtaApkChecks(input: OtaVerificationInput): OtaVerification
     return {
       ok: false,
       errorCode: 'DOWNGRADE_BLOCKED',
-      message: 'Versi APK lebih lama dari versi yang sudah terpasang.',
+      message: 'versionCode APK lebih lama dari versi yang sudah terpasang.',
     };
   }
 
   return {
     ok: true,
-    message: 'Verifikasi keamanan APK lolos (ukuran, SHA-256, package name, dan signer cocok).',
+    message: 'Verifikasi APK debug lolos (ukuran, SHA-256, applicationId, dan signing certificate cocok).',
   };
 }
 
 export function mapInstallFailureStatus(statusCode: number): OtaEventPayload {
-  // PackageInstaller.STATUS_FAILURE_ABORTED == 3
   if (statusCode === 3) {
     return {
       type: 'install',
@@ -520,7 +641,7 @@ export function mapInstallFailureStatus(statusCode: number): OtaEventPayload {
       statusCode,
       errorCode: 'INSTALL_CANCELLED',
       message: 'Instalasi dibatalkan oleh pengguna. Versi lama dan data pengguna tetap aman.',
-      recoveryHint: 'Tekan Update Now kapan saja untuk mencoba ulang pemasangan.',
+      recoveryHint: 'Tekan Download Debug Update kapan saja untuk mencoba ulang pemasangan.',
     };
   }
   return {
@@ -549,93 +670,11 @@ export function formatSpeed(bytesPerSec: number | undefined | null): string {
   return `${(bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
 }
 
-interface GitHubReleaseAsset {
-  name: string;
-  size: number;
-  content_type?: string;
-  browser_download_url: string;
-}
-
-interface GitHubReleaseItem {
-  tag_name: string;
-  name?: string;
-  body?: string;
-  draft?: boolean;
-  prerelease?: boolean;
-  published_at?: string;
-  html_url?: string;
-  assets?: GitHubReleaseAsset[];
-}
-
-function isValidApkContentType(contentType?: string): boolean {
-  if (!contentType) return true;
-  const ct = contentType.toLowerCase();
-  if (ct.includes('text/html')) return false;
-  return (
-    ct.includes('application/vnd.android.package-archive') ||
-    ct.includes('application/octet-stream') ||
-    ct.includes('binary/octet-stream') ||
-    ct.includes('application/zip')
-  );
-}
-
-function isReleaseApkAsset(asset: GitHubReleaseAsset): boolean {
-  const lower = asset.name.toLowerCase();
-  if (!lower.endsWith('.apk')) return false;
-  if (lower.includes('-debug') || lower.includes('unsigned')) return false;
-  if (!isAllowedOtaDownloadUrl(asset.browser_download_url)) return false;
-  if (!Number.isFinite(asset.size) || asset.size <= 0) return false;
-  if (!isValidApkContentType(asset.content_type)) return false;
-  return true;
-}
-
-export function selectReleaseApkAsset(
-  assets: GitHubReleaseAsset[],
-  primaryAbi: string
-): { asset: GitHubReleaseAsset; selectedAbi: string } | null {
-  const validApks = assets.filter(isReleaseApkAsset);
-  if (validApks.length === 0) return null;
-
-  const preferArm32 = primaryAbi.toLowerCase().includes('v7') || primaryAbi.toLowerCase() === 'armeabi';
-  const universal = validApks.find((a) => /universal/i.test(a.name));
-
-  if (preferArm32) {
-    const exact = validApks.find((a) => /^app-armv7-release\.apk$/i.test(a.name));
-    const matched = exact || validApks.find((a) => /armv7|armeabi-v7a|32bit/i.test(a.name));
-    if (matched) return { asset: matched, selectedAbi: 'armeabi-v7a' };
-    if (universal) return { asset: universal, selectedAbi: 'universal' };
-    return null;
-  }
-
-  const exact = validApks.find((a) => /^app-arm64-release\.apk$/i.test(a.name));
-  const matched = exact || validApks.find((a) => /arm64|aarch64/i.test(a.name));
-  if (matched) return { asset: matched, selectedAbi: 'arm64-v8a' };
-  if (universal) return { asset: universal, selectedAbi: 'universal' };
-  // Never serve an unknown incompatible APK blindly if it explicitly targets ARMv7 only
-  const nonArm32Fallback = validApks.find((a) => !/armv7|armeabi-v7a|32bit/i.test(a.name));
-  return nonArm32Fallback ? { asset: nonArm32Fallback, selectedAbi: 'universal' } : null;
-}
-
-function findMatchingAssetByFileName(
-  assets: GitHubReleaseAsset[],
-  fileName?: string,
-  downloadUrl?: string
-): GitHubReleaseAsset | undefined {
-  if (downloadUrl) {
-    const byUrl = assets.find((a) => a.browser_download_url === downloadUrl);
-    if (byUrl) return byUrl;
-  }
-  if (fileName) {
-    const target = fileName.toLowerCase();
-    return assets.find((a) => a.name.toLowerCase() === target);
-  }
-  return undefined;
-}
-
 export async function checkForOtaUpdate(
   options: {
     channel?: OtaChannel;
-    currentApp?: Pick<OtaAppInfo, 'versionCode' | 'versionName' | 'primaryAbi'>;
+    proxyBaseUrl?: string;
+    currentApp?: Pick<OtaAppInfo, 'versionCode' | 'versionName' | 'primaryAbi' | 'buildNumber'>;
     fetchImpl?: typeof fetch;
     isOnline?: () => boolean;
   } = {}
@@ -645,6 +684,7 @@ export async function checkForOtaUpdate(
   const app = options.currentApp ?? getOtaAppInfo();
   const fetchFn = options.fetchImpl ?? fetch;
   const onlineCheck = options.isOnline ?? (() => (typeof navigator === 'undefined' ? true : navigator.onLine));
+  const abiKey = app.primaryAbi.toLowerCase().includes('v7') ? 'armeabi-v7a' : 'arm64-v8a';
 
   if (!onlineCheck()) {
     return {
@@ -656,229 +696,126 @@ export async function checkForOtaUpdate(
     };
   }
 
-  const apiUrl = channel === 'beta' ? NEXORA_ALL_RELEASES_API_URL : NEXORA_LATEST_RELEASE_API_URL;
+  const base = (options.proxyBaseUrl || '').trim().replace(/\/+$/, '');
+  const endpoint = `${base}${NEXORA_OTA_PROXY_LATEST_PATH}?abi=${encodeURIComponent(abiKey)}`;
+
   try {
-    const res = await fetchFn(apiUrl, {
-      headers: { Accept: 'application/vnd.github+json' },
+    const res = await fetchFn(endpoint, {
+      headers: { Accept: 'application/json' },
     });
+
     if (res.status === 404) {
+      let bodyMsg = 'Debug Build belum tersedia';
+      let errCode: OtaErrorCode = 'NOT_FOUND';
+      try {
+        const body = (await res.json()) as { message?: string; errorCode?: string };
+        if (body.errorCode === 'ARTIFACT_EXPIRED') errCode = 'ARTIFACT_EXPIRED';
+        if (body.message) bodyMsg = body.message;
+      } catch {
+        // default message
+      }
       return {
         phase: 'error',
         lastCheckedAt: nowIso,
         channel,
-        errorCode: 'NOT_FOUND',
-        message:
-          channel === 'stable'
-            ? 'Belum ada GitHub Release publik (stable) yang diterbitkan. Jalankan workflow NEXORA Release / OTA Release dengan Create GitHub Release aktif.'
-            : 'Belum ada GitHub Release publik pada kanal beta.',
+        errorCode: errCode,
+        message: bodyMsg,
       };
     }
+
+    if (res.status === 401) {
+      return {
+        phase: 'error',
+        lastCheckedAt: nowIso,
+        channel,
+        errorCode: 'AUTH_REQUIRED',
+        message:
+          'Autentikasi GitHub Actions diperlukan. Atur GITHUB_TOKEN pada server backend proxy (jangan menaruh token di APK).',
+      };
+    }
+
     if (res.status === 403 || res.status === 429) {
       return {
         phase: 'error',
         lastCheckedAt: nowIso,
         channel,
         errorCode: 'RATE_LIMITED',
-        message: `Batas permintaan GitHub Releases API tercapai sementara (HTTP ${res.status}). Coba lagi beberapa saat lagi.`,
+        message: `Batas permintaan GitHub Actions API tercapai sementara (HTTP ${res.status}). Coba lagi nanti.`,
       };
     }
+
     if (!res.ok) {
       return {
         phase: 'error',
         lastCheckedAt: nowIso,
         channel,
         errorCode: 'NETWORK_ERROR',
-        message: `Server pembaruan mengembalikan status HTTP ${res.status}.`,
+        message: `Proxy Debug OTA mengembalikan status HTTP ${res.status}.`,
       };
     }
 
-    const json: unknown = await res.json();
-    let release: GitHubReleaseItem | undefined;
-    if (channel === 'beta') {
-      if (Array.isArray(json)) {
-        // Strictly select published prereleases only (never mix with stable)
-        release = (json as GitHubReleaseItem[]).find((r) => !r.draft && Boolean(r.prerelease));
-      }
-    } else if (json && typeof json === 'object' && !Array.isArray(json)) {
-      const candidate = json as GitHubReleaseItem;
-      // Strictly accept non-draft, non-prerelease releases on stable channel
-      if (!candidate.draft && !candidate.prerelease) {
-        release = candidate;
-      }
-    }
-
-    if (!release) {
+    const payload = (await res.json()) as Record<string, unknown>;
+    if (payload.available === false) {
       return {
         phase: 'error',
         lastCheckedAt: nowIso,
         channel,
-        errorCode: 'NOT_FOUND',
+        errorCode: payload.errorCode === 'ARTIFACT_EXPIRED' ? 'ARTIFACT_EXPIRED' : 'NOT_FOUND',
+        message: typeof payload.message === 'string' && payload.message ? payload.message : 'Debug Build belum tersedia',
+      };
+    }
+
+    // If proxy found an artifact run but lacks GITHUB_TOKEN to extract version.json
+    if (payload.downloadAuthRequired === true && (!payload.versionName || !payload.versionCode)) {
+      return {
+        phase: 'error',
+        lastCheckedAt: nowIso,
+        channel,
+        errorCode: 'AUTH_REQUIRED',
         message:
-          channel === 'beta'
-            ? 'Belum ada rilis prarilis (beta) yang dipublikasikan pada repositori.'
-            : 'Belum ada rilis stabil (non-draft, non-prerelease) yang dipublikasikan pada repositori.',
+          typeof payload.message === 'string' && payload.message
+            ? payload.message
+            : 'Artifact Debug Build ditemukan, tetapi server proxy memerlukan GITHUB_TOKEN untuk membaca version.json dan mengunduh APK.',
       };
     }
 
-    const assets = Array.isArray(release.assets) ? release.assets : [];
-    const updateJsonAsset = assets.find(
-      (a) => a.name.toLowerCase() === 'update.json' && isAllowedOtaDownloadUrl(a.browser_download_url)
-    );
-    const shaAsset = assets.find(
-      (a) => a.name.toLowerCase() === 'sha256sums.txt' && isAllowedOtaDownloadUrl(a.browser_download_url)
-    );
-
-    let metadata: OtaUpdateMetadata | null = null;
-    if (updateJsonAsset) {
-      const metaRes = await fetchFn(updateJsonAsset.browser_download_url, {
-        headers: { Accept: 'application/json' },
-      });
-      if (metaRes.ok) {
-        const metaCt = metaRes.headers?.get?.('content-type') || '';
-        if (!metaCt.toLowerCase().includes('text/html')) {
-          const metaRaw: unknown = await metaRes.json();
-          metadata = parseUpdateMetadata(metaRaw, app.primaryAbi, channel);
-          if (metadata) {
-            // Hydrate missing size/date/name from authoritative GitHub Release API fields
-            const matchedAsset = findMatchingAssetByFileName(
-              assets,
-              metadata.fileName,
-              metadata.downloadUrl
-            );
-            if ((!metadata.sizeBytes || metadata.sizeBytes <= 0) && matchedAsset && matchedAsset.size > 0) {
-              metadata.sizeBytes = matchedAsset.size;
-            }
-            if (!metadata.publishedAt && release.published_at) {
-              metadata.publishedAt = release.published_at;
-            }
-            if (!metadata.releaseName && release.name) {
-              metadata.releaseName = release.name;
-            }
-            if (!metadata.htmlUrl && release.html_url && isAllowedOtaDownloadUrl(release.html_url)) {
-              metadata.htmlUrl = release.html_url;
-            }
-            // Enforce strict channel consistency
-            metadata.channel = release.prerelease ? 'beta' : 'stable';
-          }
-        }
-      }
-    }
-
-    if (!metadata) {
-      // Fallback: derive metadata strictly from real GitHub Release APK assets
-      const anyApkAsset = assets.some((a) => a.name.toLowerCase().endsWith('.apk'));
-      const chosen = selectReleaseApkAsset(assets, app.primaryAbi);
-      if (!chosen) {
-        return {
-          phase: 'error',
-          lastCheckedAt: nowIso,
-          channel,
-          errorCode: anyApkAsset ? 'ABI_MISMATCH' : 'INVALID_METADATA',
-          message: anyApkAsset
-            ? `Rilis ditemukan, tetapi belum menyediakan APK yang valid dan kompatibel untuk arsitektur ${app.primaryAbi} (ukuran > 0 byte).`
-            : 'Rilis ditemukan namun belum menyertakan file APK maupun update.json.',
-        };
-      }
-
-      const selected = chosen.asset;
-      let sha256: string | undefined;
-      if (shaAsset) {
-        try {
-          const shaRes = await fetchFn(shaAsset.browser_download_url, {
-            headers: { Accept: 'text/plain' },
-          });
-          if (shaRes.ok) {
-            const text = await shaRes.text();
-            for (const line of text.split(/\r?\n/)) {
-              const parts = line.trim().split(/\s+/);
-              if (parts.length >= 2) {
-                const digest = parts[0].toLowerCase();
-                const name = parts[1].replace(/^\*/, '').split('/').pop() || '';
-                if (name.toLowerCase() === selected.name.toLowerCase() && digest.length === 64) {
-                  sha256 = digest;
-                  break;
-                }
-              }
-            }
-          }
-        } catch {
-          // ignore optional checksum read failure; installer still fails closed without SHA-256
-        }
-      }
-
-      const changelogLines = (release.body || '')
-        .split(/\r?\n/)
-        .map((l) => l.trim().replace(/^[-*]\s*/, ''))
-        .filter((l) => l.length > 0 && !l.startsWith('#'))
-        .slice(0, 8);
-
-      const rawTag = (release.tag_name || '').trim();
-      const cleanVersion = rawTag.replace(/^v/i, '');
-      const inferredCode = estimateVersionCodeFromTag(cleanVersion);
-      if (!cleanVersion || inferredCode <= 0) {
-        return {
-          phase: 'error',
-          lastCheckedAt: nowIso,
-          channel,
-          errorCode: 'INVALID_METADATA',
-          message: `Tag versi rilis "${rawTag || '(kosong)'}" tidak valid.`,
-        };
-      }
-
-      metadata = {
-        versionName: cleanVersion,
-        versionCode: inferredCode,
-        downloadUrl: selected.browser_download_url,
-        fileName: selected.name,
-        sizeBytes: selected.size,
-        sha256,
-        changelog:
-          changelogLines.length > 0
-            ? changelogLines
-            : ['Pembaruan stabilitas dan perbaikan bug NEXORA.'],
-        mandatory: false,
-        minSupportedVersion: 1,
-        channel: release.prerelease ? 'beta' : 'stable',
-        selectedAbi: chosen.selectedAbi,
-        publishedAt: release.published_at,
-        releaseName: release.name,
-        htmlUrl: release.html_url && isAllowedOtaDownloadUrl(release.html_url) ? release.html_url : undefined,
-      };
-    }
-
-    if (!Number.isFinite(metadata.versionCode) || metadata.versionCode <= 0) {
+    const parsed = parseDebugVersionManifest(payload, abiKey, base || undefined);
+    if (!parsed) {
       return {
         phase: 'error',
         lastCheckedAt: nowIso,
         channel,
         errorCode: 'INVALID_METADATA',
-        message: 'Metadata rilis memiliki versionCode yang tidak valid.',
+        message: 'Metadata version.json dari artifact Debug Build tidak valid atau belum lengkap.',
       };
     }
 
-    if (metadata.sizeBytes !== undefined && metadata.sizeBytes <= 0) {
-      return {
-        phase: 'error',
-        lastCheckedAt: nowIso,
-        channel,
-        errorCode: 'INVALID_APK',
-        message: 'Ukuran aset APK pada rilis tidak valid (0 byte).',
-      };
+    if (parsed.expiresAt) {
+      const expMs = new Date(parsed.expiresAt).getTime();
+      if (Number.isFinite(expMs) && expMs <= Date.now()) {
+        return {
+          phase: 'error',
+          lastCheckedAt: nowIso,
+          channel,
+          errorCode: 'ARTIFACT_EXPIRED',
+          message: 'Artifact Debug Build sudah kedaluwarsa. Jalankan ulang workflow NEXORA Debug OTA Build.',
+        };
+      }
     }
 
-    const relation = compareOtaVersions(app, metadata);
+    const relation = compareOtaVersions(app, parsed);
     return {
       phase: relation === 'upgrade' ? 'update_available' : 'up_to_date',
       lastCheckedAt: nowIso,
       channel,
       versionRelation: relation,
-      update: metadata,
+      update: parsed,
       message:
         relation === 'upgrade'
-          ? `NEXORA ${metadata.versionName} (code ${metadata.versionCode}) tersedia untuk diunduh.`
+          ? `Debug Build ${parsed.versionName} (Build #${parsed.buildNumber}, code ${parsed.versionCode}) tersedia.`
           : relation === 'downgrade'
-            ? `Peringatan: versi di server (${metadata.versionName}, code ${metadata.versionCode}) lebih lama dari aplikasi terpasang (${app.versionName}, code ${app.versionCode}).`
-            : `Sudah Versi Terbaru (${app.versionName}, code ${app.versionCode}).`,
+            ? `Peringatan: Debug Build di artifact (${parsed.versionName}, code ${parsed.versionCode}, Build #${parsed.buildNumber}) lebih lama dari aplikasi terpasang.`
+            : `Sudah menggunakan Debug Build terbaru (${parsed.versionName}, code ${parsed.versionCode}, Build #${parsed.buildNumber}).`,
     };
   } catch (err) {
     return {
@@ -888,8 +825,8 @@ export async function checkForOtaUpdate(
       errorCode: onlineCheck() ? 'NETWORK_ERROR' : 'OFFLINE',
       message:
         err instanceof Error && err.message
-          ? `Gagal memeriksa pembaruan: ${err.message}`
-          : 'Gagal terhubung ke server pembaruan GitHub Releases.',
+          ? `Gagal memeriksa Debug Build: ${err.message}`
+          : 'Gagal terhubung ke proxy GitHub Actions Artifacts.',
     };
   }
 }

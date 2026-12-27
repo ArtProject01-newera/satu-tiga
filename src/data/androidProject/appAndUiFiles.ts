@@ -24,6 +24,11 @@ android {
         versionName = "0.2.0-desktop"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        val otaProxyUrl = (System.getenv("NEXORA_OTA_PROXY_URL") ?: "")
+            .trim()
+            .replace("\\\\", "\\\\\\\\")
+            .replace("\\"", "\\\\\\"")
+        buildConfigField("String", "NEXORA_OTA_PROXY_URL", "\\"$otaProxyUrl\\"")
     }
 
     // Separate per-ABI APKs with identical package name, versionCode, versionName, and signing.
@@ -59,12 +64,34 @@ android {
                 enableV2Signing = true
             }
         }
+        val debugKsPath = System.getenv("NEXORA_DEBUG_KEYSTORE_PATH")
+        val debugKsPassword = System.getenv("NEXORA_DEBUG_KEYSTORE_PASSWORD")
+        val debugKsAlias = System.getenv("NEXORA_DEBUG_KEY_ALIAS")
+        val debugKsKeyPassword = System.getenv("NEXORA_DEBUG_KEY_PASSWORD")
+        val debugKsFile = debugKsPath?.takeIf { it.isNotBlank() }?.let(::file)
+        if (
+            debugKsFile != null &&
+            debugKsFile.isFile &&
+            !debugKsPassword.isNullOrBlank() &&
+            !debugKsAlias.isNullOrBlank() &&
+            !debugKsKeyPassword.isNullOrBlank()
+        ) {
+            getByName("debug") {
+                storeFile = debugKsFile
+                storePassword = debugKsPassword
+                keyAlias = debugKsAlias
+                keyPassword = debugKsKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
     }
 
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
             isDebuggable = true
+            signingConfig = signingConfigs.getByName("debug")
         }
         release {
             isMinifyEnabled = true

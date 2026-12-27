@@ -1735,13 +1735,16 @@ test('NEXORA Browser forces Windows 11 Chrome desktop User-Agent, Client Hints, 
   }
 });
 
-test('NEXORA OTA Auto-Update system wires native manager, FileProvider, bridge, release.yml workflow, popup, and Settings', async () => {
+test('NEXORA Debug OTA Updater system wires native manager, FileProvider, bridge, nexora-debug-ota.yml workflow, popup, and Settings without GitHub Releases', async () => {
   const otaKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ota/NexoraOtaUpdateManager.kt')!;
   for (const sym of [
     'import org.json.JSONObject',
     'import org.json.JSONArray',
     'ArtProject01-newera/satu-tiga',
-    'update.json',
+    'NEXORA_OTA_PROXY_URL',
+    'nexora-debug-ota.yml',
+    'version.json',
+    'build-info.json',
     'Range',
     'pauseDownload',
     'resumeDownload',
@@ -1758,6 +1761,9 @@ test('NEXORA OTA Auto-Update system wires native manager, FileProvider, bridge, 
   ]) {
     assert.ok(otaKt.content.includes(sym), `NexoraOtaUpdateManager.kt must include ${sym}`);
   }
+  assert.ok(!otaKt.content.includes('/releases/latest'), 'NexoraOtaUpdateManager.kt must NOT call /releases/latest');
+  assert.ok(!otaKt.content.includes('Belum ada GitHub Release'), 'NexoraOtaUpdateManager.kt must NOT show GitHub Release message');
+  assert.ok(!/ghp_[A-Za-z0-9]{10,}/.test(otaKt.content), 'NexoraOtaUpdateManager.kt must NOT hardcode any GitHub PAT');
 
   const pathsXml = findSourceFileByPath('app/src/main/res/xml/nexora_file_paths.xml')!;
   assert.ok(pathsXml.content.includes('ota_updates/'));
@@ -1790,38 +1796,49 @@ test('NEXORA OTA Auto-Update system wires native manager, FileProvider, bridge, 
   assert.ok(mainKt.content.includes('otaUpdateManager?.dispose()'));
 
   const fs = await import('node:fs');
-  const workflow = fs.readFileSync('.github/workflows/release.yml', 'utf8');
+  const debugWorkflow = fs.readFileSync('.github/workflows/nexora-debug-ota.yml', 'utf8');
   for (const token of [
-    'NEXORA_KEYSTORE_BASE64',
-    'NEXORA_KEYSTORE_PASSWORD',
-    'NEXORA_KEY_ALIAS',
-    'NEXORA_KEY_PASSWORD',
+    'name: NEXORA Debug OTA Build',
+    ':app:assembleDebug',
+    'NEXORA-debug-arm64.apk',
+    'NEXORA-debug-armv7.apk',
+    'version.json',
+    'build-info.json',
+    'actions/upload-artifact@v6',
     'apksigner verify --print-certs',
     'sha256sum',
-    'update.json',
-    'softprops/action-gh-release@v3',
-    'NEXORA-ARM64.apk',
-    'NEXORA-ARMv7-32bit.apk',
+    'buildNumber',
+    'commitSHA',
+    'buildDate',
+    'supportedABIs',
+    'artifactName',
   ]) {
-    assert.ok(workflow.includes(token), `.github/workflows/release.yml must include ${token}`);
+    assert.ok(debugWorkflow.includes(token), `.github/workflows/nexora-debug-ota.yml must include ${token}`);
   }
-  assert.ok(fs.existsSync('.github/workflows/nexora-release.yml'), 'Existing nexora-release.yml must remain intact');
+  assert.ok(!debugWorkflow.includes('assembleRelease'), 'NEXORA Debug OTA Build must NOT run assembleRelease');
+  assert.ok(!debugWorkflow.includes('action-gh-release'), 'NEXORA Debug OTA Build must NOT create GitHub Releases');
+
+  const synced = findSourceFileByPath('.github/workflows/nexora-debug-ota.yml');
+  assert.ok(synced, 'buildAndCiFiles.ts must include .github/workflows/nexora-debug-ota.yml');
+  assert.equal(synced.content, debugWorkflow, 'buildAndCiFiles.ts must stay byte-for-byte synced with .github/workflows/nexora-debug-ota.yml');
 
   const modalUi = fs.readFileSync('src/components/OtaUpdateModal.tsx', 'utf8');
   for (const label of [
-    'NEXORA Update Available',
     'Current Version',
-    'Latest Version',
-    'Changelog',
-    'Ukuran APK',
-    'Progress Download',
-    'Status Instalasi',
-    'Update Now',
-    'Later',
+    'Latest Debug Version',
+    'Build Number',
+    'Build Date',
+    'APK Size',
+    'Device ABI',
+    'Download Progress',
     'Check Again',
+    'Download Debug Update',
+    'Later',
+    'Debug Build belum tersedia',
   ]) {
     assert.ok(modalUi.includes(label), `OtaUpdateModal.tsx must include "${label}"`);
   }
+  assert.ok(!modalUi.includes('GitHub Releases'), 'OtaUpdateModal.tsx must NOT reference GitHub Releases');
 
   const settingsUi = fs.readFileSync('src/components/apps/settings/DevicesAndAccountPanels.tsx', 'utf8');
   for (const label of [
@@ -1834,6 +1851,7 @@ test('NEXORA OTA Auto-Update system wires native manager, FileProvider, bridge, 
     'Beta',
     'Check for Updates',
     'View Changelog',
+    'GitHub Actions Artifacts',
   ]) {
     assert.ok(settingsUi.includes(label), `DevicesAndAccountPanels.tsx must include "${label}"`);
   }
