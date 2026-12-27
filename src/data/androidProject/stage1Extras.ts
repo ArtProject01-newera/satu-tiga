@@ -193,7 +193,7 @@ class DefaultNexoraContainer(context: Context) : NexoraContainer {
     path: 'app/src/main/res/values/themes.xml',
     module: ':app',
     language: 'xml',
-    description: 'Tema Android edge-to-edge kompatibel API 29+ tanpa ActionBar dan tanpa letterbox cutout hitam.',
+    description: 'Tema Android edge-to-edge (Theme.NEXORA & Theme.NexoraDesktop) kompatibel API 29+ tanpa ActionBar dan tanpa letterbox cutout hitam.',
     content: `<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.NEXORA" parent="android:Theme.Material.NoActionBar">
@@ -204,6 +204,8 @@ class DefaultNexoraContainer(context: Context) : NexoraContainer {
         <item name="android:enforceStatusBarContrast">false</item>
         <item name="android:enforceNavigationBarContrast">false</item>
     </style>
+
+    <style name="Theme.NexoraDesktop" parent="Theme.NEXORA" />
 </resources>
 `,
   },

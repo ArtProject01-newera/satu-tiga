@@ -354,6 +354,13 @@ if command -v apksigner >/dev/null 2>&1; then
   fi
 fi
 
+if command -v apkanalyzer >/dev/null 2>&1; then
+  echo "==> Ringkasan apkanalyzer..."
+  apkanalyzer apk summary "$APK" || true
+  apkanalyzer apk file-size "$APK" || true
+  apkanalyzer files list "$APK" | grep "^/lib/" || true
+fi
+
 echo "PASS: APK lulus validasi ABI $EXPECTED_ABI, DT_NEEDED Bionic, web asset parity & integritas."
 `,
   },

@@ -1944,6 +1944,44 @@ test('Stage 22: NEXORA KEYMAPPER native engine, Room DB, opt-in AccessibilitySer
   assert.ok(manifest.content.includes('android.permission.BIND_ACCESSIBILITY_SERVICE'));
   assert.ok(!/uses-permission[^>]*QUERY_ALL_PACKAGES/.test(manifest.content));
 
+  // Verify every @style/ resource referenced in AndroidManifest.xml is defined in themes.xml
+  const themesXml = findSourceFileByPath('app/src/main/res/values/themes.xml')!;
+  const styleRefs = [...manifest.content.matchAll(/@style\/([A-Za-z0-9_.]+)/g)].map((m) => m[1]);
+  assert.ok(styleRefs.includes('Theme.NexoraDesktop'), 'AndroidManifest.xml references Theme.NexoraDesktop');
+  for (const styleName of styleRefs) {
+    assert.ok(
+      themesXml.content.includes(`name="${styleName}"`),
+      `themes.xml must define style "${styleName}" referenced by AndroidManifest.xml`
+    );
+  }
+  assert.ok(
+    themesXml.content.includes('<style name="Theme.NexoraDesktop" parent="Theme.NEXORA" />'),
+    'Theme.NexoraDesktop must inherit from Theme.NEXORA without duplicating theme attributes'
+  );
+
+  // Verify InputDeviceManager avoids !! and unsafe nullable receiver calls on inputManager
+  const inputMgr = findSourceFileByPath('core/system/src/main/java/com/nexora/system/keymapper/InputDeviceManager.kt')!;
+  assert.ok(!inputMgr.content.includes('!!'), 'InputDeviceManager must not use non-null assertion (!!)');
+  assert.ok(
+    inputMgr.content.includes('val manager = inputManager ?: return'),
+    'InputDeviceManager.startListening must narrow inputManager into a local non-null val'
+  );
+  assert.ok(
+    inputMgr.content.includes('inputManager?.let { manager ->'),
+    'InputDeviceManager.stopListening must safely access nullable inputManager'
+  );
+  assert.ok(inputMgr.content.includes('unregisterInputDeviceListener(this)'));
+  assert.ok(inputMgr.content.includes('SOURCE_KEYBOARD'));
+  assert.ok(inputMgr.content.includes('SOURCE_MOUSE'));
+  assert.ok(inputMgr.content.includes('SOURCE_GAMEPAD'));
+
+  // Verify app/build.gradle.kts only warns about unsigned release when a Release task is requested
+  const appGradle = findSourceFileByPath('app/build.gradle.kts')!;
+  assert.ok(
+    appGradle.content.includes('isReleaseTaskRequested'),
+    'app/build.gradle.kts must gate unsigned release warning to Release tasks'
+  );
+
   const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
   assert.ok(proguard.content.includes('com.nexora.desktop.keymapper.**'));
   assert.ok(proguard.content.includes('com.nexora.system.keymapper.**'));

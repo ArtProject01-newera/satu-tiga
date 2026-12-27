@@ -56,18 +56,24 @@ class InputDeviceManager(
     private val onDevicesChanged: ((String) -> Unit)? = null,
 ) : InputManager.InputDeviceListener {
 
-    private val inputManager = context.getSystemService(Context.INPUT_SERVICE) as? InputManager
+    private val inputManager: InputManager? =
+        (context.applicationContext ?: context).getSystemService(Context.INPUT_SERVICE) as? InputManager
     private var listening = false
 
     fun startListening() {
-        if (listening || inputManager == null) return
-        inputManager.registerInputDeviceListener(this, null)
-        listening = true
+        if (listening) return
+        val manager = inputManager ?: return
+        runCatching {
+            manager.registerInputDeviceListener(this, null)
+            listening = true
+        }
     }
 
     fun stopListening() {
-        if (!listening || inputManager == null) return
-        runCatching { inputManager.unregisterInputDeviceListener(this) }
+        if (!listening) return
+        inputManager?.let { manager ->
+            runCatching { manager.unregisterInputDeviceListener(this) }
+        }
         listening = false
     }
 

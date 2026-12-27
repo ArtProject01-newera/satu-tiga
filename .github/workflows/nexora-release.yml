@@ -245,13 +245,19 @@ jobs:
           set -euo pipefail
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/nexora-release.jks"
+            chmod 600 "$RUNNER_TEMP/nexora-release.jks"
             if [ ! -s "$RUNNER_TEMP/nexora-release.jks" ]; then
               echo "ERROR: Decoded release keystore is empty. Verify NEXORA_KEYSTORE_BASE64 secret."
               exit 1
             fi
+            if ! keytool -list -keystore "$RUNNER_TEMP/nexora-release.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+              echo "ERROR: Failed to open decoded release keystore or locate alias. Verify NEXORA_KEYSTORE_BASE64, NEXORA_KEYSTORE_PASSWORD, and NEXORA_KEY_ALIAS secrets."
+              rm -f "$RUNNER_TEMP/nexora-release.jks"
+              exit 1
+            fi
             echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "NEXORA_KEYSTORE_PATH=$RUNNER_TEMP/nexora-release.jks" >> "$GITHUB_ENV"
-            echo "INFO: Signing secrets found; assembling signed release APKs."
+            echo "INFO: Signing secrets verified; assembling signed release APKs."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "::warning title=Unsigned Release APK::Release signing secrets (NEXORA_KEYSTORE_BASE64, NEXORA_KEYSTORE_PASSWORD, NEXORA_KEY_ALIAS, NEXORA_KEY_PASSWORD) are missing or incomplete. Skipping unsigned release APK generation because unsigned APKs cannot be installed on Android (INSTALL_PARSE_FAILED_NO_CERTIFICATES)."

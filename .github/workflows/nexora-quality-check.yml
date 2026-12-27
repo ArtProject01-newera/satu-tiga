@@ -126,7 +126,21 @@ jobs:
               raise SystemExit("ERROR: <application> element missing")
           if app.attrib.get(ns + "usesCleartextTraffic") != "false":
               raise SystemExit("ERROR: usesCleartextTraffic must be false")
-          print("PASS: AndroidManifest.xml XML structure, permissions, and security flags validated.")
+          import glob, re
+          defined_styles = set()
+          for val_xml in glob.glob("app/src/main/res/values/*.xml"):
+              val_root = ET.parse(val_xml).getroot()
+              for style_el in val_root.findall("style"):
+                  name = style_el.attrib.get("name")
+                  if name:
+                      defined_styles.add(name)
+          manifest_text = open(manifest, "r", encoding="utf-8").read()
+          referenced_styles = sorted(set(re.findall(r"@style/([A-Za-z0-9_.]+)", manifest_text)))
+          missing_styles = [s for s in referenced_styles if s not in defined_styles]
+          print("Referenced styles:", referenced_styles)
+          if missing_styles:
+              raise SystemExit(f"ERROR: Missing style resources referenced by AndroidManifest.xml: {missing_styles}")
+          print("PASS: AndroidManifest.xml XML structure, permissions, styles, and security flags validated.")
           PY
 
           test -f THIRD_PARTY_NOTICES.md

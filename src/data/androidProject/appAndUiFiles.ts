@@ -74,7 +74,10 @@ android {
                 "proguard-rules.pro"
             )
             signingConfig = signingConfigs.findByName("release")
-            if (signingConfig == null) {
+            val isReleaseTaskRequested = gradle.startParameter.taskNames.any {
+                it.contains("Release", ignoreCase = true)
+            }
+            if (signingConfig == null && isReleaseTaskRequested) {
                 logger.warn(
                     "NEXORA WARNING: Release APK dibangun TANPA signingConfig (unsigned). " +
                         "APK unsigned TIDAK dapat dipasang di Android (INSTALL_PARSE_FAILED_NO_CERTIFICATES). " +
