@@ -1621,7 +1621,7 @@ class MainActivity : ComponentActivity() {
                     onStorageGetDetailedPermissionsJson = { storageLocationsRepo.getDetailedPermissionsJson() },
                     onStorageDeleteMediaUriJson = { uri -> mediaStoreManager.deleteMediaUriJson(uri) },
                     onStorageGetAllFilesStatusJson = { allFilesStorageManager.getStatusJson() },
-                    onStorageOpenAllFilesSettings = { allFilesStorageManager.openAllFilesAccessSettings(this) },
+                    onStorageOpenAllFilesSettings = { allFilesStorageManager.openAllFilesAccessSettings(this@MainActivity) },
                     onStorageListDeviceFilesJson = { relPath, query, sortBy, ascending ->
                         allFilesStorageManager.listDirectoryJson(relPath, query, sortBy, ascending)
                     },
