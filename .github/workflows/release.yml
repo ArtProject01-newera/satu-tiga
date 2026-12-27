@@ -119,13 +119,17 @@ jobs:
           set -euo pipefail
           GRADLE_VERSION_NAME=$(grep -E 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
           GRADLE_VERSION_CODE=$(grep -E 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | head -n1 | sed -E 's/.*=\s*([0-9]+).*/\1/')
-          if [ -z "$GRADLE_VERSION_NAME" ] || [ -z "$GRADLE_VERSION_CODE" ]; then
-            echo "ERROR: Failed to read versionName/versionCode from app/build.gradle.kts"
+          if [ -z "$GRADLE_VERSION_NAME" ] || [ -z "$GRADLE_VERSION_CODE" ] || [ "$GRADLE_VERSION_CODE" -le 0 ]; then
+            echo "ERROR: Failed to read valid versionName/versionCode (> 0) from app/build.gradle.kts"
             exit 1
           fi
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
             VERSION_NAME="${TAG#v}"
+            if [ "$VERSION_NAME" != "$GRADLE_VERSION_NAME" ]; then
+              echo "ERROR: Tag version ($VERSION_NAME) does not match app/build.gradle.kts versionName ($GRADLE_VERSION_NAME). Update app/build.gradle.kts first so tag and APK version stay in sync."
+              exit 1
+            fi
           else
             VERSION_NAME="$GRADLE_VERSION_NAME"
             TAG="v${VERSION_NAME}"
@@ -239,6 +243,11 @@ jobs:
           SIZE64=$(stat -c%s "$ARM64_APK")
           SIZE32=$(stat -c%s "$ARM32_APK")
 
+          if [ "$SIZE64" -le 0 ] || [ "$SIZE32" -le 0 ]; then
+            echo "ERROR: Built APK asset is empty (size64=$SIZE64, size32=$SIZE32)."
+            exit 1
+          fi
+
           (cd "$GITHUB_WORKSPACE/release-artifacts/apks" && sha256sum NEXORA-ARM64.apk NEXORA-ARMv7-32bit.apk > "$GITHUB_WORKSPACE/release-artifacts/meta/SHA256SUMS.txt")
 
           ARM64_URL="https://github.com/${REPO}/releases/download/${TAG}/NEXORA-ARM64.apk"
@@ -253,6 +262,8 @@ jobs:
             const payload = {
               versionName: process.env.VERSION_NAME,
               versionCode: Number(process.env.VERSION_CODE),
+              releaseName: "NEXORA " + process.env.VERSION_NAME,
+              fileName: "NEXORA-ARM64.apk",
               downloadUrl: process.env.ARM64_URL,
               changelog: changelog.length ? changelog : ["Perbaikan bug dan optimasi stabilitas."],
               mandatory: process.env.MANDATORY === "true",
@@ -278,6 +289,15 @@ jobs:
                 },
               },
             };
+            if (!Number.isFinite(payload.versionCode) || payload.versionCode <= 0) {
+              throw new Error("Invalid versionCode in update.json");
+            }
+            if (!Number.isFinite(payload.sizeBytes) || payload.sizeBytes <= 0) {
+              throw new Error("Invalid sizeBytes in update.json");
+            }
+            if (!/^[a-f0-9]{64}$/.test(payload.sha256)) {
+              throw new Error("Invalid SHA-256 digest in update.json");
+            }
             fs.writeFileSync(process.env.OUT_FILE, JSON.stringify(payload, null, 2) + "\n", "utf8");
           ' \
             ARM64_URL="$ARM64_URL" ARM32_URL="$ARM32_URL" \
@@ -298,6 +318,7 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: NEXORA ${{ steps.meta.outputs.version_name }}
+          draft: false
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           fail_on_unmatched_files: true
@@ -306,3 +327,45 @@ jobs:
             release-artifacts/apks/NEXORA-ARMv7-32bit.apk
             release-artifacts/meta/SHA256SUMS.txt
             release-artifacts/meta/update.json
+
+      - name: Verify published GitHub Release via API
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          EXPECT_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          ENDPOINT="repos/${REPO}/releases/tags/${TAG}"
+          if [ "$EXPECT_PRERELEASE" != "true" ]; then
+            echo "Checking /releases/latest as well..."
+          fi
+          JSON="$(gh api "$ENDPOINT")"
+          printf '%s' "$JSON" | node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (data.draft !== false) throw new Error("Release is still a draft!");
+            const expectPre = process.env.EXPECT_PRERELEASE === "true";
+            if (Boolean(data.prerelease) !== expectPre) {
+              throw new Error(`prerelease flag mismatch: got ${data.prerelease}, expected ${expectPre}`);
+            }
+            const required = ["NEXORA-ARM64.apk", "NEXORA-ARMv7-32bit.apk", "SHA256SUMS.txt", "update.json"];
+            const assets = Array.isArray(data.assets) ? data.assets : [];
+            for (const name of required) {
+              const hit = assets.find((a) => a.name === name);
+              if (!hit) throw new Error(`Missing release asset: ${name}`);
+              if (!Number.isFinite(hit.size) || hit.size <= 0) {
+                throw new Error(`Release asset ${name} has invalid size: ${hit.size}`);
+              }
+              if (!String(hit.browser_download_url || "").startsWith("https://")) {
+                throw new Error(`Release asset ${name} missing HTTPS download URL`);
+              }
+            }
+            console.log(`PASS: Verified release ${data.tag_name} (draft=false, prerelease=${data.prerelease}, assets=${assets.length})`);
+          '
+          if [ "$EXPECT_PRERELEASE" != "true" ]; then
+            LATEST_TAG="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name')"
+            echo "GitHub /releases/latest -> $LATEST_TAG"
+          fi
+

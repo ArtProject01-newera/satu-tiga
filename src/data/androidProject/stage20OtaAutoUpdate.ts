@@ -300,7 +300,7 @@ class NexoraOtaUpdateManager(
             "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
         }
 
-        val releaseResponse = httpGetString(apiUrl, accept = "application/vnd.github+json")
+        val releaseResponse = httpGetResponse(apiUrl, accept = "application/vnd.github+json")
         if (releaseResponse == null) {
             emitEvent(
                 JSONObject()
@@ -314,15 +314,23 @@ class NexoraOtaUpdateManager(
             return
         }
 
-        val (statusCode, body) = releaseResponse
+        val (statusCode, body, _) = releaseResponse
         if (statusCode == 404) {
             emitEvent(
                 JSONObject()
                     .put("type", "check")
-                    .put("phase", "up_to_date")
+                    .put("phase", "error")
+                    .put("errorCode", "NOT_FOUND")
                     .put("channel", channel)
                     .put("lastCheckedAt", nowIso)
-                    .put("message", "Belum ada rilis publik yang tersedia untuk kanal $channel.")
+                    .put(
+                        "message",
+                        if (channel == "stable") {
+                            "Belum ada GitHub Release publik (stable) yang diterbitkan. Jalankan workflow NEXORA Release / OTA Release dengan Create GitHub Release aktif."
+                        } else {
+                            "Belum ada GitHub Release publik pada kanal beta."
+                        }
+                    )
             )
             return
         }
@@ -334,7 +342,7 @@ class NexoraOtaUpdateManager(
                     .put("errorCode", "RATE_LIMITED")
                     .put("channel", channel)
                     .put("lastCheckedAt", nowIso)
-                    .put("message", "Batas permintaan GitHub API tercapai sementara. Coba lagi nanti.")
+                    .put("message", "Batas permintaan GitHub Releases API tercapai sementara (HTTP $statusCode). Coba lagi nanti.")
             )
             return
         }
@@ -357,16 +365,22 @@ class NexoraOtaUpdateManager(
                 var chosen: JSONObject? = null
                 for (i in 0 until arr.length()) {
                     val item = arr.optJSONObject(i) ?: continue
+                    // Strict channel separation: beta ONLY accepts published prereleases
                     if (item.optBoolean("draft", false)) continue
                     if (item.optBoolean("prerelease", false)) {
                         chosen = item
                         break
                     }
-                    if (chosen == null) chosen = item
                 }
                 chosen
             } else {
-                JSONObject(body)
+                val candidate = JSONObject(body)
+                // Strict channel separation: stable ONLY accepts non-draft, non-prerelease
+                if (candidate.optBoolean("draft", false) || candidate.optBoolean("prerelease", false)) {
+                    null
+                } else {
+                    candidate
+                }
             }
         }.getOrNull()
 
@@ -374,16 +388,38 @@ class NexoraOtaUpdateManager(
             emitEvent(
                 JSONObject()
                     .put("type", "check")
-                    .put("phase", "up_to_date")
+                    .put("phase", "error")
+                    .put("errorCode", "NOT_FOUND")
                     .put("channel", channel)
                     .put("lastCheckedAt", nowIso)
-                    .put("message", "Tidak ditemukan rilis yang cocok pada kanal $channel.")
+                    .put(
+                        "message",
+                        if (channel == "beta") {
+                            "Belum ada rilis prarilis (beta) yang dipublikasikan pada repositori."
+                        } else {
+                            "Belum ada rilis stabil (non-draft, non-prerelease) yang dipublikasikan pada repositori."
+                        }
+                    )
             )
             return
         }
 
-        val parsedUpdate = resolveUpdateMetadataFromRelease(releaseObj, channel)
+        val (parsedUpdate, resolveErrorCode, resolveErrorMsg) = resolveUpdateMetadataFromRelease(releaseObj, channel)
         if (parsedUpdate == null) {
+            emitEvent(
+                JSONObject()
+                    .put("type", "check")
+                    .put("phase", "error")
+                    .put("errorCode", resolveErrorCode)
+                    .put("channel", channel)
+                    .put("lastCheckedAt", nowIso)
+                    .put("message", resolveErrorMsg)
+            )
+            return
+        }
+
+        val remoteCode = parsedUpdate.optLong("versionCode", 0L)
+        if (remoteCode <= 0L) {
             emitEvent(
                 JSONObject()
                     .put("type", "check")
@@ -391,7 +427,19 @@ class NexoraOtaUpdateManager(
                     .put("errorCode", "INVALID_METADATA")
                     .put("channel", channel)
                     .put("lastCheckedAt", nowIso)
-                    .put("message", "Metadata pembaruan (update.json) tidak valid atau tidak memuat APK yang kompatibel.")
+                    .put("message", "Metadata rilis memiliki versionCode yang tidak valid.")
+            )
+            return
+        }
+        if (parsedUpdate.has("sizeBytes") && parsedUpdate.optLong("sizeBytes", 0L) <= 0L) {
+            emitEvent(
+                JSONObject()
+                    .put("type", "check")
+                    .put("phase", "error")
+                    .put("errorCode", "INVALID_APK")
+                    .put("channel", channel)
+                    .put("lastCheckedAt", nowIso)
+                    .put("message", "Ukuran aset APK pada rilis tidak valid (0 byte).")
             )
             return
         }
@@ -404,36 +452,62 @@ class NexoraOtaUpdateManager(
             (pkgInfo?.versionCode?.toLong() ?: 1L)
         }
         val installedName = pkgInfo?.versionName ?: "0.0.0"
-        val remoteCode = parsedUpdate.optLong("versionCode", 0L)
         val remoteName = parsedUpdate.optString("versionName", "0.0.0")
-        val isNewer = remoteCode > installedCode ||
-            (remoteCode == installedCode && compareSemver(remoteName, installedName) > 0)
+        val relation = when {
+            remoteCode > installedCode -> "upgrade"
+            remoteCode < installedCode -> "downgrade"
+            else -> {
+                val sem = compareSemver(remoteName, installedName)
+                when {
+                    sem > 0 -> "upgrade"
+                    sem < 0 -> "downgrade"
+                    else -> "same"
+                }
+            }
+        }
 
         currentUpdateJson = parsedUpdate
-        if (isNewer) {
-            emitEvent(
+        when (relation) {
+            "upgrade" -> emitEvent(
                 JSONObject()
                     .put("type", "check")
                     .put("phase", "update_available")
                     .put("channel", channel)
+                    .put("versionRelation", "upgrade")
                     .put("lastCheckedAt", nowIso)
                     .put("update", parsedUpdate)
-                    .put("message", "Pembaruan NEXORA $remoteName tersedia untuk diunduh.")
+                    .put("message", "NEXORA $remoteName (code $remoteCode) tersedia untuk diunduh.")
             )
-        } else {
-            emitEvent(
+            "downgrade" -> emitEvent(
                 JSONObject()
                     .put("type", "check")
                     .put("phase", "up_to_date")
                     .put("channel", channel)
+                    .put("versionRelation", "downgrade")
                     .put("lastCheckedAt", nowIso)
                     .put("update", parsedUpdate)
-                    .put("message", "NEXORA sudah menggunakan versi terbaru ($installedName).")
+                    .put(
+                        "message",
+                        "Peringatan: versi di server ($remoteName, code $remoteCode) lebih lama dari aplikasi terpasang ($installedName, code $installedCode)."
+                    )
+            )
+            else -> emitEvent(
+                JSONObject()
+                    .put("type", "check")
+                    .put("phase", "up_to_date")
+                    .put("channel", channel)
+                    .put("versionRelation", "same")
+                    .put("lastCheckedAt", nowIso)
+                    .put("update", parsedUpdate)
+                    .put("message", "Sudah Versi Terbaru ($installedName, code $installedCode).")
             )
         }
     }
 
-    private fun resolveUpdateMetadataFromRelease(releaseObj: JSONObject, channel: String): JSONObject? {
+    private fun resolveUpdateMetadataFromRelease(
+        releaseObj: JSONObject,
+        channel: String,
+    ): Triple<JSONObject?, String, String> {
         val assets = releaseObj.optJSONArray("assets") ?: JSONArray()
         val primaryAbi = Build.SUPPORTED_ABIS?.firstOrNull() ?: "arm64-v8a"
         val preferArm32 = primaryAbi.equals("armeabi-v7a", ignoreCase = true) ||
@@ -441,70 +515,109 @@ class NexoraOtaUpdateManager(
 
         var updateJsonUrl: String? = null
         var shaSumsUrl: String? = null
-        var arm64Asset: JSONObject? = null
-        var arm32Asset: JSONObject? = null
-        var fallbackApkAsset: JSONObject? = null
+        var anyApkAsset = false
+        val validApkAssets = mutableListOf<JSONObject>()
+        val allAssets = mutableListOf<JSONObject>()
 
         for (i in 0 until assets.length()) {
             val asset = assets.optJSONObject(i) ?: continue
+            allAssets.add(asset)
             val name = asset.optString("name", "")
             val url = asset.optString("browser_download_url", "")
+            if (name.endsWith(".apk", ignoreCase = true)) anyApkAsset = true
             if (!isAllowedDownloadUrl(url)) continue
             when {
                 name.equals("update.json", ignoreCase = true) -> updateJsonUrl = url
                 name.equals("SHA256SUMS.txt", ignoreCase = true) -> shaSumsUrl = url
-                name.endsWith(".apk", ignoreCase = true) -> {
-                    if (name.contains("arm64", ignoreCase = true)) {
-                        arm64Asset = asset
-                    } else if (name.contains("armv7", ignoreCase = true) || name.contains("32bit", ignoreCase = true)) {
-                        arm32Asset = asset
-                    } else if (fallbackApkAsset == null) {
-                        fallbackApkAsset = asset
-                    }
-                }
+                isReleaseApkAsset(asset) -> validApkAssets.add(asset)
             }
         }
 
         // Preferred path: real update.json attached to GitHub Release
         if (updateJsonUrl != null) {
-            val resp = httpGetString(updateJsonUrl, accept = "application/json")
-            if (resp != null && resp.first in 200..299 && resp.second.isNotBlank()) {
+            val resp = httpGetResponse(updateJsonUrl, accept = "application/json")
+            if (resp != null && resp.first in 200..299 && resp.second.isNotBlank() &&
+                !resp.third.lowercase(Locale.US).contains("text/html")
+            ) {
                 val meta = runCatching { JSONObject(resp.second) }.getOrNull()
                 if (meta != null && meta.has("versionName") && meta.has("versionCode") && meta.has("downloadUrl")) {
-                    // Select ABI-specific asset when available in update.json
+                    val codeVal = meta.optLong("versionCode", 0L)
                     val abiAssets = meta.optJSONObject("assets")
                     val abiKey = if (preferArm32) "armeabi-v7a" else "arm64-v8a"
                     val abiEntry = abiAssets?.optJSONObject(abiKey)
                     val chosenUrl = abiEntry?.optString("downloadUrl").takeIf { !it.isNullOrBlank() }
                         ?: meta.optString("downloadUrl")
-                    if (isAllowedDownloadUrl(chosenUrl)) {
+                    if (codeVal > 0L && isAllowedDownloadUrl(chosenUrl)) {
                         meta.put("downloadUrl", chosenUrl)
                         if (abiEntry != null) {
                             if (abiEntry.has("sha256")) meta.put("sha256", abiEntry.optString("sha256"))
                             if (abiEntry.has("sizeBytes")) meta.put("sizeBytes", abiEntry.optLong("sizeBytes"))
                             if (abiEntry.has("fileName")) meta.put("fileName", abiEntry.optString("fileName"))
                         }
-                        if (!meta.has("channel")) meta.put("channel", channel)
+                        // Hydrate missing sizeBytes/publishedAt/releaseName/htmlUrl from real GitHub Release API
+                        val metaFileName = meta.optString("fileName", "")
+                        val matchedAsset = allAssets.firstOrNull {
+                            it.optString("browser_download_url", "") == chosenUrl
+                        } ?: if (metaFileName.isNotBlank()) {
+                            allAssets.firstOrNull { it.optString("name", "").equals(metaFileName, ignoreCase = true) }
+                        } else null
+                        if (meta.optLong("sizeBytes", 0L) <= 0L && matchedAsset != null && matchedAsset.optLong("size", 0L) > 0L) {
+                            meta.put("sizeBytes", matchedAsset.optLong("size", 0L))
+                        }
+                        if (meta.optString("publishedAt", "").isBlank()) {
+                            val pub = releaseObj.optString("published_at", "")
+                            if (pub.isNotBlank()) meta.put("publishedAt", pub)
+                        }
+                        if (meta.optString("releaseName", "").isBlank()) {
+                            val rName = releaseObj.optString("name", "")
+                            if (rName.isNotBlank()) meta.put("releaseName", rName)
+                        }
+                        if (meta.optString("htmlUrl", "").isBlank()) {
+                            val htmlUrl = releaseObj.optString("html_url", "")
+                            if (isAllowedDownloadUrl(htmlUrl)) meta.put("htmlUrl", htmlUrl)
+                        }
+                        // Enforce strict channel consistency with actual GitHub Release flag
+                        meta.put("channel", if (releaseObj.optBoolean("prerelease", false)) "beta" else "stable")
                         if (!meta.has("selectedAbi")) meta.put("selectedAbi", abiKey)
-                        if (!meta.has("htmlUrl")) meta.put("htmlUrl", releaseObj.optString("html_url", ""))
-                        return meta
+                        return Triple(meta, "", "")
                     }
                 }
             }
         }
 
-        // Fallback path: derive metadata from real GitHub Release APK assets + SHA256SUMS.txt
-        val selectedAsset = if (preferArm32) {
-            arm32Asset ?: arm64Asset ?: fallbackApkAsset
-        } else {
-            arm64Asset ?: arm32Asset ?: fallbackApkAsset
-        } ?: return null
+        // Fallback path: derive metadata strictly from real GitHub Release APK assets + SHA256SUMS.txt
+        val selectedPair = selectReleaseApkAsset(validApkAssets, preferArm32)
+        if (selectedPair == null) {
+            return if (anyApkAsset) {
+                Triple(
+                    null,
+                    "ABI_MISMATCH",
+                    "Rilis ditemukan, tetapi belum menyediakan APK yang valid dan kompatibel untuk arsitektur $primaryAbi (ukuran > 0 byte)."
+                )
+            } else {
+                Triple(
+                    null,
+                    "INVALID_METADATA",
+                    "Rilis ditemukan namun belum menyertakan file APK maupun update.json."
+                )
+            }
+        }
 
+        val (selectedAsset, selectedAbi) = selectedPair
         val downloadUrl = selectedAsset.optString("browser_download_url", "")
-        if (!isAllowedDownloadUrl(downloadUrl)) return null
+        if (!isAllowedDownloadUrl(downloadUrl)) {
+            return Triple(null, "BLOCKED_URL", "URL aset APK tidak valid atau bukan HTTPS GitHub resmi.")
+        }
         val fileName = selectedAsset.optString("name", "NEXORA.apk")
         val sizeBytes = selectedAsset.optLong("size", 0L)
-        val tagName = releaseObj.optString("tag_name", "").removePrefix("v")
+        if (sizeBytes <= 0L) {
+            return Triple(null, "INVALID_APK", "Ukuran aset APK ($fileName) tidak valid (0 byte).")
+        }
+        val tagName = releaseObj.optString("tag_name", "").trim().removePrefix("v").removePrefix("V")
+        val inferredCode = estimateVersionCodeFromTag(tagName)
+        if (tagName.isBlank() || inferredCode <= 0L) {
+            return Triple(null, "INVALID_METADATA", "Tag versi rilis tidak valid untuk pembaruan aplikasi.")
+        }
         val sha256 = shaSumsUrl?.let { fetchSha256ForFile(it, fileName) } ?: ""
 
         val changelogArr = JSONArray()
@@ -519,9 +632,9 @@ class NexoraOtaUpdateManager(
             changelogArr.put("Pembaruan stabilitas dan perbaikan bug NEXORA.")
         }
 
-        return JSONObject()
-            .put("versionName", tagName.ifBlank { "1.0.0" })
-            .put("versionCode", estimateVersionCodeFromTag(tagName))
+        val meta = JSONObject()
+            .put("versionName", tagName)
+            .put("versionCode", inferredCode)
             .put("downloadUrl", downloadUrl)
             .put("fileName", fileName)
             .put("sizeBytes", sizeBytes)
@@ -530,9 +643,69 @@ class NexoraOtaUpdateManager(
             .put("mandatory", false)
             .put("minSupportedVersion", 1)
             .put("channel", if (releaseObj.optBoolean("prerelease", false)) "beta" else "stable")
-            .put("selectedAbi", if (preferArm32 && arm32Asset != null) "armeabi-v7a" else "arm64-v8a")
+            .put("selectedAbi", selectedAbi)
             .put("publishedAt", releaseObj.optString("published_at", ""))
+            .put("releaseName", releaseObj.optString("name", ""))
             .put("htmlUrl", releaseObj.optString("html_url", ""))
+        return Triple(meta, "", "")
+    }
+
+    private fun isValidApkContentType(contentType: String): Boolean {
+        if (contentType.isBlank()) return true
+        val ct = contentType.lowercase(Locale.US)
+        if (ct.contains("text/html")) return false
+        return ct.contains("application/vnd.android.package-archive") ||
+            ct.contains("application/octet-stream") ||
+            ct.contains("binary/octet-stream") ||
+            ct.contains("application/zip")
+    }
+
+    private fun isReleaseApkAsset(asset: JSONObject): Boolean {
+        val name = asset.optString("name", "")
+        val lower = name.lowercase(Locale.US)
+        if (!lower.endsWith(".apk")) return false
+        if (lower.contains("-debug") || lower.contains("unsigned")) return false
+        val url = asset.optString("browser_download_url", "")
+        if (!isAllowedDownloadUrl(url)) return false
+        if (asset.optLong("size", 0L) <= 0L) return false
+        if (!isValidApkContentType(asset.optString("content_type", ""))) return false
+        return true
+    }
+
+    private fun selectReleaseApkAsset(
+        validApks: List<JSONObject>,
+        preferArm32: Boolean,
+    ): Pair<JSONObject, String>? {
+        if (validApks.isEmpty()) return null
+        val universal = validApks.firstOrNull {
+            it.optString("name", "").contains("universal", ignoreCase = true)
+        }
+        if (preferArm32) {
+            val exact = validApks.firstOrNull {
+                it.optString("name", "").equals("app-armv7-release.apk", ignoreCase = true)
+            }
+            val matched = exact ?: validApks.firstOrNull {
+                val n = it.optString("name", "").lowercase(Locale.US)
+                n.contains("armv7") || n.contains("armeabi-v7a") || n.contains("32bit")
+            }
+            if (matched != null) return matched to "armeabi-v7a"
+            if (universal != null) return universal to "universal"
+            return null
+        }
+        val exact = validApks.firstOrNull {
+            it.optString("name", "").equals("app-arm64-release.apk", ignoreCase = true)
+        }
+        val matched = exact ?: validApks.firstOrNull {
+            val n = it.optString("name", "").lowercase(Locale.US)
+            n.contains("arm64") || n.contains("aarch64")
+        }
+        if (matched != null) return matched to "arm64-v8a"
+        if (universal != null) return universal to "universal"
+        val nonArm32Fallback = validApks.firstOrNull {
+            val n = it.optString("name", "").lowercase(Locale.US)
+            !n.contains("armv7") && !n.contains("armeabi-v7a") && !n.contains("32bit")
+        }
+        return nonArm32Fallback?.let { it to "universal" }
     }
 
     fun startDownloadAsync(updateRawJson: String): Boolean {
@@ -626,6 +799,39 @@ class NexoraOtaUpdateManager(
         }
 
         val expectedSize = update.optLong("sizeBytes", 0L).coerceAtLeast(0L)
+        val expectedSha = update.optString("sha256", "").trim().lowercase(Locale.US)
+        val expectedSigner = update.optString("signatureSha256", "")
+
+        // Reuse already-downloaded valid APK if size, ZIP magic, and SHA-256 match
+        if (!resetPart && finalFile.exists() && finalFile.length() > 0L && expectedSha.length == 64) {
+            val sizeOk = expectedSize <= 0L || finalFile.length() == expectedSize
+            val cachedMagic = ByteArray(4)
+            val cachedMagicLen = runCatching {
+                FileInputStream(finalFile).use { it.read(cachedMagic) }
+            }.getOrDefault(0)
+            val cachedIsZip = cachedMagicLen == 4 &&
+                cachedMagic[0] == 0x50.toByte() && cachedMagic[1] == 0x4B.toByte() &&
+                cachedMagic[2] == 0x03.toByte() && cachedMagic[3] == 0x04.toByte()
+            val cachedSha = if (sizeOk && cachedIsZip) computeFileSha256(finalFile) else null
+            if (sizeOk && cachedIsZip && cachedSha != null && cachedSha.equals(expectedSha, ignoreCase = true)) {
+                stagedApkFile = finalFile
+                emitEvent(
+                    JSONObject()
+                        .put("type", "download")
+                        .put("phase", "downloaded")
+                        .put("downloadedBytes", finalFile.length())
+                        .put("totalBytes", finalFile.length())
+                        .put("percent", 100)
+                        .put("speedBytesPerSec", 0L)
+                        .put("reused", true)
+                        .put("fileName", finalFile.name)
+                        .put("message", "File APK terverifikasi sudah ada secara lokal. Melewati unduhan ulang...")
+                )
+                verifyAndInstallInternal(finalFile, expectedSha, expectedSize, expectedSigner)
+                return
+            }
+        }
+
         val freeBytes = queryAvailableStorageBytes()
         val requiredBytes = expectedSize + STORAGE_SAFETY_RESERVE_BYTES
         if (expectedSize > 0L && freeBytes < requiredBytes) {
@@ -673,6 +879,18 @@ class NexoraOtaUpdateManager(
                         .put("phase", "error")
                         .put("errorCode", "DOWNLOAD_FAILED")
                         .put("message", "Unduhan APK gagal (HTTP $code). Silakan coba lagi.")
+                )
+                return
+            }
+
+            val respContentType = conn.contentType.orEmpty().lowercase(Locale.US)
+            if (respContentType.contains("text/html")) {
+                emitEvent(
+                    JSONObject()
+                        .put("type", "download")
+                        .put("phase", "error")
+                        .put("errorCode", "INVALID_APK")
+                        .put("message", "Server mengembalikan halaman HTML, bukan file APK yang valid.")
                 )
                 return
             }
@@ -740,6 +958,17 @@ class NexoraOtaUpdateManager(
                         }
                         val read = input.read(buffer)
                         if (read <= 0) break
+                        if (downloaded == 0L && buffer[0] == '<'.code.toByte()) {
+                            partFile.delete()
+                            emitEvent(
+                                JSONObject()
+                                    .put("type", "download")
+                                    .put("phase", "error")
+                                    .put("errorCode", "INVALID_APK")
+                                    .put("message", "Respons unduhan berupa HTML/teks, bukan arsip APK.")
+                            )
+                            return
+                        }
                         raf.write(buffer, 0, read)
                         downloaded += read
                         bytesSinceEmit += read
@@ -805,8 +1034,6 @@ class NexoraOtaUpdateManager(
             )
 
             // Automatically run strict verification immediately after download completes
-            val expectedSha = update.optString("sha256", "")
-            val expectedSigner = update.optString("signatureSha256", "")
             verifyAndInstallInternal(finalFile, expectedSha, expectedSize, expectedSigner)
         } catch (err: Exception) {
             NexoraLogger.error("OTA", "Kesalahan unduhan OTA", err)
@@ -1111,14 +1338,20 @@ class NexoraOtaUpdateManager(
     }.getOrDefault(false)
 
     private fun httpGetString(rawUrl: String, accept: String): Pair<Int, String>? {
+        val resp = httpGetResponse(rawUrl, accept) ?: return null
+        return resp.first to resp.second
+    }
+
+    private fun httpGetResponse(rawUrl: String, accept: String): Triple<Int, String, String>? {
         val conn = openValidatedHttpsConnection(rawUrl) {
             setRequestProperty("Accept", accept)
         } ?: return null
         return try {
             val code = conn.responseCode
+            val contentType = conn.contentType.orEmpty()
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
-            code to body
+            Triple(code, body, contentType)
         } catch (_: Exception) {
             null
         } finally {

@@ -10,20 +10,25 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: "Release version label (e.g. 0.2.0-desktop). Leave empty to read from app/build.gradle.kts."
+        description: "Optional version check (must match app/build.gradle.kts versionName). Leave empty to read automatically."
         required: false
         type: string
         default: ""
       create_github_release:
-        description: "Publish a GitHub Release (only on workflow_dispatch when explicitly enabled)"
-        required: false
-        type: boolean
-        default: false
-      prerelease:
-        description: "Mark GitHub Release as pre-release"
+        description: "Publish a non-draft GitHub Release with APKs, SHA256SUMS.txt, and update.json"
         required: false
         type: boolean
         default: true
+      prerelease:
+        description: "Mark GitHub Release as pre-release (beta channel only)"
+        required: false
+        type: boolean
+        default: false
+      changelog:
+        description: "Semicolon-separated changelog entries for update.json"
+        required: false
+        type: string
+        default: "Perbaikan Auto-Updater GitHub Releases;Perbaikan Browser Desktop;Perbaikan File Manager;Optimasi Runtime"
 
 permissions:
   contents: write
@@ -128,11 +133,15 @@ jobs:
           set -euo pipefail
           GRADLE_VERSION_NAME=$(grep -E 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
           GRADLE_VERSION_CODE=$(grep -E 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | head -n1 | sed -E 's/.*=\s*([0-9]+).*/\1/')
-          if [ -z "$GRADLE_VERSION_NAME" ] || [ -z "$GRADLE_VERSION_CODE" ]; then
-            echo "ERROR: Failed to parse versionName/versionCode from app/build.gradle.kts"
+          if [ -z "$GRADLE_VERSION_NAME" ] || [ -z "$GRADLE_VERSION_CODE" ] || [ "$GRADLE_VERSION_CODE" -le 0 ]; then
+            echo "ERROR: Failed to parse valid versionName/versionCode (> 0) from app/build.gradle.kts"
             exit 1
           fi
-          VERSION_NAME="${INPUT_VERSION:-$GRADLE_VERSION_NAME}"
+          if [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "$GRADLE_VERSION_NAME" ]; then
+            echo "ERROR: Requested version_name ($INPUT_VERSION) does not match app/build.gradle.kts ($GRADLE_VERSION_NAME). Update app/build.gradle.kts first to keep single source of truth."
+            exit 1
+          fi
+          VERSION_NAME="$GRADLE_VERSION_NAME"
           TAG="v${VERSION_NAME}"
           TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
@@ -344,7 +353,90 @@ jobs:
               exit 1
             fi
           } 2>&1 | tee "$GITHUB_WORKSPACE/release-artifacts/reports/abi-and-signature-report.txt"
-          (cd "$GITHUB_WORKSPACE/release-artifacts/apks" && sha256sum *.apk > "$GITHUB_WORKSPACE/release-artifacts/reports/SHA256SUMS.txt")
+          (cd "$GITHUB_WORKSPACE/release-artifacts/apks" && sha256sum NEXORA-ARM64.apk NEXORA-ARMv7-32bit.apk > "$GITHUB_WORKSPACE/release-artifacts/reports/SHA256SUMS.txt")
+
+      - name: Generate update.json metadata from signed APKs
+        id: update_meta
+        if: steps.keystore.outputs.signed == 'true' && steps.assemble_release.outcome == 'success'
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          PUBLISHED_AT: ${{ steps.version.outputs.timestamp }}
+          PRERELEASE: ${{ inputs.prerelease || false }}
+          CHANGELOG_RAW: ${{ inputs.changelog || 'Perbaikan Auto-Updater GitHub Releases;Perbaikan Browser Desktop;Perbaikan File Manager;Optimasi Runtime' }}
+        run: |
+          set -euo pipefail
+          ARM64_APK="$GITHUB_WORKSPACE/release-artifacts/apks/NEXORA-ARM64.apk"
+          ARM32_APK="$GITHUB_WORKSPACE/release-artifacts/apks/NEXORA-ARMv7-32bit.apk"
+          CERT64=$(apksigner verify --print-certs "$ARM64_APK" | grep -m1 "SHA-256 digest:" | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
+          SHA64=$(sha256sum "$ARM64_APK" | awk '{print $1}')
+          SHA32=$(sha256sum "$ARM32_APK" | awk '{print $1}')
+          SIZE64=$(stat -c%s "$ARM64_APK")
+          SIZE32=$(stat -c%s "$ARM32_APK")
+          if [ "$SIZE64" -le 0 ] || [ "$SIZE32" -le 0 ]; then
+            echo "ERROR: Built APK asset is empty (size64=$SIZE64, size32=$SIZE32)."
+            exit 1
+          fi
+          CHANNEL="stable"
+          if [ "$PRERELEASE" = "true" ]; then
+            CHANNEL="beta"
+          fi
+          ARM64_URL="https://github.com/${REPO}/releases/download/${TAG}/NEXORA-ARM64.apk"
+          ARM32_URL="https://github.com/${REPO}/releases/download/${TAG}/NEXORA-ARMv7-32bit.apk"
+          node -e '
+            const fs = require("node:fs");
+            const changelog = (process.env.CHANGELOG_RAW || "")
+              .split(";")
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const payload = {
+              versionName: process.env.VERSION_NAME,
+              versionCode: Number(process.env.VERSION_CODE),
+              releaseName: "NEXORA " + process.env.VERSION_NAME,
+              fileName: "NEXORA-ARM64.apk",
+              downloadUrl: process.env.ARM64_URL,
+              changelog: changelog.length ? changelog : ["Perbaikan bug dan optimasi stabilitas."],
+              mandatory: false,
+              minSupportedVersion: 1,
+              sha256: process.env.SHA64,
+              sizeBytes: Number(process.env.SIZE64),
+              signatureSha256: process.env.CERT64,
+              channel: process.env.CHANNEL,
+              publishedAt: process.env.PUBLISHED_AT,
+              abis: ["arm64-v8a", "armeabi-v7a"],
+              assets: {
+                "arm64-v8a": {
+                  fileName: "NEXORA-ARM64.apk",
+                  downloadUrl: process.env.ARM64_URL,
+                  sha256: process.env.SHA64,
+                  sizeBytes: Number(process.env.SIZE64),
+                },
+                "armeabi-v7a": {
+                  fileName: "NEXORA-ARMv7-32bit.apk",
+                  downloadUrl: process.env.ARM32_URL,
+                  sha256: process.env.SHA32,
+                  sizeBytes: Number(process.env.SIZE32),
+                },
+              },
+            };
+            if (!Number.isFinite(payload.versionCode) || payload.versionCode <= 0) {
+              throw new Error("Invalid versionCode in update.json");
+            }
+            if (!Number.isFinite(payload.sizeBytes) || payload.sizeBytes <= 0) {
+              throw new Error("Invalid sizeBytes in update.json");
+            }
+            fs.writeFileSync(process.env.OUT_FILE, JSON.stringify(payload, null, 2) + "\n", "utf8");
+          ' \
+            CHANNEL="$CHANNEL" \
+            ARM64_URL="$ARM64_URL" ARM32_URL="$ARM32_URL" \
+            SHA64="$SHA64" SHA32="$SHA32" \
+            SIZE64="$SIZE64" SIZE32="$SIZE32" \
+            CERT64="$CERT64" \
+            OUT_FILE="$GITHUB_WORKSPACE/release-artifacts/reports/update.json"
+          cat "$GITHUB_WORKSPACE/release-artifacts/reports/update.json"
 
       - name: Securely delete temporary keystore
         if: always()
@@ -408,7 +500,21 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-      - name: Create GitHub Release (explicit manual request only)
+      - name: Notice when public GitHub Release publish is skipped
+        if: >
+          github.event_name != 'workflow_dispatch' ||
+          inputs.create_github_release != true ||
+          steps.keystore.outputs.signed != 'true'
+        shell: bash
+        run: |
+          if [ "${{ steps.keystore.outputs.signed }}" != "true" ]; then
+            echo "::warning title=No GitHub Release Published::Signing secrets (NEXORA_KEYSTORE_BASE64, NEXORA_KEYSTORE_PASSWORD, NEXORA_KEY_ALIAS, NEXORA_KEY_PASSWORD) are missing. App auto-updater reads published GitHub Releases; configure secrets and run workflow_dispatch or push a version tag."
+          elif [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "::notice title=CI Artifact Build Only::Push/PR builds upload Actions artifacts only. To publish a public GitHub Release visible to the NEXORA Auto-Updater, run 'NEXORA Release' via workflow_dispatch or push tag v<versionName> for 'NEXORA OTA Release'."
+          fi
+
+      - name: Create GitHub Release (published non-draft release)
+        id: publish_release
         if: >
           github.event_name == 'workflow_dispatch' &&
           inputs.create_github_release == true &&
@@ -418,12 +524,46 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: NEXORA ${{ steps.version.outputs.version_name }}
-          prerelease: ${{ inputs.prerelease }}
+          draft: false
+          prerelease: ${{ inputs.prerelease == true }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             release-artifacts/apks/NEXORA-ARM64.apk
             release-artifacts/apks/NEXORA-ARMv7-32bit.apk
+            release-artifacts/reports/update.json
             release-artifacts/reports/version-info.json
             release-artifacts/reports/SHA256SUMS.txt
             release-artifacts/reports/abi-and-signature-report.txt
+
+      - name: Verify published GitHub Release via API
+        if: steps.publish_release.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+          EXPECT_PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          set -euo pipefail
+          JSON="$(gh api "repos/${REPO}/releases/tags/${TAG}")"
+          printf '%s' "$JSON" | node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (data.draft !== false) throw new Error("Release is still a draft!");
+            const expectPre = process.env.EXPECT_PRERELEASE === "true";
+            if (Boolean(data.prerelease) !== expectPre) {
+              throw new Error(`prerelease mismatch: got ${data.prerelease}, expected ${expectPre}`);
+            }
+            const required = ["NEXORA-ARM64.apk", "NEXORA-ARMv7-32bit.apk", "SHA256SUMS.txt", "update.json"];
+            const assets = Array.isArray(data.assets) ? data.assets : [];
+            for (const name of required) {
+              const hit = assets.find((a) => a.name === name);
+              if (!hit) throw new Error(`Missing release asset: ${name}`);
+              if (!Number.isFinite(hit.size) || hit.size <= 0) {
+                throw new Error(`Asset ${name} has invalid size: ${hit.size}`);
+              }
+            }
+            console.log(`PASS: Verified release ${data.tag_name} (draft=false, prerelease=${data.prerelease}, assets=${assets.length})`);
+          '
+

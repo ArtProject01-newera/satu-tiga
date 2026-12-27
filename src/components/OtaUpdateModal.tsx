@@ -12,12 +12,14 @@ import {
 } from 'lucide-react';
 import {
   formatBytes,
+  formatReleaseDate,
   formatSpeed,
   type OtaAppInfo,
   type OtaChannel,
   type OtaEventPayload,
   type OtaPhase,
   type OtaUpdateMetadata,
+  type OtaVersionRelation,
 } from '../utils/otaUpdateEngine';
 
 export interface OtaModalProps {
@@ -26,6 +28,7 @@ export interface OtaModalProps {
   appInfo: OtaAppInfo;
   channel: OtaChannel;
   phase: OtaPhase;
+  versionRelation?: OtaVersionRelation;
   update: OtaUpdateMetadata | null;
   progress: {
     downloadedBytes: number;
@@ -102,6 +105,21 @@ export function getInstallStatusLabel(
       if (event?.errorCode === 'OFFLINE') {
         return isId ? 'Tidak ada koneksi internet' : 'No internet connection';
       }
+      if (event?.errorCode === 'NOT_FOUND') {
+        return isId ? 'Rilis publik belum tersedia' : 'Public release unavailable';
+      }
+      if (event?.errorCode === 'RATE_LIMITED') {
+        return isId ? 'Batas GitHub API tercapai' : 'GitHub API rate limit reached';
+      }
+      if (event?.errorCode === 'ABI_MISMATCH') {
+        return isId ? 'APK tidak cocok dengan arsitektur perangkat' : 'APK ABI mismatch';
+      }
+      if (event?.errorCode === 'INVALID_APK' || event?.errorCode === 'INVALID_METADATA') {
+        return isId ? 'Aset/metadata rilis tidak valid' : 'Invalid release asset/metadata';
+      }
+      if (event?.errorCode === 'SHA256_MISSING') {
+        return isId ? 'Checksum SHA-256 tidak tersedia' : 'SHA-256 checksum missing';
+      }
       return isId ? 'Terjadi kendala pembaruan' : 'Update error';
     default:
       return isId ? 'Menunggu tindakan' : 'Idle';
@@ -114,6 +132,7 @@ export function OtaUpdateModal({
   appInfo,
   channel,
   phase,
+  versionRelation,
   update,
   progress,
   statusMessage,
@@ -151,11 +170,14 @@ export function OtaUpdateModal({
   const statusLabel = getInstallStatusLabel(phase, isId, {
     errorCode: errorCode as OtaEventPayload['errorCode'],
   });
-  const totalLabel = update?.sizeBytes
-    ? formatBytes(update.sizeBytes)
-    : progress.totalBytes > 0
-      ? formatBytes(progress.totalBytes)
-      : '—';
+  const totalLabel =
+    update?.sizeBytes && update.sizeBytes > 0
+      ? formatBytes(update.sizeBytes)
+      : progress.totalBytes > 0
+        ? formatBytes(progress.totalBytes)
+        : '—';
+  const releaseDateLabel = formatReleaseDate(update?.publishedAt, language);
+  const isDowngrade = versionRelation === 'downgrade';
 
   return (
     <div
@@ -185,15 +207,19 @@ export function OtaUpdateModal({
             </div>
             <div className="min-w-0">
               <h2 className="text-base sm:text-lg font-bold leading-tight text-slate-900 dark:text-white">
-                {phase === 'up_to_date'
+                {phase === 'up_to_date' && isDowngrade
                   ? isId
-                    ? 'NEXORA Sudah Versi Terbaru'
-                    : 'NEXORA Is Up to Date'
-                  : phase === 'installed'
+                    ? 'Versi Server Lebih Lama'
+                    : 'Server Version Is Older'
+                  : phase === 'up_to_date'
                     ? isId
-                      ? 'NEXORA Berhasil Diperbarui'
-                      : 'NEXORA Update Installed'
-                    : 'NEXORA Update Available'}
+                      ? 'Sudah Versi Terbaru'
+                      : 'NEXORA Is Up to Date'
+                    : phase === 'installed'
+                      ? isId
+                        ? 'NEXORA Berhasil Diperbarui'
+                        : 'NEXORA Update Installed'
+                      : 'NEXORA Update Available'}
               </h2>
               <p className="text-[11.5px] text-slate-600 dark:text-slate-300 mt-0.5">
                 {channel === 'beta' ? 'Beta Channel' : 'Stable Channel'} · GitHub Releases
@@ -233,10 +259,10 @@ export function OtaUpdateModal({
               Latest Version
             </div>
             <div className="font-mono font-semibold text-sky-900 dark:text-sky-100 mt-0.5 truncate">
-              {update?.versionName ?? appInfo.versionName}
+              {update ? update.versionName : '—'}
             </div>
             <div className="text-[10px] font-mono text-sky-700/80 dark:text-sky-300/80">
-              code {update?.versionCode ?? appInfo.versionCode}
+              {update ? `code ${update.versionCode}` : isId ? 'Belum tersedia' : 'Unavailable'}
             </div>
           </div>
 
@@ -252,6 +278,37 @@ export function OtaUpdateModal({
             </div>
           </div>
         </div>
+
+        {/* Device Architecture & Release Date */}
+        <div className="mt-2.5 grid grid-cols-2 gap-2.5 text-[11px]">
+          <div className="rounded-xl bg-white/45 dark:bg-slate-900/40 border border-slate-200/60 dark:border-white/10 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-slate-500 dark:text-slate-400">
+              {isId ? 'Arsitektur' : 'Architecture'}
+            </span>
+            <span className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
+              {appInfo.primaryAbi}
+            </span>
+          </div>
+          <div className="rounded-xl bg-white/45 dark:bg-slate-900/40 border border-slate-200/60 dark:border-white/10 px-3 py-2 flex items-center justify-between gap-2">
+            <span className="text-slate-500 dark:text-slate-400">
+              {isId ? 'Tanggal Rilis' : 'Release Date'}
+            </span>
+            <span className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
+              {releaseDateLabel}
+            </span>
+          </div>
+        </div>
+
+        {isDowngrade && update && (
+          <div className="mt-3 rounded-2xl border border-amber-400/45 bg-amber-500/12 px-3.5 py-2.5 text-[11.5px] text-amber-950 dark:text-amber-100 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-300" />
+            <span>
+              {isId
+                ? `Peringatan downgrade: rilis ${update.versionName} (code ${update.versionCode}) lebih lama dari aplikasi terpasang (${appInfo.versionName}, code ${appInfo.versionCode}). Instalasi diblokir untuk menjaga data.`
+                : `Downgrade warning: release ${update.versionName} (code ${update.versionCode}) is older than the installed version (${appInfo.versionName}, code ${appInfo.versionCode}).`}
+            </span>
+          </div>
+        )}
 
         {/* Changelog */}
         {update && update.changelog.length > 0 && (
@@ -413,14 +470,14 @@ export function OtaUpdateModal({
           )}
 
           {(phase === 'update_available' || phase === 'install_cancelled' || phase === 'cancelled') &&
-            update && (
+            update && !isDowngrade && (
               <button
                 type="button"
                 onClick={onUpdateNow}
                 className="h-9 px-4 rounded-xl nexora-accent-btn text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                Update Now
+                {phase === 'update_available' ? 'Download Update' : 'Update Now'}
               </button>
             )}
 

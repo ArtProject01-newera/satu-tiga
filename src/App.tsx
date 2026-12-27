@@ -186,6 +186,7 @@ import {
   type OtaPhase,
   type OtaPrefs,
   type OtaUpdateMetadata,
+  type OtaVersionRelation,
 } from './utils/otaUpdateEngine';
 import {
   DEFAULT_DISPLAY_SCALE,
@@ -542,6 +543,7 @@ export default function App() {
   const [otaPrefs, setOtaPrefs] = useState<OtaPrefs>(() => loadOtaPrefs());
   const [otaModalOpen, setOtaModalOpen] = useState(false);
   const [otaPhase, setOtaPhase] = useState<OtaPhase>('idle');
+  const [otaVersionRelation, setOtaVersionRelation] = useState<OtaVersionRelation | undefined>(undefined);
   const [otaUpdate, setOtaUpdate] = useState<OtaUpdateMetadata | null>(null);
   const [otaProgress, setOtaProgress] = useState({
     downloadedBytes: 0,
@@ -764,10 +766,13 @@ export default function App() {
       const updatedPrefs = saveOtaPrefs({ lastCheckedAt: result.lastCheckedAt });
       setOtaPrefs(updatedPrefs);
       setOtaPhase(result.phase);
+      setOtaVersionRelation(result.versionRelation);
       setOtaStatusMsg(result.message);
       setOtaErrorCode(result.errorCode);
       if (result.update) {
         setOtaUpdate(result.update);
+      } else if (result.phase === 'error') {
+        setOtaUpdate(null);
       }
       if (result.phase === 'update_available' && result.update) {
         const shouldPopup =
@@ -798,8 +803,14 @@ export default function App() {
       if (detail.lastCheckedAt) {
         setOtaPrefs((prev) => ({ ...prev, lastCheckedAt: detail.lastCheckedAt || prev.lastCheckedAt }));
       }
+      if (detail.versionRelation) {
+        setOtaVersionRelation(detail.versionRelation);
+      }
       if (detail.update) {
         setOtaUpdate(detail.update);
+      } else if (detail.type === 'check' && detail.phase === 'error') {
+        setOtaUpdate(null);
+        setOtaVersionRelation(undefined);
       }
       if (
         typeof detail.downloadedBytes === 'number' ||
@@ -853,6 +864,12 @@ export default function App() {
 
   const handleOtaChangeChannel = useCallback((channel: OtaChannel) => {
     setOtaPrefs(saveOtaPrefs({ channel }));
+    setOtaPhase('idle');
+    setOtaVersionRelation(undefined);
+    setOtaUpdate(null);
+    setOtaErrorCode(undefined);
+    setOtaRecoveryHint(undefined);
+    setOtaStatusMsg('');
   }, []);
 
   const handleOtaStartDownload = useCallback(() => {
@@ -2311,6 +2328,7 @@ export default function App() {
             appInfo={otaAppInfo}
             channel={otaPrefs.channel}
             phase={otaPhase}
+            versionRelation={otaVersionRelation}
             update={otaUpdate}
             progress={otaProgress}
             statusMessage={otaStatusMsg}

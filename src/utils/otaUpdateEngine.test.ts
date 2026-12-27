@@ -6,10 +6,12 @@ import {
   NEXORA_OTA_REPO,
   OTA_STORAGE_RESERVE_BYTES,
   checkForOtaUpdate,
+  compareOtaVersions,
   isAllowedOtaDownloadUrl,
   isRemoteVersionNewer,
   mapInstallFailureStatus,
   parseUpdateMetadata,
+  selectReleaseApkAsset,
   sha256HexFromBytes,
   verifyOtaApkChecks,
 } from './otaUpdateEngine.ts';
@@ -305,3 +307,192 @@ test('Scenario 10: Valid signed upgrade passes all verification checks (data pre
   assert.equal(res.ok, true);
   assert.equal(res.errorCode, undefined);
 });
+
+test('Scenario 11: compareOtaVersions detects upgrade, same, and downgrade numerically', () => {
+  assert.equal(
+    compareOtaVersions({ versionCode: 2, versionName: '0.2.0-desktop' }, { versionCode: 3, versionName: '0.3.0' }),
+    'upgrade'
+  );
+  assert.equal(
+    compareOtaVersions({ versionCode: 2, versionName: '0.2.0-desktop' }, { versionCode: 2, versionName: '0.2.0-desktop' }),
+    'same'
+  );
+  assert.equal(
+    compareOtaVersions({ versionCode: 5, versionName: '1.0.5' }, { versionCode: 4, versionName: '1.0.4' }),
+    'downgrade'
+  );
+});
+
+test('Scenario 12: HTTP 404 returns NOT_FOUND and HTTP 403/429 return RATE_LIMITED', async () => {
+  const res404 = await checkForOtaUpdate({
+    channel: 'stable',
+    currentApp: { versionCode: 2, versionName: '0.2.0-desktop', primaryAbi: 'arm64-v8a' },
+    isOnline: () => true,
+    fetchImpl: makeMockFetch({}),
+  });
+  assert.equal(res404.phase, 'error');
+  assert.equal(res404.errorCode, 'NOT_FOUND');
+
+  const res403 = await checkForOtaUpdate({
+    channel: 'stable',
+    currentApp: { versionCode: 2, versionName: '0.2.0-desktop', primaryAbi: 'arm64-v8a' },
+    isOnline: () => true,
+    fetchImpl: makeMockFetch({
+      [NEXORA_LATEST_RELEASE_API_URL]: { status: 403, body: { message: 'rate limit' } },
+    }),
+  });
+  assert.equal(res403.phase, 'error');
+  assert.equal(res403.errorCode, 'RATE_LIMITED');
+  assert.match(res403.message, /403/);
+
+  const res429 = await checkForOtaUpdate({
+    channel: 'stable',
+    currentApp: { versionCode: 2, versionName: '0.2.0-desktop', primaryAbi: 'arm64-v8a' },
+    isOnline: () => true,
+    fetchImpl: makeMockFetch({
+      [NEXORA_LATEST_RELEASE_API_URL]: { status: 429, body: { message: 'too many requests' } },
+    }),
+  });
+  assert.equal(res429.phase, 'error');
+  assert.equal(res429.errorCode, 'RATE_LIMITED');
+  assert.match(res429.message, /429/);
+});
+
+test('Scenario 13: Strict Stable vs Beta channel separation (no cross-channel fallback)', async () => {
+  // Beta must NOT fall back to a stable-only release list
+  const betaNoPrerelease = await checkForOtaUpdate({
+    channel: 'beta',
+    currentApp: { versionCode: 2, versionName: '0.2.0-desktop', primaryAbi: 'arm64-v8a' },
+    isOnline: () => true,
+    fetchImpl: makeMockFetch({
+      [NEXORA_ALL_RELEASES_API_URL]: {
+        body: [
+          {
+            tag_name: 'v1.0.1',
+            prerelease: false,
+            draft: false,
+            assets: [{ name: 'NEXORA-ARM64.apk', size: 42_000_000, browser_download_url: VALID_ARM64_URL }],
+          },
+        ],
+      },
+    }),
+  });
+  assert.equal(betaNoPrerelease.phase, 'error');
+  assert.equal(betaNoPrerelease.errorCode, 'NOT_FOUND');
+
+  // Stable must reject prerelease/draft responses
+  const stableGotPrerelease = await checkForOtaUpdate({
+    channel: 'stable',
+    currentApp: { versionCode: 2, versionName: '0.2.0-desktop', primaryAbi: 'arm64-v8a' },
+    isOnline: () => true,
+    fetchImpl: makeMockFetch({
+      [NEXORA_LATEST_RELEASE_API_URL]: {
+        body: {
+          tag_name: 'v1.1.0-beta.1',
+          prerelease: true,
+          draft: false,
+          assets: [{ name: 'NEXORA-ARM64.apk', size: 42_000_000, browser_download_url: VALID_ARM64_URL }],
+        },
+      },
+    }),
+  });
+  assert.equal(stableGotPrerelease.phase, 'error');
+  assert.equal(stableGotPrerelease.errorCode, 'NOT_FOUND');
+});
+
+test('Scenario 14: selectReleaseApkAsset supports canonical names, universal fallback, and rejects debug/0-byte/HTML', () => {
+  const base = `https://github.com/${NEXORA_OTA_REPO}/releases/download/v1.0.2`;
+  const assets = [
+    { name: 'app-arm64-debug.apk', size: 50_000_000, browser_download_url: `${base}/app-arm64-debug.apk` },
+    { name: 'app-arm64-release.apk', size: 41_000_000, browser_download_url: `${base}/app-arm64-release.apk` },
+    { name: 'app-armv7-release.apk', size: 36_000_000, browser_download_url: `${base}/app-armv7-release.apk` },
+    { name: 'NEXORA-universal.apk', size: 70_000_000, browser_download_url: `${base}/NEXORA-universal.apk` },
+  ];
+  assert.equal(selectReleaseApkAsset(assets, 'arm64-v8a')?.asset.name, 'app-arm64-release.apk');
+  assert.equal(selectReleaseApkAsset(assets, 'armeabi-v7a')?.asset.name, 'app-armv7-release.apk');
+
+  const onlyUniversal = [assets[3]];
+  assert.equal(selectReleaseApkAsset(onlyUniversal, 'arm64-v8a')?.selectedAbi, 'universal');
+  assert.equal(selectReleaseApkAsset(onlyUniversal, 'armeabi-v7a')?.selectedAbi, 'universal');
+
+  const badAssets = [
+    { name: 'app-arm64-release.apk', size: 0, browser_download_url: `${base}/app-arm64-release.apk` },
+    {
+      name: 'app-armv7-release.apk',
+      size: 36_000_000,
+      content_type: 'text/html',
+      browser_download_url: `${base}/app-armv7-release.apk`,
+    },
+  ];
+  assert.equal(selectReleaseApkAsset(badAssets, 'arm64-v8a'), null);
+  assert.equal(selectReleaseApkAsset(badAssets, 'armeabi-v7a'), null);
+  // Incompatible ARMv7-only must not be served to ARM64
+  assert.equal(selectReleaseApkAsset([assets[2]], 'arm64-v8a'), null);
+});
+
+test('Scenario 15: Hydrates real asset.size and published_at from GitHub Release API when update.json omits them', async () => {
+  const metaWithoutSize = makeUpdateJson({
+    sizeBytes: 0,
+    publishedAt: undefined,
+    assets: {
+      'arm64-v8a': {
+        fileName: 'NEXORA-ARM64.apk',
+        downloadUrl: VALID_ARM64_URL,
+        sha256: VALID_SHA256,
+        sizeBytes: 0,
+      },
+    },
+  });
+  const res = await checkForOtaUpdate({
+    channel: 'stable',
+    currentApp: { versionCode: 2, versionName: '0.2.0-desktop', primaryAbi: 'arm64-v8a' },
+    isOnline: () => true,
+    fetchImpl: makeMockFetch({
+      [NEXORA_LATEST_RELEASE_API_URL]: {
+        body: {
+          tag_name: 'v1.0.1',
+          name: 'NEXORA 1.0.1',
+          published_at: '2026-12-20T08:00:00Z',
+          html_url: `https://github.com/${NEXORA_OTA_REPO}/releases/tag/v1.0.1`,
+          assets: [
+            { name: 'update.json', size: 800, browser_download_url: VALID_UPDATE_JSON_URL },
+            { name: 'NEXORA-ARM64.apk', size: 42_123_456, browser_download_url: VALID_ARM64_URL },
+          ],
+        },
+      },
+      [VALID_UPDATE_JSON_URL]: { body: metaWithoutSize },
+    }),
+  });
+  assert.equal(res.phase, 'update_available');
+  assert.equal(res.versionRelation, 'upgrade');
+  assert.equal(res.update?.sizeBytes, 42_123_456);
+  assert.equal(res.update?.publishedAt, '2026-12-20T08:00:00Z');
+  assert.equal(res.update?.releaseName, 'NEXORA 1.0.1');
+});
+
+test('Scenario 16: Invalid versionCode (<= 0) is rejected and downgrade reports downgrade relation', async () => {
+  assert.equal(parseUpdateMetadata(makeUpdateJson({ versionCode: 0 })), null);
+  assert.equal(parseUpdateMetadata(makeUpdateJson({ versionCode: -3 })), null);
+
+  const downRes = await checkForOtaUpdate({
+    channel: 'stable',
+    currentApp: { versionCode: 9, versionName: '2.0.0', primaryAbi: 'arm64-v8a' },
+    isOnline: () => true,
+    fetchImpl: makeMockFetch({
+      [NEXORA_LATEST_RELEASE_API_URL]: {
+        body: {
+          tag_name: 'v1.0.1',
+          assets: [
+            { name: 'update.json', size: 800, browser_download_url: VALID_UPDATE_JSON_URL },
+            { name: 'NEXORA-ARM64.apk', size: 42_000_000, browser_download_url: VALID_ARM64_URL },
+          ],
+        },
+      },
+      [VALID_UPDATE_JSON_URL]: { body: makeUpdateJson() },
+    }),
+  });
+  assert.equal(downRes.phase, 'up_to_date');
+  assert.equal(downRes.versionRelation, 'downgrade');
+  assert.match(downRes.message, /peringatan/i);
+});
+

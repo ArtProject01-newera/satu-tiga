@@ -40,12 +40,15 @@ export type OtaErrorCode =
   | 'SHA256_MISMATCH'
   | 'SIZE_MISMATCH'
   | 'INVALID_APK'
+  | 'ABI_MISMATCH'
   | 'PACKAGE_MISMATCH'
   | 'SIGNATURE_MISMATCH'
   | 'DOWNGRADE_BLOCKED'
   | 'INSTALL_PERMISSION_REQUIRED'
   | 'INSTALL_CANCELLED'
   | 'INSTALL_FAILED';
+
+export type OtaVersionRelation = 'upgrade' | 'same' | 'downgrade';
 
 export type OtaPhase =
   | 'idle'
@@ -89,6 +92,7 @@ export interface OtaUpdateMetadata {
   selectedAbi?: string;
   abis?: string[];
   publishedAt?: string;
+  releaseName?: string;
   htmlUrl?: string;
   assets?: Record<string, OtaAbiAsset>;
 }
@@ -118,6 +122,8 @@ export interface OtaEventPayload {
   phase: OtaPhase;
   channel?: OtaChannel;
   lastCheckedAt?: string;
+  versionRelation?: OtaVersionRelation;
+  reused?: boolean;
   update?: OtaUpdateMetadata;
   downloadedBytes?: number;
   totalBytes?: number;
@@ -163,6 +169,7 @@ export interface OtaCheckResult {
   phase: 'update_available' | 'up_to_date' | 'error';
   lastCheckedAt: string;
   channel: OtaChannel;
+  versionRelation?: OtaVersionRelation;
   update?: OtaUpdateMetadata;
   errorCode?: OtaErrorCode;
   message: string;
@@ -293,13 +300,24 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
+export function compareOtaVersions(
+  current: { versionCode: number; versionName: string },
+  remote: { versionCode: number; versionName: string }
+): OtaVersionRelation {
+  if (!Number.isFinite(remote.versionCode) || remote.versionCode <= 0) return 'same';
+  if (remote.versionCode > current.versionCode) return 'upgrade';
+  if (remote.versionCode < current.versionCode) return 'downgrade';
+  const sem = compareSemver(remote.versionName, current.versionName);
+  if (sem > 0) return 'upgrade';
+  if (sem < 0) return 'downgrade';
+  return 'same';
+}
+
 export function isRemoteVersionNewer(
   current: { versionCode: number; versionName: string },
   remote: { versionCode: number; versionName: string }
 ): boolean {
-  if (remote.versionCode > current.versionCode) return true;
-  if (remote.versionCode < current.versionCode) return false;
-  return compareSemver(remote.versionName, current.versionName) > 0;
+  return compareOtaVersions(current, remote) === 'upgrade';
 }
 
 export function estimateVersionCodeFromTag(tag: string): number {
@@ -309,6 +327,21 @@ export function estimateVersionCodeFromTag(tag: string): number {
   const minor = parts[1] ?? 0;
   const patch = parts[2] ?? 0;
   return major * 10_000 + minor * 100 + patch;
+}
+
+export function formatReleaseDate(isoDate?: string, language: 'id' | 'en' = 'id'): string {
+  if (!isoDate) return '—';
+  const dt = new Date(isoDate);
+  if (Number.isNaN(dt.getTime())) return '—';
+  try {
+    return dt.toLocaleDateString(language === 'id' ? 'id-ID' : 'en-US', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  } catch {
+    return isoDate.slice(0, 10);
+  }
 }
 
 export function parseUpdateMetadata(
@@ -519,6 +552,7 @@ export function formatSpeed(bytesPerSec: number | undefined | null): string {
 interface GitHubReleaseAsset {
   name: string;
   size: number;
+  content_type?: string;
   browser_download_url: string;
 }
 
@@ -531,6 +565,71 @@ interface GitHubReleaseItem {
   published_at?: string;
   html_url?: string;
   assets?: GitHubReleaseAsset[];
+}
+
+function isValidApkContentType(contentType?: string): boolean {
+  if (!contentType) return true;
+  const ct = contentType.toLowerCase();
+  if (ct.includes('text/html')) return false;
+  return (
+    ct.includes('application/vnd.android.package-archive') ||
+    ct.includes('application/octet-stream') ||
+    ct.includes('binary/octet-stream') ||
+    ct.includes('application/zip')
+  );
+}
+
+function isReleaseApkAsset(asset: GitHubReleaseAsset): boolean {
+  const lower = asset.name.toLowerCase();
+  if (!lower.endsWith('.apk')) return false;
+  if (lower.includes('-debug') || lower.includes('unsigned')) return false;
+  if (!isAllowedOtaDownloadUrl(asset.browser_download_url)) return false;
+  if (!Number.isFinite(asset.size) || asset.size <= 0) return false;
+  if (!isValidApkContentType(asset.content_type)) return false;
+  return true;
+}
+
+export function selectReleaseApkAsset(
+  assets: GitHubReleaseAsset[],
+  primaryAbi: string
+): { asset: GitHubReleaseAsset; selectedAbi: string } | null {
+  const validApks = assets.filter(isReleaseApkAsset);
+  if (validApks.length === 0) return null;
+
+  const preferArm32 = primaryAbi.toLowerCase().includes('v7') || primaryAbi.toLowerCase() === 'armeabi';
+  const universal = validApks.find((a) => /universal/i.test(a.name));
+
+  if (preferArm32) {
+    const exact = validApks.find((a) => /^app-armv7-release\.apk$/i.test(a.name));
+    const matched = exact || validApks.find((a) => /armv7|armeabi-v7a|32bit/i.test(a.name));
+    if (matched) return { asset: matched, selectedAbi: 'armeabi-v7a' };
+    if (universal) return { asset: universal, selectedAbi: 'universal' };
+    return null;
+  }
+
+  const exact = validApks.find((a) => /^app-arm64-release\.apk$/i.test(a.name));
+  const matched = exact || validApks.find((a) => /arm64|aarch64/i.test(a.name));
+  if (matched) return { asset: matched, selectedAbi: 'arm64-v8a' };
+  if (universal) return { asset: universal, selectedAbi: 'universal' };
+  // Never serve an unknown incompatible APK blindly if it explicitly targets ARMv7 only
+  const nonArm32Fallback = validApks.find((a) => !/armv7|armeabi-v7a|32bit/i.test(a.name));
+  return nonArm32Fallback ? { asset: nonArm32Fallback, selectedAbi: 'universal' } : null;
+}
+
+function findMatchingAssetByFileName(
+  assets: GitHubReleaseAsset[],
+  fileName?: string,
+  downloadUrl?: string
+): GitHubReleaseAsset | undefined {
+  if (downloadUrl) {
+    const byUrl = assets.find((a) => a.browser_download_url === downloadUrl);
+    if (byUrl) return byUrl;
+  }
+  if (fileName) {
+    const target = fileName.toLowerCase();
+    return assets.find((a) => a.name.toLowerCase() === target);
+  }
+  return undefined;
 }
 
 export async function checkForOtaUpdate(
@@ -564,10 +663,14 @@ export async function checkForOtaUpdate(
     });
     if (res.status === 404) {
       return {
-        phase: 'up_to_date',
+        phase: 'error',
         lastCheckedAt: nowIso,
         channel,
-        message: `Belum ada rilis publik yang tersedia pada kanal ${channel}.`,
+        errorCode: 'NOT_FOUND',
+        message:
+          channel === 'stable'
+            ? 'Belum ada GitHub Release publik (stable) yang diterbitkan. Jalankan workflow NEXORA Release / OTA Release dengan Create GitHub Release aktif.'
+            : 'Belum ada GitHub Release publik pada kanal beta.',
       };
     }
     if (res.status === 403 || res.status === 429) {
@@ -576,7 +679,7 @@ export async function checkForOtaUpdate(
         lastCheckedAt: nowIso,
         channel,
         errorCode: 'RATE_LIMITED',
-        message: 'Batas permintaan GitHub Releases API tercapai sementara. Coba lagi nanti.',
+        message: `Batas permintaan GitHub Releases API tercapai sementara (HTTP ${res.status}). Coba lagi beberapa saat lagi.`,
       };
     }
     if (!res.ok) {
@@ -591,21 +694,29 @@ export async function checkForOtaUpdate(
 
     const json: unknown = await res.json();
     let release: GitHubReleaseItem | undefined;
-    if (channel === 'beta' && Array.isArray(json)) {
-      const list = json as GitHubReleaseItem[];
-      release =
-        list.find((r) => !r.draft && r.prerelease) ||
-        list.find((r) => !r.draft);
-    } else if (json && typeof json === 'object') {
-      release = json as GitHubReleaseItem;
+    if (channel === 'beta') {
+      if (Array.isArray(json)) {
+        // Strictly select published prereleases only (never mix with stable)
+        release = (json as GitHubReleaseItem[]).find((r) => !r.draft && Boolean(r.prerelease));
+      }
+    } else if (json && typeof json === 'object' && !Array.isArray(json)) {
+      const candidate = json as GitHubReleaseItem;
+      // Strictly accept non-draft, non-prerelease releases on stable channel
+      if (!candidate.draft && !candidate.prerelease) {
+        release = candidate;
+      }
     }
 
     if (!release) {
       return {
-        phase: 'up_to_date',
+        phase: 'error',
         lastCheckedAt: nowIso,
         channel,
-        message: `Tidak ditemukan rilis aktif pada kanal ${channel}.`,
+        errorCode: 'NOT_FOUND',
+        message:
+          channel === 'beta'
+            ? 'Belum ada rilis prarilis (beta) yang dipublikasikan pada repositori.'
+            : 'Belum ada rilis stabil (non-draft, non-prerelease) yang dipublikasikan pada repositori.',
       };
     }
 
@@ -623,33 +734,53 @@ export async function checkForOtaUpdate(
         headers: { Accept: 'application/json' },
       });
       if (metaRes.ok) {
-        const metaRaw: unknown = await metaRes.json();
-        metadata = parseUpdateMetadata(metaRaw, app.primaryAbi, channel);
-        if (metadata && !metadata.htmlUrl && release.html_url && isAllowedOtaDownloadUrl(release.html_url)) {
-          metadata.htmlUrl = release.html_url;
+        const metaCt = metaRes.headers?.get?.('content-type') || '';
+        if (!metaCt.toLowerCase().includes('text/html')) {
+          const metaRaw: unknown = await metaRes.json();
+          metadata = parseUpdateMetadata(metaRaw, app.primaryAbi, channel);
+          if (metadata) {
+            // Hydrate missing size/date/name from authoritative GitHub Release API fields
+            const matchedAsset = findMatchingAssetByFileName(
+              assets,
+              metadata.fileName,
+              metadata.downloadUrl
+            );
+            if ((!metadata.sizeBytes || metadata.sizeBytes <= 0) && matchedAsset && matchedAsset.size > 0) {
+              metadata.sizeBytes = matchedAsset.size;
+            }
+            if (!metadata.publishedAt && release.published_at) {
+              metadata.publishedAt = release.published_at;
+            }
+            if (!metadata.releaseName && release.name) {
+              metadata.releaseName = release.name;
+            }
+            if (!metadata.htmlUrl && release.html_url && isAllowedOtaDownloadUrl(release.html_url)) {
+              metadata.htmlUrl = release.html_url;
+            }
+            // Enforce strict channel consistency
+            metadata.channel = release.prerelease ? 'beta' : 'stable';
+          }
         }
       }
     }
 
     if (!metadata) {
-      // Fallback: derive metadata from real GitHub Release APK assets
-      const preferArm32 = app.primaryAbi.toLowerCase().includes('v7');
-      const apkAssets = assets.filter(
-        (a) => a.name.toLowerCase().endsWith('.apk') && isAllowedOtaDownloadUrl(a.browser_download_url)
-      );
-      const selected = preferArm32
-        ? apkAssets.find((a) => /armv7|32bit/i.test(a.name)) || apkAssets[0]
-        : apkAssets.find((a) => /arm64/i.test(a.name)) || apkAssets[0];
-      if (!selected) {
+      // Fallback: derive metadata strictly from real GitHub Release APK assets
+      const anyApkAsset = assets.some((a) => a.name.toLowerCase().endsWith('.apk'));
+      const chosen = selectReleaseApkAsset(assets, app.primaryAbi);
+      if (!chosen) {
         return {
           phase: 'error',
           lastCheckedAt: nowIso,
           channel,
-          errorCode: 'INVALID_METADATA',
-          message: 'Rilis ditemukan namun belum menyertakan file update.json maupun APK yang kompatibel.',
+          errorCode: anyApkAsset ? 'ABI_MISMATCH' : 'INVALID_METADATA',
+          message: anyApkAsset
+            ? `Rilis ditemukan, tetapi belum menyediakan APK yang valid dan kompatibel untuk arsitektur ${app.primaryAbi} (ukuran > 0 byte).`
+            : 'Rilis ditemukan namun belum menyertakan file APK maupun update.json.',
         };
       }
 
+      const selected = chosen.asset;
       let sha256: string | undefined;
       if (shaAsset) {
         try {
@@ -681,10 +812,22 @@ export async function checkForOtaUpdate(
         .filter((l) => l.length > 0 && !l.startsWith('#'))
         .slice(0, 8);
 
-      const cleanVersion = (release.tag_name || '').replace(/^v/i, '') || '1.0.0';
+      const rawTag = (release.tag_name || '').trim();
+      const cleanVersion = rawTag.replace(/^v/i, '');
+      const inferredCode = estimateVersionCodeFromTag(cleanVersion);
+      if (!cleanVersion || inferredCode <= 0) {
+        return {
+          phase: 'error',
+          lastCheckedAt: nowIso,
+          channel,
+          errorCode: 'INVALID_METADATA',
+          message: `Tag versi rilis "${rawTag || '(kosong)'}" tidak valid.`,
+        };
+      }
+
       metadata = {
         versionName: cleanVersion,
-        versionCode: estimateVersionCodeFromTag(cleanVersion),
+        versionCode: inferredCode,
         downloadUrl: selected.browser_download_url,
         fileName: selected.name,
         sizeBytes: selected.size,
@@ -696,21 +839,46 @@ export async function checkForOtaUpdate(
         mandatory: false,
         minSupportedVersion: 1,
         channel: release.prerelease ? 'beta' : 'stable',
-        selectedAbi: preferArm32 ? 'armeabi-v7a' : 'arm64-v8a',
+        selectedAbi: chosen.selectedAbi,
         publishedAt: release.published_at,
+        releaseName: release.name,
         htmlUrl: release.html_url && isAllowedOtaDownloadUrl(release.html_url) ? release.html_url : undefined,
       };
     }
 
-    const newer = isRemoteVersionNewer(app, metadata);
+    if (!Number.isFinite(metadata.versionCode) || metadata.versionCode <= 0) {
+      return {
+        phase: 'error',
+        lastCheckedAt: nowIso,
+        channel,
+        errorCode: 'INVALID_METADATA',
+        message: 'Metadata rilis memiliki versionCode yang tidak valid.',
+      };
+    }
+
+    if (metadata.sizeBytes !== undefined && metadata.sizeBytes <= 0) {
+      return {
+        phase: 'error',
+        lastCheckedAt: nowIso,
+        channel,
+        errorCode: 'INVALID_APK',
+        message: 'Ukuran aset APK pada rilis tidak valid (0 byte).',
+      };
+    }
+
+    const relation = compareOtaVersions(app, metadata);
     return {
-      phase: newer ? 'update_available' : 'up_to_date',
+      phase: relation === 'upgrade' ? 'update_available' : 'up_to_date',
       lastCheckedAt: nowIso,
       channel,
+      versionRelation: relation,
       update: metadata,
-      message: newer
-        ? `NEXORA ${metadata.versionName} tersedia untuk diunduh.`
-        : `Anda sudah menggunakan NEXORA versi terbaru (${app.versionName}).`,
+      message:
+        relation === 'upgrade'
+          ? `NEXORA ${metadata.versionName} (code ${metadata.versionCode}) tersedia untuk diunduh.`
+          : relation === 'downgrade'
+            ? `Peringatan: versi di server (${metadata.versionName}, code ${metadata.versionCode}) lebih lama dari aplikasi terpasang (${app.versionName}, code ${app.versionCode}).`
+            : `Sudah Versi Terbaru (${app.versionName}, code ${app.versionCode}).`,
     };
   } catch (err) {
     return {
