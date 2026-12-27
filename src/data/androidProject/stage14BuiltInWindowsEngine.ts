@@ -4311,7 +4311,7 @@ class WindowsExeLauncher(
                 guestArch = null,
                 isInstaller = false,
                 isExecutable = false,
-                reasons = listOf("Berkas tidak ditemukan di lokasi: \${file.absolutePath}"),
+                reasons = listOf("File tidak ditemukan di lokasi: \${file.absolutePath}"),
                 blockCode = "FILE_NOT_FOUND",
             )
         }
@@ -4324,7 +4324,7 @@ class WindowsExeLauncher(
                 guestArch = null,
                 isInstaller = false,
                 isExecutable = false,
-                reasons = listOf("Path bukan berkas reguler (kemungkinan direktori): \${file.absolutePath}"),
+                reasons = listOf("Lokasi bukan file reguler (kemungkinan folder): \${file.absolutePath}"),
                 blockCode = "INVALID_FORMAT",
             )
         }
@@ -4337,11 +4337,24 @@ class WindowsExeLauncher(
                 guestArch = null,
                 isInstaller = false,
                 isExecutable = false,
-                reasons = listOf("Izin baca file ditolak oleh Android pada path: \${file.absolutePath}"),
+                reasons = listOf("Akses file ditolak oleh Android pada lokasi: \${file.absolutePath}"),
                 blockCode = "FILE_ACCESS_DENIED",
             )
         }
-        val bytes = runCatching {
+        if (file.length() <= 0L) {
+            return WindowsPackageInfo(
+                fileName = file.name,
+                filePath = file.absolutePath,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                installerFamily = "UNKNOWN",
+                guestArch = null,
+                isInstaller = false,
+                isExecutable = false,
+                reasons = listOf("File kosong (0 byte) atau belum selesai diunduh."),
+                blockCode = "CORRUPT_HEADER",
+            )
+        }
+        val bytes = try {
             file.inputStream().use { input ->
                 val maxLen = minOf(file.length(), 2L * 1024L * 1024L).toInt()
                 val buf = ByteArray(maxLen)
@@ -4353,7 +4366,43 @@ class WindowsExeLauncher(
                 }
                 buf.copyOf(total)
             }
-        }.getOrElse { ByteArray(0) }
+        } catch (sec: SecurityException) {
+            return WindowsPackageInfo(
+                fileName = file.name,
+                filePath = file.absolutePath,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                installerFamily = "UNKNOWN",
+                guestArch = null,
+                isInstaller = false,
+                isExecutable = false,
+                reasons = listOf("Akses file ditolak oleh Android Scoped Storage: \${sec.message ?: "SecurityException"}"),
+                blockCode = "FILE_ACCESS_DENIED",
+            )
+        } catch (fnf: java.io.FileNotFoundException) {
+            return WindowsPackageInfo(
+                fileName = file.name,
+                filePath = file.absolutePath,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                installerFamily = "UNKNOWN",
+                guestArch = null,
+                isInstaller = false,
+                isExecutable = false,
+                reasons = listOf("File tidak ditemukan atau sudah dipindahkan: \${fnf.message ?: "FileNotFoundException"}"),
+                blockCode = "FILE_NOT_FOUND",
+            )
+        } catch (ex: Exception) {
+            return WindowsPackageInfo(
+                fileName = file.name,
+                filePath = file.absolutePath,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                installerFamily = "UNKNOWN",
+                guestArch = null,
+                isInstaller = false,
+                isExecutable = false,
+                reasons = listOf("Gagal membaca header file: \${ex.message ?: "kesalahan I/O"}"),
+                blockCode = "INVALID_FORMAT",
+            )
+        }
         return inspectPackageBytes(file.name, file.absolutePath, bytes)
     }
 
@@ -4994,6 +5043,21 @@ class WindowsExeLauncher(
                 blockCode = "ARCH_UNSUPPORTED",
             )
 
+        // Verify internal storage headroom before invoking Wine/Box64 to avoid partial crashes.
+        val minRequiredBytes = (packageFile.length() / 4L).coerceAtLeast(16L * 1024L * 1024L)
+        val freeBytes = (activePrefixDir.parentFile ?: repository.runtimeRootDir()).usableSpace
+        if (freeBytes in 1L until minRequiredBytes) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = info.kind,
+                guestArch = info.guestArch,
+                logs = logs,
+                reasons = listOf("Penyimpanan tidak cukup untuk menjalankan paket ini (tersedia \${freeBytes / (1024 * 1024)} MB)."),
+                alternatives = listOf("Bebaskan ruang penyimpanan internal perangkat lalu tekan Coba Lagi."),
+                blockCode = "INSUFFICIENT_STORAGE",
+            )
+        }
+
         val cancelFlag = AtomicBoolean(false)
         cancelledIds[installId] = cancelFlag
 
@@ -5094,14 +5158,44 @@ class WindowsExeLauncher(
         }.getOrElse { err ->
             activeProcesses.remove(installId)
             cancelledIds.remove(installId)
-            WindowsInstallOutcome.Failed(
-                installId = installId,
-                kind = info.kind,
-                exitCode = -1,
-                logs = logs,
-                reasons = listOf("Gagal menjalankan proses Wine/Box64: \${err.message ?: "kesalahan tidak diketahui"}"),
-                alternatives = listOf("Periksa izin eksekusi Android (W^X/seccomp) dan log Runtime Manager."),
-            )
+            when {
+                err is SecurityException -> WindowsInstallOutcome.Blocked(
+                    installId = installId,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    logs = logs,
+                    reasons = listOf("Akses file ditolak saat menjalankan proses: \${err.message ?: "SecurityException"}"),
+                    alternatives = listOf("Pilih ulang file melalui tombol Pilih File (Android SAF)."),
+                    blockCode = "FILE_ACCESS_DENIED",
+                )
+                err is java.io.FileNotFoundException -> WindowsInstallOutcome.Blocked(
+                    installId = installId,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    logs = logs,
+                    reasons = listOf("File tidak ditemukan saat menjalankan proses: \${err.message ?: "FileNotFoundException"}"),
+                    alternatives = listOf("Pastikan file masih tersedia lalu tekan Pilih File atau Coba Lagi."),
+                    blockCode = "FILE_NOT_FOUND",
+                )
+                err.message?.contains("ENOSPC", ignoreCase = true) == true ||
+                    err.message?.contains("No space left", ignoreCase = true) == true -> WindowsInstallOutcome.Blocked(
+                    installId = installId,
+                    kind = info.kind,
+                    guestArch = info.guestArch,
+                    logs = logs,
+                    reasons = listOf("Penyimpanan tidak cukup untuk melanjutkan proses runtime."),
+                    alternatives = listOf("Bebaskan ruang penyimpanan internal lalu tekan Coba Lagi."),
+                    blockCode = "INSUFFICIENT_STORAGE",
+                )
+                else -> WindowsInstallOutcome.Failed(
+                    installId = installId,
+                    kind = info.kind,
+                    exitCode = -1,
+                    logs = logs,
+                    reasons = listOf("Gagal menjalankan proses Wine/Box64: \${err.message ?: "kesalahan tidak diketahui"}"),
+                    alternatives = listOf("Periksa izin eksekusi Android (W^X/seccomp) dan log Runtime Manager."),
+                )
+            }
         }
     }
 

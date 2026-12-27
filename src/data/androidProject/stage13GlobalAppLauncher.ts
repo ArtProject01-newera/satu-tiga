@@ -323,6 +323,9 @@ class NexoraWebViewBridge(
     private val onBrowserHideAll: () -> Boolean = { false },
     private val onBrowserSetZoom: (String, Int) -> Boolean = { _, _ -> false },
     private val onBrowserSetDesktopMode: (String, Boolean) -> Boolean = { _, _ -> false },
+    private val onBrowserSetForceDesktopUserAgent: (String, Boolean) -> Boolean = { _, _ -> false },
+    private val onBrowserSetDesktopViewportWidth: (String, Int) -> Boolean = { _, _ -> false },
+    private val onBrowserSetDefaultDesktopConfig: (Boolean, Boolean, Int, Int) -> Boolean = { _, _, _, _ -> false },
     private val onBrowserSetCookiesEnabled: (Boolean) -> Boolean = { false },
     private val onBrowserClearData: (Boolean, Boolean, Boolean) -> Boolean = { _, _, _ -> false },
     private val onBrowserGetDownloadsJson: () -> String = { "[]" },
@@ -353,6 +356,60 @@ class NexoraWebViewBridge(
         """{"ok":false,"status":"not_connected","message":"Native auto APK installer belum terhubung."}"""
     },
     private val onLaunchNexoraApp: () -> Boolean = { false },
+    private val onPickWindowsPackageDocument: () -> Boolean = { false },
+    private val onPickSafFolderTree: () -> Boolean = { false },
+    private val onListPersistedSafUrisJson: () -> String = { "[]" },
+    private val onListSafFolderEntriesJson: (String) -> String = {
+        """{"ok":false,"errorCode":"FILE_ACCESS_DENIED","message":"Akses file ditolak.","entries":[]}"""
+    },
+    private val onStageWindowsPackageJson: (String) -> String = {
+        """{"ok":false,"status":"blocked","blockCode":"FILE_ACCESS_DENIED","message":"Akses file ditolak.","reasons":["Bridge SAF belum terhubung."]}"""
+    },
+    private val onReleasePersistedSafUri: (String) -> Boolean = { false },
+    private val onCleanupStagedWindowsPackages: () -> Int = { 0 },
+    private val onOtaGetAppInfoJson: () -> String = { "{}" },
+    private val onOtaGetPrefsJson: () -> String = { """{"autoCheckUpdates":true,"channel":"stable","lastCheckedAt":"","dismissedVersionCode":-1}""" },
+    private val onOtaSavePrefsJson: (String) -> Boolean = { false },
+    private val onOtaCheckForUpdates: (String) -> Boolean = { false },
+    private val onOtaStartDownload: (String) -> Boolean = { false },
+    private val onOtaPauseDownload: () -> Boolean = { false },
+    private val onOtaResumeDownload: () -> Boolean = { false },
+    private val onOtaCancelDownload: () -> Boolean = { false },
+    private val onOtaVerifyAndInstall: (String, Long) -> Boolean = { _, _ -> false },
+    private val onOtaCanRequestPackageInstalls: () -> Boolean = { false },
+    private val onOtaOpenInstallUnknownAppsSettings: () -> Boolean = { false },
+    private val onXgameGetInstalledGamesJson: () -> String = { "[]" },
+    private val onXgameGetExtendedTelemetryJson: () -> String = { "{}" },
+    private val onXgameSetOverlayEnabled: (Boolean) -> Boolean = { false },
+    private val onXgameIsOverlayRunning: () -> Boolean = { false },
+    private val onXgameSetMediaVolumePercent: (Int) -> Boolean = { false },
+    private val onXgameSetWindowBrightnessPercent: (Int) -> Boolean = { false },
+    private val onXgameGetDndAccessStatus: () -> Boolean = { false },
+    private val onXgameMeasureNetworkLatencyJson: () -> String = { """{"ok":false,"rttMs":null}""" },
+    private val onXgameReturnToNexora: () -> Boolean = { false },
+    private val onKeymapperGetInputDevicesJson: () -> String = { "[]" },
+    private val onKeymapperGetProfilesJson: () -> String = { "[]" },
+    private val onKeymapperSaveProfilesJson: (String) -> Boolean = { false },
+    private val onKeymapperUpsertProfileJson: (String) -> Boolean = { false },
+    private val onKeymapperDeleteProfile: (String) -> Boolean = { false },
+    private val onKeymapperGetActiveProfileId: () -> String = { "" },
+    private val onKeymapperSetActiveProfileId: (String) -> Boolean = { false },
+    private val onKeymapperIsAccessibilityEnabled: () -> Boolean = { false },
+    private val onKeymapperOpenAccessibilitySettings: () -> Boolean = { false },
+    private val onKeymapperSetArmed: (Boolean) -> Boolean = { false },
+    private val onKeymapperEmergencyStop: () -> Boolean = { false },
+    private val onKeymapperSetOverlayEnabled: (Boolean, String) -> Boolean = { _, _ -> false },
+    private val onKeymapperIsOverlayRunning: () -> Boolean = { false },
+    private val onPshubGetPpssppStatusJson: () -> String = { """{"installed":false}""" },
+    private val onPshubLaunchGameUriJson: (String, String?) -> String = { _, _ -> """{"ok":false,"reason":"unavailable"}""" },
+    private val onPshubOpenOfficialInstall: (Boolean) -> Boolean = { false },
+    private val onPshubOpenPpssppSettings: () -> Boolean = { false },
+    private val onPshubOpenSafFolderPicker: () -> Boolean = { false },
+    private val onPshubRescanLastFolder: () -> Boolean = { false },
+    private val onPshubGetLibraryJson: () -> String = { "[]" },
+    private val onPshubSaveLibraryJson: (String) -> Boolean = { false },
+    private val onPshubGetSettingsJson: () -> String = { "{}" },
+    private val onPshubSaveSettingsJson: (String) -> Boolean = { false },
 ) {
     @JavascriptInterface
     fun isAppInstalled(packageName: String): Boolean =
@@ -473,6 +530,36 @@ class NexoraWebViewBridge(
     fun getInstalledWindowsAppsJson(): String =
         onGetInstalledWindowsAppsJson()
 
+    // --- Android 10+ Storage Access Framework (SAF) & ContentResolver Staging ---
+
+    @JavascriptInterface
+    fun pickWindowsPackageDocument(): Boolean =
+        onPickWindowsPackageDocument()
+
+    @JavascriptInterface
+    fun pickSafFolderTree(): Boolean =
+        onPickSafFolderTree()
+
+    @JavascriptInterface
+    fun listPersistedSafUrisJson(): String =
+        onListPersistedSafUrisJson()
+
+    @JavascriptInterface
+    fun listSafFolderEntriesJson(treeUri: String): String =
+        onListSafFolderEntriesJson(treeUri)
+
+    @JavascriptInterface
+    fun stageWindowsPackageJson(uriOrPath: String): String =
+        onStageWindowsPackageJson(uriOrPath)
+
+    @JavascriptInterface
+    fun releasePersistedSafUri(uriString: String): Boolean =
+        onReleasePersistedSafUri(uriString)
+
+    @JavascriptInterface
+    fun cleanupStagedWindowsPackages(): Int =
+        onCleanupStagedWindowsPackages()
+
     @JavascriptInterface
     fun launchAndroidAppMode(packageName: String): String =
         when (val outcome = androidAppLauncher.launch(packageName)) {
@@ -555,6 +642,22 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun browserSetDesktopMode(tabId: String, desktopMode: Boolean): Boolean =
         onBrowserSetDesktopMode(tabId, desktopMode)
+
+    @JavascriptInterface
+    fun browserSetForceDesktopUserAgent(tabId: String, forceDesktopUa: Boolean): Boolean =
+        onBrowserSetForceDesktopUserAgent(tabId, forceDesktopUa)
+
+    @JavascriptInterface
+    fun browserSetDesktopViewportWidth(tabId: String, widthPx: Int): Boolean =
+        onBrowserSetDesktopViewportWidth(tabId, widthPx)
+
+    @JavascriptInterface
+    fun browserSetDefaultDesktopConfig(
+        desktopMode: Boolean,
+        forceDesktopUa: Boolean,
+        viewportWidthPx: Int,
+        zoomPercent: Int,
+    ): Boolean = onBrowserSetDefaultDesktopConfig(desktopMode, forceDesktopUa, viewportWidthPx, zoomPercent)
 
     @JavascriptInterface
     fun browserSetCookiesEnabled(enabled: Boolean): Boolean =
@@ -683,6 +786,180 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun launchNexoraApp(): Boolean =
         onLaunchNexoraApp()
+
+    // --- OTA Auto-Update System (GitHub Releases + SHA-256 + Signer Parity + PackageInstaller) ---
+
+    @JavascriptInterface
+    fun otaGetAppInfoJson(): String =
+        onOtaGetAppInfoJson()
+
+    @JavascriptInterface
+    fun otaGetPrefsJson(): String =
+        onOtaGetPrefsJson()
+
+    @JavascriptInterface
+    fun otaSavePrefsJson(prefsJson: String): Boolean =
+        onOtaSavePrefsJson(prefsJson)
+
+    @JavascriptInterface
+    fun otaCheckForUpdates(channel: String): Boolean =
+        onOtaCheckForUpdates(channel)
+
+    @JavascriptInterface
+    fun otaStartDownload(updateJson: String): Boolean =
+        onOtaStartDownload(updateJson)
+
+    @JavascriptInterface
+    fun otaPauseDownload(): Boolean =
+        onOtaPauseDownload()
+
+    @JavascriptInterface
+    fun otaResumeDownload(): Boolean =
+        onOtaResumeDownload()
+
+    @JavascriptInterface
+    fun otaCancelDownload(): Boolean =
+        onOtaCancelDownload()
+
+    @JavascriptInterface
+    fun otaVerifyAndInstall(expectedSha256: String, expectedSizeBytes: Long): Boolean =
+        onOtaVerifyAndInstall(expectedSha256, expectedSizeBytes)
+
+    @JavascriptInterface
+    fun otaCanRequestPackageInstalls(): Boolean =
+        onOtaCanRequestPackageInstalls()
+
+    @JavascriptInterface
+    fun otaOpenInstallUnknownAppsSettings(): Boolean =
+        onOtaOpenInstallUnknownAppsSettings()
+
+    @JavascriptInterface
+    fun xgameGetInstalledGamesJson(): String =
+        onXgameGetInstalledGamesJson()
+
+    @JavascriptInterface
+    fun xgameGetExtendedTelemetryJson(): String =
+        onXgameGetExtendedTelemetryJson()
+
+    @JavascriptInterface
+    fun xgameSetOverlayEnabled(enabled: Boolean): Boolean =
+        onXgameSetOverlayEnabled(enabled)
+
+    @JavascriptInterface
+    fun xgameIsOverlayRunning(): Boolean =
+        onXgameIsOverlayRunning()
+
+    @JavascriptInterface
+    fun xgameSetMediaVolumePercent(percent: Int): Boolean =
+        onXgameSetMediaVolumePercent(percent)
+
+    @JavascriptInterface
+    fun xgameSetWindowBrightnessPercent(percent: Int): Boolean =
+        onXgameSetWindowBrightnessPercent(percent)
+
+    @JavascriptInterface
+    fun xgameGetDndAccessStatus(): Boolean =
+        onXgameGetDndAccessStatus()
+
+    @JavascriptInterface
+    fun xgameMeasureNetworkLatencyJson(): String =
+        onXgameMeasureNetworkLatencyJson()
+
+    @JavascriptInterface
+    fun xgameReturnToNexora(): Boolean =
+        onXgameReturnToNexora()
+
+    @JavascriptInterface
+    fun keymapperGetInputDevicesJson(): String =
+        onKeymapperGetInputDevicesJson()
+
+    @JavascriptInterface
+    fun keymapperGetProfilesJson(): String =
+        onKeymapperGetProfilesJson()
+
+    @JavascriptInterface
+    fun keymapperSaveProfilesJson(rawJson: String): Boolean =
+        onKeymapperSaveProfilesJson(rawJson)
+
+    @JavascriptInterface
+    fun keymapperUpsertProfileJson(profileJson: String): Boolean =
+        onKeymapperUpsertProfileJson(profileJson)
+
+    @JavascriptInterface
+    fun keymapperDeleteProfile(profileId: String): Boolean =
+        onKeymapperDeleteProfile(profileId)
+
+    @JavascriptInterface
+    fun keymapperGetActiveProfileId(): String =
+        onKeymapperGetActiveProfileId()
+
+    @JavascriptInterface
+    fun keymapperSetActiveProfileId(profileId: String): Boolean =
+        onKeymapperSetActiveProfileId(profileId)
+
+    @JavascriptInterface
+    fun keymapperIsAccessibilityEnabled(): Boolean =
+        onKeymapperIsAccessibilityEnabled()
+
+    @JavascriptInterface
+    fun keymapperOpenAccessibilitySettings(): Boolean =
+        onKeymapperOpenAccessibilitySettings()
+
+    @JavascriptInterface
+    fun keymapperSetArmed(armed: Boolean): Boolean =
+        onKeymapperSetArmed(armed)
+
+    @JavascriptInterface
+    fun keymapperEmergencyStop(): Boolean =
+        onKeymapperEmergencyStop()
+
+    @JavascriptInterface
+    fun keymapperSetOverlayEnabled(enabled: Boolean, profileName: String): Boolean =
+        onKeymapperSetOverlayEnabled(enabled, profileName)
+
+    @JavascriptInterface
+    fun keymapperIsOverlayRunning(): Boolean =
+        onKeymapperIsOverlayRunning()
+
+    @JavascriptInterface
+    fun pshubGetPpssppStatusJson(): String =
+        onPshubGetPpssppStatusJson()
+
+    @JavascriptInterface
+    fun pshubLaunchGameUriJson(uri: String, preferredPackage: String): String =
+        onPshubLaunchGameUriJson(uri, preferredPackage.ifBlank { null })
+
+    @JavascriptInterface
+    fun pshubOpenOfficialInstall(preferPlayStore: Boolean): Boolean =
+        onPshubOpenOfficialInstall(preferPlayStore)
+
+    @JavascriptInterface
+    fun pshubOpenPpssppSettings(): Boolean =
+        onPshubOpenPpssppSettings()
+
+    @JavascriptInterface
+    fun pshubOpenSafFolderPicker(): Boolean =
+        onPshubOpenSafFolderPicker()
+
+    @JavascriptInterface
+    fun pshubRescanLastFolder(): Boolean =
+        onPshubRescanLastFolder()
+
+    @JavascriptInterface
+    fun pshubGetLibraryJson(): String =
+        onPshubGetLibraryJson()
+
+    @JavascriptInterface
+    fun pshubSaveLibraryJson(rawJson: String): Boolean =
+        onPshubSaveLibraryJson(rawJson)
+
+    @JavascriptInterface
+    fun pshubGetSettingsJson(): String =
+        onPshubGetSettingsJson()
+
+    @JavascriptInterface
+    fun pshubSaveSettingsJson(rawJson: String): Boolean =
+        onPshubSaveSettingsJson(rawJson)
 }
 `,
   },

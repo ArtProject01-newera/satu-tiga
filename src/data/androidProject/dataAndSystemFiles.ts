@@ -718,14 +718,22 @@ class GpuDetector {
     path: 'core/system/src/main/java/com/nexora/system/files/SafFileManager.kt',
     module: ':core:system',
     language: 'kotlin',
-    description: 'Akses direktori Storage Access Framework lengkap: persistable URI permission, sorting, recursive search, metadata, dan error recovery.',
+    description: 'Akses direktori & dokumen Storage Access Framework (Android 10+): ACTION_OPEN_DOCUMENT, ACTION_OPEN_DOCUMENT_TREE, ContentResolver streaming, persistable URI permission, atomic staging, StatFs check, sorting, recursive search, metadata, dan error recovery.',
     content: `package com.nexora.system.files
 
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.StatFs
+import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.nexora.system.logging.NexoraLogger
+import org.json.JSONObject
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.Locale
 
 enum class SafSortField(val displayLabel: String) {
     NAME("Nama"),
@@ -750,7 +758,8 @@ data class SafEntry(
     val lastModifiedEpochMs: Long,
     val mimeType: String?,
     val extension: String,
-    val isApk: Boolean
+    val isApk: Boolean,
+    val isWindowsPackage: Boolean = false
 )
 
 data class SafFileMetadata(
@@ -763,26 +772,73 @@ data class SafFileMetadata(
     val extension: String,
     val canRead: Boolean,
     val canWrite: Boolean,
-    val isApk: Boolean
+    val isApk: Boolean,
+    val isWindowsPackage: Boolean = false
+)
+
+data class SafStagedFile(
+    val uri: Uri,
+    val displayName: String,
+    val sourceSizeBytes: Long,
+    val stagedFile: File,
+    val stagedSizeBytes: Long,
+    val sha256: String,
+    val reusedExisting: Boolean,
+    val persistedPermission: Boolean
 )
 
 sealed class SafResult<out T> {
     data class Success<T>(val value: T) : SafResult<T>()
     data class PermissionDenied(val reason: String) : SafResult<Nothing>()
     data class NotFound(val reason: String) : SafResult<Nothing>()
+    data class InsufficientStorage(
+        val requiredBytes: Long,
+        val availableBytes: Long,
+        val reason: String
+    ) : SafResult<Nothing>()
     data class IoError(val reason: String) : SafResult<Nothing>()
 }
 
 class SafFileManager(private val context: Context) {
 
-    fun takePersistableReadPermission(treeUri: Uri): Boolean = runCatching {
-        context.contentResolver.takePersistableUriPermission(
-            treeUri,
-            Intent.FLAG_GRANT_READ_URI_PERMISSION
-        )
-        true
-    }.onFailure {
-        NexoraLogger.warn("SafFileManager", "Tidak dapat menyimpan izin baca SAF: \${it.message}")
+    fun buildOpenDocumentIntent(
+        mimeTypes: Array<String> = arrayOf("*/*"),
+        allowMultiple: Boolean = false
+    ): Intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = if (mimeTypes.size == 1) mimeTypes[0] else "*/*"
+        if (mimeTypes.size > 1) {
+            putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+        }
+        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+
+    fun buildOpenDocumentTreeIntent(): Intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+    }
+
+    fun takePersistableReadPermission(uri: Uri, intentFlags: Int = 0): Boolean {
+        val flag = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        // If intentFlags was explicitly provided without FLAG_GRANT_PERSISTABLE_URI_PERMISSION, skip throwing needlessly.
+        if (intentFlags != 0 && (intentFlags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) == 0) {
+            return false
+        }
+        return runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, flag)
+            true
+        }.onFailure {
+            NexoraLogger.warn("SafFileManager", "Provider tidak mendukung persistable read permission untuk URI: \${it.message}")
+        }.getOrDefault(false)
+    }
+
+    fun hasPersistedReadPermission(uri: Uri): Boolean = runCatching {
+        context.contentResolver.persistedUriPermissions.any {
+            it.isReadPermission && it.uri == uri
+        }
     }.getOrDefault(false)
 
     fun releasePersistablePermission(treeUri: Uri) {
@@ -795,9 +851,11 @@ class SafFileManager(private val context: Context) {
     }
 
     fun listPersistedReadUris(): List<Uri> =
-        context.contentResolver.persistedUriPermissions
-            .filter { it.isReadPermission }
-            .map { it.uri }
+        runCatching {
+            context.contentResolver.persistedUriPermissions
+                .filter { it.isReadPermission }
+                .map { it.uri }
+        }.getOrDefault(emptyList())
 
     fun listDirectory(
         directoryUri: Uri,
@@ -807,18 +865,18 @@ class SafFileManager(private val context: Context) {
         return try {
             val doc = DocumentFile.fromTreeUri(context, directoryUri)
                 ?: DocumentFile.fromSingleUri(context, directoryUri)
-                ?: return SafResult.NotFound("URI SAF tidak valid atau folder telah dipindahkan.")
+                ?: return SafResult.NotFound("Folder tidak ditemukan atau URI SAF tidak valid.")
 
             if (!doc.exists()) {
                 return SafResult.NotFound("Folder tidak ditemukan di penyimpanan perangkat.")
             }
             if (!doc.canRead()) {
-                return SafResult.PermissionDenied("Izin baca untuk folder ini telah dicabut.")
+                return SafResult.PermissionDenied("Akses file ditolak. Izin baca untuk folder ini telah dicabut.")
             }
 
             val raw = doc.listFiles().map { file ->
                 val name = file.name ?: "unnamed"
-                val ext = name.substringAfterLast('.', "").lowercase()
+                val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
                 SafEntry(
                     name = name,
                     uri = file.uri,
@@ -829,13 +887,17 @@ class SafFileManager(private val context: Context) {
                     extension = ext,
                     isApk = !file.isDirectory && (
                         ext == "apk" || file.type == "application/vnd.android.package-archive"
-                    )
+                    ),
+                    isWindowsPackage = !file.isDirectory && isWindowsPackageExtension(ext)
                 )
             }
             SafResult.Success(sortEntries(raw, sortBy, ascending))
         } catch (sec: SecurityException) {
             NexoraLogger.error("SafFileManager", "SecurityException saat membaca folder SAF", sec)
-            SafResult.PermissionDenied(sec.message ?: "Akses ditolak sistem Android.")
+            SafResult.PermissionDenied(sec.message ?: "Akses file ditolak oleh sistem Android.")
+        } catch (fnf: FileNotFoundException) {
+            NexoraLogger.error("SafFileManager", "FileNotFoundException saat membaca folder SAF", fnf)
+            SafResult.NotFound(fnf.message ?: "File tidak ditemukan atau folder telah dipindahkan.")
         } catch (ex: Exception) {
             NexoraLogger.error("SafFileManager", "Kesalahan membaca folder SAF", ex)
             SafResult.IoError(ex.message ?: "Gagal membaca isi direktori.")
@@ -855,7 +917,7 @@ class SafFileManager(private val context: Context) {
             val root = DocumentFile.fromTreeUri(context, rootUri)
                 ?: return SafResult.NotFound("Root folder SAF tidak ditemukan.")
             if (!root.canRead()) {
-                return SafResult.PermissionDenied("Izin baca root folder SAF dicabut.")
+                return SafResult.PermissionDenied("Akses file ditolak. Izin baca root folder SAF dicabut.")
             }
             val matches = mutableListOf<SafEntry>()
 
@@ -865,7 +927,7 @@ class SafFileManager(private val context: Context) {
                 for (child in children) {
                     if (matches.size >= maxResults) break
                     val name = child.name ?: continue
-                    val ext = name.substringAfterLast('.', "").lowercase()
+                    val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
                     if (name.contains(needle, ignoreCase = true)) {
                         matches += SafEntry(
                             name = name,
@@ -875,7 +937,8 @@ class SafFileManager(private val context: Context) {
                             lastModifiedEpochMs = child.lastModified(),
                             mimeType = child.type,
                             extension = ext,
-                            isApk = !child.isDirectory && ext == "apk"
+                            isApk = !child.isDirectory && ext == "apk",
+                            isWindowsPackage = !child.isDirectory && isWindowsPackageExtension(ext)
                         )
                     }
                     if (child.isDirectory) {
@@ -887,7 +950,9 @@ class SafFileManager(private val context: Context) {
             walk(root, 0)
             SafResult.Success(sortEntries(matches, SafSortField.NAME, true))
         } catch (sec: SecurityException) {
-            SafResult.PermissionDenied(sec.message ?: "Akses pencarian rekursif ditolak.")
+            SafResult.PermissionDenied(sec.message ?: "Akses file ditolak saat mencari subfolder.")
+        } catch (fnf: FileNotFoundException) {
+            SafResult.NotFound(fnf.message ?: "File tidak ditemukan saat mencari subfolder.")
         } catch (ex: Exception) {
             SafResult.IoError(ex.message ?: "Gagal melakukan pencarian subfolder.")
         }
@@ -895,37 +960,409 @@ class SafFileManager(private val context: Context) {
 
     fun readMetadata(fileUri: Uri): SafResult<SafFileMetadata> {
         return try {
-            val doc = DocumentFile.fromSingleUri(context, fileUri)
-                ?: return SafResult.NotFound("Berkas SAF tidak ditemukan.")
-            if (!doc.exists()) {
-                return SafResult.NotFound("Berkas sudah dihapus atau dipindahkan.")
+            if (!fileUri.scheme.equals("content", ignoreCase = true)) {
+                return SafResult.PermissionDenied("Hanya URI SAF content:// yang diizinkan tanpa path hardcoded.")
             }
-            val name = doc.name ?: "unnamed"
-            val ext = name.substringAfterLast('.', "").lowercase()
+            var queriedName: String? = null
+            var queriedSize = -1L
+            runCatching {
+                context.contentResolver.query(
+                    fileUri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                            queriedName = cursor.getString(nameIdx)
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            queriedSize = cursor.getLong(sizeIdx)
+                        }
+                    }
+                }
+            }
+
+            val doc = runCatching { DocumentFile.fromSingleUri(context, fileUri) }.getOrNull()
+            val name = queriedName?.takeIf { it.isNotBlank() }
+                ?: doc?.name?.takeIf { it.isNotBlank() }
+                ?: fileUri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                ?: "unnamed"
+            val sizeBytes = when {
+                queriedSize >= 0L -> queriedSize
+                doc != null -> doc.length().coerceAtLeast(0L)
+                else -> 0L
+            }
+            if (doc != null && !doc.exists() && queriedName == null) {
+                return SafResult.NotFound("File tidak ditemukan atau sudah dipindahkan/dihapus.")
+            }
+            val mime = runCatching { context.contentResolver.getType(fileUri) }.getOrNull()
+                ?: doc?.type
+            val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+            val canRead = doc?.canRead() ?: true
             SafResult.Success(
                 SafFileMetadata(
                     name = name,
-                    uri = doc.uri,
-                    isDirectory = doc.isDirectory,
-                    sizeBytes = doc.length(),
-                    lastModifiedEpochMs = doc.lastModified(),
-                    mimeType = doc.type,
+                    uri = fileUri,
+                    isDirectory = doc?.isDirectory ?: false,
+                    sizeBytes = sizeBytes,
+                    lastModifiedEpochMs = doc?.lastModified() ?: 0L,
+                    mimeType = mime,
                     extension = ext,
-                    canRead = doc.canRead(),
-                    canWrite = doc.canWrite(),
-                    isApk = !doc.isDirectory && (
-                        ext == "apk" || doc.type == "application/vnd.android.package-archive"
-                    )
+                    canRead = canRead,
+                    canWrite = doc?.canWrite() ?: false,
+                    isApk = !(doc?.isDirectory ?: false) && (
+                        ext == "apk" || mime == "application/vnd.android.package-archive"
+                    ),
+                    isWindowsPackage = !(doc?.isDirectory ?: false) && isWindowsPackageExtension(ext)
                 )
             )
         } catch (sec: SecurityException) {
-            SafResult.PermissionDenied(sec.message ?: "Izin baca metadata ditolak.")
+            SafResult.PermissionDenied(sec.message ?: "Akses file ditolak oleh Android.")
+        } catch (fnf: FileNotFoundException) {
+            SafResult.NotFound(fnf.message ?: "File tidak ditemukan.")
         } catch (ex: Exception) {
             SafResult.IoError(ex.message ?: "Gagal membaca metadata berkas.")
         }
     }
 
+    fun findFileByNameInPersistedTrees(fileName: String, maxDepth: Int = 2): Uri? {
+        val needle = fileName.trim().substringAfterLast('/').substringAfterLast('\\\\')
+        if (needle.isEmpty()) return null
+        for (treeUri in listPersistedReadUris()) {
+            val found = runCatching {
+                val root = DocumentFile.fromTreeUri(context, treeUri) ?: return@runCatching null
+                if (!root.exists() || !root.canRead()) return@runCatching null
+                fun walk(dir: DocumentFile, depth: Int): Uri? {
+                    if (depth > maxDepth) return null
+                    val children = runCatching { dir.listFiles() }.getOrDefault(emptyArray())
+                    for (child in children) {
+                        if (!child.isDirectory && child.name.equals(needle, ignoreCase = true)) {
+                            return child.uri
+                        }
+                        if (child.isDirectory) {
+                            val nested = walk(child, depth + 1)
+                            if (nested != null) return nested
+                        }
+                    }
+                    return null
+                }
+                walk(root, 0)
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return null
+    }
+
+    fun getAvailableStorageBytes(dir: File): Long = runCatching {
+        if (!dir.exists()) dir.mkdirs()
+        val stat = StatFs(dir.absolutePath)
+        stat.availableBytes.coerceAtLeast(0L)
+    }.getOrDefault(0L)
+
+    /**
+     * Streams a SAF content:// URI through ContentResolver into NEXORA's isolated internal staging
+     * directory. Never deletes or modifies the user's original file, never relies on hardcoded
+     * /storage/emulated/0 paths, handles long filenames safely, verifies storage space via StatFs,
+     * avoids duplicating identical already-staged files, and writes atomically via a .part file.
+     */
+    fun stageDocumentToInternal(
+        uri: Uri,
+        targetDir: File,
+        minReserveBytes: Long = 32L * 1024L * 1024L,
+        onProgress: ((String, Long, Long) -> Unit)? = null
+    ): SafResult<SafStagedFile> {
+        if (!uri.scheme.equals("content", ignoreCase = true)) {
+            return SafResult.PermissionDenied("Akses file ditolak: hanya URI SAF content:// yang diizinkan.")
+        }
+        if (!targetDir.exists() && !targetDir.mkdirs()) {
+            return SafResult.IoError("Gagal menyiapkan direktori internal NEXORA untuk menyalin file.")
+        }
+
+        val metadata = when (val meta = readMetadata(uri)) {
+            is SafResult.Success -> meta.value
+            is SafResult.PermissionDenied -> return meta
+            is SafResult.NotFound -> return meta
+            is SafResult.InsufficientStorage -> return meta
+            is SafResult.IoError -> return meta
+        }
+
+        if (metadata.isDirectory) {
+            return SafResult.IoError("Lokasi yang dipilih adalah folder, bukan file executable.")
+        }
+        if (!metadata.canRead) {
+            return SafResult.PermissionDenied("Akses file ditolak. Berikan ulang izin akses melalui Pilih File atau Buka Folder.")
+        }
+
+        val uriHash = sha256Hex(uri.toString().toByteArray(Charsets.UTF_8)).take(12)
+        val safeName = sanitizeAndShortenFileName(metadata.name, uriHash, maxBytes = 180)
+        val destFile = File(targetDir, safeName)
+        val metaFile = File(targetDir, "\$safeName.meta")
+
+        // Ensure canonical path stays strictly inside targetDir.
+        val canonicalTarget = runCatching { targetDir.canonicalPath }.getOrElse {
+            return SafResult.IoError("Direktori internal tidak dapat diverifikasi.")
+        }
+        val canonicalDest = runCatching { destFile.canonicalPath }.getOrElse {
+            return SafResult.IoError("Nama file tujuan tidak valid.")
+        }
+        if (!canonicalDest.startsWith(canonicalTarget + File.separator)) {
+            return SafResult.PermissionDenied("Akses file ditolak: nama file keluar dari direktori internal.")
+        }
+
+        // Reuse existing identical staged file to avoid unnecessary duplication.
+        if (destFile.exists() && destFile.isFile && destFile.length() > 0L && metaFile.exists()) {
+            val saved = runCatching { JSONObject(metaFile.readText(Charsets.UTF_8)) }.getOrNull()
+            val savedUri = saved?.optString("uri").orEmpty()
+            val savedSize = saved?.optLong("sizeBytes", -1L) ?: -1L
+            val savedSha = saved?.optString("sha256").orEmpty()
+            val sizeMatches = metadata.sizeBytes <= 0L || (savedSize == metadata.sizeBytes && destFile.length() == metadata.sizeBytes)
+            if (savedUri == uri.toString() && sizeMatches && savedSha.length == 64) {
+                onProgress?.invoke("File siap dibuka.", destFile.length(), destFile.length())
+                return SafResult.Success(
+                    SafStagedFile(
+                        uri = uri,
+                        displayName = metadata.name,
+                        sourceSizeBytes = metadata.sizeBytes,
+                        stagedFile = destFile,
+                        stagedSizeBytes = destFile.length(),
+                        sha256 = savedSha,
+                        reusedExisting = true,
+                        persistedPermission = hasPersistedReadPermission(uri)
+                    )
+                )
+            }
+        }
+
+        // Check StatFs free space before copying (with safety reserve).
+        val availableBytes = getAvailableStorageBytes(targetDir)
+        val requiredBytes = if (metadata.sizeBytes > 0L) metadata.sizeBytes + minReserveBytes else minReserveBytes
+        if (availableBytes in 1 until requiredBytes) {
+            return SafResult.InsufficientStorage(
+                requiredBytes = requiredBytes,
+                availableBytes = availableBytes,
+                reason = "Penyimpanan tidak cukup. Dibutuhkan minimal \${formatBytesSimple(requiredBytes)}, tersedia \${formatBytesSimple(availableBytes)}."
+            )
+        }
+
+        val partFile = File(targetDir, "\$safeName.part")
+        if (partFile.exists()) {
+            runCatching { partFile.delete() }
+        }
+
+        onProgress?.invoke("Sedang membaca file.", 0L, metadata.sizeBytes)
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        var totalCopied = 0L
+        return try {
+            val inputStream = context.contentResolver.openInputStream(uri)
+                ?: return SafResult.PermissionDenied("Akses file ditolak: ContentResolver tidak dapat membuka aliran data URI.")
+
+            inputStream.use { input ->
+                partFile.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    var read = input.read(buffer)
+                    var lastSpaceCheck = 0L
+                    onProgress?.invoke("Sedang menyalin file.", 0L, metadata.sizeBytes)
+                    while (read >= 0) {
+                        if (read > 0) {
+                            totalCopied += read
+                            if (totalCopied - lastSpaceCheck >= 8L * 1024L * 1024L) {
+                                lastSpaceCheck = totalCopied
+                                val remain = getAvailableStorageBytes(targetDir)
+                                if (remain in 1 until (minReserveBytes / 2L)) {
+                                    throw IOException("ENOSPC: Penyimpanan tidak cukup saat menyalin file.")
+                                }
+                            }
+                            digest.update(buffer, 0, read)
+                            output.write(buffer, 0, read)
+                            onProgress?.invoke("Sedang menyalin file.", totalCopied, metadata.sizeBytes)
+                        }
+                        read = input.read(buffer)
+                    }
+                    output.flush()
+                }
+            }
+
+            if (totalCopied <= 0L) {
+                runCatching { partFile.delete() }
+                return SafResult.IoError("File kosong (0 byte) atau gagal dibaca sepenuhnya.")
+            }
+
+            if (metadata.sizeBytes > 0L && totalCopied != metadata.sizeBytes) {
+                runCatching { partFile.delete() }
+                return SafResult.IoError("Integritas salinan tidak cocok (terbaca \$totalCopied dari \${metadata.sizeBytes} byte).")
+            }
+
+            if (destFile.exists()) {
+                runCatching { destFile.delete() }
+            }
+            if (!partFile.renameTo(destFile)) {
+                partFile.copyTo(destFile, overwrite = true)
+                runCatching { partFile.delete() }
+            }
+
+            val sha256 = digest.digest().joinToString("") { b -> "%02x".format(b) }
+            runCatching {
+                val metaJson = JSONObject()
+                    .put("uri", uri.toString())
+                    .put("displayName", metadata.name)
+                    .put("sizeBytes", totalCopied)
+                    .put("sha256", sha256)
+                    .put("stagedAtMs", System.currentTimeMillis())
+                metaFile.writeText(metaJson.toString(), Charsets.UTF_8)
+            }
+
+            onProgress?.invoke("File siap dibuka.", totalCopied, totalCopied)
+            SafResult.Success(
+                SafStagedFile(
+                    uri = uri,
+                    displayName = metadata.name,
+                    sourceSizeBytes = metadata.sizeBytes,
+                    stagedFile = destFile,
+                    stagedSizeBytes = totalCopied,
+                    sha256 = sha256,
+                    reusedExisting = false,
+                    persistedPermission = hasPersistedReadPermission(uri)
+                )
+            )
+        } catch (sec: SecurityException) {
+            runCatching { partFile.delete() }
+            NexoraLogger.error("SafFileManager", "SecurityException saat menyalin file SAF", sec)
+            SafResult.PermissionDenied("Akses file ditolak oleh Android Scoped Storage: \${sec.message ?: "SecurityException"}")
+        } catch (fnf: FileNotFoundException) {
+            runCatching { partFile.delete() }
+            NexoraLogger.error("SafFileManager", "FileNotFoundException saat menyalin file SAF", fnf)
+            SafResult.NotFound("File tidak ditemukan atau telah dihapus/dipindahkan: \${fnf.message ?: "FileNotFoundException"}")
+        } catch (io: IOException) {
+            runCatching { partFile.delete() }
+            val msg = io.message.orEmpty()
+            if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space left", ignoreCase = true)) {
+                val avail = getAvailableStorageBytes(targetDir)
+                SafResult.InsufficientStorage(
+                    requiredBytes = requiredBytes,
+                    availableBytes = avail,
+                    reason = "Penyimpanan tidak cukup untuk menyalin file ke direktori internal NEXORA."
+                )
+            } else {
+                NexoraLogger.error("SafFileManager", "IOException saat menyalin file SAF", io)
+                SafResult.IoError("Gagal membaca atau menyalin file: \${msg.ifBlank { "kesalahan I/O" }}")
+            }
+        } catch (ex: Exception) {
+            runCatching { partFile.delete() }
+            NexoraLogger.error("SafFileManager", "Kesalahan tidak terduga saat staging SAF", ex)
+            SafResult.IoError(ex.message ?: "Gagal menyalin file ke direktori internal.")
+        }
+    }
+
+    /**
+     * Safely removes leftover .part temp files and prunes old unused staged copies beyond the
+     * age or total size budget. Never touches original user files outside targetDir.
+     */
+    fun cleanupStaleStagedFiles(
+        targetDir: File,
+        maxAgeMs: Long = 7L * 24L * 3600L * 1000L,
+        maxTotalBytes: Long = 1024L * 1024L * 1024L
+    ): Int {
+        if (!targetDir.exists() || !targetDir.isDirectory) return 0
+        var removed = 0
+        val now = System.currentTimeMillis()
+        val children = targetDir.listFiles().orEmpty()
+
+        // Always delete interrupted .part temp files.
+        for (file in children) {
+            if (file.isFile && file.name.endsWith(".part")) {
+                if (runCatching { file.delete() }.getOrDefault(false)) removed++
+            }
+        }
+
+        // Remove expired data files (+ paired .meta sidecars).
+        val remaining = targetDir.listFiles().orEmpty()
+            .filter { it.isFile && !it.name.endsWith(".meta") && !it.name.endsWith(".part") }
+            .sortedBy { it.lastModified() }
+            .toMutableList()
+
+        val iter = remaining.iterator()
+        while (iter.hasNext()) {
+            val file = iter.next()
+            if (now - file.lastModified() > maxAgeMs) {
+                runCatching { File(targetDir, "\${file.name}.meta").delete() }
+                if (runCatching { file.delete() }.getOrDefault(false)) removed++
+                iter.remove()
+            }
+        }
+
+        var totalBytes = remaining.sumOf { it.length().coerceAtLeast(0L) }
+        for (file in remaining) {
+            if (totalBytes <= maxTotalBytes) break
+            val size = file.length().coerceAtLeast(0L)
+            runCatching { File(targetDir, "\${file.name}.meta").delete() }
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                totalBytes -= size
+                removed++
+            }
+        }
+        return removed
+    }
+
     companion object {
+        fun isWindowsPackageExtension(ext: String): Boolean {
+            val normalized = ext.lowercase(Locale.US)
+            return normalized == "exe" || normalized == "msi" || normalized == "bat" || normalized == "cmd"
+        }
+
+        fun sanitizeAndShortenFileName(
+            rawName: String,
+            hashTag: String,
+            maxBytes: Int = 180
+        ): String {
+            val baseLeaf = rawName.replace('\\\\', '/').substringAfterLast('/').trim()
+                .replace(Regex("[\\\\u0000-\\\\u001F]"), "")
+            val rawDot = baseLeaf.lastIndexOf('.')
+            val rawExt = if (rawDot > 0 && rawDot < baseLeaf.length - 1) {
+                baseLeaf.substring(rawDot)
+                    .replace(Regex("[^A-Za-z0-9.]"), "")
+                    .take(12)
+                    .let { if (it.startsWith(".") && it.length > 1) it else "" }
+            } else {
+                ""
+            }
+            val rawStemInput = if (rawExt.isNotEmpty()) baseLeaf.substring(0, rawDot) else baseLeaf
+            val rawStem = rawStemInput
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .trim('.', '_')
+                .ifBlank { "package" }
+            val safeTag = hashTag.replace(Regex("[^A-Za-z0-9]"), "").take(12).ifEmpty { "saf" }
+            val suffix = "_\$safeTag\$rawExt"
+            val maxStemBytes = (maxBytes - suffix.toByteArray(Charsets.UTF_8).size).coerceAtLeast(16)
+
+            val stemBuilder = StringBuilder()
+            var used = 0
+            for (ch in rawStem) {
+                val chBytes = ch.toString().toByteArray(Charsets.UTF_8).size
+                if (used + chBytes > maxStemBytes) break
+                stemBuilder.append(ch)
+                used += chBytes
+            }
+            val finalStem = stemBuilder.toString().trim('.', '_').ifBlank { "package" }
+            return "\$finalStem\$suffix"
+        }
+
+        private fun sha256Hex(bytes: ByteArray): String =
+            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { b -> "%02x".format(b) }
+
+        private fun formatBytesSimple(bytes: Long): String {
+            if (bytes < 1024L) return "\$bytes B"
+            val kb = bytes / 1024.0
+            if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+            val mb = kb / 1024.0
+            if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
+            return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+        }
+
         fun sortEntries(
             entries: List<SafEntry>,
             sortBy: SafSortField,
@@ -933,12 +1370,12 @@ class SafFileManager(private val context: Context) {
         ): List<SafEntry> {
             val comparator = compareBy<SafEntry> {
                 when (sortBy) {
-                    SafSortField.NAME -> it.name.lowercase()
+                    SafSortField.NAME -> it.name.lowercase(Locale.US)
                     SafSortField.SIZE -> it.sizeBytes
                     SafSortField.DATE -> it.lastModifiedEpochMs
-                    SafSortField.TYPE -> it.extension.lowercase()
+                    SafSortField.TYPE -> it.extension.lowercase(Locale.US)
                 }
-            }.thenBy { it.name.lowercase() }
+            }.thenBy { it.name.lowercase(Locale.US) }
 
             val ordered = if (ascending) entries.sortedWith(comparator)
             else entries.sortedWith(comparator.reversed())
@@ -952,12 +1389,12 @@ class SafFileManager(private val context: Context) {
         ): List<SafSortableItem> {
             val comparator = compareBy<SafSortableItem> {
                 when (sortBy) {
-                    SafSortField.NAME -> it.name.lowercase()
+                    SafSortField.NAME -> it.name.lowercase(Locale.US)
                     SafSortField.SIZE -> it.sizeBytes
                     SafSortField.DATE -> it.lastModifiedEpochMs
-                    SafSortField.TYPE -> it.extension.lowercase()
+                    SafSortField.TYPE -> it.extension.lowercase(Locale.US)
                 }
-            }.thenBy { it.name.lowercase() }
+            }.thenBy { it.name.lowercase(Locale.US) }
 
             val ordered = if (ascending) items.sortedWith(comparator)
             else items.sortedWith(comparator.reversed())

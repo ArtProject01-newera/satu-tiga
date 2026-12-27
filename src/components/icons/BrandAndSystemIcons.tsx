@@ -211,6 +211,51 @@ export function BrandAndSystemIconSvg({
         </svg>
       );
 
+    // === NEXORA PLAYSTATION HUB (Original geometric console disc icon, no Sony trademarks) ===
+    case 'pshub':
+      return (
+        <svg viewBox="0 0 48 48" className={className} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+          <defs>
+            <linearGradient id="nxPsBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#1D4ED8" />
+              <stop offset="55%" stopColor="#0F172A" />
+              <stop offset="100%" stopColor="#0EA5E9" />
+            </linearGradient>
+          </defs>
+          <rect x="4" y="6" width="40" height="36" rx="10" fill="url(#nxPsBg)" />
+          <circle cx="24" cy="24" r="12" fill="#04091D" stroke="#38BDF8" strokeWidth="2.2" />
+          <circle cx="24" cy="24" r="4.2" fill="#0EA5E9" />
+          <path d="M16 16a11 11 0 0 1 16 0" fill="none" stroke="#E0F2FE" strokeWidth="2" strokeLinecap="round" opacity="0.85" />
+          <path d="M32 32a11 11 0 0 1-16 0" fill="none" stroke="#60A5FA" strokeWidth="2" strokeLinecap="round" opacity="0.7" />
+        </svg>
+      );
+
+    // === NEXORA KEYMAPPER ===
+    case 'keymapper':
+      return (
+        <svg viewBox="0 0 48 48" className={className} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+          <defs>
+            <linearGradient id="nxKmBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#9333EA" />
+              <stop offset="55%" stopColor="#4F46E5" />
+              <stop offset="100%" stopColor="#0EA5E9" />
+            </linearGradient>
+          </defs>
+          <rect x="4" y="6" width="40" height="36" rx="10" fill="url(#nxKmBg)" />
+          <rect x="8" y="13" width="32" height="22" rx="4.5" fill="#07091E" stroke="#C4B5FD" strokeWidth="1.5" />
+          <rect x="12" y="17" width="4.5" height="4.5" rx="1" fill="#A855F7" />
+          <rect x="18" y="17" width="4.5" height="4.5" rx="1" fill="#38BDF8" />
+          <rect x="24" y="17" width="4.5" height="4.5" rx="1" fill="#A855F7" />
+          <rect x="30" y="17" width="5.5" height="4.5" rx="1" fill="#6366F1" />
+          <rect x="12" y="23" width="4.5" height="4.5" rx="1" fill="#38BDF8" />
+          <rect x="18" y="23" width="4.5" height="4.5" rx="1" fill="#A855F7" />
+          <rect x="24" y="23" width="4.5" height="4.5" rx="1" fill="#38BDF8" />
+          <rect x="14" y="29" width="20" height="3.5" rx="1.2" fill="#E0E7FF" opacity="0.9" />
+          <circle cx="34" cy="27" r="4.5" fill="#07091E" stroke="#38BDF8" strokeWidth="1.6" />
+          <circle cx="34" cy="27" r="1.4" fill="#A855F7" />
+        </svg>
+      );
+
     // === Clock ===
     case 'clock':
       return (
@@ -504,25 +549,26 @@ export function BrandAndSystemIconSvg({
         <svg viewBox="0 0 48 48" className={className} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
           <defs>
             <linearGradient id="gm-body" x1="6" y1="12" x2="42" y2="38" gradientUnits="userSpaceOnUse">
-              <stop offset="0" stopColor="#262936" />
-              <stop offset="1" stopColor="#0E1017" />
+              <stop offset="0" stopColor="#1E1B4B" />
+              <stop offset="1" stopColor="#090A1C" />
             </linearGradient>
-            <linearGradient id="gm-glow" x1="12" y1="12" x2="36" y2="36" gradientUnits="userSpaceOnUse">
-              <stop offset="0" stopColor="#F43F5E" />
-              <stop offset="1" stopColor="#B91C1C" />
+            <linearGradient id="gm-glow" x1="8" y1="12" x2="40" y2="38" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="#A855F7" />
+              <stop offset="0.55" stopColor="#6366F1" />
+              <stop offset="1" stopColor="#38BDF8" />
             </linearGradient>
           </defs>
           <path
             d="M15 14h18c5.5 0 9.5 4.2 10.6 10.2l1.2 6.8c.7 3.9-2.2 7.5-6.1 7.5-2.1 0-4.1-1-5.3-2.8l-2.1-3.1c-.6-.9-1.6-1.4-2.6-1.4h-9.4c-1 0-2 .5-2.6 1.4l-2.1 3.1a6.4 6.4 0 0 1-5.3 2.8c-3.9 0-6.8-3.6-6.1-7.5l1.2-6.8C5.5 18.2 9.5 14 15 14Z"
             fill="url(#gm-body)"
             stroke="url(#gm-glow)"
-            strokeWidth="2"
+            strokeWidth="2.2"
           />
-          <path d="M15.5 21v7M12 24.5h7" stroke="#F1F5F9" strokeWidth="2.4" strokeLinecap="round" />
-          <circle cx="32.5" cy="21.5" r="1.9" fill="#F43F5E" />
-          <circle cx="36" cy="24.8" r="1.9" fill="#FCA5A5" />
-          <circle cx="32.5" cy="28" r="1.9" fill="#E11D48" />
-          <circle cx="29" cy="24.8" r="1.9" fill="#CBD5E1" />
+          <path d="M15.5 21v7M12 24.5h7" stroke="#E2E8F0" strokeWidth="2.4" strokeLinecap="round" />
+          <circle cx="32.5" cy="21.5" r="1.9" fill="#C084FC" />
+          <circle cx="36" cy="24.8" r="1.9" fill="#38BDF8" />
+          <circle cx="32.5" cy="28" r="1.9" fill="#818CF8" />
+          <circle cx="29" cy="24.8" r="1.9" fill="#E0F2FE" />
         </svg>
       );
   }

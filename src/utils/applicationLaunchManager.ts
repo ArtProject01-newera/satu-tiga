@@ -50,6 +50,14 @@ export interface NexoraAndroidBridge {
   installWindowsPackageJson?: (packagePath: string, installId: string, mode: string) => string;
   cancelWindowsInstall?: (installId: string) => boolean;
   getInstalledWindowsAppsJson?: () => string;
+  // Android 10+ Storage Access Framework (SAF) & ContentResolver staging
+  pickWindowsPackageDocument?: () => boolean;
+  pickSafFolderTree?: () => boolean;
+  listPersistedSafUrisJson?: () => string;
+  listSafFolderEntriesJson?: (treeUri: string) => string;
+  stageWindowsPackageJson?: (uriOrPath: string) => string;
+  releasePersistedSafUri?: (uriString: string) => boolean;
+  cleanupStagedWindowsPackages?: () => number;
   getInstalledAndroidAppsJson?: () => string;
   getAndroidStorageSummaryJson?: () => string;
   openAndroidAppSettings?: (packageName: string) => boolean;
@@ -93,6 +101,14 @@ export interface NexoraAndroidBridge {
   browserHideAll?: () => boolean;
   browserSetZoom?: (tabId: string, zoomPercent: number) => boolean;
   browserSetDesktopMode?: (tabId: string, desktopMode: boolean) => boolean;
+  browserSetForceDesktopUserAgent?: (tabId: string, forceDesktopUa: boolean) => boolean;
+  browserSetDesktopViewportWidth?: (tabId: string, widthPx: number) => boolean;
+  browserSetDefaultDesktopConfig?: (
+    desktopMode: boolean,
+    forceDesktopUa: boolean,
+    viewportWidthPx: number,
+    zoomPercent: number
+  ) => boolean;
   browserSetCookiesEnabled?: (enabled: boolean) => boolean;
   browserClearData?: (clearCache: boolean, clearCookies: boolean, clearHistory: boolean) => boolean;
   browserGetDownloadsJson?: () => string;
@@ -109,10 +125,56 @@ export interface NexoraAndroidBridge {
   startGamepadOverlay?: (profileId: string) => boolean;
   stopGamepadOverlay?: () => boolean;
   isGamepadOverlayRunning?: () => boolean;
-  // NEXORA Game Booster 1.0 (official Android telemetry, safe internal cleanup, system settings shortcuts)
+  // NEXORA X-GAME (official Android game detection, telemetry, overlay, audio/brightness/DND/latency)
   getGameBoosterTelemetryJson?: () => string;
   optimizeNexoraMemoryJson?: () => string;
   openSystemSettings?: (target: string) => boolean;
+  xgameGetInstalledGamesJson?: () => string;
+  xgameGetExtendedTelemetryJson?: () => string;
+  xgameSetOverlayEnabled?: (enabled: boolean) => boolean;
+  xgameIsOverlayRunning?: () => boolean;
+  xgameSetMediaVolumePercent?: (percent: number) => boolean;
+  xgameSetWindowBrightnessPercent?: (percent: number) => boolean;
+  xgameGetDndAccessStatus?: () => boolean;
+  xgameMeasureNetworkLatencyJson?: () => string;
+  xgameReturnToNexora?: () => boolean;
+  // NEXORA KEYMAPPER (real InputDevice detection, Room/prefs persistence, opt-in AccessibilityService & overlay)
+  keymapperGetInputDevicesJson?: () => string;
+  keymapperGetProfilesJson?: () => string;
+  keymapperSaveProfilesJson?: (rawJson: string) => boolean;
+  keymapperUpsertProfileJson?: (profileJson: string) => boolean;
+  keymapperDeleteProfile?: (profileId: string) => boolean;
+  keymapperGetActiveProfileId?: () => string;
+  keymapperSetActiveProfileId?: (profileId: string) => boolean;
+  keymapperIsAccessibilityEnabled?: () => boolean;
+  keymapperOpenAccessibilitySettings?: () => boolean;
+  keymapperSetArmed?: (armed: boolean) => boolean;
+  keymapperEmergencyStop?: () => boolean;
+  keymapperSetOverlayEnabled?: (enabled: boolean, profileName: string) => boolean;
+  keymapperIsOverlayRunning?: () => boolean;
+  // NEXORA PLAYSTATION HUB (Official PPSSPP integration + SAF ISO/CSO scanner + local store)
+  pshubGetPpssppStatusJson?: () => string;
+  pshubLaunchGameUriJson?: (uri: string, preferredPackage: string) => string;
+  pshubOpenOfficialInstall?: (preferPlayStore: boolean) => boolean;
+  pshubOpenPpssppSettings?: () => boolean;
+  pshubOpenSafFolderPicker?: () => boolean;
+  pshubRescanLastFolder?: () => boolean;
+  pshubGetLibraryJson?: () => string;
+  pshubSaveLibraryJson?: (rawJson: string) => boolean;
+  pshubGetSettingsJson?: () => string;
+  pshubSaveSettingsJson?: (rawJson: string) => boolean;
+  // Full OTA Auto-Update System (GitHub Releases + SHA-256 + Signer Parity + PackageInstaller)
+  otaGetAppInfoJson?: () => string;
+  otaGetPrefsJson?: () => string;
+  otaSavePrefsJson?: (prefsJson: string) => boolean;
+  otaCheckForUpdates?: (channel: string) => boolean;
+  otaStartDownload?: (updateJson: string) => boolean;
+  otaPauseDownload?: () => boolean;
+  otaResumeDownload?: () => boolean;
+  otaCancelDownload?: () => boolean;
+  otaVerifyAndInstall?: (expectedSha256: string, expectedSizeBytes: number) => boolean;
+  otaCanRequestPackageInstalls?: () => boolean;
+  otaOpenInstallUnknownAppsSettings?: () => boolean;
 }
 
 export interface NativeInstalledAndroidApp {

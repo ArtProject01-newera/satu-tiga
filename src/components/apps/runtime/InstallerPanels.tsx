@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -6,10 +6,13 @@ import {
   Cpu,
   FileUp,
   FolderCog,
+  FolderOpen,
   Plus,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { RUNTIME_BACKENDS } from '../../../data/desktopApps';
@@ -40,9 +43,16 @@ import {
 import { buildSyntheticMsiBytesForTest } from '../../../utils/msiInspector';
 import {
   createInstallId,
+  defaultAlternativesForBlockCode,
+  defaultMessageForBlockCode,
   executeWindowsPackageViaBridge,
+  getNativeSafBridgeCapabilities,
   inspectWindowsPackageBytes,
+  pickSafFolderViaBridge,
+  pickWindowsDocumentViaBridge,
   probeWindowsRuntimeAvailability,
+  stageWindowsPackageViaBridge,
+  type WindowsBlockCode,
   type WindowsPackageInspection,
 } from '../../../utils/windowsInstaller';
 import { inspectArchiveSafety } from '../../../utils/runtimeInstallerEngine';
@@ -281,12 +291,125 @@ export function WindowsExeLauncherTab({
   const [pkgHash, setPkgHash] = useState('');
   const [hashing, setHashing] = useState(false);
   const [launchNotice, setLaunchNotice] = useState<string | null>(null);
+  const [launchTone, setLaunchTone] = useState<'info' | 'success' | 'error'>('info');
   const [nativeExePath, setNativeExePath] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const hasNativeLauncher =
     typeof window !== 'undefined' &&
     (typeof window.NexoraAndroidBridge?.installWindowsPackageJson === 'function' ||
       typeof window.NexoraAndroidBridge?.launchWindowsExe === 'function');
+  const safCaps = useMemo(() => getNativeSafBridgeCapabilities(), []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onSafFileEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>).detail;
+      if (!detail || typeof detail !== 'object') return;
+      const status = String(detail.status || '');
+      const msg = typeof detail.message === 'string' ? detail.message : '';
+      if (status === 'cancelled') {
+        setLaunchTone('info');
+        setLaunchNotice(msg || 'Pemilihan file dibatalkan.');
+        return;
+      }
+      if (status === 'selected') {
+        setLaunchTone('info');
+        setLaunchNotice(msg || 'File berhasil dipilih.');
+        return;
+      }
+      if (status === 'staging') {
+        setLaunchTone('info');
+        setLaunchNotice(msg || 'Sedang menyalin file.');
+        return;
+      }
+      if (status === 'error') {
+        const code = (detail.blockCode as WindowsBlockCode | undefined) ?? 'FILE_ACCESS_DENIED';
+        const friendly = msg || defaultMessageForBlockCode(code);
+        const reasons = Array.isArray(detail.reasons)
+          ? detail.reasons.filter((r): r is string => typeof r === 'string')
+          : [];
+        setLaunchTone('error');
+        setLaunchNotice([friendly, reasons[0]].filter(Boolean).join(' '));
+        return;
+      }
+      if (status === 'ready' && typeof detail.stagedPath === 'string') {
+        const sourceUri = typeof detail.sourceUri === 'string' ? detail.sourceUri : detail.stagedPath;
+        const fileName =
+          typeof detail.fileName === 'string'
+            ? detail.fileName
+            : sourceUri.split('/').pop() || 'package.exe';
+        const sizeBytes = typeof detail.sizeBytes === 'number' ? detail.sizeBytes : 0;
+        const rt = probeWindowsRuntimeAvailability();
+        const base = inspectWindowsPackageBytes(
+          fileName,
+          sizeBytes,
+          new Uint8Array(0),
+          detail.stagedPath,
+          rt
+        );
+        const nativeInfo =
+          detail.inspection && typeof detail.inspection === 'object'
+            ? (detail.inspection as Record<string, unknown>)
+            : null;
+        const guestArch =
+          nativeInfo?.guestArch === 'X86_64' ||
+          nativeInfo?.guestArch === 'X86' ||
+          nativeInfo?.guestArch === 'ARM64'
+            ? nativeInfo.guestArch
+            : base.architecture;
+        const isNativeReady =
+          nativeInfo?.isExecutable === true &&
+          (!nativeInfo.blockCode || nativeInfo.blockCode === 'NONE') &&
+          rt.environment === 'android_native' &&
+          rt.wineReady;
+        setNativeExePath(sourceUri);
+        setPkgResult({
+          ...base,
+          sourceUri,
+          stagedPath: detail.stagedPath,
+          filePath: detail.stagedPath,
+          architecture: guestArch,
+          isInstaller:
+            typeof nativeInfo?.isInstaller === 'boolean' ? nativeInfo.isInstaller : base.isInstaller,
+          isExecutable:
+            typeof nativeInfo?.isExecutable === 'boolean' ? nativeInfo.isExecutable : base.isExecutable,
+          compatibilityVerdict: isNativeReady ? 'READY' : base.compatibilityVerdict,
+          compatibilityLabel: isNativeReady
+            ? 'Siap dijalankan melalui Wine/Box64'
+            : base.compatibilityLabel,
+        });
+        setPkgHash(typeof detail.sha256 === 'string' ? detail.sha256 : '');
+        setLaunchTone('success');
+        setLaunchNotice('File siap dibuka.');
+      }
+    };
+    window.addEventListener('nexora:saf-file-event', onSafFileEvent);
+    return () => window.removeEventListener('nexora:saf-file-event', onSafFileEvent);
+  }, []);
+
+  const handleSafPickFile = () => {
+    setLaunchNotice(null);
+    if (safCaps.canPickDocument) {
+      const ok = pickWindowsDocumentViaBridge();
+      if (ok) {
+        setLaunchTone('info');
+        setLaunchNotice('Membuka pemilih file Android SAF...');
+        return;
+      }
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleSafOpenFolder = () => {
+    setLaunchNotice(null);
+    if (safCaps.canPickFolder && pickSafFolderViaBridge()) {
+      setLaunchTone('info');
+      setLaunchNotice('Membuka pemilih folder Android SAF...');
+      return;
+    }
+    fileInputRef.current?.click();
+  };
 
   const peResult = pkgResult?.pe ?? null;
 
@@ -326,15 +449,22 @@ export function WindowsExeLauncherTab({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
+      setLaunchTone('info');
+      setLaunchNotice('File berhasil dipilih.');
       const headSize = Math.min(file.size, 2 * 1024 * 1024);
       const headBuf = new Uint8Array(await file.slice(0, headSize).arrayBuffer());
       setHashing(true);
-      setLaunchNotice(null);
+      setLaunchNotice('Sedang membaca file.');
       const rt = probeWindowsRuntimeAvailability();
       const result = inspectWindowsPackageBytes(file.name, file.size, headBuf, file.name, rt);
       setPkgResult(result);
       const fullCopy = new Uint8Array(await file.arrayBuffer());
       setPkgHash(await computeSha256Hex(fullCopy.buffer));
+      setLaunchTone('success');
+      setLaunchNotice('File siap dibuka.');
+    } catch {
+      setLaunchTone('error');
+      setLaunchNotice('Akses file ditolak.');
     } finally {
       setHashing(false);
       e.target.value = '';
@@ -365,6 +495,7 @@ export function WindowsExeLauncherTab({
   const handleAttemptLaunch = () => {
     if (!pkgResult) return;
     if (pkgResult.compatibilityVerdict === 'MSIEXEC_UNAVAILABLE') {
+      setLaunchTone('error');
       setLaunchNotice(
         'Fitur Windows Installer (msiexec) belum tersedia pada runtime Wine yang terpasang. ' +
           pkgResult.alternatives.join(' ')
@@ -374,33 +505,57 @@ export function WindowsExeLauncherTab({
     if (!runtimeReady || pkgResult.compatibilityVerdict !== 'READY') {
       const reasons = pkgResult.blockers.join(' ');
       const alts = pkgResult.alternatives.join(' ');
+      setLaunchTone('error');
       setLaunchNotice(
         `${pkgResult.compatibilityLabel}: ${reasons || 'runtime belum siap.'}${alts ? ` Solusi: ${alts}` : ''}`
       );
       return;
     }
     if (hasNativeLauncher) {
-      if (!nativeExePath.trim()) {
-        setLaunchNotice('Masukkan path lengkap berkas (.exe, .msi, .bat, atau .cmd) di penyimpanan perangkat Android sebelum menjalankan.');
+      const targetRef = pkgResult.stagedPath || pkgResult.sourceUri || nativeExePath.trim();
+      if (!targetRef) {
+        setLaunchTone('error');
+        setLaunchNotice('Pilih file melalui tombol Pilih File (Android SAF) sebelum menjalankan.');
         return;
       }
-      const mode = pkgResult.isInstaller ? 'install' : 'run';
-      const outcome = executeWindowsPackageViaBridge(
-        { ...pkgResult, filePath: nativeExePath.trim() },
-        mode,
-        createInstallId()
-      );
+      let activePkg = { ...pkgResult, filePath: targetRef };
+      if (safCaps.canStageDocument && !pkgResult.stagedPath) {
+        setLaunchTone('info');
+        setLaunchNotice('Sedang menyalin file.');
+        const staged = stageWindowsPackageViaBridge(targetRef);
+        if (!staged.ok || !staged.stagedPath) {
+          const code = staged.blockCode ?? 'FILE_ACCESS_DENIED';
+          const friendly = staged.message || defaultMessageForBlockCode(code);
+          const alt = staged.alternatives[0] || defaultAlternativesForBlockCode(code)[0] || '';
+          setLaunchTone('error');
+          setLaunchNotice([friendly, staged.reasons[0], alt].filter(Boolean).join(' '));
+          return;
+        }
+        activePkg = {
+          ...activePkg,
+          filePath: staged.stagedPath,
+          stagedPath: staged.stagedPath,
+          sourceUri: staged.sourceUri ?? targetRef,
+        };
+        setPkgResult(activePkg);
+      }
+      const mode = activePkg.isInstaller ? 'install' : 'run';
+      const outcome = executeWindowsPackageViaBridge(activePkg, mode, createInstallId());
       if (outcome.status === 'running') {
-        setLaunchNotice(`Proses Wine/Box64 dijalankan (PID ${outcome.pid ?? '-'}).`);
+        setLaunchTone('success');
+        setLaunchNotice(`File siap dibuka. Proses Wine/Box64 dijalankan (PID ${outcome.pid ?? '-'}).`);
       } else if (outcome.status === 'succeeded') {
-        setLaunchNotice(`Instalasi selesai dengan exit code ${outcome.exitCode ?? 0}.`);
+        setLaunchTone('success');
+        setLaunchNotice(`File siap dibuka. Instalasi selesai dengan exit code ${outcome.exitCode ?? 0}.`);
       } else {
         const reasons = outcome.errorReasons.join(' ');
         const alts = outcome.alternatives.join(' ');
-        setLaunchNotice(`${outcome.phaseLabel}: ${reasons || outcome.message}${alts ? ` Solusi: ${alts}` : ''}`);
+        setLaunchTone('error');
+        setLaunchNotice(`${outcome.phaseLabel} ${reasons || outcome.message}${alts ? ` Solusi: ${alts}` : ''}`);
       }
       return;
     }
+    setLaunchTone('info');
     setLaunchNotice(
       'Eksekusi native tidak tersedia pada browser preview. Jalankan melalui APK Android 10+ dengan runtime terverifikasi.'
     );
@@ -428,16 +583,31 @@ export function WindowsExeLauncherTab({
               NEXORA memeriksa header biner sebenarnya (PE untuk EXE, OLE CFB untuk MSI, dan teks untuk BAT/CMD) serta ketersediaan msiexec di runtime Wine.
             </p>
           </div>
-          <label className="artdesk-btn-primary h-9.5 px-4 rounded-xl text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 self-start">
-            <FileUp className="w-3.5 h-3.5" />
-            Pilih Paket Windows
+          <div className="flex flex-wrap items-center gap-2 self-start shrink-0">
+            <button
+              type="button"
+              onClick={handleSafPickFile}
+              className="artdesk-btn-primary h-9.5 px-4 rounded-xl text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              Pilih File
+            </button>
+            <button
+              type="button"
+              onClick={handleSafOpenFolder}
+              className="h-9.5 px-3.5 rounded-xl border border-slate-300 dark:border-blue-400/25 hover:bg-slate-100 dark:hover:bg-blue-500/10 text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              Buka Folder
+            </button>
             <input
+              ref={fileInputRef}
               type="file"
               accept=".exe,.msi,.bat,.cmd,.dll,.sys,.bin"
               onChange={handleUpload}
               className="hidden"
             />
-          </label>
+          </div>
         </div>
 
         {pkgResult ? (
@@ -554,13 +724,13 @@ export function WindowsExeLauncherTab({
               {hasNativeLauncher && runtimeReady && showAdvanced && (
                 <label className="block space-y-1 pt-1">
                   <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                    Path Berkas Paket Windows di Perangkat Android
+                    URI Dokumen SAF (content://) atau Path Internal
                   </span>
                   <input
                     type="text"
                     value={nativeExePath}
                     onChange={(e) => setNativeExePath(e.target.value)}
-                    placeholder="/storage/emulated/0/Download/app.msi"
+                    placeholder="content://com.android.providers.downloads.documents/..."
                     className="w-full h-9 px-3 rounded-xl bg-white dark:bg-[#070f2b] border border-slate-300 dark:border-blue-400/25 font-mono text-[11px] text-slate-900 dark:text-white"
                   />
                 </label>
@@ -586,9 +756,56 @@ export function WindowsExeLauncherTab({
                 </button>
               </div>
               {launchNotice && (
-                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/35 text-[11.5px] text-amber-900 dark:text-amber-100 flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-                  <span>{launchNotice}</span>
+                <div
+                  role={launchTone === 'error' ? 'alert' : 'status'}
+                  className={`p-3 rounded-xl border text-[11.5px] space-y-2 ${
+                    launchTone === 'error'
+                      ? 'bg-red-500/10 border-red-400/40 text-red-900 dark:text-red-100'
+                      : launchTone === 'success'
+                        ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-900 dark:text-emerald-100'
+                        : 'bg-amber-500/10 border-amber-400/35 text-amber-900 dark:text-amber-100'
+                  }`}
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{launchNotice}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSafPickFile}
+                      className="h-7 px-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <FileUp className="w-3 h-3" />
+                      Pilih File
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSafOpenFolder}
+                      className="h-7 px-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <FolderOpen className="w-3 h-3" />
+                      Buka Folder
+                    </button>
+                    {launchTone === 'error' && (
+                      <button
+                        type="button"
+                        onClick={handleAttemptLaunch}
+                        className="h-7 px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        Coba Lagi
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setLaunchNotice(null)}
+                      className="h-7 px-2.5 rounded-lg border border-current/25 hover:bg-black/5 dark:hover:bg-white/10 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                      Tutup
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

@@ -44,6 +44,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.core.content.ContextCompat
+import androidx.webkit.UserAgentMetadata
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import com.nexora.system.logging.NexoraLogger
 import org.json.JSONArray
 import org.json.JSONObject
@@ -78,6 +81,10 @@ class NexoraBrowserEngine(
 
     private var activeTabId: String? = null
     private var cookiesEnabled: Boolean = true
+    private var defaultDesktopMode: Boolean = true
+    private var defaultForceDesktopUserAgent: Boolean = true
+    private var defaultDesktopViewportWidth: Int = DEFAULT_DESKTOP_VIEWPORT_WIDTH
+    private var defaultZoomPercent: Int = 100
     private var customVideoView: View? = null
     private var customVideoCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -85,7 +92,10 @@ class NexoraBrowserEngine(
         val id: String,
         val webView: WebView,
         var desktopMode: Boolean = true,
+        var forceDesktopUserAgent: Boolean = true,
+        var desktopViewportWidth: Int = DEFAULT_DESKTOP_VIEWPORT_WIDTH,
         var zoomPercent: Int = 100,
+        var lastAppliedInitialScale: Int = -1,
         var requestedUrl: String = "",
         var currentUrl: String = "",
         var hasLoadedInitialUrl: Boolean = false,
@@ -110,8 +120,32 @@ class NexoraBrowserEngine(
     }
 
     private val effectiveDesktopUserAgent: String by lazy {
-        val chromeMatch = Regex("Chrome/[0-9.]+").find(rawSystemUserAgent)?.value ?: "Chrome/130.0.0.0"
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \${chromeMatch} Safari/537.36"
+        // Use Chrome Windows 11 desktop User-Agent (never Android/Mobile UA in Desktop Mode).
+        val chromeFullVersion = Regex("Chrome/([0-9.]+)").find(rawSystemUserAgent)?.groupValues?.getOrNull(1)
+        val major = chromeFullVersion?.substringBefore(".")?.toIntOrNull() ?: 0
+        if (major >= 131 && chromeFullVersion != null) {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/\${chromeFullVersion} Safari/537.36"
+        } else {
+            DESKTOP_CHROME_WIN11_UA
+        }
+    }
+
+    private val desktopChromeMajorVersion: String by lazy {
+        Regex("Chrome/([0-9]+)").find(effectiveDesktopUserAgent)?.groupValues?.getOrNull(1) ?: "131"
+    }
+
+    private val desktopChromeFullVersion: String by lazy {
+        Regex("Chrome/([0-9.]+)").find(effectiveDesktopUserAgent)?.groupValues?.getOrNull(1) ?: "131.0.0.0"
+    }
+
+    private val desktopRequestHeaders: Map<String, String> by lazy {
+        mapOf(
+            "Sec-CH-UA" to "\\"Chromium\\";v=\\"\$desktopChromeMajorVersion\\", \\"Google Chrome\\";v=\\"\$desktopChromeMajorVersion\\", \\"Not?A_Brand\\";v=\\"99\\"",
+            "Sec-CH-UA-Mobile" to "?0",
+            "Sec-CH-UA-Platform" to "\\"Windows\\"",
+            "Sec-CH-UA-Platform-Version" to "\\"15.0.0\\"",
+            "Sec-CH-UA-Model" to "\\"\\"",
+        )
     }
 
     fun isFullscreenVideoActive(): Boolean = customVideoView != null
@@ -151,8 +185,16 @@ class NexoraBrowserEngine(
         mainHandler.post {
             cookiesEnabled = cookiesAllowed
             val session = getOrCreateTab(tabId, desktopMode, zoomPercent)
-            val uaChanged = session.desktopMode != desktopMode
-            applyUserAgent(session, desktopMode)
+            val prevUseDesktopUa = shouldUseDesktopUa(session)
+            val modeChanged = session.desktopMode != desktopMode
+            session.desktopMode = desktopMode
+            if (desktopMode) {
+                session.forceDesktopUserAgent = defaultForceDesktopUserAgent
+                session.desktopViewportWidth = defaultDesktopViewportWidth
+            }
+            val nextUseDesktopUa = shouldUseDesktopUa(session)
+            val uaChanged = prevUseDesktopUa != nextUseDesktopUa
+            applyUserAgent(session)
             applyZoom(session, zoomPercent)
             applyCookiePolicy(session.webView, cookiesAllowed)
 
@@ -175,20 +217,26 @@ class NexoraBrowserEngine(
                 browserContainer.layoutParams = lp
             }
 
+            applyDesktopViewportSettings(session, targetW)
             showOnlyTab(session)
             browserContainer.visibility = View.VISIBLE
 
             // Only trigger loadUrl from syncViewport when this tab has never loaded its initial URL.
-            // Subsequent navigations happen explicitly via navigate() to avoid redirect reload loops
-            // (e.g. google.com -> www.google.com or youtube.com -> m.youtube.com).
+            // Subsequent navigations happen explicitly via navigate() to avoid redirect reload loops.
             val sanitized = sanitizeWebUrl(url)
-            if (sanitized != null && !session.hasLoadedInitialUrl) {
+            val effectiveUrl = sanitized?.let { rewriteUrlForDesktopMode(it, desktopMode) }
+            if (effectiveUrl != null && !session.hasLoadedInitialUrl) {
                 session.hasLoadedInitialUrl = true
-                session.requestedUrl = sanitized
-                session.currentUrl = sanitized
-                session.webView.loadUrl(sanitized)
-            } else if (uaChanged && session.currentUrl.isNotEmpty()) {
-                session.webView.reload()
+                session.requestedUrl = effectiveUrl
+                session.currentUrl = effectiveUrl
+                loadWithDesktopAwareHeaders(session, effectiveUrl)
+            } else if ((uaChanged || modeChanged) && session.currentUrl.isNotEmpty()) {
+                val rewritten = rewriteUrlForDesktopMode(session.currentUrl, desktopMode)
+                session.requestedUrl = rewritten
+                session.currentUrl = rewritten
+                loadWithDesktopAwareHeaders(session, rewritten)
+            } else if (desktopMode && session.hasLoadedInitialUrl) {
+                injectDesktopViewportScript(session)
             }
         }
         return true
@@ -197,11 +245,14 @@ class NexoraBrowserEngine(
     fun navigate(tabId: String, rawUrl: String): Boolean {
         val sanitized = sanitizeWebUrl(rawUrl) ?: return false
         mainHandler.post {
-            val session = getOrCreateTab(tabId, desktopMode = true, zoomPercent = 100)
+            val session = getOrCreateTab(tabId, desktopMode = defaultDesktopMode, zoomPercent = defaultZoomPercent)
+            val effectiveUrl = rewriteUrlForDesktopMode(sanitized, session.desktopMode)
+            applyUserAgent(session)
+            applyDesktopViewportSettings(session)
             session.hasLoadedInitialUrl = true
-            session.requestedUrl = sanitized
-            session.currentUrl = sanitized
-            session.webView.loadUrl(sanitized)
+            session.requestedUrl = effectiveUrl
+            session.currentUrl = effectiveUrl
+            loadWithDesktopAwareHeaders(session, effectiveUrl)
         }
         return true
     }
@@ -225,9 +276,17 @@ class NexoraBrowserEngine(
     fun reload(tabId: String): Boolean {
         mainHandler.post {
             val session = tabs[tabId] ?: return@post
+            applyUserAgent(session)
+            applyDesktopViewportSettings(session)
             val current = session.webView.url
-            if (current.isNullOrBlank() && session.requestedUrl.isNotEmpty()) {
-                session.webView.loadUrl(session.requestedUrl)
+            val target = if (current.isNullOrBlank()) session.requestedUrl else current
+            if (target.isNotEmpty()) {
+                val rewritten = rewriteUrlForDesktopMode(target, session.desktopMode)
+                if (rewritten != current || shouldUseDesktopUa(session)) {
+                    loadWithDesktopAwareHeaders(session, rewritten)
+                } else {
+                    session.webView.reload()
+                }
             } else {
                 session.webView.reload()
             }
@@ -247,6 +306,10 @@ class NexoraBrowserEngine(
         mainHandler.post {
             val session = tabs[tabId] ?: return@post
             applyZoom(session, clamped)
+            applyDesktopViewportSettings(session)
+            if (session.desktopMode && session.hasLoadedInitialUrl) {
+                injectDesktopViewportScript(session)
+            }
         }
         return true
     }
@@ -255,10 +318,73 @@ class NexoraBrowserEngine(
         mainHandler.post {
             val session = tabs[tabId] ?: return@post
             val changed = session.desktopMode != desktopMode
-            applyUserAgent(session, desktopMode)
+            session.desktopMode = desktopMode
+            applyUserAgent(session)
+            applyDesktopViewportSettings(session)
             if (changed && session.hasLoadedInitialUrl) {
-                session.webView.reload()
+                val baseUrl = session.webView.url ?: session.currentUrl
+                if (baseUrl.isNotEmpty()) {
+                    val rewritten = rewriteUrlForDesktopMode(baseUrl, desktopMode)
+                    session.requestedUrl = rewritten
+                    session.currentUrl = rewritten
+                    loadWithDesktopAwareHeaders(session, rewritten)
+                } else {
+                    session.webView.reload()
+                }
             }
+        }
+        return true
+    }
+
+    fun setForceDesktopUserAgent(tabId: String, forceDesktopUa: Boolean): Boolean {
+        mainHandler.post {
+            val session = tabs[tabId] ?: return@post
+            val changed = session.forceDesktopUserAgent != forceDesktopUa
+            session.forceDesktopUserAgent = forceDesktopUa
+            applyUserAgent(session)
+            if (changed && session.hasLoadedInitialUrl) {
+                val baseUrl = session.webView.url ?: session.currentUrl
+                if (baseUrl.isNotEmpty()) {
+                    loadWithDesktopAwareHeaders(session, baseUrl)
+                } else {
+                    session.webView.reload()
+                }
+            }
+        }
+        return true
+    }
+
+    fun setDesktopViewportWidth(tabId: String, widthPx: Int): Boolean {
+        val clamped = widthPx.coerceIn(MIN_DESKTOP_VIEWPORT_WIDTH, MAX_DESKTOP_VIEWPORT_WIDTH)
+        mainHandler.post {
+            defaultDesktopViewportWidth = clamped
+            val session = tabs[tabId] ?: return@post
+            val changed = session.desktopViewportWidth != clamped
+            session.desktopViewportWidth = clamped
+            applyDesktopViewportSettings(session)
+            if (session.desktopMode && session.hasLoadedInitialUrl) {
+                injectDesktopViewportScript(session)
+                if (changed) {
+                    session.webView.reload()
+                }
+            }
+        }
+        return true
+    }
+
+    fun setDefaultDesktopConfig(
+        desktopMode: Boolean,
+        forceDesktopUa: Boolean,
+        viewportWidthPx: Int,
+        zoomPercent: Int,
+    ): Boolean {
+        val clampedWidth = viewportWidthPx.coerceIn(MIN_DESKTOP_VIEWPORT_WIDTH, MAX_DESKTOP_VIEWPORT_WIDTH)
+        val clampedZoom = zoomPercent.coerceIn(50, 200)
+        mainHandler.post {
+            defaultDesktopMode = desktopMode
+            defaultForceDesktopUserAgent = forceDesktopUa
+            defaultDesktopViewportWidth = clampedWidth
+            defaultZoomPercent = clampedZoom
         }
         return true
     }
@@ -490,13 +616,157 @@ class NexoraBrowserEngine(
         }
     }
 
-    private fun applyUserAgent(session: TabSession, desktopMode: Boolean) {
-        session.desktopMode = desktopMode
-        session.webView.settings.userAgentString = if (desktopMode) {
+    private fun shouldUseDesktopUa(session: TabSession): Boolean =
+        session.desktopMode || session.forceDesktopUserAgent
+
+    private fun applyUserAgent(session: TabSession) {
+        val useDesktop = shouldUseDesktopUa(session)
+        session.webView.settings.userAgentString = if (useDesktop) {
             effectiveDesktopUserAgent
         } else {
             effectiveMobileUserAgent
         }
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+                val metadata = if (useDesktop) {
+                    UserAgentMetadata.Builder()
+                        .setMobile(false)
+                        .setPlatform("Windows")
+                        .setPlatformVersion("15.0.0")
+                        .setArchitecture("x86")
+                        .setBitness(64)
+                        .setModel("")
+                        .setWow64(false)
+                        .setFullVersion(desktopChromeFullVersion)
+                        .build()
+                } else {
+                    null
+                }
+                WebSettingsCompat.setUserAgentMetadata(session.webView.settings, metadata)
+            }
+        }
+    }
+
+    private fun applyDesktopViewportSettings(session: TabSession, containerWidthPx: Int = 0) {
+        val settings = session.webView.settings
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+        if (session.desktopMode) {
+            val viewW = containerWidthPx
+                .takeIf { it > 0 }
+                ?: session.webView.width.takeIf { it > 0 }
+                ?: browserContainer.width.takeIf { it > 0 }
+                ?: activity.resources.displayMetrics.widthPixels
+            val desktopW = session.desktopViewportWidth.coerceIn(MIN_DESKTOP_VIEWPORT_WIDTH, MAX_DESKTOP_VIEWPORT_WIDTH)
+            val baseFitScale = (viewW.toFloat() / desktopW.toFloat()) * 100f
+            val finalScale = (baseFitScale * (session.zoomPercent / 100f)).roundToInt().coerceIn(25, 250)
+            if (session.lastAppliedInitialScale != finalScale) {
+                session.lastAppliedInitialScale = finalScale
+                session.webView.setInitialScale(finalScale)
+            }
+        } else if (session.lastAppliedInitialScale != 0) {
+            session.lastAppliedInitialScale = 0
+            session.webView.setInitialScale(0)
+        }
+    }
+
+    private fun loadWithDesktopAwareHeaders(session: TabSession, url: String) {
+        if (shouldUseDesktopUa(session)) {
+            session.webView.loadUrl(url, desktopRequestHeaders)
+        } else {
+            session.webView.loadUrl(url)
+        }
+    }
+
+    private fun injectDesktopViewportScript(session: TabSession) {
+        if (!session.desktopMode) return
+        val desktopW = session.desktopViewportWidth.coerceIn(MIN_DESKTOP_VIEWPORT_WIDTH, MAX_DESKTOP_VIEWPORT_WIDTH)
+        val viewW = session.webView.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels
+        val fitScale = ((viewW.toFloat() / desktopW.toFloat()) * (session.zoomPercent / 100f))
+            .coerceIn(0.25f, 2.5f)
+        val scaleStr = String.format(Locale.US, "%.3f", fitScale)
+        val useDesktopUa = shouldUseDesktopUa(session)
+        val majorVer = desktopChromeMajorVersion
+        val fullVer = desktopChromeFullVersion
+
+        val js = """
+            (function() {
+              try {
+                var targetContent = 'width=$desktopW, initial-scale=$scaleStr, minimum-scale=0.1, maximum-scale=5.0, user-scalable=yes';
+                function enforceMeta() {
+                  var head = document.head || document.getElementsByTagName('head')[0];
+                  if (!head) return;
+                  var metas = document.querySelectorAll('meta[name="viewport"]');
+                  var meta = metas.length > 0 ? metas[0] : document.createElement('meta');
+                  meta.setAttribute('name', 'viewport');
+                  if (meta.getAttribute('content') !== targetContent) {
+                    meta.setAttribute('content', targetContent);
+                  }
+                  if (!meta.parentNode) head.appendChild(meta);
+                  for (var i = 1; i < metas.length; i++) {
+                    metas[i].parentNode && metas[i].parentNode.removeChild(metas[i]);
+                  }
+                }
+                enforceMeta();
+                if (!window.__nexoraDesktopVpObserver && document.head) {
+                  window.__nexoraDesktopVpObserver = new MutationObserver(function() {
+                    enforceMeta();
+                  });
+                  window.__nexoraDesktopVpObserver.observe(document.head, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['content']
+                  });
+                }
+                if ($useDesktopUa && !window.__nexoraDesktopUaPatched) {
+                  window.__nexoraDesktopUaPatched = true;
+                  try {
+                    Object.defineProperty(navigator, 'platform', { get: function() { return 'Win32'; }, configurable: true });
+                  } catch (_) {}
+                  try {
+                    if (navigator.userAgentData) {
+                      var brands = [
+                        { brand: 'Chromium', version: '$majorVer' },
+                        { brand: 'Google Chrome', version: '$majorVer' },
+                        { brand: 'Not?A_Brand', version: '99' }
+                      ];
+                      Object.defineProperty(navigator, 'userAgentData', {
+                        get: function() {
+                          return {
+                            brands: brands,
+                            mobile: false,
+                            platform: 'Windows',
+                            getHighEntropyValues: function() {
+                              return Promise.resolve({
+                                architecture: 'x86',
+                                bitness: '64',
+                                brands: brands,
+                                fullVersionList: brands.map(function(b){ return { brand: b.brand, version: '$fullVer' }; }),
+                                mobile: false,
+                                model: '',
+                                platform: 'Windows',
+                                platformVersion: '15.0.0',
+                                uaFullVersion: '$fullVer',
+                                wow64: false
+                              });
+                            },
+                            toJSON: function() {
+                              return { brands: brands, mobile: false, platform: 'Windows' };
+                            }
+                          };
+                        },
+                        configurable: true
+                      });
+                    }
+                  } catch (_) {}
+                }
+                window.dispatchEvent(new Event('resize'));
+              } catch (_) {}
+            })();
+        """.trimIndent()
+        runCatching { session.webView.evaluateJavascript(js, null) }
     }
 
     private fun applyZoom(session: TabSession, zoomPercent: Int) {
@@ -755,7 +1025,11 @@ class NexoraBrowserEngine(
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 cacheMode = WebSettings.LOAD_DEFAULT
                 textZoom = zoomPercent.coerceIn(50, 200)
-                userAgentString = if (desktopMode) effectiveDesktopUserAgent else effectiveMobileUserAgent
+                userAgentString = if (desktopMode || defaultForceDesktopUserAgent) {
+                    effectiveDesktopUserAgent
+                } else {
+                    effectiveMobileUserAgent
+                }
             }
 
             // Strictly ZERO JS bridge interfaces on untrusted guest web pages!
@@ -862,7 +1136,18 @@ class NexoraBrowserEngine(
                     val url = request.url?.toString().orEmpty()
                     // Keep all http(s) navigation & redirects inside NEXORA WebView (never launch Chrome).
                     // Block javascript:, data:, file:, content:, vbscript:, intent:, and custom schemes.
-                    return !isAllowedWebUrl(url)
+                    if (!isAllowedWebUrl(url)) return true
+                    val session = tabs[tabId]
+                    if (session != null && request.isForMainFrame && session.desktopMode) {
+                        val rewritten = rewriteUrlForDesktopMode(url, true)
+                        if (rewritten != url) {
+                            session.requestedUrl = rewritten
+                            session.currentUrl = rewritten
+                            loadWithDesktopAwareHeaders(session, rewritten)
+                            return true
+                        }
+                    }
+                    return false
                 }
 
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
@@ -871,6 +1156,10 @@ class NexoraBrowserEngine(
                     tabs[tabId]?.let { session ->
                         session.currentUrl = safeUrl
                         session.hasLoadedInitialUrl = true
+                        if (session.desktopMode) {
+                            applyDesktopViewportSettings(session)
+                            injectDesktopViewportScript(session)
+                        }
                     }
                     emitEvent(
                         JSONObject()
@@ -880,6 +1169,15 @@ class NexoraBrowserEngine(
                             .put("canGoBack", view.canGoBack())
                             .put("canGoForward", view.canGoForward())
                     )
+                }
+
+                override fun onPageCommitVisible(view: WebView, url: String?) {
+                    super.onPageCommitVisible(view, url)
+                    tabs[tabId]?.let { session ->
+                        if (session.desktopMode) {
+                            injectDesktopViewportScript(session)
+                        }
+                    }
                 }
 
                 override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -900,7 +1198,13 @@ class NexoraBrowserEngine(
                 override fun onPageFinished(view: WebView, url: String?) {
                     super.onPageFinished(view, url)
                     val safeUrl = url.orEmpty()
-                    tabs[tabId]?.currentUrl = safeUrl
+                    tabs[tabId]?.let { session ->
+                        session.currentUrl = safeUrl
+                        if (session.desktopMode) {
+                            applyDesktopViewportSettings(session)
+                            injectDesktopViewportScript(session)
+                        }
+                    }
                     runCatching { CookieManager.getInstance().flush() }
                     emitEvent(
                         JSONObject()
@@ -971,8 +1275,12 @@ class NexoraBrowserEngine(
             id = tabId,
             webView = wv,
             desktopMode = desktopMode,
+            forceDesktopUserAgent = defaultForceDesktopUserAgent,
+            desktopViewportWidth = defaultDesktopViewportWidth,
             zoomPercent = zoomPercent.coerceIn(50, 200),
         )
+        applyUserAgent(session)
+        applyDesktopViewportSettings(session)
         tabs[tabId] = session
         browserContainer.addView(wv)
         return session
@@ -985,8 +1293,35 @@ class NexoraBrowserEngine(
     companion object {
         private const val MAX_OPEN_TABS = 8
         private const val MAX_FAVICON_BYTES = 16_384
+        const val DEFAULT_DESKTOP_VIEWPORT_WIDTH = 1280
+        const val MIN_DESKTOP_VIEWPORT_WIDTH = 1280
+        const val MAX_DESKTOP_VIEWPORT_WIDTH = 2560
+        const val DESKTOP_CHROME_WIN11_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val FALLBACK_MOBILE_UA =
-            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+        fun rewriteUrlForDesktopMode(rawUrl: String, desktopMode: Boolean): String {
+            if (!desktopMode) return rawUrl
+            val parsed = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
+            val scheme = parsed.scheme?.lowercase(Locale.US) ?: return rawUrl
+            if (scheme != "https" && scheme != "http") return rawUrl
+            val host = parsed.host?.lowercase(Locale.US) ?: return rawUrl
+            val nextHost = when {
+                host == "m.youtube.com" || host == "music.m.youtube.com" -> "www.youtube.com"
+                host == "m.facebook.com" || host == "touch.facebook.com" || host == "mbasic.facebook.com" -> "www.facebook.com"
+                host == "m.wikipedia.org" -> "www.wikipedia.org"
+                host.endsWith(".m.wikipedia.org") -> host.replace(".m.wikipedia.org", ".wikipedia.org")
+                host == "mobile.twitter.com" -> "twitter.com"
+                else -> host
+            }
+            if (nextHost == host) return rawUrl
+            val builder = parsed.buildUpon().authority(nextHost)
+            if (nextHost == "www.youtube.com" && parsed.getQueryParameter("persist_app") == null) {
+                builder.appendQueryParameter("persist_app", "0")
+            }
+            return builder.build().toString()
+        }
 
         fun isAllowedWebUrl(raw: String): Boolean {
             val trimmed = raw.trim().lowercase(Locale.US)

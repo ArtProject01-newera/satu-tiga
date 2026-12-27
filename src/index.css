@@ -687,100 +687,90 @@
   background: #070f2b;
 }
 
-/* NEXORA Game Booster — Dark Futuristic Crimson & Purple Tokens */
+/* NEXORA X-GAME — Dark Neon Purple, Electric Blue & Obsidian Black Tokens */
 .nexora-booster-shell {
   background:
-    radial-gradient(46% 52% at 58% 64%, rgba(220, 38, 38, 0.2), transparent 68%),
-    radial-gradient(42% 48% at 10% 18%, rgba(185, 28, 28, 0.14), transparent 64%),
-    radial-gradient(46% 48% at 96% 92%, rgba(124, 58, 237, 0.2), transparent 66%),
-    linear-gradient(155deg, #070409 0%, #09050e 56%, #07040b 100%);
+    radial-gradient(50% 56% at 72% 18%, rgba(168, 85, 247, 0.24), transparent 64%),
+    radial-gradient(44% 52% at 18% 82%, rgba(56, 189, 248, 0.16), transparent 64%),
+    radial-gradient(42% 48% at 92% 88%, rgba(59, 130, 246, 0.2), transparent 66%),
+    linear-gradient(155deg, #05050d 0%, #070818 52%, #05060f 100%);
   contain: layout style;
 }
 
 .nexora-booster-frame {
   border: 1px solid transparent;
   background:
-    linear-gradient(#08040b, #08040b) padding-box,
-    linear-gradient(135deg, rgba(239, 68, 68, 0.72) 0%, rgba(190, 24, 93, 0.42) 48%, rgba(139, 92, 246, 0.72) 100%) border-box;
+    linear-gradient(#060714, #060714) padding-box,
+    linear-gradient(135deg, rgba(168, 85, 247, 0.88) 0%, rgba(99, 102, 241, 0.65) 45%, rgba(56, 189, 248, 0.85) 100%) border-box;
   box-shadow:
-    0 20px 56px rgba(0, 0, 0, 0.72),
-    0 0 28px rgba(220, 38, 38, 0.14),
-    0 0 28px rgba(124, 58, 237, 0.14);
+    0 24px 64px rgba(0, 0, 0, 0.78),
+    0 0 32px rgba(139, 92, 246, 0.22),
+    0 0 28px rgba(56, 189, 248, 0.16);
 }
 
 .nexora-booster-sidebar {
-  background: linear-gradient(180deg, rgba(10, 4, 12, 0.96) 0%, rgba(12, 5, 16, 0.94) 100%);
-  border-color: rgba(244, 63, 94, 0.16);
+  background: linear-gradient(180deg, rgba(8, 8, 22, 0.96) 0%, rgba(7, 9, 26, 0.94) 100%);
+  border-color: rgba(139, 92, 246, 0.2);
 }
 
 .nexora-booster-panel {
-  background: linear-gradient(155deg, rgba(18, 10, 20, 0.84) 0%, rgba(11, 7, 15, 0.9) 100%);
-  border: 1px solid rgba(239, 68, 68, 0.24);
+  background: linear-gradient(155deg, rgba(14, 15, 34, 0.86) 0%, rgba(9, 11, 25, 0.92) 100%);
+  border: 1px solid rgba(139, 92, 246, 0.28);
   box-shadow:
-    0 8px 24px rgba(0, 0, 0, 0.42),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    0 10px 28px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(196, 181, 253, 0.08);
   contain: layout style;
 }
 
 .nexora-booster-status-bar {
-  background: linear-gradient(90deg, rgba(16, 9, 20, 0.92) 0%, rgba(14, 8, 22, 0.92) 100%);
-  border: 1px solid rgba(139, 92, 246, 0.32);
+  background: linear-gradient(90deg, rgba(10, 11, 28, 0.94) 0%, rgba(9, 13, 32, 0.94) 100%);
+  border-top: 1px solid rgba(99, 102, 241, 0.35);
   box-shadow:
-    0 6px 20px rgba(0, 0, 0, 0.38),
-    inset 0 1px 0 rgba(196, 181, 253, 0.08);
+    0 -6px 20px rgba(0, 0, 0, 0.38),
+    inset 0 1px 0 rgba(56, 189, 248, 0.12);
 }
 
 .nexora-booster-nav-active {
   position: relative;
-  background: linear-gradient(90deg, rgba(220, 38, 38, 0.28) 0%, rgba(127, 29, 29, 0.06) 72%, transparent 100%);
-  border: 1px solid transparent;
-  box-shadow: inset 3px 0 0 #ef4444;
+  background: linear-gradient(90deg, rgba(124, 58, 237, 0.92) 0%, rgba(79, 70, 229, 0.78) 65%, rgba(37, 99, 235, 0.56) 100%);
+  border: 1px solid rgba(196, 181, 253, 0.5);
+  box-shadow:
+    0 0 20px rgba(139, 92, 246, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
 .nexora-booster-profile-active {
-  background: linear-gradient(160deg, rgba(185, 28, 28, 0.32) 0%, rgba(88, 28, 135, 0.28) 100%);
-  border: 1px solid rgba(248, 113, 113, 0.68);
+  background: linear-gradient(160deg, rgba(124, 58, 237, 0.36) 0%, rgba(37, 99, 235, 0.28) 100%);
+  border: 1px solid rgba(192, 132, 252, 0.8);
   box-shadow:
-    0 0 18px rgba(220, 38, 38, 0.24),
-    inset 0 1px 0 rgba(254, 202, 202, 0.14);
+    0 0 22px rgba(139, 92, 246, 0.34),
+    inset 0 1px 0 rgba(233, 213, 255, 0.2);
 }
 
-.nexora-boost-ring-outer {
+.nexora-xgame-hero {
   background:
-    radial-gradient(circle, rgba(239, 68, 68, 0.28) 0%, rgba(168, 85, 247, 0.08) 54%, transparent 74%);
+    radial-gradient(65% 88% at 86% 24%, rgba(168, 85, 247, 0.34), transparent 62%),
+    radial-gradient(48% 68% at 72% 84%, rgba(56, 189, 248, 0.24), transparent 64%),
+    linear-gradient(125deg, #090a1a 0%, #0d0d27 48%, #0a1430 100%);
+  border: 1px solid rgba(139, 92, 246, 0.32);
 }
 
-.nexora-boost-ring-core {
-  background:
-    radial-gradient(circle at 50% 35%, rgba(82, 10, 16, 0.94) 0%, rgba(20, 5, 11, 0.98) 72%);
-  border: 2px solid rgba(248, 113, 113, 0.84);
-  box-shadow:
-    0 0 28px rgba(239, 68, 68, 0.45),
-    0 0 56px rgba(185, 28, 28, 0.24),
-    inset 0 0 24px rgba(239, 68, 68, 0.22);
-  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1), border-color 160ms ease;
+.nexora-xgame-rgb-line {
+  background: linear-gradient(90deg, #a855f7 0%, #6366f1 40%, #38bdf8 78%, #22d3ee 100%);
 }
 
-.nexora-boost-ring-core:hover:not(:disabled) {
-  transform: scale(1.03);
+.nexora-xgame-cta {
+  background: linear-gradient(90deg, #9333ea 0%, #6366f1 50%, #2563eb 100%);
+  box-shadow: 0 8px 24px rgba(124, 58, 237, 0.38);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), filter 150ms ease;
 }
 
-.nexora-boost-ring-core:active:not(:disabled) {
-  transform: scale(0.97);
+.nexora-xgame-cta:hover:not(:disabled) {
+  filter: brightness(1.1);
 }
 
-.nexora-boost-ring-optimized {
-  border-color: rgba(52, 211, 153, 0.84);
-  box-shadow:
-    0 0 28px rgba(16, 185, 129, 0.34),
-    inset 0 0 24px rgba(16, 185, 129, 0.2);
-}
-
-.nexora-boost-ring-error {
-  border-color: rgba(251, 146, 60, 0.86);
-  box-shadow:
-    0 0 26px rgba(249, 115, 22, 0.32),
-    inset 0 0 22px rgba(234, 88, 12, 0.2);
+.nexora-xgame-cta:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 @keyframes nexora-boost-spin {
@@ -795,12 +785,21 @@
 @keyframes nexora-boost-glow-pulse {
   0%,
   100% {
-    opacity: 0.7;
+    opacity: 0.65;
     transform: scale(1);
   }
   50% {
     opacity: 1;
-    transform: scale(1.04);
+    transform: scale(1.03);
+  }
+}
+
+@keyframes nexora-xgame-scan {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
   }
 }
 
@@ -809,24 +808,36 @@
 }
 
 .animate-nexora-boost-spin-slow {
-  animation: nexora-boost-spin 20s linear infinite;
+  animation: nexora-boost-spin 22s linear infinite;
 }
 
 .animate-nexora-boost-pulse {
-  animation: nexora-boost-glow-pulse 1.5s ease-in-out infinite;
+  animation: nexora-boost-glow-pulse 2.2s ease-in-out infinite;
+}
+
+.animate-nexora-xgame-scan {
+  animation: nexora-xgame-scan 2.8s linear infinite;
 }
 
 .nexora-power-saver .nexora-booster-shell,
 .nexora-power-saver .nexora-booster-panel,
+.nexora-power-saver .nexora-xgame-hero,
 .nexora-no-transparency .nexora-booster-shell,
-.nexora-no-transparency .nexora-booster-panel {
+.nexora-no-transparency .nexora-booster-panel,
+.nexora-no-transparency .nexora-xgame-hero {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
 
 .nexora-power-saver .nexora-booster-panel,
 .nexora-no-transparency .nexora-booster-panel {
-  background: #120812;
+  background: #090b1d;
+}
+
+.nexora-power-saver .animate-nexora-boost-pulse,
+.nexora-power-saver .animate-nexora-xgame-scan,
+.nexora-power-saver .animate-nexora-boost-spin-slow {
+  animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

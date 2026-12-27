@@ -33,6 +33,7 @@ import {
   DevicesPanel,
   OsUpdatesPanel,
   TimeLanguagePanel,
+  type OsUpdatesOtaProps,
 } from './settings/DevicesAndAccountPanels';
 import {
   AppsPanel,
@@ -60,6 +61,7 @@ interface SettingsAppProps {
   onOpenInitialSetup?: () => void;
   requestedSection?: SettingsSectionId;
   onSectionConsumed?: () => void;
+  ota?: OsUpdatesOtaProps;
 }
 
 type IconTone = 'sky' | 'blue' | 'indigo' | 'teal' | 'cyan' | 'emerald' | 'amber' | 'violet' | 'slate';
@@ -187,6 +189,7 @@ export function SettingsApp({
   onOpenInitialSetup,
   requestedSection,
   onSectionConsumed,
+  ota,
 }: SettingsAppProps) {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(requestedSection ?? 'system');
   const [requestedSystemSubView, setRequestedSystemSubView] = useState<SystemSubView | undefined>();
@@ -336,6 +339,7 @@ export function SettingsApp({
             settings={settings}
             onLaunchApp={onLaunchApp}
             onExportZip={onExportZip}
+            ota={ota}
           />
         );
       case 'runtime':

@@ -197,6 +197,11 @@ dependencies {
 -keep class com.nexora.desktop.MainActivity { *; }
 -keep class com.nexora.desktop.overlay.FloatingDesktopOverlayService { *; }
 -keep class com.nexora.desktop.gaming.GamepadOverlayService { *; }
+-keep class com.nexora.desktop.gaming.XGameAssistantOverlayService { *; }
+-keep class com.nexora.desktop.keymapper.** { *; }
+-keep class com.nexora.system.keymapper.** { *; }
+-keep class com.nexora.data.keymapper.** { *; }
+-keep class com.nexora.system.pshub.** { *; }
 -keep class com.nexora.system.apk.PackageInstallResultReceiver { *; }
 -keep class com.nexora.desktop.di.** { *; }
 
@@ -228,6 +233,7 @@ dependencies {
     @android.webkit.JavascriptInterface <methods>;
 }
 -keep class com.nexora.desktop.browser.** { *; }
+-keep class com.nexora.desktop.ota.** { *; }
 -keep class com.nexora.system.apps.AndroidWindowCompatibility { *; }
 -keep class com.nexora.system.apps.UniversalAppCatalog { *; }
 -keep class com.nexora.system.apps.UniversalFloatingWindowEngine { *; }
@@ -270,8 +276,9 @@ dependencies {
         android:smallScreens="true"
         android:xlargeScreens="true" />
 
-    <!-- Minimal permissions: INTERNET (HTTPS only), REQUEST_INSTALL_PACKAGES via PackageInstaller, and optional SYSTEM_ALERT_WINDOW ONLY for explicit floating mini-dock overlay (never requested silently) -->
+    <!-- Minimal permissions: INTERNET (HTTPS only), ACCESS_NETWORK_STATE (offline OTA detection), REQUEST_INSTALL_PACKAGES via PackageInstaller, and optional SYSTEM_ALERT_WINDOW ONLY for explicit floating mini-dock overlay (never requested silently) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
@@ -290,6 +297,8 @@ dependencies {
         <package android:name="com.discord" />
         <package android:name="org.mozilla.firefox" />
         <package android:name="com.microsoft.emmx" />
+        <package android:name="org.ppsspp.ppsspp" />
+        <package android:name="org.ppsspp.ppssppgold" />
     </queries>
 
     <uses-feature
@@ -336,6 +345,16 @@ dependencies {
             android:name="com.nexora.system.apk.PackageInstallResultReceiver"
             android:exported="false" />
 
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="\${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/nexora_file_paths" />
+        </provider>
+
         <!-- Optional TYPE_APPLICATION_OVERLAY mini-dock service (only started after explicit user consent & Settings.canDrawOverlays) -->
         <service
             android:name=".overlay.FloatingDesktopOverlayService"
@@ -347,6 +366,35 @@ dependencies {
             android:name=".gaming.GamepadOverlayService"
             android:exported="false"
             android:stopWithTask="false" />
+
+        <!-- Optional floating TYPE_APPLICATION_OVERLAY panel for NEXORA X-GAME Assistant (explicit user consent only) -->
+        <service
+            android:name=".gaming.XGameAssistantOverlayService"
+            android:exported="false"
+            android:stopWithTask="false" />
+
+        <!-- NEXORA KEYMAPPER optional launcher activity, overlay service, and opt-in AccessibilityService -->
+        <activity
+            android:name=".keymapper.KeymapperActivity"
+            android:exported="false"
+            android:theme="@style/Theme.NexoraDesktop" />
+
+        <service
+            android:name=".keymapper.OverlayManager"
+            android:exported="false"
+            android:stopWithTask="false" />
+
+        <service
+            android:name=".keymapper.TouchMappingService"
+            android:exported="false"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/keymapper_accessibility_service" />
+        </service>
     </application>
 </manifest>
 `,
@@ -776,6 +824,10 @@ import androidx.webkit.WebViewAssetLoader
 import com.nexora.desktop.bridge.NexoraWebViewBridge
 import com.nexora.desktop.browser.NexoraBrowserEngine
 import com.nexora.desktop.gaming.GamepadOverlayService
+import com.nexora.desktop.gaming.XGameAssistantOverlayService
+import com.nexora.desktop.keymapper.OverlayManager as KeymapperOverlayService
+import com.nexora.desktop.keymapper.TouchMappingService
+import com.nexora.desktop.ota.NexoraOtaUpdateManager
 import com.nexora.desktop.overlay.FloatingDesktopOverlayService
 import com.nexora.runtime.builtin.AutoApkDetector
 import com.nexora.runtime.builtin.BootstrapOperationMode
@@ -789,6 +841,14 @@ import com.nexora.system.apps.UniversalAppCatalog
 import com.nexora.system.apps.UniversalFloatingWindowEngine
 import com.nexora.system.gaming.GamepadDeviceManager
 import com.nexora.system.gaming.GamepadProfileStore
+import com.nexora.system.gaming.NexoraXGameManager
+import com.nexora.system.keymapper.GameProfileManager
+import com.nexora.system.keymapper.InputDeviceManager
+import com.nexora.system.keymapper.KeyboardEventManager
+import com.nexora.system.keymapper.MouseEventManager
+import com.nexora.system.pshub.PpssppIntegrationManager
+import com.nexora.system.pshub.PspSafGameScanner
+import com.nexora.system.pshub.PsHubLibraryStore
 import com.nexora.system.launcher.ApplicationLaunchManager
 import com.nexora.system.logging.NexoraLogger
 import com.nexora.system.perf.NexoraStartupTracker
@@ -808,6 +868,15 @@ class MainActivity : ComponentActivity() {
     private var floatingWindowEngine: UniversalFloatingWindowEngine? = null
     private var gamepadManager: GamepadDeviceManager? = null
     private var gamepadProfileStore: GamepadProfileStore? = null
+    private var xgameManager: NexoraXGameManager? = null
+    private var keymapperInputDevices: InputDeviceManager? = null
+    private var keymapperKeyboard: KeyboardEventManager? = null
+    private var keymapperMouse: MouseEventManager? = null
+    private var keymapperProfileManager: GameProfileManager? = null
+    private var ppssppManager: PpssppIntegrationManager? = null
+    private var pspScanner: PspSafGameScanner? = null
+    private var psHubStore: PsHubLibraryStore? = null
+    private var otaUpdateManager: NexoraOtaUpdateManager? = null
     private var originalWindowCallback: Window.Callback? = null
     private var errorOverlay: LinearLayout? = null
     private var errorMessageView: TextView? = null
@@ -831,8 +900,108 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        val flags = result.data?.flags ?: 0
+        if (!uris.isNullOrEmpty()) {
+            val saf = getSafFileManager()
+            uris.forEach { uri ->
+                if (uri.scheme.equals("content", ignoreCase = true)) {
+                    runCatching { saf.takePersistableReadPermission(uri, flags) }
+                }
+            }
+        }
         fileChooserCallback?.onReceiveValue(uris)
         fileChooserCallback = null
+    }
+
+    private fun getSafFileManager(): com.nexora.system.files.SafFileManager =
+        safeContainer()?.safFileManager ?: com.nexora.system.files.SafFileManager(this)
+
+    private fun getWindowsStagingDir(): File =
+        File(filesDir, "windows_staged").apply { if (!exists()) mkdirs() }
+
+    private val safDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        val uri = data?.data
+        if (result.resultCode != RESULT_OK || uri == null) {
+            dispatchSafEvent(
+                "nexora:saf-file-event",
+                JSONObject()
+                    .put("status", "cancelled")
+                    .put("message", "Pemilihan file dibatalkan.")
+                    .toString()
+            )
+            return@registerForActivityResult
+        }
+        val persisted = getSafFileManager().takePersistableReadPermission(uri, data.flags)
+        dispatchSafEvent(
+            "nexora:saf-file-event",
+            JSONObject()
+                .put("status", "selected")
+                .put("uri", uri.toString())
+                .put("persisted", persisted)
+                .put("message", "File berhasil dipilih.")
+                .toString()
+        )
+        if (!runtimeExecutor.isShutdown) {
+            runtimeExecutor.execute {
+                val stagedJson = stageWindowsPackageInternal(uri.toString(), emitEvents = true)
+                dispatchSafEvent("nexora:saf-file-event", stagedJson)
+            }
+        }
+    }
+
+    private val safTreeLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        val treeUri = data?.data
+        if (result.resultCode != RESULT_OK || treeUri == null) {
+            dispatchSafEvent(
+                "nexora:saf-folder-event",
+                JSONObject()
+                    .put("status", "cancelled")
+                    .put("message", "Pemilihan folder dibatalkan.")
+                    .toString()
+            )
+            return@registerForActivityResult
+        }
+        val saf = getSafFileManager()
+        val persisted = saf.takePersistableReadPermission(treeUri, data.flags)
+        if (!runtimeExecutor.isShutdown) {
+            runtimeExecutor.execute {
+                val listingJson = listSafFolderEntriesJson(treeUri.toString(), persisted)
+                dispatchSafEvent("nexora:saf-folder-event", listingJson)
+            }
+        }
+    }
+
+    private val pspTreeLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        val treeUri = data?.data
+        if (result.resultCode != RESULT_OK || treeUri == null) {
+            dispatchSafEvent(
+                "nexora:pshub-scan-event",
+                JSONObject()
+                    .put("ok", false)
+                    .put("status", "cancelled")
+                    .put("message", "Pemilihan folder game PSP dibatalkan.")
+                    .toString()
+            )
+            return@registerForActivityResult
+        }
+        val scanner = pspScanner ?: PspSafGameScanner(this).also { pspScanner = it }
+        val persisted = scanner.takePersistablePermission(treeUri, data.flags)
+        psHubStore?.saveLastTreeUri(treeUri.toString())
+        if (!runtimeExecutor.isShutdown) {
+            runtimeExecutor.execute {
+                val scanJson = scanner.scanFolderTreeJson(treeUri, persisted)
+                dispatchSafEvent("nexora:pshub-scan-event", scanJson)
+            }
+        }
     }
 
     private val assetLoader: WebViewAssetLoader by lazy {
@@ -908,6 +1077,44 @@ class MainActivity : ComponentActivity() {
             ).also { it.startListening() }
         }.onFailure { err ->
             NexoraLogger.error("Startup", "Inisialisasi GamepadManager gagal (non-fatal)", err)
+        }
+
+        runCatching {
+            xgameManager = NexoraXGameManager(this)
+        }.onFailure { err ->
+            NexoraLogger.error("Startup", "Inisialisasi NexoraXGameManager gagal (non-fatal)", err)
+        }
+
+        runCatching {
+            keymapperProfileManager = GameProfileManager(this)
+            keymapperInputDevices = InputDeviceManager(this) { json ->
+                dispatchKeymapperEvent("nexora:keymapper-devices", json)
+            }.also { it.startListening() }
+            keymapperKeyboard = KeyboardEventManager { json ->
+                dispatchKeymapperEvent("nexora:keymapper-input", json)
+            }
+            keymapperMouse = MouseEventManager { json ->
+                dispatchKeymapperEvent("nexora:keymapper-input", json)
+            }
+        }.onFailure { err ->
+            NexoraLogger.error("Startup", "Inisialisasi Keymapper gagal (non-fatal)", err)
+        }
+
+        runCatching {
+            ppssppManager = PpssppIntegrationManager(this)
+            pspScanner = PspSafGameScanner(this)
+            psHubStore = PsHubLibraryStore(this)
+        }.onFailure { err ->
+            NexoraLogger.error("Startup", "Inisialisasi PlayStation Hub gagal (non-fatal)", err)
+        }
+
+        runCatching {
+            otaUpdateManager = NexoraOtaUpdateManager(
+                context = this,
+                onEventJson = { eventJson -> dispatchOtaEvent(eventJson) },
+            ).also { it.cleanupStalePartFiles() }
+        }.onFailure { err ->
+            NexoraLogger.error("Startup", "Inisialisasi NexoraOtaUpdateManager gagal (non-fatal)", err)
         }
 
         val overlay = buildErrorOverlay()
@@ -1056,6 +1263,16 @@ class MainActivity : ComponentActivity() {
             }.onFailure { err ->
                 NexoraLogger.error("Startup", "primeFromPersistedMetadata gagal (non-fatal)", err)
             }
+            if (!runtimeExecutor.isShutdown) {
+                runtimeExecutor.execute {
+                    runCatching {
+                        val cleaned = getSafFileManager().cleanupStaleStagedFiles(getWindowsStagingDir())
+                        if (cleaned > 0) {
+                            NexoraLogger.info("SAF", "Membersihkan \$cleaned file staging sementara.")
+                        }
+                    }
+                }
+            }
             appContainer?.runtimeBootstrapper?.setSnapshotListener { snap ->
                 dispatchRuntimeSnapshot(enrichRuntimeSnapshotJson(appContainer, snap.toJsonString()))
             }
@@ -1137,6 +1354,11 @@ class MainActivity : ComponentActivity() {
                     onBrowserHideAll = { browserEngine?.hideAll() ?: false },
                     onBrowserSetZoom = { tabId, zoomPct -> browserEngine?.setZoom(tabId, zoomPct) ?: false },
                     onBrowserSetDesktopMode = { tabId, mode -> browserEngine?.setDesktopMode(tabId, mode) ?: false },
+                    onBrowserSetForceDesktopUserAgent = { tabId, enabled -> browserEngine?.setForceDesktopUserAgent(tabId, enabled) ?: false },
+                    onBrowserSetDesktopViewportWidth = { tabId, widthPx -> browserEngine?.setDesktopViewportWidth(tabId, widthPx) ?: false },
+                    onBrowserSetDefaultDesktopConfig = { mode, forceUa, widthPx, zoomPct ->
+                        browserEngine?.setDefaultDesktopConfig(mode, forceUa, widthPx, zoomPct) ?: false
+                    },
                     onBrowserSetCookiesEnabled = { enabled -> browserEngine?.setCookiesEnabled(enabled) ?: false },
                     onBrowserClearData = { cache, cookies, history -> browserEngine?.clearBrowsingData(cache, cookies, history) ?: false },
                     onBrowserGetDownloadsJson = { browserEngine?.getDownloadsJson() ?: "[]" },
@@ -1178,6 +1400,110 @@ class MainActivity : ComponentActivity() {
                         downloadAndConfirmAutoApkInstall(url, name, abi, sha)
                     },
                     onLaunchNexoraApp = { relaunchNexoraSelf() },
+                    onPickWindowsPackageDocument = { launchSafDocumentPicker() },
+                    onPickSafFolderTree = { launchSafTreePicker() },
+                    onListPersistedSafUrisJson = { listPersistedSafUrisJson() },
+                    onListSafFolderEntriesJson = { treeUri -> listSafFolderEntriesJson(treeUri, true) },
+                    onStageWindowsPackageJson = { uriOrPath -> stageWindowsPackageInternal(uriOrPath, emitEvents = false) },
+                    onReleasePersistedSafUri = { uriString ->
+                        runCatching {
+                            getSafFileManager().releasePersistablePermission(Uri.parse(uriString))
+                            true
+                        }.getOrDefault(false)
+                    },
+                    onCleanupStagedWindowsPackages = {
+                        runCatching {
+                            getSafFileManager().cleanupStaleStagedFiles(getWindowsStagingDir())
+                        }.getOrDefault(0)
+                    },
+                    onOtaGetAppInfoJson = { otaUpdateManager?.getAppInfoJson() ?: "{}" },
+                    onOtaGetPrefsJson = {
+                        otaUpdateManager?.getPrefsJson()
+                            ?: """{"autoCheckUpdates":true,"channel":"stable","lastCheckedAt":"","dismissedVersionCode":-1}"""
+                    },
+                    onOtaSavePrefsJson = { json -> otaUpdateManager?.savePrefsJson(json) ?: false },
+                    onOtaCheckForUpdates = { channel -> otaUpdateManager?.checkForUpdatesAsync(channel) ?: false },
+                    onOtaStartDownload = { json -> otaUpdateManager?.startDownloadAsync(json) ?: false },
+                    onOtaPauseDownload = { otaUpdateManager?.pauseDownload() ?: false },
+                    onOtaResumeDownload = { otaUpdateManager?.resumeDownload() ?: false },
+                    onOtaCancelDownload = { otaUpdateManager?.cancelDownload() ?: false },
+                    onOtaVerifyAndInstall = { sha, size -> otaUpdateManager?.verifyAndInstallAsync(sha, size) ?: false },
+                    onOtaCanRequestPackageInstalls = { otaUpdateManager?.canRequestPackageInstalls() ?: false },
+                    onOtaOpenInstallUnknownAppsSettings = { otaUpdateManager?.openInstallUnknownAppsSettings() ?: false },
+                    onXgameGetInstalledGamesJson = { xgameManager?.scanInstalledGamesJson() ?: "[]" },
+                    onXgameGetExtendedTelemetryJson = { xgameManager?.getExtendedTelemetryJson() ?: "{}" },
+                    onXgameSetOverlayEnabled = { enabled ->
+                        if (enabled) XGameAssistantOverlayService.start(this@MainActivity)
+                        else XGameAssistantOverlayService.stop(this@MainActivity)
+                    },
+                    onXgameIsOverlayRunning = { XGameAssistantOverlayService.isRunning },
+                    onXgameSetMediaVolumePercent = { pct -> xgameManager?.setMediaVolumePercent(pct) ?: false },
+                    onXgameSetWindowBrightnessPercent = { pct -> xgameManager?.setWindowBrightnessPercent(this@MainActivity, pct) ?: false },
+                    onXgameGetDndAccessStatus = { xgameManager?.hasDndAccess() ?: false },
+                    onXgameMeasureNetworkLatencyJson = { xgameManager?.measureNetworkLatencyJson() ?: """{"ok":false,"rttMs":null}""" },
+                    onXgameReturnToNexora = { relaunchNexoraSelf() },
+                    onKeymapperGetInputDevicesJson = { keymapperInputDevices?.getConnectedDevicesJson() ?: "[]" },
+                    onKeymapperGetProfilesJson = { keymapperProfileManager?.loadAllProfilesJson() ?: "[]" },
+                    onKeymapperSaveProfilesJson = { json -> keymapperProfileManager?.saveAllProfilesJson(json) ?: false },
+                    onKeymapperUpsertProfileJson = { json -> keymapperProfileManager?.upsertProfileJson(json) ?: false },
+                    onKeymapperDeleteProfile = { id -> keymapperProfileManager?.deleteProfile(id) ?: false },
+                    onKeymapperGetActiveProfileId = { keymapperProfileManager?.getActiveProfileId() ?: "" },
+                    onKeymapperSetActiveProfileId = { id -> keymapperProfileManager?.setActiveProfileId(id) ?: false },
+                    onKeymapperIsAccessibilityEnabled = { TouchMappingService.isAccessibilityServiceGranted(this@MainActivity) },
+                    onKeymapperOpenAccessibilitySettings = { TouchMappingService.openAccessibilitySettings(this@MainActivity) },
+                    onKeymapperSetArmed = { armed ->
+                        TouchMappingService.keymappingArmed = armed && TouchMappingService.isAccessibilityServiceGranted(this@MainActivity)
+                        TouchMappingService.keymappingArmed
+                    },
+                    onKeymapperEmergencyStop = {
+                        TouchMappingService.emergencyDisable()
+                        KeymapperOverlayService.stop(this@MainActivity)
+                        true
+                    },
+                    onKeymapperSetOverlayEnabled = { enabled, profileName ->
+                        if (enabled) KeymapperOverlayService.start(this@MainActivity, profileName)
+                        else KeymapperOverlayService.stop(this@MainActivity)
+                    },
+                    onKeymapperIsOverlayRunning = { KeymapperOverlayService.isRunning },
+                    onPshubGetPpssppStatusJson = { ppssppManager?.getStatusJson() ?: """{"installed":false}""" },
+                    onPshubLaunchGameUriJson = { uri, pkg -> ppssppManager?.launchGameUri(uri, pkg) ?: """{"ok":false,"reason":"unavailable"}""" },
+                    onPshubOpenOfficialInstall = { preferStore -> ppssppManager?.openOfficialInstallPage(preferStore) ?: false },
+                    onPshubOpenPpssppSettings = { ppssppManager?.openPpssppSettings() ?: false },
+                    onPshubOpenSafFolderPicker = {
+                        runCatching {
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                                addFlags(
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                                )
+                            }
+                            pspTreeLauncher.launch(intent)
+                            true
+                        }.getOrDefault(false)
+                    },
+                    onPshubRescanLastFolder = {
+                        val lastUri = psHubStore?.getLastTreeUri().orEmpty()
+                        if (lastUri.isEmpty()) false
+                        else {
+                            val scanner = pspScanner ?: PspSafGameScanner(this@MainActivity).also { pspScanner = it }
+                            val parsed = runCatching { Uri.parse(lastUri) }.getOrNull()
+                            if (parsed == null) false
+                            else {
+                                if (!runtimeExecutor.isShutdown) {
+                                    runtimeExecutor.execute {
+                                        val scanJson = scanner.scanFolderTreeJson(parsed, true)
+                                        dispatchSafEvent("nexora:pshub-scan-event", scanJson)
+                                    }
+                                }
+                                true
+                            }
+                        }
+                    },
+                    onPshubGetLibraryJson = { psHubStore?.getLibraryJson() ?: "[]" },
+                    onPshubSaveLibraryJson = { raw -> psHubStore?.saveLibraryJson(raw) ?: false },
+                    onPshubGetSettingsJson = { psHubStore?.getSettingsJson() ?: "{}" },
+                    onPshubSaveSettingsJson = { raw -> psHubStore?.saveSettingsJson(raw) ?: false },
                 ),
                 "NexoraAndroidBridge"
             )
@@ -1716,6 +2042,227 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun dispatchKeymapperEvent(eventName: String, eventJson: String) {
+        runOnUiThread {
+            val view = webView ?: return@runOnUiThread
+            val quotedName = JSONObject.quote(eventName)
+            val quotedPayload = JSONObject.quote(eventJson)
+            val script = "(function(){try{window.dispatchEvent(new CustomEvent($quotedName,{detail:JSON.parse($quotedPayload)}));}catch(e){}})();"
+            view.evaluateJavascript(script, null)
+        }
+    }
+
+    private fun dispatchSafEvent(eventName: String, eventJson: String) {
+        runOnUiThread {
+            val view = webView ?: return@runOnUiThread
+            val quotedName = JSONObject.quote(eventName)
+            val quotedPayload = JSONObject.quote(eventJson)
+            val script = "(function(){try{window.dispatchEvent(new CustomEvent($quotedName,{detail:JSON.parse($quotedPayload)}));}catch(e){}})();"
+            view.evaluateJavascript(script, null)
+        }
+    }
+
+    private fun dispatchOtaEvent(eventJson: String) {
+        runOnUiThread {
+            val view = webView ?: return@runOnUiThread
+            val quoted = JSONObject.quote(eventJson)
+            val script = "(function(){try{window.dispatchEvent(new CustomEvent('nexora:ota-event',{detail:JSON.parse($quoted)}));}catch(e){}})();"
+            view.evaluateJavascript(script, null)
+        }
+    }
+
+    private fun launchSafDocumentPicker(): Boolean = runCatching {
+        val intent = getSafFileManager().buildOpenDocumentIntent(
+            mimeTypes = arrayOf("*/*"),
+            allowMultiple = false
+        )
+        runOnUiThread {
+            runCatching { safDocumentLauncher.launch(intent) }.onFailure { err ->
+                NexoraLogger.error("SAF", "Gagal membuka ACTION_OPEN_DOCUMENT", err)
+                dispatchSafEvent(
+                    "nexora:saf-file-event",
+                    JSONObject()
+                        .put("status", "error")
+                        .put("blockCode", "FILE_ACCESS_DENIED")
+                        .put("message", "Akses file ditolak: pemilih dokumen sistem tidak tersedia.")
+                        .toString()
+                )
+            }
+        }
+        true
+    }.getOrElse { err ->
+        NexoraLogger.error("SAF", "Tidak dapat membangun intent ACTION_OPEN_DOCUMENT", err)
+        false
+    }
+
+    private fun launchSafTreePicker(): Boolean = runCatching {
+        val intent = getSafFileManager().buildOpenDocumentTreeIntent()
+        runOnUiThread {
+            runCatching { safTreeLauncher.launch(intent) }.onFailure { err ->
+                NexoraLogger.error("SAF", "Gagal membuka ACTION_OPEN_DOCUMENT_TREE", err)
+                dispatchSafEvent(
+                    "nexora:saf-folder-event",
+                    JSONObject()
+                        .put("ok", false)
+                        .put("status", "error")
+                        .put("errorCode", "FILE_ACCESS_DENIED")
+                        .put("message", "Akses file ditolak: pemilih folder sistem tidak tersedia.")
+                        .put("entries", JSONArray())
+                        .toString()
+                )
+            }
+        }
+        true
+    }.getOrElse { err ->
+        NexoraLogger.error("SAF", "Tidak dapat membangun intent ACTION_OPEN_DOCUMENT_TREE", err)
+        false
+    }
+
+    private fun listPersistedSafUrisJson(): String {
+        val arr = JSONArray()
+        val saf = getSafFileManager()
+        saf.listPersistedReadUris().forEach { uri ->
+            val meta = saf.readMetadata(uri)
+            val isOk = meta is com.nexora.system.files.SafResult.Success
+            val item = meta as? com.nexora.system.files.SafResult.Success
+            arr.put(
+                JSONObject()
+                    .put("uri", uri.toString())
+                    .put("name", item?.value?.name ?: (uri.lastPathSegment?.substringAfterLast(':') ?: "Folder SAF"))
+                    .put("isDirectory", item?.value?.isDirectory ?: uri.toString().contains("/tree/"))
+                    .put("sizeBytes", item?.value?.sizeBytes ?: 0L)
+                    .put("accessible", isOk)
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun listSafFolderEntriesJson(rawTreeUri: String, persisted: Boolean): String {
+        val uri = runCatching { Uri.parse(rawTreeUri.trim()) }.getOrNull()
+            ?: return JSONObject()
+                .put("ok", false)
+                .put("status", "error")
+                .put("errorCode", "FILE_NOT_FOUND")
+                .put("message", "File tidak ditemukan.")
+                .put("entries", JSONArray())
+                .toString()
+        val saf = getSafFileManager()
+        val treeLabel = uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/') ?: "Folder SAF"
+        return when (val result = saf.listDirectory(uri)) {
+            is com.nexora.system.files.SafResult.Success -> {
+                val arr = JSONArray()
+                result.value.forEach { entry ->
+                    arr.put(
+                        JSONObject()
+                            .put("name", entry.name)
+                            .put("uri", entry.uri.toString())
+                            .put("isDirectory", entry.isDirectory)
+                            .put("sizeBytes", entry.sizeBytes)
+                            .put("lastModifiedMs", entry.lastModifiedEpochMs)
+                            .put("mimeType", entry.mimeType ?: "application/octet-stream")
+                            .put("extension", entry.extension)
+                            .put("isApk", entry.isApk)
+                            .put("isWindowsPackage", entry.isWindowsPackage)
+                    )
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("status", "granted")
+                    .put("treeUri", uri.toString())
+                    .put("treeLabel", treeLabel)
+                    .put("persisted", persisted)
+                    .put("message", "Folder berhasil dibuka.")
+                    .put("entries", arr)
+                    .toString()
+            }
+            is com.nexora.system.files.SafResult.PermissionDenied -> JSONObject()
+                .put("ok", false)
+                .put("status", "error")
+                .put("treeUri", uri.toString())
+                .put("errorCode", "FILE_ACCESS_DENIED")
+                .put("message", "Akses file ditolak.")
+                .put("reason", result.reason)
+                .put("entries", JSONArray())
+                .toString()
+            is com.nexora.system.files.SafResult.NotFound -> JSONObject()
+                .put("ok", false)
+                .put("status", "error")
+                .put("treeUri", uri.toString())
+                .put("errorCode", "FILE_NOT_FOUND")
+                .put("message", "File tidak ditemukan.")
+                .put("reason", result.reason)
+                .put("entries", JSONArray())
+                .toString()
+            is com.nexora.system.files.SafResult.InsufficientStorage -> JSONObject()
+                .put("ok", false)
+                .put("status", "error")
+                .put("treeUri", uri.toString())
+                .put("errorCode", "INSUFFICIENT_STORAGE")
+                .put("message", "Penyimpanan tidak cukup.")
+                .put("reason", result.reason)
+                .put("entries", JSONArray())
+                .toString()
+            is com.nexora.system.files.SafResult.IoError -> JSONObject()
+                .put("ok", false)
+                .put("status", "error")
+                .put("treeUri", uri.toString())
+                .put("errorCode", "IO_ERROR")
+                .put("message", "Gagal membaca folder.")
+                .put("reason", result.reason)
+                .put("entries", JSONArray())
+                .toString()
+        }
+    }
+
+    private fun stageWindowsPackageInternal(rawUriOrPath: String, emitEvents: Boolean): String {
+        val resolved = resolveSafeWindowsPackageFile(rawUriOrPath, emitProgress = emitEvents)
+        val file = resolved.file
+        if (file == null) {
+            val friendlyMsg = when (resolved.blockCode) {
+                "FILE_ACCESS_DENIED" -> "Akses file ditolak."
+                "FILE_NOT_FOUND" -> "File tidak ditemukan."
+                "INSUFFICIENT_STORAGE" -> "Penyimpanan tidak cukup."
+                else -> resolved.reasons.firstOrNull() ?: "File tidak dapat dibuka."
+            }
+            return JSONObject()
+                .put("ok", false)
+                .put("status", "error")
+                .put("blockCode", resolved.blockCode)
+                .put("message", friendlyMsg)
+                .put("reasons", JSONArray(resolved.reasons))
+                .put("alternatives", JSONArray(resolved.alternatives))
+                .put("sourceUri", rawUriOrPath)
+                .toString()
+        }
+        val appContainer = safeContainer()
+        val infoObj = if (appContainer != null) {
+            val info = appContainer.windowsExeLauncher.inspectPackage(file)
+            JSONObject()
+                .put("kind", info.kind.name)
+                .put("installerFamily", info.installerFamily)
+                .put("guestArch", info.guestArch?.name ?: "UNKNOWN")
+                .put("isInstaller", info.isInstaller)
+                .put("isExecutable", info.isExecutable)
+                .put("blockCode", info.blockCode)
+                .put("reasons", JSONArray(info.reasons))
+        } else {
+            null
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("status", "ready")
+            .put("message", "File siap dibuka.")
+            .put("sourceUri", rawUriOrPath)
+            .put("fileName", resolved.displayName ?: file.name)
+            .put("stagedPath", file.absolutePath)
+            .put("sizeBytes", file.length())
+            .put("sha256", resolved.sha256 ?: JSONObject.NULL)
+            .put("reusedExisting", resolved.reusedExisting)
+            .put("persisted", resolved.persistedPermission)
+            .put("inspection", infoObj ?: JSONObject.NULL)
+            .toString()
+    }
+
     private fun buildGameBoosterTelemetryJson(): String {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
@@ -1975,6 +2522,7 @@ class MainActivity : ComponentActivity() {
             override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
                 if (event == null) return false
                 gamepadManager?.handleKeyEvent(event)
+                keymapperKeyboard?.handleKeyEvent(event)
                 return baseCallback.dispatchKeyEvent(event)
             }
         }
@@ -1982,6 +2530,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         gamepadManager?.handleGenericMotionEvent(event)
+        keymapperMouse?.handleMotionEvent(event)
         return super.onGenericMotionEvent(event)
     }
 
@@ -2079,6 +2628,10 @@ class MainActivity : ComponentActivity() {
         val blockCode: String = "NONE",
         val reasons: List<String> = emptyList(),
         val alternatives: List<String> = emptyList(),
+        val displayName: String? = null,
+        val sha256: String? = null,
+        val reusedExisting: Boolean = false,
+        val persistedPermission: Boolean = false,
     )
 
     private fun hasSupportedBinaryHeader(file: File): Boolean = runCatching {
@@ -2109,14 +2662,43 @@ class MainActivity : ComponentActivity() {
             )
     }
 
-    private fun resolveSafeWindowsPackageFile(rawPath: String): ResolvedWindowsPackage {
+    private fun isAllowedAppPrivatePath(canonicalPath: String): Boolean {
+        val filesRoot = runCatching { filesDir.canonicalPath }.getOrNull()
+        val cacheRoot = runCatching { cacheDir.canonicalPath }.getOrNull()
+        val inFiles = filesRoot != null && canonicalPath.startsWith(filesRoot + File.separator)
+        val inCache = cacheRoot != null && canonicalPath.startsWith(cacheRoot + File.separator)
+        return (inFiles || inCache) && !isSensitiveInternalPath(canonicalPath)
+    }
+
+    private fun validateStagedPackageFile(file: File): ResolvedWindowsPackage? {
+        val ext = file.name.substringAfterLast('.', "").lowercase(Locale.US)
+        val allowedExt = ext == "exe" || ext == "msi" || ext == "bat" || ext == "cmd"
+        if (!allowedExt && !hasSupportedBinaryHeader(file)) {
+            return ResolvedWindowsPackage(
+                file = null,
+                blockCode = "INVALID_FORMAT",
+                reasons = listOf("Berkas '\${file.name}' tidak berekstensi .exe/.msi/.bat/.cmd dan header binernya tidak dikenali sebagai PE atau OLE CFB."),
+                alternatives = listOf("Pilih file Windows (.exe, .msi, .bat, atau .cmd) yang valid melalui tombol Pilih File."),
+            )
+        }
+        return null
+    }
+
+    /**
+     * Resolves a Windows package strictly using Android 10+ Storage Access Framework (ContentResolver)
+     * and app-private internal storage. Never relies on hardcoded /storage/emulated/0 paths.
+     */
+    private fun resolveSafeWindowsPackageFile(
+        rawPath: String,
+        emitProgress: Boolean = false,
+    ): ResolvedWindowsPackage {
         val cleaned = rawPath.trim()
         if (cleaned.isEmpty() || cleaned.contains('\\u0000')) {
             return ResolvedWindowsPackage(
                 file = null,
                 blockCode = "PATH_UNSAFE",
-                reasons = listOf("Path berkas kosong atau mengandung karakter tidak valid."),
-                alternatives = listOf("Pilih ulang berkas paket Windows langsung dari File Explorer."),
+                reasons = listOf("Path atau URI berkas kosong atau mengandung karakter tidak valid."),
+                alternatives = listOf("Tekan tombol Pilih File untuk memilih ulang file melalui Android SAF."),
             )
         }
         val normalizedSlashes = cleaned.replace('\\\\', '/')
@@ -2124,161 +2706,162 @@ class MainActivity : ComponentActivity() {
             return ResolvedWindowsPackage(
                 file = null,
                 blockCode = "PATH_UNSAFE",
-                reasons = listOf("Path mengandung traversal direktori (..) yang tidak diizinkan."),
-                alternatives = listOf("Pilih berkas langsung dari folder Download atau penyimpanan internal."),
+                reasons = listOf("Lokasi berkas mengandung karakter navigasi tidak aman (..)."),
+                alternatives = listOf("Tekan tombol Pilih File untuk memilih ulang file langsung dari perangkat."),
             )
         }
 
-        // Handle SAF content:// URIs safely by streaming into an isolated cache directory.
+        val saf = getSafFileManager()
+        val stagingDir = getWindowsStagingDir()
+
+        // 1. Primary path: Android 10+ SAF content:// URI via ContentResolver with atomic staging.
         if (cleaned.startsWith("content://", ignoreCase = true)) {
-            return runCatching {
-                val uri = android.net.Uri.parse(cleaned)
-                val importDir = File(cacheDir, "nexora_pkg_import").apply { mkdirs() }
-                val fallbackName = uri.lastPathSegment?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                    ?.takeIf { it.isNotBlank() } ?: "package.bin"
-                val destFile = File(importDir, fallbackName)
-                val stream = contentResolver.openInputStream(uri)
-                    ?: return ResolvedWindowsPackage(
-                        file = null,
-                        blockCode = "FILE_ACCESS_DENIED",
-                        reasons = listOf("Tidak dapat membuka aliran data untuk URI: $cleaned"),
-                        alternatives = listOf("Salin berkas ke folder Download lalu berikan izin baca melalui File Explorer SAF."),
-                    )
-                stream.use { input ->
-                    destFile.outputStream().use { output -> input.copyTo(output) }
-                }
-                ResolvedWindowsPackage(file = destFile)
-            }.getOrElse { err ->
-                val isPerm = err is SecurityException
-                ResolvedWindowsPackage(
+            val uri = runCatching { Uri.parse(cleaned) }.getOrNull()
+                ?: return ResolvedWindowsPackage(
                     file = null,
-                    blockCode = if (isPerm) "FILE_ACCESS_DENIED" else "FILE_NOT_FOUND",
-                    reasons = listOf(
-                        if (isPerm) {
-                            "Izin baca URI ditolak oleh Android Scoped Storage: \${err.message ?: "SecurityException"}"
-                        } else {
-                            "Gagal membaca URI paket Windows: \${err.message ?: "kesalahan tidak diketahui"}"
+                    blockCode = "FILE_NOT_FOUND",
+                    reasons = listOf("File tidak ditemukan: format URI SAF tidak valid."),
+                    alternatives = listOf("Tekan tombol Pilih File atau Buka Folder untuk memilih ulang file."),
+                )
+            val staged = saf.stageDocumentToInternal(
+                uri = uri,
+                targetDir = stagingDir,
+                onProgress = if (emitProgress) {
+                    { stageMsg, copied, total ->
+                        dispatchSafEvent(
+                            "nexora:saf-file-event",
+                            JSONObject()
+                                .put("status", "staging")
+                                .put("sourceUri", cleaned)
+                                .put("message", stageMsg)
+                                .put("bytesCopied", copied)
+                                .put("totalBytes", total)
+                                .toString()
+                        )
+                    }
+                } else {
+                    null
+                }
+            )
+            return when (staged) {
+                is com.nexora.system.files.SafResult.Success -> {
+                    val formatErr = validateStagedPackageFile(staged.value.stagedFile)
+                    if (formatErr != null) {
+                        if (!staged.value.reusedExisting) {
+                            runCatching { staged.value.stagedFile.delete() }
+                            runCatching { File(stagingDir, "\${staged.value.stagedFile.name}.meta").delete() }
                         }
+                        formatErr
+                    } else {
+                        ResolvedWindowsPackage(
+                            file = staged.value.stagedFile,
+                            displayName = staged.value.displayName,
+                            sha256 = staged.value.sha256,
+                            reusedExisting = staged.value.reusedExisting,
+                            persistedPermission = staged.value.persistedPermission,
+                        )
+                    }
+                }
+                is com.nexora.system.files.SafResult.PermissionDenied -> ResolvedWindowsPackage(
+                    file = null,
+                    blockCode = "FILE_ACCESS_DENIED",
+                    reasons = listOf("Akses file ditolak. \${staged.reason}"),
+                    alternatives = listOf(
+                        "Tekan tombol Pilih File untuk memberikan izin baca Android SAF (ACTION_OPEN_DOCUMENT).",
+                        "Tekan tombol Buka Folder untuk memilih folder Downloads/lainnya dan menyimpan izin permanen.",
                     ),
-                    alternatives = listOf("Buka ulang folder Download melalui tombol SAF atau salin berkas ke direktori aplikasi."),
+                )
+                is com.nexora.system.files.SafResult.NotFound -> ResolvedWindowsPackage(
+                    file = null,
+                    blockCode = "FILE_NOT_FOUND",
+                    reasons = listOf("File tidak ditemukan. \${staged.reason}"),
+                    alternatives = listOf(
+                        "Pastikan file belum dihapus atau dipindahkan.",
+                        "Tekan tombol Pilih File untuk memilih kembali lokasi terbaru file.",
+                    ),
+                )
+                is com.nexora.system.files.SafResult.InsufficientStorage -> ResolvedWindowsPackage(
+                    file = null,
+                    blockCode = "INSUFFICIENT_STORAGE",
+                    reasons = listOf(staged.reason),
+                    alternatives = listOf(
+                        "Kosongkan ruang penyimpanan internal perangkat atau bersihkan file sementara di Runtime Manager.",
+                        "Tekan Coba Lagi setelah ruang penyimpanan mencukupi.",
+                    ),
+                )
+                is com.nexora.system.files.SafResult.IoError -> ResolvedWindowsPackage(
+                    file = null,
+                    blockCode = "FILE_NOT_FOUND",
+                    reasons = listOf(staged.reason),
+                    alternatives = listOf("Tekan tombol Pilih File lalu Coba Lagi."),
                 )
             }
         }
 
-        // Build safe candidate paths so both absolute paths and relative SAF/Downloads paths resolve properly.
-        val candidates = mutableListOf<File>()
+        // 2. Already-staged internal NEXORA path (no hardcoded external storage access, zero duplication).
         val direct = File(cleaned)
         if (direct.isAbsolute) {
-            candidates.add(direct)
-            // Handle common Download vs Downloads alias on Android devices.
-            if (normalizedSlashes.contains("/Downloads/")) {
-                candidates.add(File(normalizedSlashes.replaceFirst("/Downloads/", "/Download/")))
-            } else if (normalizedSlashes.contains("/Download/")) {
-                candidates.add(File(normalizedSlashes.replaceFirst("/Download/", "/Downloads/")))
+            val canonical = runCatching { direct.canonicalFile }.getOrNull()
+            if (canonical != null && isAllowedAppPrivatePath(canonical.path)) {
+                if (!canonical.exists()) {
+                    return ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = "FILE_NOT_FOUND",
+                        reasons = listOf("File tidak ditemukan di direktori internal NEXORA."),
+                        alternatives = listOf("Tekan tombol Pilih File untuk menyalin ulang file melalui SAF."),
+                    )
+                }
+                if (!canonical.isFile) {
+                    return ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = "INVALID_FORMAT",
+                        reasons = listOf("Lokasi yang dipilih adalah folder, bukan file executable."),
+                        alternatives = listOf("Pilih file .exe, .msi, .bat, atau .cmd."),
+                    )
+                }
+                if (!canonical.canRead()) {
+                    return ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = "FILE_ACCESS_DENIED",
+                        reasons = listOf("Akses file ditolak pada salinan internal NEXORA."),
+                        alternatives = listOf("Tekan tombol Pilih File untuk menyalin ulang file melalui SAF."),
+                    )
+                }
+                val formatErr = validateStagedPackageFile(canonical)
+                if (formatErr != null) return formatErr
+                return ResolvedWindowsPackage(file = canonical, displayName = canonical.name, reusedExisting = true)
             }
-        } else {
-            val trimmedRel = normalizedSlashes.trimStart('/')
-            val strippedDownloadPrefix = trimmedRel
-                .removePrefix("Downloads/")
-                .removePrefix("Download/")
-                .removePrefix("download/")
-                .removePrefix("downloads/")
-            @Suppress("DEPRECATION")
-            val publicDownloads = runCatching {
-                android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
-            }.getOrNull()
-            @Suppress("DEPRECATION")
-            val externalRoot = runCatching { android.os.Environment.getExternalStorageDirectory() }.getOrNull()
-            val appExtDownloads = runCatching { getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) }.getOrNull()
-            val appExtRoot = runCatching { getExternalFilesDir(null) }.getOrNull()
-
-            if (publicDownloads != null) {
-                candidates.add(File(publicDownloads, strippedDownloadPrefix))
-                candidates.add(File(publicDownloads, trimmedRel))
-            }
-            if (externalRoot != null) {
-                candidates.add(File(externalRoot, trimmedRel))
-                candidates.add(File(File(externalRoot, "Download"), strippedDownloadPrefix))
-                candidates.add(File(File(externalRoot, "Downloads"), strippedDownloadPrefix))
-            }
-            if (appExtDownloads != null) {
-                candidates.add(File(appExtDownloads, strippedDownloadPrefix))
-                candidates.add(File(appExtDownloads, trimmedRel))
-            }
-            if (appExtRoot != null) {
-                candidates.add(File(appExtRoot, trimmedRel))
-            }
-            candidates.add(File(filesDir, trimmedRel))
         }
 
-        var foundUnreadable: File? = null
-        var foundSensitive: File? = null
-        var foundNotFile: File? = null
-
-        for (candidate in candidates) {
-            val canonical = runCatching { candidate.canonicalFile }.getOrNull() ?: continue
-            if (isSensitiveInternalPath(canonical.path)) {
-                foundSensitive = canonical
-                continue
-            }
-            if (!canonical.exists()) continue
-            if (!canonical.isFile) {
-                foundNotFile = canonical
-                continue
-            }
-            if (!canonical.canRead()) {
-                foundUnreadable = canonical
-                continue
-            }
-            val ext = canonical.name.substringAfterLast('.', "").lowercase(Locale.US)
-            val allowedExt = ext == "exe" || ext == "msi" || ext == "bat" || ext == "cmd"
-            // Never reject a valid OLE CFB / MZ binary solely because of its filename or extension.
-            if (!allowedExt && !hasSupportedBinaryHeader(canonical)) {
-                return ResolvedWindowsPackage(
-                    file = null,
-                    blockCode = "INVALID_FORMAT",
-                    reasons = listOf("Berkas '\${canonical.name}' tidak berekstensi .exe/.msi/.bat/.cmd dan header binernya tidak dikenali sebagai PE atau OLE CFB."),
-                    alternatives = listOf("Pastikan berkas adalah installer/aplikasi Windows (.exe, .msi, .bat, atau .cmd) yang utuh."),
-                )
-            }
-            return ResolvedWindowsPackage(file = canonical)
+        // 3. Look up by filename inside already-persisted SAF folders (works after app restart).
+        val persistedMatch = saf.findFileByNameInPersistedTrees(normalizedSlashes)
+        if (persistedMatch != null) {
+            return resolveSafeWindowsPackageFile(persistedMatch.toString(), emitProgress = emitProgress)
         }
 
-        if (foundSensitive != null) {
-            return ResolvedWindowsPackage(
-                file = null,
-                blockCode = "PATH_UNSAFE",
-                reasons = listOf("Akses ditolak karena berkas berada di direktori internal sensitif NEXORA."),
-                alternatives = listOf("Pindahkan berkas ke folder Download lalu pilih kembali."),
-            )
-        }
-        if (foundUnreadable != null) {
+        // 4. Scoped Storage policy (Android 10+): never rely on hardcoded /storage/emulated/0/ reads.
+        val isExternalPath = direct.isAbsolute || normalizedSlashes.contains("Download", ignoreCase = true)
+        if (isExternalPath) {
             return ResolvedWindowsPackage(
                 file = null,
                 blockCode = "FILE_ACCESS_DENIED",
-                reasons = listOf("Izin baca ditolak Android pada berkas: \${foundUnreadable.path}"),
-                alternatives = listOf(
-                    "Berikan izin akses penyimpanan/SAF di Android atau buka berkas melalui tombol Buka Folder SAF di File Explorer.",
-                    "Salin berkas ke folder Downloads/ atau penyimpanan internal aplikasi.",
+                reasons = listOf(
+                    "Akses file ditolak. Android 10+ (Scoped Storage) melarang pembacaan path eksternal secara langsung ('\${cleaned.substringAfterLast('/')}').",
                 ),
-            )
-        }
-        if (foundNotFile != null) {
-            return ResolvedWindowsPackage(
-                file = null,
-                blockCode = "INVALID_FORMAT",
-                reasons = listOf("Lokasi yang dipilih bukan berkas reguler (direktori): \${foundNotFile.path}"),
-                alternatives = listOf("Pilih berkas .EXE, .MSI, .BAT, atau .CMD di dalam folder tersebut."),
+                alternatives = listOf(
+                    "Tekan tombol Pilih File untuk membuka file melalui Android SAF (ACTION_OPEN_DOCUMENT).",
+                    "Tekan tombol Buka Folder untuk memberikan izin akses permanen ke folder Downloads.",
+                ),
             )
         }
 
         return ResolvedWindowsPackage(
             file = null,
             blockCode = "FILE_NOT_FOUND",
-            reasons = listOf("Berkas tidak ditemukan di lokasi '\${cleaned}' maupun di direktori Download/Downloads."),
+            reasons = listOf("File tidak ditemukan. File belum dipilih melalui Android SAF."),
             alternatives = listOf(
-                "Pastikan berkas selesai diunduh dan berada di folder Download perangkat.",
-                "Gunakan tombol Buka Folder SAF di File Explorer agar lokasi dan izin file terbaca dengan benar.",
+                "Tekan tombol Pilih File untuk memilih file .exe dari Downloads atau folder lain.",
+                "Tekan tombol Buka Folder untuk menjelajahi folder melalui SAF.",
             ),
         )
     }
@@ -2429,6 +3012,19 @@ class MainActivity : ComponentActivity() {
         gamepadManager?.stopListening()
         gamepadManager = null
         gamepadProfileStore = null
+        xgameManager = null
+        keymapperInputDevices?.stopListening()
+        keymapperInputDevices = null
+        keymapperKeyboard?.clearPressed()
+        keymapperKeyboard = null
+        keymapperMouse?.resetTracking()
+        keymapperMouse = null
+        keymapperProfileManager = null
+        ppssppManager = null
+        pspScanner = null
+        psHubStore = null
+        otaUpdateManager?.dispose()
+        otaUpdateManager = null
         browserContainer = null
         fullscreenVideoContainer = null
         webView?.apply {

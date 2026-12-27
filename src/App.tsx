@@ -32,6 +32,9 @@ const LockscreenOverlay = lazy(() =>
 const InitialSetupScreen = lazy(() =>
   import('./components/InitialSetupScreen').then((m) => ({ default: m.InitialSetupScreen }))
 );
+const OtaUpdateModal = lazy(() =>
+  import('./components/OtaUpdateModal').then((m) => ({ default: m.OtaUpdateModal }))
+);
 const ApkManagerApp = lazy(() =>
   import('./components/apps/ApkManagerApp').then((m) => ({ default: m.ApkManagerApp }))
 );
@@ -46,6 +49,12 @@ const GpuInspectorApp = lazy(() =>
 );
 const GameBoosterApp = lazy(() =>
   import('./components/apps/GameBoosterApp').then((m) => ({ default: m.GameBoosterApp }))
+);
+const KeymapperApp = lazy(() =>
+  import('./components/apps/KeymapperApp').then((m) => ({ default: m.KeymapperApp }))
+);
+const PlaystationHubApp = lazy(() =>
+  import('./components/apps/PlaystationHubApp').then((m) => ({ default: m.PlaystationHubApp }))
 );
 const AndroidIntentLauncherApp = lazy(() =>
   import('./components/apps/InfoAndIntentApps').then((m) => ({ default: m.AndroidIntentLauncherApp }))
@@ -166,6 +175,18 @@ import {
   isExternalAndroidApp,
 } from './utils/applicationLaunchManager';
 import { downloadAndroidProjectZip } from './utils/projectZip';
+import {
+  checkForOtaUpdate,
+  getOtaAppInfo,
+  hasNativeOtaBridge,
+  loadOtaPrefs,
+  saveOtaPrefs,
+  type OtaChannel,
+  type OtaEventPayload,
+  type OtaPhase,
+  type OtaPrefs,
+  type OtaUpdateMetadata,
+} from './utils/otaUpdateEngine';
 import {
   DEFAULT_DISPLAY_SCALE,
   closeWindow,
@@ -517,6 +538,22 @@ export default function App() {
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [controlCenterOpen, setControlCenterOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [otaAppInfo] = useState(() => getOtaAppInfo());
+  const [otaPrefs, setOtaPrefs] = useState<OtaPrefs>(() => loadOtaPrefs());
+  const [otaModalOpen, setOtaModalOpen] = useState(false);
+  const [otaPhase, setOtaPhase] = useState<OtaPhase>('idle');
+  const [otaUpdate, setOtaUpdate] = useState<OtaUpdateMetadata | null>(null);
+  const [otaProgress, setOtaProgress] = useState({
+    downloadedBytes: 0,
+    totalBytes: 0,
+    percent: 0,
+    speedBytesPerSec: 0,
+  });
+  const [otaStatusMsg, setOtaStatusMsg] = useState<string>('');
+  const [otaRecoveryHint, setOtaRecoveryHint] = useState<string | undefined>(undefined);
+  const [otaErrorCode, setOtaErrorCode] = useState<string | undefined>(undefined);
+  const otaManualCheckRef = useRef(false);
+  const otaStartupCheckedRef = useRef(false);
   const [isLocked, setIsLocked] = useState(false);
   const [snapPreviewZone, setSnapPreviewZone] = useState<SnapZone | null>(null);
   const [hostVisible, setHostVisible] = useState(
@@ -702,6 +739,170 @@ export default function App() {
     setSwitcherOpen(false);
     setContextMenu(null);
     setAppContextMenu(null);
+  }, []);
+
+  const runOtaCheck = useCallback(
+    async (channelOverride?: OtaChannel, manual = false) => {
+      const targetChannel = channelOverride ?? otaPrefs.channel;
+      otaManualCheckRef.current = manual;
+      setOtaPhase('checking');
+      setOtaErrorCode(undefined);
+      setOtaRecoveryHint(undefined);
+      setOtaStatusMsg(
+        settings.language === 'id'
+          ? 'Memeriksa pembaruan terbaru dari GitHub Releases...'
+          : 'Checking GitHub Releases for updates...'
+      );
+      if (hasNativeOtaBridge()) {
+        const started = window.NexoraAndroidBridge?.otaCheckForUpdates?.(targetChannel);
+        if (started) return;
+      }
+      const result = await checkForOtaUpdate({
+        channel: targetChannel,
+        currentApp: otaAppInfo,
+      });
+      const updatedPrefs = saveOtaPrefs({ lastCheckedAt: result.lastCheckedAt });
+      setOtaPrefs(updatedPrefs);
+      setOtaPhase(result.phase);
+      setOtaStatusMsg(result.message);
+      setOtaErrorCode(result.errorCode);
+      if (result.update) {
+        setOtaUpdate(result.update);
+      }
+      if (result.phase === 'update_available' && result.update) {
+        const shouldPopup =
+          manual ||
+          result.update.mandatory ||
+          result.update.versionCode !== updatedPrefs.dismissedVersionCode;
+        if (shouldPopup) setOtaModalOpen(true);
+        pushNotification(
+          'NEXORA Update Available',
+          `${result.update.versionName} tersedia untuk diunduh.`
+        );
+      } else if (manual) {
+        setOtaModalOpen(true);
+      }
+    },
+    [otaAppInfo, otaPrefs.channel, pushNotification, settings.language]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOtaEvent = (evt: Event) => {
+      const detail = (evt as CustomEvent<OtaEventPayload>).detail;
+      if (!detail || !detail.phase) return;
+      setOtaPhase(detail.phase);
+      if (detail.message) setOtaStatusMsg(detail.message);
+      setOtaRecoveryHint(detail.recoveryHint);
+      setOtaErrorCode(detail.errorCode);
+      if (detail.lastCheckedAt) {
+        setOtaPrefs((prev) => ({ ...prev, lastCheckedAt: detail.lastCheckedAt || prev.lastCheckedAt }));
+      }
+      if (detail.update) {
+        setOtaUpdate(detail.update);
+      }
+      if (
+        typeof detail.downloadedBytes === 'number' ||
+        typeof detail.percent === 'number' ||
+        typeof detail.totalBytes === 'number'
+      ) {
+        setOtaProgress((prev) => ({
+          downloadedBytes: detail.downloadedBytes ?? prev.downloadedBytes,
+          totalBytes: detail.totalBytes ?? prev.totalBytes,
+          percent: detail.percent ?? prev.percent,
+          speedBytesPerSec: detail.speedBytesPerSec ?? prev.speedBytesPerSec,
+        }));
+      }
+      if (detail.phase === 'update_available' && detail.update) {
+        const manual = otaManualCheckRef.current;
+        const prefsNow = loadOtaPrefs();
+        if (
+          manual ||
+          detail.update.mandatory ||
+          detail.update.versionCode !== prefsNow.dismissedVersionCode
+        ) {
+          setOtaModalOpen(true);
+        }
+        pushNotification(
+          'NEXORA Update Available',
+          `${detail.update.versionName} tersedia untuk diunduh.`
+        );
+      } else if ((detail.phase === 'up_to_date' || detail.phase === 'error') && otaManualCheckRef.current) {
+        setOtaModalOpen(true);
+      } else if (detail.phase === 'installed') {
+        pushNotification('NEXORA Diperbarui', detail.message || 'Pembaruan berhasil dipasang.');
+      }
+    };
+    window.addEventListener('nexora:ota-event', handleOtaEvent);
+    return () => window.removeEventListener('nexora:ota-event', handleOtaEvent);
+  }, [pushNotification]);
+
+  useEffect(() => {
+    if (otaStartupCheckedRef.current) return;
+    otaStartupCheckedRef.current = true;
+    if (!otaPrefs.autoCheckUpdates) return;
+    const timer = setTimeout(() => {
+      void runOtaCheck(otaPrefs.channel, false);
+    }, 1800);
+    return () => clearTimeout(timer);
+  }, [otaPrefs.autoCheckUpdates, otaPrefs.channel, runOtaCheck]);
+
+  const handleOtaToggleAutoCheck = useCallback((enabled: boolean) => {
+    setOtaPrefs(saveOtaPrefs({ autoCheckUpdates: enabled }));
+  }, []);
+
+  const handleOtaChangeChannel = useCallback((channel: OtaChannel) => {
+    setOtaPrefs(saveOtaPrefs({ channel }));
+  }, []);
+
+  const handleOtaStartDownload = useCallback(() => {
+    if (!otaUpdate) return;
+    setOtaErrorCode(undefined);
+    setOtaRecoveryHint(undefined);
+    if (hasNativeOtaBridge() && window.NexoraAndroidBridge?.otaStartDownload) {
+      setOtaPhase('downloading');
+      setOtaStatusMsg(
+        settings.language === 'id'
+          ? 'Memulai unduhan APK di latar belakang...'
+          : 'Starting background APK download...'
+      );
+      window.NexoraAndroidBridge.otaStartDownload(JSON.stringify(otaUpdate));
+      return;
+    }
+    setOtaPhase('error');
+    setOtaErrorCode('DOWNLOAD_FAILED');
+    setOtaStatusMsg(
+      settings.language === 'id'
+        ? 'Unduhan & instalasi APK otomatis hanya tersedia di aplikasi Android NEXORA. Anda dapat mengunduh APK dari halaman GitHub Releases.'
+        : 'Automatic APK download & PackageInstaller run natively inside the NEXORA Android app. Download APKs directly from GitHub Releases in browser mode.'
+    );
+    if (otaUpdate.htmlUrl) {
+      setOtaRecoveryHint(`GitHub Releases: ${otaUpdate.htmlUrl}`);
+    }
+  }, [otaUpdate, settings.language]);
+
+  const handleOtaPause = useCallback(() => {
+    window.NexoraAndroidBridge?.otaPauseDownload?.();
+  }, []);
+
+  const handleOtaResume = useCallback(() => {
+    window.NexoraAndroidBridge?.otaResumeDownload?.();
+  }, []);
+
+  const handleOtaCancel = useCallback(() => {
+    window.NexoraAndroidBridge?.otaCancelDownload?.();
+    setOtaProgress({ downloadedBytes: 0, totalBytes: 0, percent: 0, speedBytesPerSec: 0 });
+  }, []);
+
+  const handleOtaLater = useCallback(() => {
+    if (otaUpdate && !otaUpdate.mandatory) {
+      setOtaPrefs(saveOtaPrefs({ dismissedVersionCode: otaUpdate.versionCode }));
+    }
+    setOtaModalOpen(false);
+  }, [otaUpdate]);
+
+  const handleOtaOpenUnknownApps = useCallback(() => {
+    window.NexoraAndroidBridge?.otaOpenInstallUnknownAppsSettings?.();
   }, []);
 
   // Sync Tailwind dark class, power-saver, transparency & accent CSS vars on <html>
@@ -1350,6 +1551,28 @@ export default function App() {
             }}
             onLockScreen={() => setIsLocked(true)}
             onNotify={(title, message) => pushNotification(title, message)}
+            onLaunchApp={(appId) => launchApp(appId)}
+            onOpenSettings={() => openSettings()}
+          />
+        );
+      case 'keymapper':
+        return (
+          <KeymapperApp
+            batteryPercent={battery.percent}
+            batteryCharging={battery.charging}
+            onNotify={(title, message) => pushNotification(title, message)}
+            onLaunchApp={(appId) => launchApp(appId)}
+            onOpenSettings={() => openSettings()}
+          />
+        );
+      case 'pshub':
+        return (
+          <PlaystationHubApp
+            batteryPercent={battery.percent}
+            batteryCharging={battery.charging}
+            onNotify={(title, message) => pushNotification(title, message)}
+            onLaunchApp={(appId) => launchApp(appId)}
+            onOpenSettings={() => openSettings()}
           />
         );
       case 'themes':
@@ -1500,6 +1723,17 @@ export default function App() {
             onOpenInitialSetup={() => setForceShowInitialSetup(true)}
             requestedSection={pendingSettingsSection ?? win.payload?.settingsSection}
             onSectionConsumed={() => setPendingSettingsSection(undefined)}
+            ota={{
+              appInfo: otaAppInfo,
+              prefs: otaPrefs,
+              checking: otaPhase === 'checking',
+              latestUpdate: otaUpdate,
+              statusMessage: otaStatusMsg || null,
+              onToggleAutoCheck: handleOtaToggleAutoCheck,
+              onChangeChannel: handleOtaChangeChannel,
+              onCheckForUpdates: () => void runOtaCheck(otaPrefs.channel, true),
+              onOpenUpdateModal: () => setOtaModalOpen(true),
+            }}
           />
         );
     }
@@ -2068,6 +2302,32 @@ export default function App() {
           </Suspense>
         );
       })()}
+      {/* Windows 11-style OTA Auto-Update Popup */}
+      {otaModalOpen && (
+        <Suspense fallback={null}>
+          <OtaUpdateModal
+            isOpen={otaModalOpen}
+            language={settings.language}
+            appInfo={otaAppInfo}
+            channel={otaPrefs.channel}
+            phase={otaPhase}
+            update={otaUpdate}
+            progress={otaProgress}
+            statusMessage={otaStatusMsg}
+            recoveryHint={otaRecoveryHint}
+            errorCode={otaErrorCode}
+            onUpdateNow={handleOtaStartDownload}
+            onPause={handleOtaPause}
+            onResume={handleOtaResume}
+            onCancelDownload={handleOtaCancel}
+            onRetry={handleOtaStartDownload}
+            onLater={handleOtaLater}
+            onCheckAgain={() => void runOtaCheck(otaPrefs.channel, true)}
+            onOpenUnknownAppsSettings={handleOtaOpenUnknownApps}
+            onClose={() => setOtaModalOpen(false)}
+          />
+        </Suspense>
+      )}
     </main>
   );
 }

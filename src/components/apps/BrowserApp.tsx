@@ -15,6 +15,8 @@ import {
   Home,
   Info,
   Lock,
+  Maximize2,
+  Minimize2,
   Monitor,
   MoreVertical,
   Plus,
@@ -39,8 +41,13 @@ import {
   BROWSER_HISTORY_URL,
   BROWSER_NEWTAB_URL,
   BROWSER_SETTINGS_URL,
+  DEFAULT_DESKTOP_USER_AGENT,
+  DESKTOP_COMPAT_SITES,
+  DESKTOP_VIEWPORT_PRESETS,
   NEXORA_INTERNAL_DOCS,
   QUICK_SHORTCUTS,
+  clampBrowserZoomPercent,
+  clampDesktopViewportWidth,
   extractDomainLabel,
   formatDownloadBytes,
   getFaviconUrl,
@@ -52,6 +59,7 @@ import {
   loadBrowserPrefs,
   normalizeExternalUrl,
   resolveAddressBarInput,
+  rewriteUrlForDesktopMode,
   saveBrowserBookmarks,
   saveBrowserDownloads,
   saveBrowserHistory,
@@ -227,7 +235,9 @@ export function BrowserApp({
   const [clearCookiesOpt, setClearCookiesOpt] = useState(true);
   const [clearHistoryOpt, setClearHistoryOpt] = useState(true);
   const [lastUploadFileName, setLastUploadFileName] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
+  const browserRootRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const activeTabRef = useRef<BrowserTab | null>(null);
@@ -242,10 +252,25 @@ export function BrowserApp({
     activeTabRef.current = activeTab ?? null;
   }, [activeTab]);
 
-  // Persist user data
+  // Persist user data & sync default desktop config to native Android WebView engine
   useEffect(() => {
     saveBrowserPrefs(prefs);
+    window.NexoraAndroidBridge?.browserSetDefaultDesktopConfig?.(
+      prefs.desktopMode,
+      prefs.forceDesktopUserAgent,
+      prefs.desktopViewportWidth,
+      prefs.defaultZoomPercent
+    );
   }, [prefs]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
 
   useEffect(() => {
     saveBrowserBookmarks(bookmarks);
@@ -318,7 +343,12 @@ export function BrowserApp({
         return;
       }
 
-      const nextUrl = resolved.url;
+      const targetTab = tabs.find((t) => t.id === targetTabId) ?? activeTabRef.current;
+      const useDesktop = targetTab?.desktopMode ?? prefs.desktopMode;
+      const nextUrl =
+        resolved.kind === 'web'
+          ? rewriteUrlForDesktopMode(resolved.url, useDesktop)
+          : resolved.url;
       setMenuOpen(false);
 
       setTabs((prev) =>
@@ -354,7 +384,7 @@ export function BrowserApp({
         window.NexoraAndroidBridge?.browserHideAll?.();
       }
     },
-    [activeTabId, isNativeSupported, onOpenSourceFile, prefs.searchEngine, recordHistory, showNotice]
+    [activeTabId, isNativeSupported, onOpenSourceFile, prefs.desktopMode, prefs.searchEngine, recordHistory, showNotice, tabs]
   );
 
   // Sync when parent re-opens browser with a new explicit initialUrl payload
@@ -800,21 +830,99 @@ export function BrowserApp({
 
   const handleAdjustZoom = (delta: number) => {
     if (!activeTab) return;
-    const nextZoom = Math.max(50, Math.min(200, activeTab.zoomPercent + delta));
+    const nextZoom = clampBrowserZoomPercent(activeTab.zoomPercent + delta);
     setTabs((prev) =>
       prev.map((t) => (t.id === activeTab.id ? { ...t, zoomPercent: nextZoom } : t))
     );
     window.NexoraAndroidBridge?.browserSetZoom?.(activeTab.id, nextZoom);
   };
 
-  const handleToggleDesktopMode = () => {
+  const handleSetZoom = (zoomPercent: number) => {
+    const nextZoom = clampBrowserZoomPercent(zoomPercent);
+    setPrefs((prev) => ({ ...prev, defaultZoomPercent: nextZoom }));
+    if (activeTab) {
+      setTabs((prev) =>
+        prev.map((t) => (t.id === activeTab.id ? { ...t, zoomPercent: nextZoom } : t))
+      );
+      window.NexoraAndroidBridge?.browserSetZoom?.(activeTab.id, nextZoom);
+    }
+  };
+
+  const applyDesktopModeValue = (nextMode: boolean, syncDefault = false) => {
+    if (syncDefault) {
+      setPrefs((prev) => ({ ...prev, desktopMode: nextMode }));
+    }
     if (!activeTab) return;
-    const nextMode = !activeTab.desktopMode;
+    const rewrittenUrl = isInternalBrowserUrl(activeTab.url)
+      ? activeTab.url
+      : rewriteUrlForDesktopMode(activeTab.url, nextMode);
     setTabs((prev) =>
-      prev.map((t) => (t.id === activeTab.id ? { ...t, desktopMode: nextMode } : t))
+      prev.map((t) =>
+        t.id === activeTab.id
+          ? {
+              ...t,
+              desktopMode: nextMode,
+              url: rewrittenUrl,
+              title: isInternalBrowserUrl(rewrittenUrl) ? t.title : extractDomainLabel(rewrittenUrl),
+            }
+          : t
+      )
     );
     window.NexoraAndroidBridge?.browserSetDesktopMode?.(activeTab.id, nextMode);
-    showNotice(nextMode ? 'Mode Situs Desktop aktif.' : 'Mode Situs Mobile aktif.');
+    if (rewrittenUrl !== activeTab.url && !isInternalBrowserUrl(rewrittenUrl)) {
+      window.NexoraAndroidBridge?.browserNavigate?.(activeTab.id, rewrittenUrl);
+    }
+    showNotice(
+      nextMode
+        ? `Mode Desktop aktif (${prefs.desktopViewportWidth}px · Chrome Windows 11).`
+        : 'Mode Mobile aktif.'
+    );
+  };
+
+  const handleToggleDesktopMode = () => {
+    if (!activeTab) return;
+    applyDesktopModeValue(!activeTab.desktopMode, false);
+  };
+
+  const handleToggleForceDesktopUa = (nextForce: boolean) => {
+    setPrefs((prev) => ({ ...prev, forceDesktopUserAgent: nextForce }));
+    if (activeTab) {
+      window.NexoraAndroidBridge?.browserSetForceDesktopUserAgent?.(activeTab.id, nextForce);
+    }
+    showNotice(
+      nextForce
+        ? 'Force Desktop User Agent (Chrome Windows 11) aktif.'
+        : 'User Agent mengikuti mode tab aktif.'
+    );
+  };
+
+  const handleChangeViewportWidth = (widthPx: number) => {
+    const clamped = clampDesktopViewportWidth(widthPx);
+    setPrefs((prev) => ({ ...prev, desktopViewportWidth: clamped }));
+    if (activeTab) {
+      window.NexoraAndroidBridge?.browserSetDesktopViewportWidth?.(activeTab.id, clamped);
+    }
+    showNotice(`Lebar viewport desktop diatur ke ${clamped}px.`);
+  };
+
+  const handleToggleFullscreen = async () => {
+    setMenuOpen(false);
+    const el = browserRootRef.current;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        setIsFullscreen(false);
+        return;
+      }
+      if (el && typeof el.requestFullscreen === 'function') {
+        await el.requestFullscreen();
+        setIsFullscreen(true);
+        return;
+      }
+    } catch {
+      // Fallback for iframe / WebView environments where Fullscreen API is blocked
+    }
+    setIsFullscreen((prev) => !prev);
   };
 
   const handleToggleCookies = (enabled: boolean) => {
@@ -1291,10 +1399,19 @@ export function BrowserApp({
               </select>
             </div>
 
-            <div className="p-4 rounded-xl bg-slate-900/60 border border-white/10 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-white">Zoom Default</span>
-                <span className="text-xs text-sky-300 tabular-nums">{prefs.defaultZoomPercent}%</span>
+            <div className="p-4 rounded-xl bg-slate-900/60 border border-white/10 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-white">Page Zoom (50%–200%)</span>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs text-sky-300 tabular-nums">{prefs.defaultZoomPercent}%</span>
+                  <button
+                    type="button"
+                    onClick={() => handleSetZoom(100)}
+                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-white/10 text-[10px] text-slate-200"
+                  >
+                    Reset
+                  </button>
+                </div>
               </div>
               <input
                 type="range"
@@ -1302,36 +1419,135 @@ export function BrowserApp({
                 max={200}
                 step={10}
                 value={prefs.defaultZoomPercent}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  setPrefs((prev) => ({ ...prev, defaultZoomPercent: val }));
-                  window.NexoraAndroidBridge?.browserSetZoom?.(activeTab.id, val);
-                }}
+                onChange={(e) => handleSetZoom(Number(e.target.value))}
                 className="w-full accent-sky-400"
               />
             </div>
 
             <div className="p-4 rounded-xl bg-slate-900/60 border border-white/10 flex items-center justify-between gap-3">
               <div>
-                <div className="text-xs font-medium text-white">Mode Situs Desktop</div>
+                <div className="text-xs font-medium text-white">Desktop Mode (Default)</div>
                 <div className="text-[10px] text-slate-400">
-                  Minta versi desktop untuk tab baru
+                  Semua website &amp; tab baru dibuka dalam layout desktop Chrome
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setPrefs((prev) => ({ ...prev, desktopMode: !prev.desktopMode }))}
+                onClick={() => applyDesktopModeValue(!prefs.desktopMode, true)}
                 className={`px-3 py-1 rounded-full text-[11px] font-medium border transition ${
                   prefs.desktopMode
                     ? 'bg-sky-500/25 border-sky-400/50 text-sky-200'
                     : 'bg-slate-800 border-white/10 text-slate-300'
                 }`}
               >
-                {prefs.desktopMode ? 'Desktop' : 'Mobile'}
+                {prefs.desktopMode ? 'ON' : 'OFF'}
               </button>
             </div>
 
             <div className="p-4 rounded-xl bg-slate-900/60 border border-white/10 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-white">Mobile Mode</div>
+                <div className="text-[10px] text-slate-400">
+                  Beralih ke tampilan responsif ponsel bila dibutuhkan
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => applyDesktopModeValue(prefs.desktopMode ? false : true, true)}
+                className={`px-3 py-1 rounded-full text-[11px] font-medium border transition ${
+                  !prefs.desktopMode
+                    ? 'bg-amber-500/25 border-amber-400/50 text-amber-200'
+                    : 'bg-slate-800 border-white/10 text-slate-300'
+                }`}
+              >
+                {!prefs.desktopMode ? 'ON' : 'OFF'}
+              </button>
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-900/60 border border-white/10 space-y-2 md:col-span-2">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium text-white">Force Desktop User Agent</div>
+                  <div className="text-[10px] text-slate-400">
+                    Kirim User Agent &amp; Client Hints Google Chrome Windows 11 (tanpa token Android)
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleToggleForceDesktopUa(!prefs.forceDesktopUserAgent)}
+                  className={`px-3 py-1 rounded-full text-[11px] font-medium border transition shrink-0 ${
+                    prefs.forceDesktopUserAgent
+                      ? 'bg-sky-500/25 border-sky-400/50 text-sky-200'
+                      : 'bg-slate-800 border-white/10 text-slate-300'
+                  }`}
+                >
+                  {prefs.forceDesktopUserAgent ? 'ON' : 'OFF'}
+                </button>
+              </div>
+              <div className="px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-white/10 font-mono text-[10px] text-sky-200/90 break-all">
+                {DEFAULT_DESKTOP_USER_AGENT}
+              </div>
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-900/60 border border-white/10 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-white">Desktop Viewport Width</span>
+                <span className="text-xs text-sky-300 font-mono tabular-nums">
+                  {prefs.desktopViewportWidth}px
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {DESKTOP_VIEWPORT_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => handleChangeViewportWidth(preset)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border transition ${
+                      prefs.desktopViewportWidth === preset
+                        ? 'bg-sky-500/25 border-sky-400/60 text-sky-100'
+                        : 'bg-slate-800/80 border-white/10 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {preset}px
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-900/60 border border-white/10 flex flex-col justify-between gap-2.5">
+              <div>
+                <div className="text-xs font-medium text-white">Kontrol Cepat Halaman</div>
+                <div className="text-[10px] text-slate-400">
+                  Muat ulang dengan konfigurasi desktop terbaru atau aktifkan layar penuh
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleReloadOrStop();
+                    showNotice('Reload Website dengan konfigurasi desktop aktif.');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-sky-500/25 hover:bg-sky-500/35 border border-sky-400/45 text-[11px] font-medium text-sky-100 inline-flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3 h-3" /> Reload Website
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleFullscreen()}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 text-[11px] font-medium text-slate-100 inline-flex items-center gap-1.5"
+                >
+                  {isFullscreen ? (
+                    <Minimize2 className="w-3 h-3" />
+                  ) : (
+                    <Maximize2 className="w-3 h-3" />
+                  )}
+                  {isFullscreen ? 'Keluar Fullscreen' : 'Fullscreen'}
+                </button>
+              </div>
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-900/60 border border-white/10 flex items-center justify-between gap-3 md:col-span-2">
               <div>
                 <div className="text-xs font-medium text-white">Izinkan Cookies</div>
                 <div className="text-[10px] text-slate-400">
@@ -1349,6 +1565,34 @@ export function BrowserApp({
               >
                 {prefs.cookiesEnabled ? 'Aktif' : 'Mati'}
               </button>
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-slate-900/60 border border-white/10 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Monitor className="w-4 h-4 text-sky-400" />
+                <h3 className="text-xs font-semibold text-white">Uji Kompatibilitas Website Desktop</h3>
+              </div>
+              <span className="text-[10px] font-mono text-sky-300">
+                {prefs.desktopMode ? `Desktop · ${prefs.desktopViewportWidth}px` : 'Mobile'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {DESKTOP_COMPAT_SITES.map((site) => (
+                <button
+                  key={site.id}
+                  type="button"
+                  onClick={() => {
+                    if (!prefs.desktopMode) applyDesktopModeValue(true, true);
+                    navigateTab(site.url);
+                  }}
+                  className="p-2.5 rounded-lg bg-slate-950/60 hover:bg-sky-500/15 border border-white/10 hover:border-sky-400/40 text-left transition"
+                >
+                  <div className="text-[11.5px] font-medium text-white truncate">{site.label}</div>
+                  <div className="text-[10px] text-slate-400 truncate mt-0.5">{site.note}</div>
+                </button>
+              ))}
             </div>
           </div>
 
@@ -1767,7 +2011,12 @@ export function BrowserApp({
   };
 
   return (
-    <div className="flex flex-col h-full bg-[#060c22]/94 text-slate-100 select-none">
+    <div
+      ref={browserRootRef}
+      className={`flex flex-col bg-[#060c22]/94 text-slate-100 select-none ${
+        isFullscreen ? 'fixed inset-0 z-[9999] h-screen w-screen' : 'h-full'
+      }`}
+    >
       {/* Tab Bar */}
       <div className="flex items-center gap-1 px-2 pt-1.5 bg-[linear-gradient(90deg,rgba(225,29,72,0.12),rgba(10,18,46,0.96)_28%,rgba(10,18,46,0.96)_72%,rgba(79,70,229,0.18))] border-b border-white/10 overflow-x-auto no-scrollbar">
         {tabs.map((tab) => {
@@ -1923,15 +2172,38 @@ export function BrowserApp({
         <button
           type="button"
           onClick={handleToggleDesktopMode}
-          className={`p-1.5 rounded-lg hover:bg-white/10 transition ${
-            activeTab?.desktopMode ? 'text-sky-300' : 'text-slate-300'
+          className={`px-1.5 py-1 rounded-lg hover:bg-white/10 transition inline-flex items-center gap-1 ${
+            activeTab?.desktopMode ? 'text-sky-300 bg-sky-500/15 border border-sky-400/30' : 'text-slate-300 border border-transparent'
           }`}
-          title={activeTab?.desktopMode ? 'Mode Desktop (klik untuk Mobile)' : 'Mode Mobile (klik untuk Desktop)'}
+          title={
+            activeTab?.desktopMode
+              ? `Mode Desktop ${prefs.desktopViewportWidth}px aktif (klik untuk Mobile)`
+              : 'Mode Mobile aktif (klik untuk Desktop)'
+          }
         >
           {activeTab?.desktopMode ? (
-            <Monitor className="w-3.5 h-3.5" />
+            <>
+              <Monitor className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline text-[10px] font-mono">
+                {prefs.desktopViewportWidth}px
+              </span>
+            </>
           ) : (
             <Smartphone className="w-3.5 h-3.5" />
+          )}
+        </button>
+
+        {/* Fullscreen Toggle */}
+        <button
+          type="button"
+          onClick={() => void handleToggleFullscreen()}
+          className="p-1.5 rounded-lg hover:bg-white/10 transition text-slate-300 hover:text-white"
+          title={isFullscreen ? 'Keluar Fullscreen' : 'Fullscreen'}
+        >
+          {isFullscreen ? (
+            <Minimize2 className="w-3.5 h-3.5" />
+          ) : (
+            <Maximize2 className="w-3.5 h-3.5" />
           )}
         </button>
 
@@ -1974,6 +2246,18 @@ export function BrowserApp({
                 className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-white/10 text-left"
               >
                 <Download className="w-3.5 h-3.5 text-emerald-300" /> Downloads
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleFullscreen()}
+                className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-white/10 text-left"
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-3.5 h-3.5 text-sky-300" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5 text-sky-300" />
+                )}
+                {isFullscreen ? 'Keluar Fullscreen' : 'Fullscreen'}
               </button>
               <button
                 type="button"

@@ -60,8 +60,18 @@ const STORAGE_HISTORY_KEY = 'nexora.browser.history.v2';
 const STORAGE_DOWNLOADS_KEY = 'nexora.browser.downloads.v2';
 const STORAGE_PREFS_KEY = 'nexora.browser.prefs.v2';
 
+export const DEFAULT_DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export const DEFAULT_DESKTOP_VIEWPORT_WIDTH = 1280;
+export const MIN_DESKTOP_VIEWPORT_WIDTH = 1280;
+export const MAX_DESKTOP_VIEWPORT_WIDTH = 2560;
+export const DESKTOP_VIEWPORT_PRESETS = [1280, 1366, 1440, 1920] as const;
+
 export interface BrowserPreferences {
   desktopMode: boolean;
+  forceDesktopUserAgent: boolean;
+  desktopViewportWidth: number;
   cookiesEnabled: boolean;
   defaultZoomPercent: number;
   searchEngine: 'google' | 'duckduckgo' | 'bing';
@@ -69,25 +79,47 @@ export interface BrowserPreferences {
 
 export const DEFAULT_BROWSER_PREFS: BrowserPreferences = {
   desktopMode: true,
+  forceDesktopUserAgent: true,
+  desktopViewportWidth: DEFAULT_DESKTOP_VIEWPORT_WIDTH,
   cookiesEnabled: true,
   defaultZoomPercent: 100,
   searchEngine: 'google',
 };
 
+export interface DesktopCompatSite {
+  id: string;
+  label: string;
+  url: string;
+  note: string;
+}
+
+export const DESKTOP_COMPAT_SITES: DesktopCompatSite[] = [
+  { id: 'youtube', label: 'YouTube Desktop', url: 'https://www.youtube.com', note: 'Header sidebar & grid desktop 1280px+' },
+  { id: 'google', label: 'Google Search Desktop', url: 'https://www.google.com', note: 'Toolbar kanan atas & footer desktop' },
+  { id: 'gmail', label: 'Gmail Desktop', url: 'https://mail.google.com', note: 'Inbox multi-panel desktop Chrome' },
+  { id: 'facebook', label: 'Facebook Desktop', url: 'https://www.facebook.com', note: 'Mengubah m.facebook.com ke www.facebook.com' },
+  { id: 'discord', label: 'Discord Web', url: 'https://discord.com/app', note: 'Web app desktop multi-kolom' },
+  { id: 'github', label: 'GitHub Desktop', url: 'https://github.com', note: 'Navigasi & diff viewer desktop penuh' },
+  { id: 'wikipedia', label: 'Wikipedia Desktop', url: 'https://www.wikipedia.org', note: 'Mengubah *.m.wikipedia.org ke versi desktop' },
+];
+
 export const QUICK_SHORTCUTS: BrowserShortcut[] = [
   { id: 'google', title: 'Google', url: 'https://www.google.com', accent: 'from-blue-500 to-sky-500' },
   { id: 'youtube', title: 'YouTube', url: 'https://www.youtube.com', accent: 'from-rose-500 to-red-600' },
-  { id: 'wikipedia', title: 'Wikipedia', url: 'https://www.wikipedia.org', accent: 'from-slate-500 to-slate-700' },
+  { id: 'gmail', title: 'Gmail', url: 'https://mail.google.com', accent: 'from-red-500 to-amber-500' },
   { id: 'github', title: 'GitHub', url: 'https://github.com', accent: 'from-indigo-500 to-slate-800' },
-  { id: 'reddit', title: 'Reddit', url: 'https://www.reddit.com', accent: 'from-orange-500 to-amber-600' },
-  { id: 'mdn', title: 'MDN Docs', url: 'https://developer.mozilla.org', accent: 'from-cyan-500 to-blue-700' },
+  { id: 'wikipedia', title: 'Wikipedia', url: 'https://www.wikipedia.org', accent: 'from-slate-500 to-slate-700' },
+  { id: 'discord', title: 'Discord', url: 'https://discord.com/app', accent: 'from-indigo-500 to-violet-600' },
 ];
 
 export const DEFAULT_BOOKMARKS: BrowserBookmark[] = [
   { id: 'bm-google', title: 'Google', url: 'https://www.google.com', createdAt: 1 },
   { id: 'bm-youtube', title: 'YouTube', url: 'https://www.youtube.com', createdAt: 2 },
-  { id: 'bm-wikipedia', title: 'Wikipedia', url: 'https://www.wikipedia.org', createdAt: 3 },
-  { id: 'bm-github', title: 'GitHub', url: 'https://github.com', createdAt: 4 },
+  { id: 'bm-gmail', title: 'Gmail', url: 'https://mail.google.com', createdAt: 3 },
+  { id: 'bm-facebook', title: 'Facebook', url: 'https://www.facebook.com', createdAt: 4 },
+  { id: 'bm-discord', title: 'Discord Web', url: 'https://discord.com/app', createdAt: 5 },
+  { id: 'bm-wikipedia', title: 'Wikipedia', url: 'https://www.wikipedia.org', createdAt: 6 },
+  { id: 'bm-github', title: 'GitHub', url: 'https://github.com', createdAt: 7 },
 ];
 
 /**
@@ -168,6 +200,55 @@ export function normalizeExternalUrl(raw: string): string | null {
     return parsed.toString();
   } catch {
     return null;
+  }
+}
+
+export function clampDesktopViewportWidth(widthPx: number): number {
+  if (!Number.isFinite(widthPx)) return DEFAULT_DESKTOP_VIEWPORT_WIDTH;
+  return Math.max(MIN_DESKTOP_VIEWPORT_WIDTH, Math.min(MAX_DESKTOP_VIEWPORT_WIDTH, Math.round(widthPx)));
+}
+
+export function clampBrowserZoomPercent(zoomPercent: number): number {
+  if (!Number.isFinite(zoomPercent)) return 100;
+  return Math.max(50, Math.min(200, Math.round(zoomPercent)));
+}
+
+/**
+ * Rewrites known mobile subdomains (e.g., m.youtube.com, m.facebook.com, en.m.wikipedia.org)
+ * to their desktop hosts when Desktop Mode is active.
+ */
+export function rewriteUrlForDesktopMode(rawUrl: string, desktopMode: boolean): string {
+  if (!desktopMode) return rawUrl;
+  const normalized = normalizeExternalUrl(rawUrl);
+  if (!normalized) return rawUrl;
+  try {
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase();
+    let nextHost = host;
+    if (host === 'm.youtube.com' || host === 'music.m.youtube.com') {
+      nextHost = 'www.youtube.com';
+      if (parsed.searchParams.get('app') === 'm') {
+        parsed.searchParams.delete('app');
+      }
+      parsed.searchParams.set('persist_app', '0');
+    } else if (
+      host === 'm.facebook.com' ||
+      host === 'touch.facebook.com' ||
+      host === 'mbasic.facebook.com'
+    ) {
+      nextHost = 'www.facebook.com';
+    } else if (host === 'm.wikipedia.org') {
+      nextHost = 'www.wikipedia.org';
+    } else if (host.endsWith('.m.wikipedia.org')) {
+      nextHost = host.replace('.m.wikipedia.org', '.wikipedia.org');
+    } else if (host === 'mobile.twitter.com') {
+      nextHost = 'twitter.com';
+    }
+    if (nextHost === host) return normalized;
+    parsed.hostname = nextHost;
+    return parsed.toString();
+  } catch {
+    return normalized;
   }
 }
 
@@ -355,10 +436,15 @@ export function loadBrowserPrefs(): BrowserPreferences {
   const raw = safeReadJson<Partial<BrowserPreferences>>(STORAGE_PREFS_KEY, {});
   return {
     desktopMode: raw.desktopMode !== false,
+    forceDesktopUserAgent: raw.forceDesktopUserAgent !== false,
+    desktopViewportWidth:
+      typeof raw.desktopViewportWidth === 'number'
+        ? clampDesktopViewportWidth(raw.desktopViewportWidth)
+        : DEFAULT_DESKTOP_VIEWPORT_WIDTH,
     cookiesEnabled: raw.cookiesEnabled !== false,
     defaultZoomPercent:
       typeof raw.defaultZoomPercent === 'number'
-        ? Math.max(50, Math.min(200, Math.round(raw.defaultZoomPercent)))
+        ? clampBrowserZoomPercent(raw.defaultZoomPercent)
         : 100,
     searchEngine:
       raw.searchEngine === 'duckduckgo' || raw.searchEngine === 'bing' ? raw.searchEngine : 'google',

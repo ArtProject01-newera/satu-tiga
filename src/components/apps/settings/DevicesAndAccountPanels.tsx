@@ -27,6 +27,14 @@ import type { AppId, AppLanguage, DesktopSettings } from '../../../data/types';
 import type { SettingsUserProfile } from '../../../utils/settingsProfile';
 import { SettingsCard, SettingsRow, SettingsSegmented, SettingsToggle } from './SettingsPrimitives';
 import { detectActualRuntimeArchitecture } from '../../../utils/dynamicRuntimeManifest';
+import {
+  DEFAULT_APP_VERSION_CODE,
+  DEFAULT_APP_VERSION_NAME,
+  type OtaAppInfo,
+  type OtaChannel,
+  type OtaPrefs,
+  type OtaUpdateMetadata,
+} from '../../../utils/otaUpdateEngine';
 
 function getFriendlyPlatform(): string {
   if (typeof navigator === 'undefined') return 'Web Desktop Host';
@@ -659,33 +667,68 @@ const UPDATE_HISTORY = [
   },
 ];
 
+export interface OsUpdatesOtaProps {
+  appInfo: OtaAppInfo;
+  prefs: OtaPrefs;
+  checking: boolean;
+  latestUpdate: OtaUpdateMetadata | null;
+  statusMessage: string | null;
+  onToggleAutoCheck: (enabled: boolean) => void;
+  onChangeChannel: (channel: OtaChannel) => void;
+  onCheckForUpdates: () => void;
+  onOpenUpdateModal: () => void;
+}
+
 export function OsUpdatesPanel({
   settings,
   onLaunchApp,
   onExportZip,
+  ota,
 }: {
   settings: DesktopSettings;
   onLaunchApp: (appId: AppId, initialPath?: string) => void;
   onExportZip: () => void;
+  ota?: OsUpdatesOtaProps;
 }) {
   const isId = settings.language === 'id';
   const stats = useMemo(() => getSourceProjectStats(), []);
-  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
-  const [checkedAt, setCheckedAt] = useState<string | null>(null);
+  const [fallbackCheckedAt, setFallbackCheckedAt] = useState<string | null>(null);
+  const [fallbackMsg, setFallbackMsg] = useState<string | null>(null);
   const [showLicenses, setShowLicenses] = useState(false);
+  const [showChangelog, setShowChangelog] = useState(false);
 
-  const handleCheckUpdates = () => {
-    const timeStr = new Date().toLocaleTimeString(isId ? 'id-ID' : 'en-US', {
+  const currentVersionName = ota?.appInfo.versionName ?? DEFAULT_APP_VERSION_NAME;
+  const currentVersionCode = ota?.appInfo.versionCode ?? DEFAULT_APP_VERSION_CODE;
+  const channel: OtaChannel = ota?.prefs.channel ?? 'stable';
+  const autoCheck = ota?.prefs.autoCheckUpdates ?? true;
+  const lastCheckedRaw = ota?.prefs.lastCheckedAt || fallbackCheckedAt;
+  const lastCheckedDisplay = useMemo(() => {
+    if (!lastCheckedRaw) return isId ? 'Belum pernah diperiksa' : 'Never checked';
+    const d = new Date(lastCheckedRaw);
+    if (Number.isNaN(d.getTime())) return lastCheckedRaw;
+    return d.toLocaleString(isId ? 'id-ID' : 'en-US', {
+      day: '2-digit',
+      month: 'short',
       hour: '2-digit',
       minute: '2-digit',
     });
-    setCheckedAt(timeStr);
-    setUpdateMsg(
+  }, [lastCheckedRaw, isId]);
+
+  const handleCheckUpdates = () => {
+    if (ota) {
+      ota.onCheckForUpdates();
+      return;
+    }
+    const timeStr = new Date().toISOString();
+    setFallbackCheckedAt(timeStr);
+    setFallbackMsg(
       isId
-        ? 'Build lokal v1.0.0 aktif. Pemeriksaan pembaruan OTA jarak jauh tidak tersambung pada mode preview ini.'
-        : 'Local build v1.0.0 active. Remote OTA update checks are not connected in preview mode.'
+        ? `Versi ${currentVersionName} (code ${currentVersionCode}) aktif.`
+        : `Version ${currentVersionName} (code ${currentVersionCode}) active.`
     );
   };
+
+  const activeMessage = ota?.statusMessage ?? fallbackMsg;
 
   return (
     <div className="space-y-4">
@@ -696,32 +739,143 @@ export function OsUpdatesPanel({
           </span>
           <div className="min-w-0">
             <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
-              {isId ? 'Build lokal v1.0.0 aktif' : 'Local build v1.0.0 active'}
+              NEXORA Update · v{currentVersionName}
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-              {checkedAt
-                ? isId
-                  ? `Terakhir diperiksa pukul ${checkedAt}`
-                  : `Last checked at ${checkedAt}`
-                : `${detectActualRuntimeArchitecture().bottomBarLabel} · Target 35`}
+              {isId ? `Terakhir diperiksa: ${lastCheckedDisplay}` : `Last checked: ${lastCheckedDisplay}`} ·{' '}
+              {detectActualRuntimeArchitecture().bottomBarLabel}
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={handleCheckUpdates}
-          className="h-9 px-4 rounded-xl nexora-accent-btn text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-center cursor-pointer"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          {isId ? 'Periksa Pembaruan' : 'Check for Updates'}
-        </button>
+        <div className="flex flex-wrap gap-2 self-start sm:self-center">
+          <button
+            type="button"
+            onClick={handleCheckUpdates}
+            disabled={ota?.checking}
+            className="h-9 px-4 rounded-xl nexora-accent-btn text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${ota?.checking ? 'animate-spin' : ''}`} />
+            Check for Updates
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (ota?.latestUpdate) {
+                ota.onOpenUpdateModal();
+              } else {
+                setShowChangelog((s) => !s);
+              }
+            }}
+            className="h-9 px-3.5 rounded-xl border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/10 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+          >
+            <History className="w-3.5 h-3.5" />
+            View Changelog
+          </button>
+        </div>
       </div>
 
-      {updateMsg && (
-        <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-400/35 text-xs text-sky-900 dark:text-sky-100">
-          {updateMsg}
+      {activeMessage && (
+        <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-400/35 text-xs text-sky-900 dark:text-sky-100 flex flex-wrap items-center justify-between gap-2">
+          <span>{activeMessage}</span>
+          {ota?.latestUpdate && (
+            <button
+              type="button"
+              onClick={ota.onOpenUpdateModal}
+              className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-[11px] font-semibold cursor-pointer"
+            >
+              {isId ? 'Buka Popup Update' : 'Open Update Popup'}
+            </button>
+          )}
         </div>
       )}
+
+      <SettingsCard
+        title="NEXORA Update"
+        icon={<RefreshCw className="w-4 h-4" />}
+      >
+        <div className="divide-y divide-slate-200/70 dark:divide-blue-400/15">
+          <SettingsRow
+            title="Current Version"
+            description={`com.nexora.desktop · code ${currentVersionCode}`}
+            right={
+              <span className="font-mono text-xs font-semibold text-sky-700 dark:text-sky-300">
+                v{currentVersionName}
+              </span>
+            }
+          />
+          <SettingsRow
+            title="Last Checked"
+            description={
+              isId
+                ? 'Sumber resmi: GitHub Releases (ArtProject01-newera/satu-tiga)'
+                : 'Official source: GitHub Releases (ArtProject01-newera/satu-tiga)'
+            }
+            right={
+              <span className="font-mono text-[11.5px] text-slate-700 dark:text-slate-200">
+                {lastCheckedDisplay}
+              </span>
+            }
+          />
+          <SettingsRow
+            title="Auto Check Updates"
+            description={
+              isId
+                ? 'Periksa versi terbaru secara otomatis saat aplikasi dimulai tanpa mengunduh otomatis.'
+                : 'Automatically check for new releases at startup without downloading silently.'
+            }
+            right={
+              <SettingsToggle
+                checked={autoCheck}
+                onChange={() => ota?.onToggleAutoCheck(!autoCheck)}
+                label="Auto Check Updates"
+              />
+            }
+          />
+          <SettingsRow
+            title="Update Channel"
+            description={
+              isId
+                ? 'Pilih Stable untuk rilis terverifikasi atau Beta untuk prarilis terbaru.'
+                : 'Choose Stable for verified releases or Beta for early prereleases.'
+            }
+            right={
+              <SettingsSegmented<OtaChannel>
+                options={[
+                  { id: 'stable', label: 'Stable' },
+                  { id: 'beta', label: 'Beta' },
+                ]}
+                value={channel}
+                onChange={(next) => ota?.onChangeChannel(next)}
+              />
+            }
+          />
+        </div>
+
+        {showChangelog && (
+          <div className="mt-3 p-3 rounded-xl bg-slate-500/10 border border-slate-300/60 dark:border-blue-400/25 text-xs space-y-1.5">
+            <div className="font-semibold text-slate-900 dark:text-white">
+              Changelog · {ota?.latestUpdate?.versionName ?? `v${currentVersionName}`}
+            </div>
+            <ul className="list-disc pl-4 space-y-1 text-slate-700 dark:text-slate-200">
+              {(
+                ota?.latestUpdate?.changelog ?? [
+                  isId
+                    ? 'Sistem pembaruan OTA otomatis berbasis GitHub Releases dengan verifikasi SHA-256 & tanda tangan APK.'
+                    : 'Automatic OTA update system powered by GitHub Releases with SHA-256 & signing cert verification.',
+                  isId
+                    ? 'Browser Desktop paksa (Chrome Windows 11 UA & viewport >= 1280px).'
+                    : 'Force Desktop Browser mode (Chrome Windows 11 UA & >= 1280px viewport).',
+                  isId
+                    ? 'Perbaikan akses file SAF Android 10+ dan dukungan instalasi PackageInstaller resmi.'
+                    : 'Android 10+ SAF file access fixes and official PackageInstaller session support.',
+                ]
+              ).map((entry, idx) => (
+                <li key={idx}>{entry}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </SettingsCard>
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         <SettingsCard

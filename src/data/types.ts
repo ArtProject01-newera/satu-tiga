@@ -23,6 +23,8 @@ export type AppId =
   | 'weather'
   | 'scanner'
   | 'gaming'
+  | 'keymapper'
+  | 'pshub'
   // Installed Android Apps (External Intent via PackageManager — never on desktop by default)
   | 'chrome'
   | 'playstore'

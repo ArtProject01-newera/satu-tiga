@@ -1590,3 +1590,462 @@ test('All Kotlin source files import org.json types they reference unqualified a
   }
 });
 
+test('Android SAF file access permission fix enforces ACTION_OPEN_DOCUMENT, ContentResolver staging, storage checks, and zero excessive permissions', async () => {
+  const safKt = findSourceFileByPath('core/system/src/main/java/com/nexora/system/files/SafFileManager.kt')!;
+  for (const sym of [
+    'ACTION_OPEN_DOCUMENT',
+    'ACTION_OPEN_DOCUMENT_TREE',
+    'takePersistableReadPermission',
+    'OpenableColumns',
+    'StatFs',
+    'stageDocumentToInternal',
+    'cleanupStaleStagedFiles',
+    'sanitizeAndShortenFileName',
+    'findFileByNameInPersistedTrees',
+    'FileNotFoundException',
+    'SecurityException',
+    'InsufficientStorage',
+  ]) {
+    assert.ok(safKt.content.includes(sym), `SafFileManager.kt must implement ${sym}`);
+  }
+
+  const bridgeKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const fn of [
+    'pickWindowsPackageDocument',
+    'pickSafFolderTree',
+    'listPersistedSafUrisJson',
+    'listSafFolderEntriesJson',
+    'stageWindowsPackageJson',
+    'releasePersistedSafUri',
+    'cleanupStagedWindowsPackages',
+  ]) {
+    assert.ok(bridgeKt.content.includes(`fun ${fn}(`), `NexoraWebViewBridge.kt must expose ${fn}`);
+  }
+
+  const mainKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  for (const sym of [
+    'safDocumentLauncher',
+    'safTreeLauncher',
+    'nexora:saf-file-event',
+    'nexora:saf-folder-event',
+    'windows_staged',
+    'stageWindowsPackageInternal',
+    'cleanupStaleStagedFiles',
+  ]) {
+    assert.ok(mainKt.content.includes(sym), `MainActivity.kt must include ${sym}`);
+  }
+  const resolveStart = mainKt.content.indexOf('private fun resolveSafeWindowsPackageFile(');
+  assert.ok(resolveStart > 0, 'MainActivity.kt must define resolveSafeWindowsPackageFile');
+  const resolveBlock = mainKt.content.slice(resolveStart, resolveStart + 4200);
+  assert.ok(
+    !resolveBlock.includes('getExternalStorageDirectory'),
+    'resolveSafeWindowsPackageFile must not rely on Environment.getExternalStorageDirectory()'
+  );
+  assert.ok(
+    !resolveBlock.includes('getExternalStoragePublicDirectory'),
+    'resolveSafeWindowsPackageFile must not rely on Environment.getExternalStoragePublicDirectory()'
+  );
+
+  const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
+  assert.ok(!manifest.content.includes('WRITE_EXTERNAL_STORAGE'), 'Manifest must not request WRITE_EXTERNAL_STORAGE');
+  assert.ok(!manifest.content.includes('MANAGE_EXTERNAL_STORAGE'), 'Manifest must not request MANAGE_EXTERNAL_STORAGE');
+
+  const launcherKt = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/WindowsExeLauncher.kt')!;
+  assert.ok(launcherKt.content.includes('INSUFFICIENT_STORAGE'));
+  assert.ok(launcherKt.content.includes('SecurityException'));
+  assert.ok(launcherKt.content.includes('FileNotFoundException'));
+
+  const fs = await import('node:fs');
+  const safTabSrc = fs.readFileSync('src/components/apps/SafExplorerTab.tsx', 'utf8');
+  const modalSrc = fs.readFileSync('src/components/apps/WindowsInstallerModal.tsx', 'utf8');
+  const panelsSrc = fs.readFileSync('src/components/apps/runtime/InstallerPanels.tsx', 'utf8');
+
+  for (const label of ['Pilih File', 'Buka Folder', 'Coba Lagi', 'Tutup']) {
+    assert.ok(safTabSrc.includes(label), `SafExplorerTab.tsx must include button "${label}"`);
+    assert.ok(modalSrc.includes(label), `WindowsInstallerModal.tsx must include button "${label}"`);
+    assert.ok(panelsSrc.includes(label), `InstallerPanels.tsx must include button "${label}"`);
+  }
+  for (const msg of [
+    'File berhasil dipilih.',
+    'Sedang membaca file.',
+    'Sedang menyalin file.',
+    'File siap dibuka.',
+    'Akses file ditolak.',
+  ]) {
+    assert.ok(
+      modalSrc.includes(msg) || safTabSrc.includes(msg),
+      `UI must surface required status message "${msg}"`
+    );
+  }
+});
+
+test('NEXORA Browser forces Windows 11 Chrome desktop User-Agent, Client Hints, and >=1280px desktop viewport', async () => {
+  const engine = findSourceFileByPath('app/src/main/java/com/nexora/desktop/browser/NexoraBrowserEngine.kt')!;
+  assert.ok(
+    engine.content.includes('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'),
+    'NexoraBrowserEngine.kt must define Chrome Windows 11 desktop User-Agent'
+  );
+  for (const sym of [
+    'UserAgentMetadata',
+    'WebSettingsCompat.setUserAgentMetadata',
+    'Sec-CH-UA-Mobile',
+    'Sec-CH-UA-Platform',
+    'DEFAULT_DESKTOP_VIEWPORT_WIDTH = 1280',
+    'useWideViewPort = true',
+    'loadWithOverviewMode = true',
+    'setInitialScale',
+    'injectDesktopViewportScript',
+    'rewriteUrlForDesktopMode',
+    'setForceDesktopUserAgent',
+    'setDesktopViewportWidth',
+    'setDefaultDesktopConfig',
+    'defaultDesktopMode',
+    'defaultForceDesktopUserAgent',
+    'defaultDesktopViewportWidth',
+    'onPageCommitVisible',
+  ]) {
+    assert.ok(engine.content.includes(sym), `NexoraBrowserEngine.kt must include ${sym}`);
+  }
+  assert.ok(
+    !engine.content.includes('addJavascriptInterface('),
+    'External WebViews must keep zero addJavascriptInterface exposures'
+  );
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const fn of [
+    'browserSetForceDesktopUserAgent',
+    'browserSetDesktopViewportWidth',
+    'browserSetDefaultDesktopConfig',
+  ]) {
+    assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge.kt must expose ${fn}`);
+  }
+
+  const fs = await import('node:fs');
+  const browserUi = fs.readFileSync('src/components/apps/BrowserApp.tsx', 'utf8');
+  for (const label of [
+    'Desktop Mode (Default)',
+    'Mobile Mode',
+    'Force Desktop User Agent',
+    'Desktop Viewport Width',
+    'Page Zoom (50%–200%)',
+    'Reload Website',
+    'Fullscreen',
+  ]) {
+    assert.ok(browserUi.includes(label), `BrowserApp.tsx must include setting "${label}"`);
+  }
+});
+
+test('NEXORA OTA Auto-Update system wires native manager, FileProvider, bridge, release.yml workflow, popup, and Settings', async () => {
+  const otaKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ota/NexoraOtaUpdateManager.kt')!;
+  for (const sym of [
+    'import org.json.JSONObject',
+    'import org.json.JSONArray',
+    'ArtProject01-newera/satu-tiga',
+    'update.json',
+    'Range',
+    'pauseDownload',
+    'resumeDownload',
+    'cancelDownload',
+    'SHA-256',
+    'GET_SIGNING_CERTIFICATES',
+    'SIGNATURE_MISMATCH',
+    'PACKAGE_MISMATCH',
+    'INSUFFICIENT_STORAGE',
+    'STATUS_FAILURE_ABORTED',
+    'canRequestPackageInstalls',
+    'FileProvider.getUriForFile',
+    'ApkPackageInstallerManager',
+  ]) {
+    assert.ok(otaKt.content.includes(sym), `NexoraOtaUpdateManager.kt must include ${sym}`);
+  }
+
+  const pathsXml = findSourceFileByPath('app/src/main/res/xml/nexora_file_paths.xml')!;
+  assert.ok(pathsXml.content.includes('ota_updates/'));
+
+  const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
+  assert.ok(manifest.content.includes('android.permission.ACCESS_NETWORK_STATE'));
+  assert.ok(manifest.content.includes('androidx.core.content.FileProvider'));
+  assert.ok(manifest.content.includes('@xml/nexora_file_paths'));
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const fn of [
+    'otaGetAppInfoJson',
+    'otaGetPrefsJson',
+    'otaSavePrefsJson',
+    'otaCheckForUpdates',
+    'otaStartDownload',
+    'otaPauseDownload',
+    'otaResumeDownload',
+    'otaCancelDownload',
+    'otaVerifyAndInstall',
+    'otaCanRequestPackageInstalls',
+    'otaOpenInstallUnknownAppsSettings',
+  ]) {
+    assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge.kt must expose ${fn}`);
+  }
+
+  const mainKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  assert.ok(mainKt.content.includes('otaUpdateManager'));
+  assert.ok(mainKt.content.includes('nexora:ota-event'));
+  assert.ok(mainKt.content.includes('otaUpdateManager?.dispose()'));
+
+  const fs = await import('node:fs');
+  const workflow = fs.readFileSync('.github/workflows/release.yml', 'utf8');
+  for (const token of [
+    'NEXORA_KEYSTORE_BASE64',
+    'NEXORA_KEYSTORE_PASSWORD',
+    'NEXORA_KEY_ALIAS',
+    'NEXORA_KEY_PASSWORD',
+    'apksigner verify --print-certs',
+    'sha256sum',
+    'update.json',
+    'softprops/action-gh-release@v3',
+    'NEXORA-ARM64.apk',
+    'NEXORA-ARMv7-32bit.apk',
+  ]) {
+    assert.ok(workflow.includes(token), `.github/workflows/release.yml must include ${token}`);
+  }
+  assert.ok(fs.existsSync('.github/workflows/nexora-release.yml'), 'Existing nexora-release.yml must remain intact');
+
+  const modalUi = fs.readFileSync('src/components/OtaUpdateModal.tsx', 'utf8');
+  for (const label of [
+    'NEXORA Update Available',
+    'Current Version',
+    'Latest Version',
+    'Changelog',
+    'Ukuran APK',
+    'Progress Download',
+    'Status Instalasi',
+    'Update Now',
+    'Later',
+    'Check Again',
+  ]) {
+    assert.ok(modalUi.includes(label), `OtaUpdateModal.tsx must include "${label}"`);
+  }
+
+  const settingsUi = fs.readFileSync('src/components/apps/settings/DevicesAndAccountPanels.tsx', 'utf8');
+  for (const label of [
+    'NEXORA Update',
+    'Current Version',
+    'Last Checked',
+    'Auto Check Updates',
+    'Update Channel',
+    'Stable',
+    'Beta',
+    'Check for Updates',
+    'View Changelog',
+  ]) {
+    assert.ok(settingsUi.includes(label), `DevicesAndAccountPanels.tsx must include "${label}"`);
+  }
+});
+
+test('NEXORA X-GAME integrates native PackageManager game detection, overlay permission guard, bridge methods, and honest UI', async () => {
+  const manager = findSourceFileByPath('core/system/src/main/java/com/nexora/system/gaming/NexoraXGameManager.kt');
+  assert.ok(manager, 'NexoraXGameManager.kt must exist');
+  assert.ok(manager.content.includes('ApplicationInfo.CATEGORY_GAME'));
+  assert.ok(manager.content.includes('org.json.JSONObject'));
+  assert.ok(manager.content.includes('org.json.JSONArray'));
+  assert.ok(!manager.content.includes('android.permission.QUERY_ALL_PACKAGES'));
+  assert.ok(manager.content.includes('FEATURE_VULKAN_HARDWARE_LEVEL'));
+  assert.ok(manager.content.includes('ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS'));
+
+  const overlay = findSourceFileByPath('app/src/main/java/com/nexora/desktop/gaming/XGameAssistantOverlayService.kt');
+  assert.ok(overlay, 'XGameAssistantOverlayService.kt must exist');
+  assert.ok(overlay.content.includes('Settings.canDrawOverlays(this)'));
+  assert.ok(overlay.content.includes('TYPE_APPLICATION_OVERLAY'));
+
+  const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
+  assert.ok(manifest.content.includes('android:name=".gaming.XGameAssistantOverlayService"'));
+  assert.ok(!/uses-permission[^>]*QUERY_ALL_PACKAGES/.test(manifest.content));
+
+  const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
+  assert.ok(proguard.content.includes('com.nexora.desktop.gaming.XGameAssistantOverlayService'));
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const fn of [
+    'xgameGetInstalledGamesJson',
+    'xgameGetExtendedTelemetryJson',
+    'xgameSetOverlayEnabled',
+    'xgameIsOverlayRunning',
+    'xgameSetMediaVolumePercent',
+    'xgameSetWindowBrightnessPercent',
+    'xgameGetDndAccessStatus',
+    'xgameMeasureNetworkLatencyJson',
+    'xgameReturnToNexora',
+  ]) {
+    assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge must expose ${fn}`);
+  }
+
+  const mainKt = findSourceFileByPath('app/src/main/java/com/nexora/desktop/MainActivity.kt')!;
+  assert.ok(mainKt.content.includes('xgameManager = NexoraXGameManager(this)'));
+  assert.ok(mainKt.content.includes('XGameAssistantOverlayService.start'));
+  assert.ok(mainKt.content.includes('xgameManager = null'));
+
+  const fs = await import('node:fs');
+  const appUi = fs.readFileSync('src/components/apps/GameBoosterApp.tsx', 'utf8');
+  for (const token of [
+    'NEXORA',
+    'X-GAME',
+    'Play Smooth. Win More.',
+    'Game Library',
+    'Recently Played',
+    'Performance Mode',
+    'Quick Tools',
+    'Gaming Statistics',
+    'Aktifkan Mode',
+    'Network Monitor',
+    'Gaming Assistant',
+  ]) {
+    assert.ok(appUi.includes(token), `GameBoosterApp.tsx must include "${token}"`);
+  }
+  assert.ok(!appUi.includes('Upgrade Pro'), 'Must not include fake Upgrade Pro paywall');
+  assert.ok(!appUi.includes('NEXORA Premium'), 'Must not include fake NEXORA Premium paywall');
+});
+
+test('Stage 22: NEXORA KEYMAPPER native engine, Room DB, opt-in AccessibilityService, OverlayManager, bridge, and UI', async () => {
+  const requiredNativeFiles = [
+    'core/system/src/main/java/com/nexora/system/keymapper/InputDeviceManager.kt',
+    'core/system/src/main/java/com/nexora/system/keymapper/KeyboardEventManager.kt',
+    'core/system/src/main/java/com/nexora/system/keymapper/MouseEventManager.kt',
+    'core/system/src/main/java/com/nexora/system/keymapper/KeyMappingEngine.kt',
+    'core/data/src/main/java/com/nexora/data/keymapper/MappingDatabase.kt',
+    'core/system/src/main/java/com/nexora/system/keymapper/GameProfileManager.kt',
+    'app/src/main/java/com/nexora/desktop/keymapper/TouchMappingService.kt',
+    'app/src/main/java/com/nexora/desktop/keymapper/OverlayManager.kt',
+    'app/src/main/java/com/nexora/desktop/keymapper/KeymapperActivity.kt',
+    'app/src/main/res/xml/keymapper_accessibility_service.xml',
+  ];
+
+  for (const path of requiredNativeFiles) {
+    assert.ok(findSourceFileByPath(path), `Missing keymapper native file: ${path}`);
+  }
+
+  const a11yXml = findSourceFileByPath('app/src/main/res/xml/keymapper_accessibility_service.xml')!;
+  assert.ok(a11yXml.content.includes('android:canRetrieveWindowContent="false"'));
+  assert.ok(a11yXml.content.includes('android:canPerformGestures="true"'));
+
+  const touchSvc = findSourceFileByPath('app/src/main/java/com/nexora/desktop/keymapper/TouchMappingService.kt')!;
+  assert.ok(touchSvc.content.includes('AccessibilityService'));
+  assert.ok(touchSvc.content.includes('dispatchGesture'));
+  assert.ok(touchSvc.content.includes('emergencyDisable'));
+
+  const overlayMgr = findSourceFileByPath('app/src/main/java/com/nexora/desktop/keymapper/OverlayManager.kt')!;
+  assert.ok(overlayMgr.content.includes('Settings.canDrawOverlays'));
+  assert.ok(overlayMgr.content.includes('TYPE_APPLICATION_OVERLAY'));
+
+  const mappingDb = findSourceFileByPath('core/data/src/main/java/com/nexora/data/keymapper/MappingDatabase.kt')!;
+  assert.ok(mappingDb.content.includes('nexora_keymapper.db'));
+  assert.ok(mappingDb.content.includes('@Database'));
+
+  const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
+  assert.ok(manifest.content.includes('android:name=".keymapper.KeymapperActivity"'));
+  assert.ok(manifest.content.includes('android:name=".keymapper.TouchMappingService"'));
+  assert.ok(manifest.content.includes('android:name=".keymapper.OverlayManager"'));
+  assert.ok(manifest.content.includes('android.permission.BIND_ACCESSIBILITY_SERVICE'));
+  assert.ok(!/uses-permission[^>]*QUERY_ALL_PACKAGES/.test(manifest.content));
+
+  const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
+  assert.ok(proguard.content.includes('com.nexora.desktop.keymapper.**'));
+  assert.ok(proguard.content.includes('com.nexora.system.keymapper.**'));
+  assert.ok(proguard.content.includes('com.nexora.data.keymapper.**'));
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const fn of [
+    'keymapperGetInputDevicesJson',
+    'keymapperGetProfilesJson',
+    'keymapperSaveProfilesJson',
+    'keymapperUpsertProfileJson',
+    'keymapperDeleteProfile',
+    'keymapperGetActiveProfileId',
+    'keymapperSetActiveProfileId',
+    'keymapperIsAccessibilityEnabled',
+    'keymapperOpenAccessibilitySettings',
+    'keymapperSetArmed',
+    'keymapperEmergencyStop',
+    'keymapperSetOverlayEnabled',
+    'keymapperIsOverlayRunning',
+  ]) {
+    assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge must expose ${fn}`);
+  }
+
+  const fs = await import('node:fs');
+  const keymapperUi = fs.readFileSync('src/components/apps/KeymapperApp.tsx', 'utf8');
+  for (const token of [
+    'NEXORA',
+    'KEYMAPPER',
+    'Key Mapping Tools',
+    'Quick Presets',
+    'Game Settings',
+    'Save Profile',
+    'Waiting for Key...',
+    'Apply Changes',
+  ]) {
+    assert.ok(keymapperUi.includes(token), `KeymapperApp.tsx must include "${token}"`);
+  }
+});
+
+test('Stage 23: NEXORA PLAYSTATION HUB native PPSSPP integration, SAF scanner, manifest queries, bridge, and UI', async () => {
+  const requiredNativeFiles = [
+    'core/system/src/main/java/com/nexora/system/pshub/PpssppIntegrationManager.kt',
+    'core/system/src/main/java/com/nexora/system/pshub/PspSafGameScanner.kt',
+    'core/system/src/main/java/com/nexora/system/pshub/PsHubLibraryStore.kt',
+  ];
+
+  for (const path of requiredNativeFiles) {
+    assert.ok(findSourceFileByPath(path), `Missing PS Hub native file: ${path}`);
+  }
+
+  const ppssppMgr = findSourceFileByPath('core/system/src/main/java/com/nexora/system/pshub/PpssppIntegrationManager.kt')!;
+  assert.ok(ppssppMgr.content.includes('org.ppsspp.ppsspp'));
+  assert.ok(ppssppMgr.content.includes('org.ppsspp.ppssppgold'));
+  assert.ok(ppssppMgr.content.includes('FLAG_GRANT_READ_URI_PERMISSION'));
+  assert.ok(ppssppMgr.content.includes('https://www.ppsspp.org/download/'));
+
+  const scanner = findSourceFileByPath('core/system/src/main/java/com/nexora/system/pshub/PspSafGameScanner.kt')!;
+  assert.ok(scanner.content.includes('DocumentsContract'));
+  assert.ok(scanner.content.includes('takePersistableUriPermission'));
+  assert.ok(!scanner.content.includes('"/storage/emulated/0/"'));
+
+  const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
+  assert.ok(manifest.content.includes('android:name="org.ppsspp.ppsspp"'));
+  assert.ok(manifest.content.includes('android:name="org.ppsspp.ppssppgold"'));
+  assert.ok(!/uses-permission[^>]*QUERY_ALL_PACKAGES/.test(manifest.content));
+
+  const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
+  assert.ok(proguard.content.includes('com.nexora.system.pshub.**'));
+
+  const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
+  for (const fn of [
+    'pshubGetPpssppStatusJson',
+    'pshubLaunchGameUriJson',
+    'pshubOpenOfficialInstall',
+    'pshubOpenPpssppSettings',
+    'pshubOpenSafFolderPicker',
+    'pshubRescanLastFolder',
+    'pshubGetLibraryJson',
+    'pshubSaveLibraryJson',
+    'pshubGetSettingsJson',
+    'pshubSaveSettingsJson',
+  ]) {
+    assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge must expose ${fn}`);
+  }
+
+  const fs = await import('node:fs');
+  const hubUi = fs.readFileSync('src/components/apps/PlaystationHubApp.tsx', 'utf8');
+  for (const token of [
+    'PLAYSTATION HUB',
+    'PSP Collection',
+    'Game Library',
+    'Recently Played',
+    'Favorites',
+    'Game Scanner',
+    'Quick Menu',
+    'Controller Tips',
+    'PPSSPP',
+  ]) {
+    assert.ok(hubUi.includes(token), `PlaystationHubApp.tsx must include "${token}"`);
+  }
+});
+
+
+

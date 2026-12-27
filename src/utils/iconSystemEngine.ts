@@ -259,6 +259,22 @@ export const ICON_REGISTRY: Record<AppId, IconDescriptor> = {
     supportsAdaptiveIcon: false,
     resolutionPx: 192,
   },
+  keymapper: {
+    appId: 'keymapper',
+    sourceKind: 'nexora_builtin',
+    label: 'NEXORA KEYMAPPER',
+    cacheKey: 'builtin:keymapper',
+    supportsAdaptiveIcon: false,
+    resolutionPx: 192,
+  },
+  pshub: {
+    appId: 'pshub',
+    sourceKind: 'nexora_builtin',
+    label: 'PLAYSTATION HUB',
+    cacheKey: 'builtin:pshub',
+    supportsAdaptiveIcon: false,
+    resolutionPx: 192,
+  },
 
   // === Preserved Technical Modules ===
   runtime: {

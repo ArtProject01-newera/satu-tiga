@@ -22,6 +22,10 @@ import { stage16RealBrowserFiles } from './stage16RealBrowser';
 import { stage17UniversalFloatingWindowsFiles } from './stage17UniversalFloatingWindows';
 import { stage18DualArchitectureEngineFiles } from './stage18DualArchitectureEngine';
 import { stage19GamepadMappingSystemFiles } from './stage19GamepadMappingSystem';
+import { stage20OtaAutoUpdateFiles } from './stage20OtaAutoUpdate';
+import { stage21XGameEngineFiles } from './stage21XGameEngine';
+import { stage22KeymapperEngineFiles } from './stage22KeymapperEngine';
+import { stage23PlaystationHubFiles } from './stage23PlaystationHub';
 
 export const ALL_ANDROID_SOURCE_FILES: SourceFileEntry[] = Array.from(
   [
@@ -48,6 +52,10 @@ export const ALL_ANDROID_SOURCE_FILES: SourceFileEntry[] = Array.from(
     ...stage17UniversalFloatingWindowsFiles,
     ...stage18DualArchitectureEngineFiles,
     ...stage19GamepadMappingSystemFiles,
+    ...stage20OtaAutoUpdateFiles,
+    ...stage21XGameEngineFiles,
+    ...stage22KeymapperEngineFiles,
+    ...stage23PlaystationHubFiles,
   ]
     .reduce((map, entry) => map.set(entry.path, entry), new Map<string, SourceFileEntry>())
     .values()

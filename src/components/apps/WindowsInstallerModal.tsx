@@ -7,6 +7,8 @@ import {
   ChevronUp,
   Download,
   FileCode2,
+  FolderOpen,
+  FileUp,
   Minus,
   Play,
   RefreshCw,
@@ -19,7 +21,11 @@ import { formatBytes } from '../../utils/cryptoAndApk';
 import {
   cancelWindowsPackageExecution,
   createInstallId,
+  defaultAlternativesForBlockCode,
+  defaultMessageForBlockCode,
   executeWindowsPackageViaBridge,
+  getNativeSafBridgeCapabilities,
+  stageWindowsPackageViaBridge,
   type InstalledWindowsApp,
   type WindowsInstallEvent,
   type WindowsInstallMode,
@@ -33,6 +39,9 @@ interface WindowsInstallerModalProps {
   onOpenRuntimeManager?: () => void;
   onDownloadCopy?: (inspection: WindowsPackageInspection) => void;
   onInstalledApp?: (app: InstalledWindowsApp) => void;
+  onPickFile?: () => void;
+  onOpenFolder?: () => void;
+  stagingNotice?: string | null;
 }
 
 export function WindowsInstallerModal({
@@ -42,11 +51,15 @@ export function WindowsInstallerModal({
   onOpenRuntimeManager,
   onDownloadCopy,
   onInstalledApp,
+  onPickFile,
+  onOpenFolder,
+  stagingNotice,
 }: WindowsInstallerModalProps) {
   const [minimized, setMinimized] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const [session, setSession] = useState<WindowsInstallEvent | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [stagingMessage, setStagingMessage] = useState<string | null>(null);
 
   const defaultMode: WindowsInstallMode = useMemo(() => {
     if (initialMode) return initialMode;
@@ -58,7 +71,8 @@ export function WindowsInstallerModal({
     setMinimized(false);
     setShowLogs(false);
     setIsProcessing(false);
-  }, [inspection?.filePath, inspection?.fileName]);
+    setStagingMessage(inspection?.sourceUri || inspection?.stagedPath ? 'File siap dibuka.' : 'File berhasil dipilih.');
+  }, [inspection?.filePath, inspection?.fileName, inspection?.sourceUri, inspection?.stagedPath]);
 
   if (!inspection) return null;
 
@@ -74,13 +88,16 @@ export function WindowsInstallerModal({
       : 'ready');
 
   const statusLabel = (() => {
-    if (isProcessing) return defaultMode === 'install' ? 'Memproses...' : 'Memulai...';
+    if (stagingNotice) return stagingNotice;
+    if (isProcessing) {
+      return stagingMessage || (defaultMode === 'install' ? 'Sedang menyalin file.' : 'Sedang membaca file.');
+    }
     if (session) return session.phaseLabel;
     switch (inspection.compatibilityVerdict) {
       case 'READY':
         return inspection.isInstaller
-          ? 'Siap diinstal melalui Wine runtime'
-          : 'Siap dijalankan melalui Wine runtime';
+          ? 'File siap dibuka. (Installer Wine)'
+          : 'File siap dibuka.';
       case 'MSIEXEC_UNAVAILABLE':
         return 'Fitur msiexec Belum Tersedia';
       case 'NEEDS_RUNTIME':
@@ -96,15 +113,82 @@ export function WindowsInstallerModal({
   const handleStart = (mode: WindowsInstallMode) => {
     const installId = createInstallId();
     setIsProcessing(true);
+    setStagingMessage('Sedang membaca file.');
+
+    // On Android native bridge, ensure the file is validated and copied to internal storage
+    // via ContentResolver BEFORE invoking Wine / Box64.
+    const safCaps = getNativeSafBridgeCapabilities();
+    let activeInspection = inspection;
+    const preLogs: string[] = [];
+
+    if (safCaps.canStageDocument && !inspection.stagedPath) {
+      setStagingMessage('Sedang menyalin file.');
+      const refToStage = inspection.sourceUri || inspection.filePath;
+      const staged = stageWindowsPackageViaBridge(refToStage);
+      if (!staged.ok && staged.status !== 'unsupported') {
+        const blockCode = staged.blockCode ?? 'FILE_ACCESS_DENIED';
+        const friendly = staged.message || defaultMessageForBlockCode(blockCode);
+        setSession({
+          installId,
+          status: staged.status === 'cancelled' ? 'cancelled' : 'blocked',
+          blockCode,
+          phaseLabel: friendly,
+          message: friendly,
+          logs: [
+            '[SAF] Sedang membaca file.',
+            '[SAF] Sedang menyalin file.',
+            `[SAF] ${friendly}`,
+            ...staged.reasons.map((r) => `[DETAIL] ${r}`),
+          ],
+          errorReasons: staged.reasons.length > 0 ? staged.reasons : [friendly],
+          alternatives:
+            staged.alternatives.length > 0
+              ? staged.alternatives
+              : defaultAlternativesForBlockCode(blockCode),
+          startedAtMs: Date.now(),
+          finishedAtMs: Date.now(),
+        });
+        setStagingMessage(friendly);
+        setIsProcessing(false);
+        setShowLogs(true);
+        return;
+      }
+      if (staged.ok && staged.stagedPath) {
+        activeInspection = {
+          ...inspection,
+          stagedPath: staged.stagedPath,
+          sourceUri: staged.sourceUri ?? inspection.sourceUri,
+        };
+        preLogs.push(
+          staged.reusedExisting
+            ? '[SAF] Salinan internal terverifikasi digunakan ulang (tanpa duplikasi).'
+            : '[SAF] File selesai disalin melalui ContentResolver ke direktori internal NEXORA.'
+        );
+        if (staged.sha256) {
+          preLogs.push(`[SAF] SHA-256: ${staged.sha256}`);
+        }
+        setStagingMessage('File siap dibuka.');
+      }
+    }
+
     // Honest state: immediately invoke native runtime bridge; never fake progress ticks
-    const result = executeWindowsPackageViaBridge(inspection, mode, installId);
-    setSession(result);
+    const result = executeWindowsPackageViaBridge(activeInspection, mode, installId);
+    const mergedResult: WindowsInstallEvent =
+      preLogs.length > 0
+        ? { ...result, logs: [...preLogs, ...result.logs] }
+        : result;
+    setSession(mergedResult);
     setIsProcessing(false);
-    if (result.status === 'failed' || result.status === 'blocked') {
+    setStagingMessage(
+      mergedResult.status === 'succeeded' || mergedResult.status === 'running'
+        ? 'File siap dibuka.'
+        : mergedResult.phaseLabel
+    );
+    if (mergedResult.status === 'failed' || mergedResult.status === 'blocked') {
       setShowLogs(true);
     }
-    if (result.status === 'succeeded' && result.installedApp && onInstalledApp) {
-      onInstalledApp(result.installedApp);
+    if (mergedResult.status === 'succeeded' && mergedResult.installedApp && onInstalledApp) {
+      onInstalledApp(mergedResult.installedApp);
     }
   };
 
@@ -135,6 +219,11 @@ export function WindowsInstallerModal({
   const isMsiexecUnavailable =
     inspection.compatibilityVerdict === 'MSIEXEC_UNAVAILABLE' ||
     session?.blockCode === 'MSIEXEC_UNAVAILABLE';
+
+  const isFileAccessIssue =
+    session?.blockCode === 'FILE_ACCESS_DENIED' ||
+    session?.blockCode === 'FILE_NOT_FOUND' ||
+    session?.blockCode === 'INSUFFICIENT_STORAGE';
 
   const progressColor =
     status === 'succeeded'
@@ -232,12 +321,15 @@ export function WindowsInstallerModal({
             {inspection.description}
           </p>
 
-          {/* Compact file path & size */}
+          {/* Compact file location & size */}
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-white/55">
-            <span className="truncate max-w-full" title={inspection.filePath}>
-              {inspection.filePath}
+            <span className="truncate max-w-full" title={inspection.sourceUri || inspection.filePath}>
+              {inspection.sourceUri ? `SAF: ${inspection.fileName}` : inspection.filePath}
             </span>
             <span>{formatBytes(inspection.sizeBytes)}</span>
+            {inspection.stagedPath && (
+              <span className="text-emerald-300/90">Siap di penyimpanan internal</span>
+            )}
           </div>
 
           {inspection.extensionMismatchNote && (
@@ -273,7 +365,7 @@ export function WindowsInstallerModal({
             </div>
 
             <div className="w-full h-[3px] rounded-full bg-white/15 overflow-hidden">
-              {isProcessing || status === 'installing' || status === 'running' ? (
+              {isProcessing || status === 'installing' || status === 'running' || status === 'staging' ? (
                 <div className="h-full w-2/5 bg-[#4cc2ff] rounded-full animate-pulse" />
               ) : (
                 <div
@@ -390,7 +482,29 @@ export function WindowsInstallerModal({
 
         {/* Separated darker footer bar */}
         <div className="px-7 py-4 bg-[#191a1e] border-t border-white/[0.06] flex flex-wrap items-center justify-end gap-2.5 shrink-0">
-          {onDownloadCopy && (
+          {onPickFile && (isFileAccessIssue || status === 'blocked' || status === 'failed') && (
+            <button
+              type="button"
+              onClick={onPickFile}
+              className="h-8 px-3.5 rounded-[5px] bg-[#0078d4] hover:bg-[#1a86d9] text-[12.5px] font-medium text-white inline-flex items-center gap-1.5 transition-colors"
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              Pilih File
+            </button>
+          )}
+
+          {onOpenFolder && (isFileAccessIssue || status === 'blocked' || status === 'failed') && (
+            <button
+              type="button"
+              onClick={onOpenFolder}
+              className="h-8 px-3.5 rounded-[5px] bg-[#2d2f35] hover:bg-[#383a42] border border-white/10 text-[12.5px] font-medium text-white inline-flex items-center gap-1.5 transition-colors"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              Buka Folder
+            </button>
+          )}
+
+          {onDownloadCopy && !isFileAccessIssue && (
             <button
               type="button"
               onClick={() => onDownloadCopy(inspection)}
@@ -405,7 +519,7 @@ export function WindowsInstallerModal({
             (inspection.compatibilityVerdict === 'NEEDS_RUNTIME' ||
               inspection.compatibilityVerdict === 'MSIEXEC_UNAVAILABLE' ||
               inspection.compatibilityVerdict === 'WEB_PREVIEW' ||
-              status === 'blocked') && (
+              (status === 'blocked' && !isFileAccessIssue)) && (
               <button
                 type="button"
                 onClick={() => {
@@ -430,11 +544,12 @@ export function WindowsInstallerModal({
             </button>
           )}
 
-          {(status === 'failed' || status === 'cancelled') && canRunDirectly && (
+          {(status === 'failed' || status === 'cancelled' || isFileAccessIssue) && (
             <button
               type="button"
               onClick={() => handleStart(defaultMode)}
-              className="h-8 px-5 rounded-[5px] bg-[#0078d4] hover:bg-[#1a86d9] text-[12.5px] font-medium text-white inline-flex items-center gap-1.5 transition-colors"
+              disabled={isProcessing}
+              className="h-8 px-4 rounded-[5px] bg-[#0078d4] hover:bg-[#1a86d9] disabled:opacity-50 text-[12.5px] font-medium text-white inline-flex items-center gap-1.5 transition-colors"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Coba Lagi
@@ -456,16 +571,15 @@ export function WindowsInstallerModal({
           <button
             type="button"
             onClick={handleCancel}
-            className="h-8 min-w-[96px] px-5 rounded-[5px] bg-[#2d2f35] hover:bg-[#383a42] border border-white/10 text-[12.5px] font-medium text-white transition-colors"
+            className="h-8 min-w-[84px] px-4 rounded-[5px] bg-[#2d2f35] hover:bg-[#383a42] border border-white/10 text-[12.5px] font-medium text-white transition-colors"
           >
             {isProcessing || status === 'installing' || status === 'running'
-              ? 'Cancel'
-              : session
-                ? 'Close'
-                : 'Cancel'}
+              ? 'Batal'
+              : 'Tutup'}
           </button>
         </div>
       </div>
     </div>
   );
 }
+

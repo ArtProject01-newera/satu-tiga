@@ -42,6 +42,7 @@ export type WindowsBlockCode =
   | 'ARCH_UNSUPPORTED'
   | 'FILE_ACCESS_DENIED'
   | 'FILE_NOT_FOUND'
+  | 'INSUFFICIENT_STORAGE'
   | 'PATH_UNSAFE'
   | 'INVALID_FORMAT'
   | 'CORRUPT_HEADER'
@@ -54,6 +55,7 @@ export type WindowsInstallMode = 'install' | 'run';
 export type WindowsInstallStatus =
   | 'idle'
   | 'inspecting'
+  | 'staging'
   | 'ready'
   | 'installing'
   | 'running'
@@ -118,6 +120,10 @@ export interface WindowsPackageInspection {
   openWithOptions: WindowsOpenWithOption[];
   fileRef?: File;
   workspaceDataUrl?: string;
+  /** Original Android SAF content:// URI if selected via ACTION_OPEN_DOCUMENT / ACTION_OPEN_DOCUMENT_TREE. */
+  sourceUri?: string;
+  /** Verified internal staged path returned by ContentResolver staging before launching Wine/Box64. */
+  stagedPath?: string;
 }
 
 export interface InstalledWindowsApp {
@@ -180,6 +186,393 @@ export function hasSafeWindowsPackagePath(rawPath: string): boolean {
   const normalized = rawPath.replace(/\\/g, '/');
   if (/(^|\/)\.\.(\/|$)/.test(normalized)) return false;
   return true;
+}
+
+export interface PersistedSafUriEntry {
+  uri: string;
+  name: string;
+  isDirectory: boolean;
+  sizeBytes: number;
+  accessible: boolean;
+}
+
+export interface NativeSafFolderEntry {
+  name: string;
+  uri: string;
+  isDirectory: boolean;
+  sizeBytes: number;
+  lastModifiedMs: number;
+  mimeType: string;
+  extension: string;
+  isApk: boolean;
+  isWindowsPackage: boolean;
+}
+
+export interface NativeSafFolderResult {
+  ok: boolean;
+  status: 'granted' | 'cancelled' | 'error';
+  treeUri?: string;
+  treeLabel?: string;
+  persisted?: boolean;
+  errorCode?: string;
+  message: string;
+  reason?: string;
+  entries: NativeSafFolderEntry[];
+}
+
+export interface SafStagingResult {
+  ok: boolean;
+  status: 'ready' | 'error' | 'cancelled' | 'unsupported';
+  blockCode?: WindowsBlockCode;
+  message: string;
+  sourceUri?: string;
+  fileName?: string;
+  stagedPath?: string;
+  sizeBytes?: number;
+  sha256?: string | null;
+  reusedExisting?: boolean;
+  persisted?: boolean;
+  reasons: string[];
+  alternatives: string[];
+}
+
+/**
+ * Safely sanitizes and shortens long Windows filenames (UTF-8 byte-safe) while keeping the
+ * original extension and appending a deterministic short hash tag to prevent collisions.
+ */
+export function sanitizeWindowsPackageFileName(
+  rawName: string,
+  hashTag = 'saf',
+  maxBytes = 180
+): string {
+  const leaf = (rawName.replace(/\\/g, '/').split('/').pop()?.trim() || 'package.bin').replace(
+    /[\u0000-\u001f]/g,
+    ''
+  );
+  const dot = leaf.lastIndexOf('.');
+  const rawExt =
+    dot > 0 && dot < leaf.length - 1
+      ? leaf
+          .slice(dot)
+          .replace(/[^A-Za-z0-9.]/g, '')
+          .slice(0, 12)
+      : '';
+  const ext = rawExt.startsWith('.') && rawExt.length > 1 ? rawExt : '';
+  const stemInput = ext ? leaf.slice(0, dot) : leaf;
+  const stem =
+    stemInput
+      .replace(/[^A-Za-z0-9._-]/g, '_')
+      .replace(/^[._]+|[._]+$/g, '') || 'package';
+  const tag = hashTag.replace(/[^A-Za-z0-9]/g, '').slice(0, 12) || 'saf';
+  const suffix = `_${tag}${ext}`;
+  const encoder = new TextEncoder();
+  const suffixBytes = encoder.encode(suffix).byteLength;
+  const maxStemBytes = Math.max(16, maxBytes - suffixBytes);
+
+  let out = '';
+  let used = 0;
+  for (const ch of stem) {
+    const chBytes = encoder.encode(ch).byteLength;
+    if (used + chBytes > maxStemBytes) break;
+    out += ch;
+    used += chBytes;
+  }
+  const finalStem = out.replace(/^[._]+|[._]+$/g, '') || 'package';
+  return `${finalStem}${suffix}`;
+}
+
+export function getNativeSafBridgeCapabilities(): {
+  canPickDocument: boolean;
+  canPickFolder: boolean;
+  canStageDocument: boolean;
+  canListPersisted: boolean;
+} {
+  const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+  return {
+    canPickDocument: typeof bridge?.pickWindowsPackageDocument === 'function',
+    canPickFolder: typeof bridge?.pickSafFolderTree === 'function',
+    canStageDocument: typeof bridge?.stageWindowsPackageJson === 'function',
+    canListPersisted: typeof bridge?.listPersistedSafUrisJson === 'function',
+  };
+}
+
+export function pickWindowsDocumentViaBridge(): boolean {
+  const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+  if (typeof bridge?.pickWindowsPackageDocument !== 'function') return false;
+  try {
+    return Boolean(bridge.pickWindowsPackageDocument());
+  } catch {
+    return false;
+  }
+}
+
+export function pickSafFolderViaBridge(): boolean {
+  const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+  if (typeof bridge?.pickSafFolderTree !== 'function') return false;
+  try {
+    return Boolean(bridge.pickSafFolderTree());
+  } catch {
+    return false;
+  }
+}
+
+export function listPersistedSafUrisViaBridge(): PersistedSafUriEntry[] {
+  const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+  if (typeof bridge?.listPersistedSafUrisJson !== 'function') return [];
+  try {
+    const parsed = JSON.parse(bridge.listPersistedSafUrisJson());
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PersistedSafUriEntry =>
+        Boolean(item && typeof item.uri === 'string' && typeof item.name === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function listSafFolderEntriesViaBridge(treeUri: string): NativeSafFolderResult {
+  const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+  if (typeof bridge?.listSafFolderEntriesJson !== 'function') {
+    return {
+      ok: false,
+      status: 'error',
+      errorCode: 'BRIDGE_MISSING',
+      message: 'Akses file ditolak.',
+      reason: 'Bridge SAF folder belum tersedia pada host ini.',
+      entries: [],
+    };
+  }
+  try {
+    const parsed = JSON.parse(bridge.listSafFolderEntriesJson(treeUri)) as Partial<NativeSafFolderResult>;
+    return {
+      ok: Boolean(parsed.ok),
+      status: parsed.status ?? (parsed.ok ? 'granted' : 'error'),
+      treeUri: parsed.treeUri ?? treeUri,
+      treeLabel: parsed.treeLabel,
+      persisted: parsed.persisted,
+      errorCode: parsed.errorCode,
+      message:
+        parsed.message ||
+        (parsed.ok ? 'Folder berhasil dibuka.' : 'Akses file ditolak.'),
+      reason: parsed.reason,
+      entries: Array.isArray(parsed.entries) ? parsed.entries : [],
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 'error',
+      errorCode: 'IO_ERROR',
+      message: 'Akses file ditolak.',
+      reason: 'Respons daftar folder SAF tidak valid.',
+      entries: [],
+    };
+  }
+}
+
+export function stageWindowsPackageViaBridge(uriOrPath: string): SafStagingResult {
+  if (!hasSafeWindowsPackagePath(uriOrPath)) {
+    return {
+      ok: false,
+      status: 'error',
+      blockCode: 'PATH_UNSAFE',
+      message: 'Lokasi file tidak diizinkan.',
+      reasons: ['Path atau URI kosong, mengandung byte NUL, atau traversal direktori (..).'],
+      alternatives: ['Tekan tombol Pilih File untuk memilih ulang file melalui Android SAF.'],
+    };
+  }
+  const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+  if (typeof bridge?.stageWindowsPackageJson !== 'function') {
+    return {
+      ok: false,
+      status: 'unsupported',
+      blockCode: 'WEB_PREVIEW',
+      message: 'File siap dibuka.',
+      sourceUri: uriOrPath,
+      reasons: [],
+      alternatives: [],
+    };
+  }
+  try {
+    const raw = bridge.stageWindowsPackageJson(uriOrPath);
+    const parsed = JSON.parse(raw) as {
+      ok?: boolean;
+      status?: string;
+      blockCode?: string;
+      message?: string;
+      sourceUri?: string;
+      fileName?: string;
+      stagedPath?: string;
+      sizeBytes?: number;
+      sha256?: string | null;
+      reusedExisting?: boolean;
+      persisted?: boolean;
+      reasons?: string[];
+      alternatives?: string[];
+    };
+    const reasons = Array.isArray(parsed.reasons)
+      ? parsed.reasons.filter((r): r is string => typeof r === 'string')
+      : [];
+    const alternatives = Array.isArray(parsed.alternatives)
+      ? parsed.alternatives.filter((a): a is string => typeof a === 'string')
+      : [];
+    if (parsed.ok && parsed.stagedPath) {
+      return {
+        ok: true,
+        status: 'ready',
+        message: parsed.message || 'File siap dibuka.',
+        sourceUri: parsed.sourceUri ?? uriOrPath,
+        fileName: parsed.fileName,
+        stagedPath: parsed.stagedPath,
+        sizeBytes: typeof parsed.sizeBytes === 'number' ? parsed.sizeBytes : undefined,
+        sha256: parsed.sha256 ?? null,
+        reusedExisting: Boolean(parsed.reusedExisting),
+        persisted: Boolean(parsed.persisted),
+        reasons,
+        alternatives,
+      };
+    }
+    const blockCode = mapRawBlockCode(parsed.blockCode, reasons);
+    return {
+      ok: false,
+      status: parsed.status === 'cancelled' ? 'cancelled' : 'error',
+      blockCode,
+      message: parsed.message || defaultMessageForBlockCode(blockCode),
+      sourceUri: parsed.sourceUri ?? uriOrPath,
+      reasons: reasons.length > 0 ? reasons : [defaultMessageForBlockCode(blockCode)],
+      alternatives:
+        alternatives.length > 0 ? alternatives : defaultAlternativesForBlockCode(blockCode),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Gagal membaca respon staging SAF.';
+    return {
+      ok: false,
+      status: 'error',
+      blockCode: 'FILE_ACCESS_DENIED',
+      message: 'Akses file ditolak.',
+      sourceUri: uriOrPath,
+      reasons: [msg],
+      alternatives: defaultAlternativesForBlockCode('FILE_ACCESS_DENIED'),
+    };
+  }
+}
+
+export function cleanupStagedPackagesViaBridge(): number {
+  const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+  if (typeof bridge?.cleanupStagedWindowsPackages !== 'function') return 0;
+  try {
+    return Number(bridge.cleanupStagedWindowsPackages()) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function mapRawBlockCode(rawCode: string | undefined, reasons: string[]): WindowsBlockCode {
+  switch (rawCode) {
+    case 'MSIEXEC_UNAVAILABLE':
+      return 'MSIEXEC_UNAVAILABLE';
+    case 'MISSING_RUNTIME':
+      return 'MISSING_RUNTIME';
+    case 'ARCH_UNSUPPORTED':
+      return 'ARCH_UNSUPPORTED';
+    case 'FILE_ACCESS_DENIED':
+      return 'FILE_ACCESS_DENIED';
+    case 'FILE_NOT_FOUND':
+      return 'FILE_NOT_FOUND';
+    case 'INSUFFICIENT_STORAGE':
+      return 'INSUFFICIENT_STORAGE';
+    case 'PATH_UNSAFE':
+      return 'PATH_UNSAFE';
+    case 'INVALID_FORMAT':
+      return 'INVALID_FORMAT';
+    case 'CORRUPT_HEADER':
+      return 'CORRUPT_HEADER';
+    case 'DLL_NOT_EXECUTABLE':
+      return 'DLL_NOT_EXECUTABLE';
+    default: {
+      const joined = reasons.join(' ').toLowerCase();
+      if (joined.includes('msiexec')) return 'MSIEXEC_UNAVAILABLE';
+      if (
+        joined.includes('penyimpanan tidak cukup') ||
+        joined.includes('enospc') ||
+        joined.includes('no space left') ||
+        joined.includes('storage full')
+      ) {
+        return 'INSUFFICIENT_STORAGE';
+      }
+      if (joined.includes('tidak ditemukan') || joined.includes('not found')) return 'FILE_NOT_FOUND';
+      if (
+        joined.includes('izin') ||
+        joined.includes('permission') ||
+        joined.includes('akses file ditolak') ||
+        joined.includes('tidak dapat dibaca') ||
+        joined.includes('securityexception')
+      ) {
+        return 'FILE_ACCESS_DENIED';
+      }
+      if (joined.includes('32-bit') || joined.includes('arsitektur') || joined.includes('wow64')) {
+        return 'ARCH_UNSUPPORTED';
+      }
+      if (
+        joined.includes('wine') ||
+        joined.includes('box64') ||
+        joined.includes('box86') ||
+        joined.includes('komponen')
+      ) {
+        return 'MISSING_RUNTIME';
+      }
+      return 'RUNTIME_ERROR';
+    }
+  }
+}
+
+export function defaultMessageForBlockCode(code: WindowsBlockCode): string {
+  switch (code) {
+    case 'FILE_ACCESS_DENIED':
+      return 'Akses file ditolak.';
+    case 'FILE_NOT_FOUND':
+      return 'File tidak ditemukan.';
+    case 'INSUFFICIENT_STORAGE':
+      return 'Penyimpanan tidak cukup.';
+    case 'PATH_UNSAFE':
+      return 'Lokasi file tidak diizinkan.';
+    case 'INVALID_FORMAT':
+      return 'Format file tidak didukung.';
+    case 'CORRUPT_HEADER':
+      return 'Header file tidak valid.';
+    case 'DLL_NOT_EXECUTABLE':
+      return 'Library DLL tidak dapat dijalankan langsung.';
+    case 'MSIEXEC_UNAVAILABLE':
+      return 'Fitur msiexec belum tersedia pada runtime Wine.';
+    case 'MISSING_RUNTIME':
+      return 'Runtime Wine / Box64 belum siap.';
+    case 'ARCH_UNSUPPORTED':
+      return 'Arsitektur file tidak kompatibel dengan perangkat/runtime saat ini.';
+    default:
+      return 'Instalasi belum dapat dijalankan.';
+  }
+}
+
+export function defaultAlternativesForBlockCode(code: WindowsBlockCode): string[] {
+  switch (code) {
+    case 'FILE_ACCESS_DENIED':
+      return [
+        'Tekan tombol Pilih File untuk memilih file melalui Android SAF (ACTION_OPEN_DOCUMENT).',
+        'Tekan tombol Buka Folder untuk memilih folder Downloads dan menyimpan izin akses.',
+      ];
+    case 'FILE_NOT_FOUND':
+      return [
+        'Pastikan file belum dihapus atau dipindahkan.',
+        'Tekan tombol Pilih File untuk memilih kembali lokasi terbaru file.',
+      ];
+    case 'INSUFFICIENT_STORAGE':
+      return [
+        'Kosongkan ruang penyimpanan internal perangkat atau bersihkan file sementara.',
+        'Tekan Coba Lagi setelah ruang penyimpanan mencukupi.',
+      ];
+    default:
+      return ['Buka Runtime & Components untuk memeriksa kesiapan Wine, Box64/Box86, dan msiexec.'];
+  }
 }
 
 function bytesContainAscii(bytes: Uint8Array, needle: string): boolean {
@@ -1018,11 +1411,12 @@ export function executeWindowsPackageViaBridge(
     };
   }
 
+  const targetPackageRef = inspection.stagedPath || inspection.sourceUri || inspection.filePath;
   const runner =
     typeof bridge.installWindowsPackageJson === 'function'
-      ? () => bridge.installWindowsPackageJson!(inspection.filePath, installId, mode)
+      ? () => bridge.installWindowsPackageJson!(targetPackageRef, installId, mode)
       : typeof bridge.launchWindowsExe === 'function'
-        ? () => bridge.launchWindowsExe!(inspection.filePath)
+        ? () => bridge.launchWindowsExe!(targetPackageRef)
         : null;
 
   if (!runner) {
@@ -1153,40 +1547,7 @@ export function executeWindowsPackageViaBridge(
       };
     }
 
-    const resolvedBlockCode: WindowsBlockCode = (() => {
-      switch (parsed.blockCode) {
-        case 'MSIEXEC_UNAVAILABLE':
-          return 'MSIEXEC_UNAVAILABLE';
-        case 'MISSING_RUNTIME':
-          return 'MISSING_RUNTIME';
-        case 'ARCH_UNSUPPORTED':
-          return 'ARCH_UNSUPPORTED';
-        case 'FILE_ACCESS_DENIED':
-          return 'FILE_ACCESS_DENIED';
-        case 'FILE_NOT_FOUND':
-          return 'FILE_NOT_FOUND';
-        case 'PATH_UNSAFE':
-          return 'PATH_UNSAFE';
-        case 'INVALID_FORMAT':
-          return 'INVALID_FORMAT';
-        case 'CORRUPT_HEADER':
-          return 'CORRUPT_HEADER';
-        case 'DLL_NOT_EXECUTABLE':
-          return 'DLL_NOT_EXECUTABLE';
-        default: {
-          const joined = reasons.join(' ').toLowerCase();
-          if (joined.includes('msiexec')) return 'MSIEXEC_UNAVAILABLE';
-          if (joined.includes('tidak ditemukan')) return 'FILE_NOT_FOUND';
-          if (joined.includes('izin') || joined.includes('permission') || joined.includes('tidak dapat dibaca'))
-            return 'FILE_ACCESS_DENIED';
-          if (joined.includes('32-bit') || joined.includes('arsitektur') || joined.includes('wow64'))
-            return 'ARCH_UNSUPPORTED';
-          if (joined.includes('wine') || joined.includes('box64') || joined.includes('box86') || joined.includes('komponen'))
-            return 'MISSING_RUNTIME';
-          return 'RUNTIME_ERROR';
-        }
-      }
-    })();
+    const resolvedBlockCode: WindowsBlockCode = mapRawBlockCode(parsed.blockCode, reasons);
 
     const specificPhaseLabel = (() => {
       switch (resolvedBlockCode) {
@@ -1197,9 +1558,11 @@ export function executeWindowsPackageViaBridge(
         case 'ARCH_UNSUPPORTED':
           return 'Arsitektur Tidak Didukung';
         case 'FILE_ACCESS_DENIED':
-          return 'Izin Akses File Ditolak';
+          return 'Akses file ditolak.';
         case 'FILE_NOT_FOUND':
-          return 'File Tidak Ditemukan';
+          return 'File tidak ditemukan.';
+        case 'INSUFFICIENT_STORAGE':
+          return 'Penyimpanan tidak cukup.';
         case 'PATH_UNSAFE':
           return 'Lokasi File Tidak Diizinkan';
         case 'INVALID_FORMAT':
@@ -1219,17 +1582,16 @@ export function executeWindowsPackageViaBridge(
       blockCode: resolvedBlockCode,
       phaseLabel: specificPhaseLabel,
       message:
-        reasons[0] ||
-        'Proses tidak dapat dijalankan karena persyaratan runtime atau file belum terpenuhi.',
+        reasons[0] || defaultMessageForBlockCode(resolvedBlockCode),
       logs,
       errorReasons:
         reasons.length > 0
           ? reasons
-          : ['Komponen runtime yang diperlukan untuk paket ini belum tersedia atau belum tervalidasi.'],
+          : [defaultMessageForBlockCode(resolvedBlockCode)],
       alternatives:
         alts.length > 0
           ? alts
-          : ['Buka Runtime & Components untuk memeriksa kesiapan Wine, Box64/Box86, dan msiexec.'],
+          : defaultAlternativesForBlockCode(resolvedBlockCode),
       startedAtMs,
       finishedAtMs: Date.now(),
     };

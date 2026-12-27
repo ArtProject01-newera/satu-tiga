@@ -4,14 +4,22 @@ import { buildSyntheticPeBytesForTest } from './peInspector';
 import { buildSyntheticMsiBytesForTest } from './msiInspector';
 import {
   cancelWindowsPackageExecution,
+  defaultMessageForBlockCode,
   executeWindowsPackageViaBridge,
+  getNativeSafBridgeCapabilities,
   hasSafeWindowsPackagePath,
   inspectWindowsPackageBytes,
   isWindowsExecutableFileName,
+  listPersistedSafUrisViaBridge,
+  listSafFolderEntriesViaBridge,
   loadInstalledWindowsApps,
   markInstalledWindowsAppLaunched,
+  pickSafFolderViaBridge,
+  pickWindowsDocumentViaBridge,
   probeWindowsRuntimeAvailability,
   removeInstalledWindowsApp,
+  sanitizeWindowsPackageFileName,
+  stageWindowsPackageViaBridge,
   type WindowsRuntimeAvailability,
 } from './windowsInstaller';
 
@@ -466,3 +474,221 @@ test('bridge blocked responses map blockCode to specific phase labels instead of
     (globalThis as { window?: unknown }).window = prevWindow;
   }
 });
+
+test('SAF scenario 1 & 2: opening EXE from Downloads and another folder via ContentResolver staging', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    const downloadsUri = 'content://com.android.providers.downloads.documents/document/msf%3A42';
+    const customTreeUri = 'content://com.android.externalstorage.documents/tree/primary%3AGames';
+    const customDocUri =
+      'content://com.android.externalstorage.documents/tree/primary%3AGames/document/primary%3AGames%2Fsetup.exe';
+    const launchedPaths: string[] = [];
+
+    (globalThis as { window?: unknown }).window = {
+      NexoraAndroidBridge: {
+        pickWindowsPackageDocument: () => true,
+        pickSafFolderTree: () => true,
+        listSafFolderEntriesJson: (treeUri: string) =>
+          JSON.stringify({
+            ok: true,
+            status: 'granted',
+            treeUri,
+            treeLabel: 'Games',
+            persisted: true,
+            message: 'Folder berhasil dibuka.',
+            entries: [
+              {
+                name: 'setup.exe',
+                uri: customDocUri,
+                isDirectory: false,
+                sizeBytes: 2048,
+                lastModifiedMs: 1700000000000,
+                mimeType: 'application/octet-stream',
+                extension: 'exe',
+                isApk: false,
+                isWindowsPackage: true,
+              },
+            ],
+          }),
+        stageWindowsPackageJson: (uri: string) =>
+          JSON.stringify({
+            ok: true,
+            status: 'ready',
+            message: 'File siap dibuka.',
+            sourceUri: uri,
+            fileName: uri === downloadsUri ? 'AppInstaller.exe' : 'setup.exe',
+            stagedPath:
+              uri === downloadsUri
+                ? '/data/user/0/com.nexora.desktop/files/windows_staged/AppInstaller_abc123.exe'
+                : '/data/user/0/com.nexora.desktop/files/windows_staged/setup_def456.exe',
+            sizeBytes: 2048,
+            sha256: 'deadbeef',
+            reusedExisting: false,
+            persisted: true,
+          }),
+        installWindowsPackageJson: (path: string) => {
+          launchedPaths.push(path);
+          return JSON.stringify({
+            status: 'running',
+            pid: 9912,
+            message: 'Berjalan melalui Box64 + Wine.',
+          });
+        },
+      },
+    };
+
+    const caps = getNativeSafBridgeCapabilities();
+    assert.equal(caps.canPickDocument, true);
+    assert.equal(caps.canPickFolder, true);
+    assert.equal(caps.canStageDocument, true);
+    assert.equal(pickWindowsDocumentViaBridge(), true);
+    assert.equal(pickSafFolderViaBridge(), true);
+
+    // Scenario 1: EXE from Downloads via SAF content:// URI
+    const stagedDl = stageWindowsPackageViaBridge(downloadsUri);
+    assert.equal(stagedDl.ok, true);
+    assert.equal(stagedDl.message, 'File siap dibuka.');
+    const pe = buildSyntheticPeBytesForTest(0x8664, 0x020b, 2, false);
+    const dlInfo = {
+      ...inspectWindowsPackageBytes('AppInstaller.exe', pe.length, pe, downloadsUri, makeReadyRuntime()),
+      sourceUri: downloadsUri,
+      stagedPath: stagedDl.stagedPath,
+    };
+    const dlExec = executeWindowsPackageViaBridge(dlInfo, 'run', 'dl-1');
+    assert.equal(dlExec.status, 'running');
+    assert.equal(launchedPaths[0], stagedDl.stagedPath);
+
+    // Scenario 2: EXE from another folder via SAF tree URI
+    const folder = listSafFolderEntriesViaBridge(customTreeUri);
+    assert.equal(folder.ok, true);
+    assert.equal(folder.entries.length, 1);
+    assert.equal(folder.entries[0].uri, customDocUri);
+    const stagedOther = stageWindowsPackageViaBridge(folder.entries[0].uri);
+    assert.equal(stagedOther.ok, true);
+    assert.equal(stagedOther.persisted, true);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test('SAF scenario 3: long filenames (>255 UTF-8 bytes) are safely shortened preserving extension and uniqueness', () => {
+  const longBase = 'Aplikasi_Windows_Super_Panjang_'.repeat(12);
+  const longName = `${longBase}v1.0.exe`;
+  assert.ok(new TextEncoder().encode(longName).byteLength > 255);
+
+  const shortA = sanitizeWindowsPackageFileName(longName, 'hashA1');
+  const shortB = sanitizeWindowsPackageFileName(longName, 'hashB2');
+  assert.ok(new TextEncoder().encode(shortA).byteLength <= 180);
+  assert.ok(shortA.endsWith('.exe'));
+  assert.ok(shortB.endsWith('.exe'));
+  assert.notEqual(shortA, shortB);
+
+  // Also handles multibyte UTF-8 characters without exceeding byte cap
+  const unicodeName = `${'ゲーム'.repeat(60)}.msi`;
+  const shortUnicode = sanitizeWindowsPackageFileName(unicodeName, 'u9');
+  assert.ok(new TextEncoder().encode(shortUnicode).byteLength <= 180);
+  assert.ok(shortUnicode.endsWith('.msi'));
+});
+
+test('SAF scenario 4, 5, 6, 7 & 8: insufficient storage, cancelled picker, revoked permission, and persisted reopen after restart', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    const uriRevoked = 'content://com.android.externalstorage.documents/document/primary%3ADownload%2Frevoked.exe';
+    const uriLarge = 'content://com.android.externalstorage.documents/document/primary%3ADownload%2Fhuge.exe';
+    const uriPersisted = 'content://com.android.externalstorage.documents/document/primary%3ADownload%2Fsaved.exe';
+
+    (globalThis as { window?: unknown }).window = {
+      NexoraAndroidBridge: {
+        stageWindowsPackageJson: (uri: string) => {
+          if (uri === uriLarge) {
+            return JSON.stringify({
+              ok: false,
+              status: 'error',
+              blockCode: 'INSUFFICIENT_STORAGE',
+              message: 'Penyimpanan tidak cukup.',
+              reasons: ['Ukuran file 4096 MB melebihi ruang bebas 120 MB.'],
+              alternatives: ['Bebaskan ruang penyimpanan internal perangkat lalu tekan Coba Lagi.'],
+            });
+          }
+          if (uri === uriRevoked) {
+            return JSON.stringify({
+              ok: false,
+              status: 'error',
+              blockCode: 'FILE_ACCESS_DENIED',
+              message: 'Akses file ditolak.',
+              reasons: ['SecurityException: permission revoked'],
+              alternatives: ['Pilih ulang file melalui tombol Pilih File.'],
+            });
+          }
+          if (uri === uriPersisted) {
+            return JSON.stringify({
+              ok: true,
+              status: 'ready',
+              message: 'File siap dibuka.',
+              sourceUri: uriPersisted,
+              fileName: 'saved.exe',
+              stagedPath: '/data/user/0/com.nexora.desktop/files/windows_staged/saved_999.exe',
+              sizeBytes: 4096,
+              reusedExisting: true,
+              persisted: true,
+            });
+          }
+          return JSON.stringify({
+            ok: false,
+            status: 'cancelled',
+            message: 'Pemilihan file dibatalkan.',
+          });
+        },
+        listPersistedSafUrisJson: () =>
+          JSON.stringify([
+            {
+              uri: uriPersisted,
+              name: 'saved.exe',
+              isDirectory: false,
+              sizeBytes: 4096,
+              accessible: true,
+            },
+            {
+              uri: uriRevoked,
+              name: 'revoked.exe',
+              isDirectory: false,
+              sizeBytes: 0,
+              accessible: false,
+            },
+          ]),
+      },
+    };
+
+    // Scenarios 4 & 7: large file / storage nearly full
+    const largeRes = stageWindowsPackageViaBridge(uriLarge);
+    assert.equal(largeRes.ok, false);
+    assert.equal(largeRes.blockCode, 'INSUFFICIENT_STORAGE');
+    assert.equal(largeRes.message, 'Penyimpanan tidak cukup.');
+    assert.equal(defaultMessageForBlockCode('INSUFFICIENT_STORAGE'), 'Penyimpanan tidak cukup.');
+
+    // Scenario 5: cancelled selection
+    const cancelRes = stageWindowsPackageViaBridge('content://cancelled/doc');
+    assert.equal(cancelRes.ok, false);
+    assert.equal(cancelRes.status, 'cancelled');
+
+    // Scenario 6: revoked permission (SecurityException)
+    const revokedRes = stageWindowsPackageViaBridge(uriRevoked);
+    assert.equal(revokedRes.ok, false);
+    assert.equal(revokedRes.blockCode, 'FILE_ACCESS_DENIED');
+    assert.equal(revokedRes.message, 'Akses file ditolak.');
+
+    // Scenario 8: reopen persisted SAF URI after restart without duplicating staged file
+    const persisted = listPersistedSafUrisViaBridge();
+    assert.equal(persisted.length, 2);
+    assert.equal(persisted[0].accessible, true);
+    assert.equal(persisted[1].accessible, false);
+    const reopen = stageWindowsPackageViaBridge(persisted[0].uri);
+    assert.equal(reopen.ok, true);
+    assert.equal(reopen.reusedExisting, true);
+    assert.equal(reopen.persisted, true);
+    assert.equal(reopen.message, 'File siap dibuka.');
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+

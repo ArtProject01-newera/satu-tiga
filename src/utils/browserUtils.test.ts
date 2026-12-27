@@ -7,7 +7,13 @@ import {
   BROWSER_HISTORY_URL,
   BROWSER_NEWTAB_URL,
   BROWSER_SETTINGS_URL,
+  DEFAULT_BROWSER_PREFS,
+  DEFAULT_DESKTOP_USER_AGENT,
+  DEFAULT_DESKTOP_VIEWPORT_WIDTH,
+  DESKTOP_COMPAT_SITES,
   buildSearchUrl,
+  clampBrowserZoomPercent,
+  clampDesktopViewportWidth,
   extractDomainLabel,
   formatDownloadBytes,
   getFaviconUrl,
@@ -15,6 +21,7 @@ import {
   isSecureHttpsUrl,
   normalizeExternalUrl,
   resolveAddressBarInput,
+  rewriteUrlForDesktopMode,
 } from './browserUtils';
 
 test('legacy nexora://portal/home resolves to real New Tab page', () => {
@@ -107,3 +114,64 @@ test('domain labels, favicons, and download byte formatting work cleanly', () =>
   assert.equal(formatDownloadBytes(2048), '2.0 KB');
   assert.equal(formatDownloadBytes(1048576 * 5.5), '5.5 MB');
 });
+
+test('desktop mode defaults use Chrome Windows 11 UA and >=1280px viewport width', () => {
+  assert.equal(DEFAULT_BROWSER_PREFS.desktopMode, true);
+  assert.equal(DEFAULT_BROWSER_PREFS.forceDesktopUserAgent, true);
+  assert.equal(DEFAULT_BROWSER_PREFS.desktopViewportWidth, 1280);
+  assert.equal(DEFAULT_BROWSER_PREFS.defaultZoomPercent, 100);
+  assert.equal(DEFAULT_DESKTOP_VIEWPORT_WIDTH, 1280);
+
+  assert.ok(DEFAULT_DESKTOP_USER_AGENT.includes('Windows NT 10.0; Win64; x64'));
+  assert.ok(DEFAULT_DESKTOP_USER_AGENT.includes('Chrome/131.0.0.0'));
+  assert.ok(!/Android|Mobile/i.test(DEFAULT_DESKTOP_USER_AGENT));
+
+  assert.equal(clampDesktopViewportWidth(360), 1280);
+  assert.equal(clampDesktopViewportWidth(1440), 1440);
+  assert.equal(clampDesktopViewportWidth(9999), 2560);
+  assert.equal(clampBrowserZoomPercent(20), 50);
+  assert.equal(clampBrowserZoomPercent(125), 125);
+  assert.equal(clampBrowserZoomPercent(400), 200);
+});
+
+test('mobile subdomains rewrite cleanly to desktop hosts when Desktop Mode is ON', () => {
+  assert.equal(
+    rewriteUrlForDesktopMode('https://m.youtube.com/watch?v=abc&app=m', true),
+    'https://www.youtube.com/watch?v=abc&persist_app=0'
+  );
+  assert.equal(
+    rewriteUrlForDesktopMode('https://m.youtube.com/watch?v=abc', false),
+    'https://m.youtube.com/watch?v=abc'
+  );
+  assert.equal(
+    rewriteUrlForDesktopMode('https://m.facebook.com/nexora', true),
+    'https://www.facebook.com/nexora'
+  );
+  assert.equal(
+    rewriteUrlForDesktopMode('https://id.m.wikipedia.org/wiki/Android', true),
+    'https://id.wikipedia.org/wiki/Android'
+  );
+  assert.equal(
+    rewriteUrlForDesktopMode('https://github.com/ArtProject01-newera/satu-tiga', true),
+    'https://github.com/ArtProject01-newera/satu-tiga'
+  );
+});
+
+test('all 7 required desktop compatibility websites are listed and valid HTTPS URLs', () => {
+  const labels = DESKTOP_COMPAT_SITES.map((s) => s.label);
+  for (const expected of [
+    'YouTube Desktop',
+    'Google Search Desktop',
+    'Gmail Desktop',
+    'Facebook Desktop',
+    'Discord Web',
+    'GitHub Desktop',
+    'Wikipedia Desktop',
+  ]) {
+    assert.ok(labels.includes(expected), `Missing compatibility site: ${expected}`);
+  }
+  for (const site of DESKTOP_COMPAT_SITES) {
+    assert.ok(site.url.startsWith('https://'), `${site.label} must use HTTPS`);
+  }
+});
+

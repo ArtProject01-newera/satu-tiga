@@ -1,0 +1,441 @@
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Pause,
+  Play,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import {
+  formatBytes,
+  formatSpeed,
+  type OtaAppInfo,
+  type OtaChannel,
+  type OtaEventPayload,
+  type OtaPhase,
+  type OtaUpdateMetadata,
+} from '../utils/otaUpdateEngine';
+
+export interface OtaModalProps {
+  isOpen: boolean;
+  language: 'id' | 'en';
+  appInfo: OtaAppInfo;
+  channel: OtaChannel;
+  phase: OtaPhase;
+  update: OtaUpdateMetadata | null;
+  progress: {
+    downloadedBytes: number;
+    totalBytes: number;
+    percent: number;
+    speedBytesPerSec: number;
+  };
+  statusMessage: string;
+  recoveryHint?: string;
+  errorCode?: string;
+  onUpdateNow: () => void;
+  onPause: () => void;
+  onResume: () => void;
+  onCancelDownload: () => void;
+  onRetry: () => void;
+  onLater: () => void;
+  onCheckAgain: () => void;
+  onOpenUnknownAppsSettings: () => void;
+  onClose: () => void;
+}
+
+export function getInstallStatusLabel(
+  phase: OtaPhase,
+  isId: boolean,
+  event?: Pick<OtaEventPayload, 'errorCode'>
+): string {
+  switch (phase) {
+    case 'checking':
+      return isId ? 'Memeriksa pembaruan...' : 'Checking for updates...';
+    case 'up_to_date':
+      return isId ? 'Sudah versi terbaru' : 'Up to date';
+    case 'update_available':
+      return isId ? 'Siap diunduh' : 'Ready to download';
+    case 'downloading':
+      return isId ? 'Mengunduh APK di latar belakang...' : 'Downloading APK in background...';
+    case 'paused':
+      return isId ? 'Unduhan dijeda' : 'Download paused';
+    case 'cancelled':
+      return isId ? 'Unduhan dibatalkan' : 'Download cancelled';
+    case 'downloaded':
+      return isId ? 'Unduhan selesai' : 'Download complete';
+    case 'verifying':
+      return isId
+        ? 'Memverifikasi SHA-256 & tanda tangan digital...'
+        : 'Verifying SHA-256 & signing certificate...';
+    case 'verified':
+      return isId ? 'Verifikasi keamanan lolos' : 'Security verification passed';
+    case 'permission_required':
+      return isId ? 'Perlu izin Install Unknown Apps' : 'Install Unknown Apps permission required';
+    case 'awaiting_confirmation':
+      return isId
+        ? 'Menunggu konfirmasi dialog resmi Android'
+        : 'Awaiting official Android install confirmation';
+    case 'installing':
+      return isId ? 'Memasang pembaruan...' : 'Installing update...';
+    case 'installed':
+      return isId
+        ? 'Pembaruan berhasil dipasang (data pengguna aman)'
+        : 'Update installed (user data preserved)';
+    case 'install_cancelled':
+      return isId ? 'Instalasi dibatalkan oleh pengguna' : 'Installation cancelled by user';
+    case 'install_failed':
+      return isId ? 'Pemasangan gagal' : 'Installation failed';
+    case 'error':
+      if (event?.errorCode === 'SHA256_MISMATCH') {
+        return isId ? 'SHA-256 tidak cocok (file ditolak)' : 'SHA-256 mismatch (rejected)';
+      }
+      if (event?.errorCode === 'SIGNATURE_MISMATCH') {
+        return isId ? 'Tanda tangan APK berbeda (ditolak)' : 'Signing certificate mismatch (rejected)';
+      }
+      if (event?.errorCode === 'INSUFFICIENT_STORAGE') {
+        return isId ? 'Penyimpanan tidak cukup' : 'Insufficient storage';
+      }
+      if (event?.errorCode === 'OFFLINE') {
+        return isId ? 'Tidak ada koneksi internet' : 'No internet connection';
+      }
+      return isId ? 'Terjadi kendala pembaruan' : 'Update error';
+    default:
+      return isId ? 'Menunggu tindakan' : 'Idle';
+  }
+}
+
+export function OtaUpdateModal({
+  isOpen,
+  language,
+  appInfo,
+  channel,
+  phase,
+  update,
+  progress,
+  statusMessage,
+  recoveryHint,
+  errorCode,
+  onUpdateNow,
+  onPause,
+  onResume,
+  onCancelDownload,
+  onRetry,
+  onLater,
+  onCheckAgain,
+  onOpenUnknownAppsSettings,
+  onClose,
+}: OtaModalProps) {
+  if (!isOpen) return null;
+  const isId = language === 'id';
+  const isMandatory = Boolean(update?.mandatory);
+  const isBusy =
+    phase === 'checking' ||
+    phase === 'downloading' ||
+    phase === 'verifying' ||
+    phase === 'installing';
+  const isErrorState =
+    phase === 'error' || phase === 'install_failed' || phase === 'install_cancelled';
+  const showProgressBar =
+    phase === 'downloading' ||
+    phase === 'paused' ||
+    phase === 'downloaded' ||
+    phase === 'verifying' ||
+    phase === 'verified' ||
+    phase === 'awaiting_confirmation' ||
+    phase === 'installing';
+
+  const statusLabel = getInstallStatusLabel(phase, isId, {
+    errorCode: errorCode as OtaEventPayload['errorCode'],
+  });
+  const totalLabel = update?.sizeBytes
+    ? formatBytes(update.sizeBytes)
+    : progress.totalBytes > 0
+      ? formatBytes(progress.totalBytes)
+      : '—';
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="NEXORA Update Available"
+      onClick={() => {
+        if (!isMandatory && !isBusy) onClose();
+      }}
+      className="fixed inset-0 z-[9850] bg-slate-950/60 backdrop-blur-md flex items-center justify-center p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-[520px] max-h-[90vh] overflow-y-auto rounded-3xl nexora-glass border border-white/25 dark:border-sky-300/25 shadow-2xl p-5 sm:p-6 text-slate-900 dark:text-slate-100 animate-nexora-pop"
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-sky-500 to-blue-600 text-white flex items-center justify-center shadow-lg shrink-0">
+              {phase === 'installed' || phase === 'up_to_date' ? (
+                <CheckCircle2 className="w-5.5 h-5.5" />
+              ) : isErrorState ? (
+                <AlertTriangle className="w-5.5 h-5.5" />
+              ) : (
+                <Sparkles className="w-5.5 h-5.5" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-bold leading-tight text-slate-900 dark:text-white">
+                {phase === 'up_to_date'
+                  ? isId
+                    ? 'NEXORA Sudah Versi Terbaru'
+                    : 'NEXORA Is Up to Date'
+                  : phase === 'installed'
+                    ? isId
+                      ? 'NEXORA Berhasil Diperbarui'
+                      : 'NEXORA Update Installed'
+                    : 'NEXORA Update Available'}
+              </h2>
+              <p className="text-[11.5px] text-slate-600 dark:text-slate-300 mt-0.5">
+                {channel === 'beta' ? 'Beta Channel' : 'Stable Channel'} · GitHub Releases
+                {isMandatory ? (isId ? ' · Pembaruan Wajib' : ' · Mandatory') : ''}
+              </p>
+            </div>
+          </div>
+
+          {!isMandatory && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={isId ? 'Tutup dialog pembaruan' : 'Close update dialog'}
+              className="w-8 h-8 rounded-full bg-slate-900/10 dark:bg-white/10 hover:bg-rose-500/20 flex items-center justify-center text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
+        {/* Version Comparison & Size Cards */}
+        <div className="mt-4 grid grid-cols-3 gap-2.5 text-xs">
+          <div className="rounded-2xl bg-white/55 dark:bg-slate-900/50 border border-slate-200/70 dark:border-white/10 p-3">
+            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+              Current Version
+            </div>
+            <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5 truncate">
+              {appInfo.versionName}
+            </div>
+            <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+              code {appInfo.versionCode}
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-sky-500/10 dark:bg-sky-400/10 border border-sky-400/30 p-3">
+            <div className="text-[10.5px] text-sky-700 dark:text-sky-300">
+              Latest Version
+            </div>
+            <div className="font-mono font-semibold text-sky-900 dark:text-sky-100 mt-0.5 truncate">
+              {update?.versionName ?? appInfo.versionName}
+            </div>
+            <div className="text-[10px] font-mono text-sky-700/80 dark:text-sky-300/80">
+              code {update?.versionCode ?? appInfo.versionCode}
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-white/55 dark:bg-slate-900/50 border border-slate-200/70 dark:border-white/10 p-3">
+            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+              Ukuran APK
+            </div>
+            <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5 truncate">
+              {totalLabel}
+            </div>
+            <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+              {update?.selectedAbi ?? appInfo.primaryAbi}
+            </div>
+          </div>
+        </div>
+
+        {/* Changelog */}
+        {update && update.changelog.length > 0 && (
+          <div className="mt-4 rounded-2xl bg-white/55 dark:bg-slate-900/45 border border-slate-200/70 dark:border-white/10 p-3.5">
+            <div className="text-xs font-semibold text-slate-900 dark:text-white mb-2">
+              Changelog
+            </div>
+            <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-200">
+              {update.changelog.map((line, idx) => (
+                <li key={`${idx}-${line.slice(0, 12)}`} className="flex items-start gap-2">
+                  <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-sky-500 shrink-0" />
+                  <span className="leading-relaxed">{line}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* Download Progress */}
+        {showProgressBar && (
+          <div className="mt-4 rounded-2xl bg-white/60 dark:bg-slate-900/55 border border-slate-200/70 dark:border-white/10 p-3.5 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-slate-900 dark:text-white">
+                Progress Download
+              </span>
+              <span className="font-mono tabular-nums font-semibold text-sky-600 dark:text-sky-300">
+                {Math.min(100, Math.max(0, Math.round(progress.percent)))}%
+              </span>
+            </div>
+            <div className="h-2.5 w-full rounded-full bg-slate-200/80 dark:bg-white/10 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-sky-500 to-blue-600 transition-all duration-200"
+                style={{ width: `${Math.min(100, Math.max(0, progress.percent))}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+              <span>
+                {formatBytes(progress.downloadedBytes)} /{' '}
+                {progress.totalBytes > 0 ? formatBytes(progress.totalBytes) : totalLabel}
+              </span>
+              <span>
+                {phase === 'downloading' ? formatSpeed(progress.speedBytesPerSec) : '—'}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Installation & Security Verification Status */}
+        <div
+          className={`mt-4 rounded-2xl border p-3.5 text-xs space-y-1.5 ${
+            isErrorState
+              ? 'bg-rose-500/10 border-rose-400/35 text-rose-950 dark:text-rose-100'
+              : phase === 'permission_required'
+                ? 'bg-amber-500/10 border-amber-400/35 text-amber-950 dark:text-amber-100'
+                : phase === 'installed' || phase === 'verified' || phase === 'up_to_date'
+                  ? 'bg-emerald-500/10 border-emerald-400/35 text-emerald-950 dark:text-emerald-100'
+                  : 'bg-sky-500/10 border-sky-400/30 text-sky-950 dark:text-sky-100'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 font-semibold">
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              Status Instalasi: {statusLabel}
+            </span>
+          </div>
+          {statusMessage && <p className="text-[11.5px] leading-relaxed">{statusMessage}</p>}
+          {recoveryHint && (
+            <p className="text-[11px] opacity-85 leading-relaxed">{recoveryHint}</p>
+          )}
+          {update?.sha256 && (
+            <div className="pt-1 text-[10px] font-mono opacity-80 truncate">
+              SHA-256: {update.sha256}
+            </div>
+          )}
+        </div>
+
+        {/* Non-native preview honesty note */}
+        {!appInfo.isNativeAndroid && (
+          <p className="mt-3 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+            {isId
+              ? 'Mode preview web memeriksa metadata rilis GitHub secara langsung. Unduhan APK latar belakang, verifikasi tanda tangan, dan instalasi PackageInstaller dijalankan penuh di APK Android 10+.'
+              : 'Web preview checks live GitHub Release metadata. Background APK download, signing certificate verification, and PackageInstaller confirmation execute natively on Android 10+ APKs.'}
+          </p>
+        )}
+
+        {/* Action Buttons */}
+        <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+          {phase === 'downloading' && (
+            <>
+              <button
+                type="button"
+                onClick={onPause}
+                className="h-9 px-3.5 rounded-xl border border-slate-300 dark:border-white/20 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Pause className="w-3.5 h-3.5" />
+                Pause
+              </button>
+              <button
+                type="button"
+                onClick={onCancelDownload}
+                className="h-9 px-3.5 rounded-xl border border-rose-400/40 text-rose-700 dark:text-rose-200 hover:bg-rose-500/15 text-xs font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+            </>
+          )}
+
+          {phase === 'paused' && (
+            <>
+              <button
+                type="button"
+                onClick={onCancelDownload}
+                className="h-9 px-3.5 rounded-xl border border-slate-300 dark:border-white/20 hover:bg-white/15 text-xs font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={onResume}
+                className="h-9 px-4 rounded-xl nexora-accent-btn text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" />
+                Resume
+              </button>
+            </>
+          )}
+
+          {phase === 'permission_required' && (
+            <button
+              type="button"
+              onClick={onOpenUnknownAppsSettings}
+              className="h-9 px-4 rounded-xl nexora-accent-btn text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              {isId ? 'Izinkan Sumber Tidak Dikenal' : 'Allow Unknown Apps'}
+            </button>
+          )}
+
+          {!isMandatory && phase !== 'downloading' && phase !== 'paused' && (
+            <button
+              type="button"
+              onClick={onLater}
+              className="h-9 px-3.5 rounded-xl border border-slate-300 dark:border-white/20 hover:bg-white/15 text-xs font-medium cursor-pointer"
+            >
+              Later
+            </button>
+          )}
+
+          {phase !== 'downloading' && phase !== 'paused' && (
+            <button
+              type="button"
+              onClick={onCheckAgain}
+              disabled={phase === 'checking'}
+              className="h-9 px-3.5 rounded-xl border border-sky-400/40 text-sky-700 dark:text-sky-200 hover:bg-sky-500/15 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${phase === 'checking' ? 'animate-spin' : ''}`} />
+              Check Again
+            </button>
+          )}
+
+          {(phase === 'update_available' || phase === 'install_cancelled' || phase === 'cancelled') &&
+            update && (
+              <button
+                type="button"
+                onClick={onUpdateNow}
+                className="h-9 px-4 rounded-xl nexora-accent-btn text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Update Now
+              </button>
+            )}
+
+          {(phase === 'error' || phase === 'install_failed') && update && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="h-9 px-4 rounded-xl nexora-accent-btn text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Retry
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

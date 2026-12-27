@@ -1,0 +1,1150 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BatteryCharging,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Disc3,
+  FolderOpen,
+  Gamepad2,
+  Hand,
+  Heart,
+  Home,
+  Keyboard,
+  Layers,
+  Library,
+  MonitorCog,
+  Play,
+  RefreshCw,
+  Search,
+  Settings2,
+  ShieldCheck,
+  Star,
+  User,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import type { AppId } from '../../data/types';
+import {
+  detectDuplicatePspGames,
+  formatFileSizeBytes,
+  formatLastPlayed,
+  formatPlaytimeMinutes,
+  hashAccentHue,
+  loadPpssppSettings,
+  loadPsControllerProfile,
+  loadPsHubLibrary,
+  parsePpssppStatusJson,
+  parsePsHubScanEventJson,
+  PPSSPP_PRESETS,
+  savePpssppSettings,
+  savePsControllerProfile,
+  savePsHubLibrary,
+  scanBrowserFilesForPspGames,
+  type PpssppPresetId,
+  type PpssppSettingsConfig,
+  type PpssppStatus,
+  type PsControllerProfile,
+  type PsHubScanSummary,
+  type PsInputMode,
+  type PspGameEntry,
+  type PspGameFormat,
+} from '../../utils/psHubEngine';
+import { PsHubCoverTile, PsHubHeroBackdrop } from './pshub/PsHubArt';
+import {
+  PsHubControllerPanel,
+  PsHubScannerPanel,
+  PsHubSettingsPanel,
+} from './pshub/PsHubPanels';
+
+type HubNavTab = 'home' | 'library' | 'favorites' | 'recent' | 'scanner' | 'controller' | 'settings';
+type LibraryFilter = 'all' | 'recent' | 'favorites' | 'installed' | 'psp';
+type LibrarySort = 'title' | 'recent' | 'playtime' | 'size';
+
+interface PlaystationHubAppProps {
+  batteryPercent: number | null;
+  batteryCharging: boolean;
+  onNotify?: (title: string, message: string) => void;
+  onLaunchApp?: (appId: AppId) => void;
+  onOpenSettings?: () => void;
+}
+
+const LEFT_RAIL_ITEMS: Array<{ id: HubNavTab; label: string; icon: typeof Disc3 }> = [
+  { id: 'home', label: 'PSP Collection', icon: Disc3 },
+  { id: 'library', label: 'Game Hub', icon: Library },
+  { id: 'favorites', label: 'Favorites', icon: Star },
+  { id: 'recent', label: 'Recently Played', icon: Clock },
+  { id: 'scanner', label: 'Game Scanner', icon: FolderOpen },
+];
+
+export function PlaystationHubApp({
+  batteryPercent,
+  batteryCharging,
+  onNotify,
+  onLaunchApp,
+  onOpenSettings,
+}: PlaystationHubAppProps) {
+  const [tab, setTab] = useState<HubNavTab>('home');
+  const [games, setGames] = useState<PspGameEntry[]>(() => loadPsHubLibrary());
+  const [selectedId, setSelectedId] = useState<string | null>(() => loadPsHubLibrary()[0]?.id ?? null);
+  const [detailGameId, setDetailGameId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>('all');
+  const [librarySort, setLibrarySort] = useState<LibrarySort>('title');
+  const [settings, setSettings] = useState<PpssppSettingsConfig>(() => loadPpssppSettings());
+  const [controllerProfile, setControllerProfile] = useState<PsControllerProfile>(() =>
+    loadPsControllerProfile()
+  );
+  const [ppssppStatus, setPpssppStatus] = useState<PpssppStatus>(() =>
+    parsePpssppStatusJson('{"installed":false}')
+  );
+  const [lastScan, setLastScan] = useState<PsHubScanSummary | null>(null);
+  const [isScanning, setIsScanning] = useState(false);
+  const [connectedGamepads, setConnectedGamepads] = useState<string[]>([]);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [uiFps, setUiFps] = useState<number | null>(null);
+  const [clockText, setClockText] = useState(() =>
+    new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
+  );
+
+  // Launch transition & In-App Gaming Overlay
+  const [launchingGame, setLaunchingGame] = useState<PspGameEntry | null>(null);
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  const [sessionStartMs, setSessionStartMs] = useState<number | null>(null);
+  const [sessionElapsedSec, setSessionElapsedSec] = useState(0);
+
+  const carouselRef = useRef<HTMLDivElement | null>(null);
+
+  const notify = useCallback(
+    (title: string, msg: string) => onNotify?.(title, msg),
+    [onNotify]
+  );
+
+  // Check real PPSSPP status & listen for Android SAF scan events
+  const refreshPpssppStatus = useCallback(() => {
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge && typeof bridge.pshubGetPpssppStatusJson === 'function') {
+      try {
+        setPpssppStatus(parsePpssppStatusJson(bridge.pshubGetPpssppStatusJson()));
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshPpssppStatus();
+    const onScanEvent = (e: Event) => {
+      setIsScanning(false);
+      const summary = parsePsHubScanEventJson((e as CustomEvent).detail);
+      setLastScan(summary);
+      if (summary.ok && summary.games.length > 0) {
+        setGames((prev) => {
+          const existingByUri = new Set(prev.map((g) => g.uri));
+          const additions = summary.games.filter((g) => !existingByUri.has(g.uri));
+          const merged = detectDuplicatePspGames([...prev, ...additions]).marked;
+          savePsHubLibrary(merged);
+          return merged;
+        });
+        setSelectedId((prev) => prev ?? summary.games[0]?.id ?? null);
+        notify('Game Scanner', `${summary.totalScanned} game PSP ditemukan.`);
+      } else if (summary.message) {
+        notify('Game Scanner', summary.message);
+      }
+    };
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+
+    window.addEventListener('nexora:pshub-scan-event', onScanEvent as EventListener);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('nexora:pshub-scan-event', onScanEvent as EventListener);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [refreshPpssppStatus, notify]);
+
+  // Real browser Gamepad API detection (no fake controllers)
+  useEffect(() => {
+    const syncPads = () => {
+      if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return;
+      const pads = Array.from(navigator.getGamepads() || [])
+        .filter((p): p is Gamepad => Boolean(p && p.connected))
+        .map((p) => p.id);
+      setConnectedGamepads(pads);
+    };
+    syncPads();
+    window.addEventListener('gamepadconnected', syncPads);
+    window.addEventListener('gamepaddisconnected', syncPads);
+    return () => {
+      window.removeEventListener('gamepadconnected', syncPads);
+      window.removeEventListener('gamepaddisconnected', syncPads);
+    };
+  }, []);
+
+  // Honest UI FPS meter & clock
+  useEffect(() => {
+    let frames = 0;
+    let last = performance.now();
+    let rafId = 0;
+    const tick = (now: number) => {
+      frames += 1;
+      if (now - last >= 1000) {
+        setUiFps(Math.min(120, Math.round((frames * 1000) / (now - last))));
+        frames = 0;
+        last = now;
+        setClockText(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  // Active game session timer for overlay
+  useEffect(() => {
+    if (!sessionStartMs) return;
+    const id = window.setInterval(() => {
+      setSessionElapsedSec(Math.floor((Date.now() - sessionStartMs) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [sessionStartMs]);
+
+  // Persist library & settings
+  useEffect(() => {
+    savePsHubLibrary(games);
+  }, [games]);
+
+  useEffect(() => {
+    savePpssppSettings(settings);
+  }, [settings]);
+
+  const activeGame = useMemo(
+    () => games.find((g) => g.id === selectedId) ?? games[0] ?? null,
+    [games, selectedId]
+  );
+
+  const detailGame = useMemo(
+    () => (detailGameId ? games.find((g) => g.id === detailGameId) ?? null : null),
+    [games, detailGameId]
+  );
+
+  const filteredGames = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return games
+      .filter((g) => {
+        if (tab === 'favorites' || libraryFilter === 'favorites') return g.isFavorite;
+        if (tab === 'recent' || libraryFilter === 'recent') return g.lastPlayedAtMs !== null;
+        if (libraryFilter === 'installed') return g.isInstalled;
+        return true;
+      })
+      .filter((g) =>
+        q
+          ? g.title.toLowerCase().includes(q) || (g.gameId ?? '').toLowerCase().includes(q)
+          : true
+      )
+      .sort((a, b) => {
+        if (librarySort === 'recent') return (b.lastPlayedAtMs ?? 0) - (a.lastPlayedAtMs ?? 0);
+        if (librarySort === 'playtime') return b.playtimeMinutes - a.playtimeMinutes;
+        if (librarySort === 'size') return b.sizeBytes - a.sizeBytes;
+        return a.title.localeCompare(b.title);
+      });
+  }, [games, tab, libraryFilter, librarySort, searchQuery]);
+
+  // Keyboard arrow horizontal navigation & Enter launch
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      if (tab !== 'home' || filteredGames.length === 0) return;
+      const idx = filteredGames.findIndex((g) => g.id === activeGame?.id);
+      if (e.key === 'ArrowRight') {
+        const next = filteredGames[(idx + 1) % filteredGames.length];
+        setSelectedId(next.id);
+      } else if (e.key === 'ArrowLeft') {
+        const prev = filteredGames[(idx - 1 + filteredGames.length) % filteredGames.length];
+        setSelectedId(prev.id);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [tab, filteredGames, activeGame?.id]);
+
+  const handleToggleFavorite = (id: string) => {
+    setGames((prev) =>
+      prev.map((g) => (g.id === id ? { ...g, isFavorite: !g.isFavorite } : g))
+    );
+  };
+
+  const handlePickSafFolder = () => {
+    const bridge = window.NexoraAndroidBridge;
+    if (bridge && typeof bridge.pshubOpenSafFolderPicker === 'function') {
+      setIsScanning(true);
+      const ok = bridge.pshubOpenSafFolderPicker();
+      if (!ok) {
+        setIsScanning(false);
+        notify('Game Scanner', 'Tidak dapat membuka pemilih folder SAF.');
+      }
+      return;
+    }
+    setTab('scanner');
+    notify(
+      'Mode Pratinjau Web',
+      'Gunakan tombol "Scan File Lokal" di Game Scanner untuk menguji file .ISO/.CSO dari perangkat Anda.'
+    );
+  };
+
+  const handleRescanSafFolder = () => {
+    const bridge = window.NexoraAndroidBridge;
+    if (bridge && typeof bridge.pshubRescanLastFolder === 'function') {
+      setIsScanning(true);
+      const started = bridge.pshubRescanLastFolder();
+      if (!started) {
+        setIsScanning(false);
+        notify('Game Scanner', 'Belum ada folder SAF tersimpan. Pilih folder terlebih dahulu.');
+      }
+      return;
+    }
+    notify('Rescan Library', 'Rescan SAF otomatis tersedia pada APK Android.');
+  };
+
+  const handleBrowserFilesSelected = async (files: FileList) => {
+    setIsScanning(true);
+    const summary = await scanBrowserFilesForPspGames(files);
+    setIsScanning(false);
+    setLastScan(summary);
+    if (summary.games.length > 0) {
+      setGames((prev) => {
+        const existing = new Set(prev.map((g) => g.fileName.toLowerCase()));
+        const additions = summary.games.filter((g) => !existing.has(g.fileName.toLowerCase()));
+        return detectDuplicatePspGames([...prev, ...additions]).marked;
+      });
+      setSelectedId((prev) => prev ?? summary.games[0].id);
+      notify('Scan Selesai', `${summary.totalScanned} game terdeteksi (${summary.duplicateCount} duplikat).`);
+    } else {
+      notify('Scan Selesai', 'Tidak ada file .ISO, .CSO, .PBP, atau .ELF yang ditemukan.');
+    }
+  };
+
+  const handleAddManualGame = (input: {
+    title: string;
+    gameId: string;
+    format: PspGameFormat;
+    uri: string;
+    description: string;
+    coverDataUrl: string | null;
+  }) => {
+    const entry: PspGameEntry = {
+      id: `manual-${Date.now()}`,
+      title: input.title,
+      gameId: input.gameId || null,
+      fileName: `${input.title}.${input.format.toLowerCase()}`,
+      uri: input.uri,
+      format: input.format,
+      platform: 'PSP',
+      sizeBytes: 0,
+      description:
+        input.description || 'Entri game PSP manual milik pengguna. Jalankan melalui PPSSPP resmi.',
+      coverDataUrl: input.coverDataUrl,
+      accentHue: hashAccentHue(input.title),
+      isFavorite: false,
+      isInstalled: Boolean(input.uri),
+      isDuplicate: false,
+      playtimeMinutes: 0,
+      lastPlayedAtMs: null,
+      addedAtMs: Date.now(),
+      sourceKind: 'manual',
+    };
+    setGames((prev) => detectDuplicatePspGames([entry, ...prev]).marked);
+    setSelectedId(entry.id);
+    notify('Library Diperbarui', `"${entry.title}" ditambahkan.`);
+  };
+
+  const handleLaunchGame = (game: PspGameEntry) => {
+    setLaunchingGame(game);
+    const bridge = window.NexoraAndroidBridge;
+
+    window.setTimeout(() => {
+      if (bridge && typeof bridge.pshubLaunchGameUriJson === 'function') {
+        try {
+          const res = JSON.parse(
+            bridge.pshubLaunchGameUriJson(game.uri, ppssppStatus.packageName ?? '')
+          ) as { ok?: boolean; message?: string; reason?: string };
+          setLaunchingGame(null);
+          if (res.ok) {
+            setGames((prev) =>
+              prev.map((g) =>
+                g.id === game.id
+                  ? { ...g, lastPlayedAtMs: Date.now(), playtimeMinutes: g.playtimeMinutes + 1 }
+                  : g
+              )
+            );
+            setSessionStartMs(Date.now());
+            setOverlayOpen(true);
+            notify('Meluncurkan PPSSPP', res.message || `Membuka ${game.title}...`);
+          } else if (res.reason === 'ppsspp_not_installed') {
+            setTab('settings');
+            notify('PPSSPP Belum Terpasang', res.message || 'Pasang PPSSPP resmi terlebih dahulu.');
+          } else {
+            notify('Gagal Meluncurkan', res.message || 'Periksa izin SAF atau file game.');
+          }
+          return;
+        } catch {
+          // fall through
+        }
+      }
+      setLaunchingGame(null);
+      setTab('settings');
+      notify(
+        'PPSSPP Diperlukan',
+        `Peluncuran nyata "${game.title}" membutuhkan APK Android dengan emulator PPSSPP resmi terpasang. Tidak ada emulator palsu yang dijalankan.`
+      );
+    }, 650);
+  };
+
+  const handleChangeSettings = (patch: Partial<PpssppSettingsConfig>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleApplyPreset = (preset: PpssppPresetId) => {
+    setSettings((prev) => ({ ...prev, ...PPSSPP_PRESETS[preset].patch }));
+    notify('Preset PPSSPP', `${PPSSPP_PRESETS[preset].label} diterapkan.`);
+  };
+
+  const handleOpenOfficialInstall = (preferPlayStore: boolean) => {
+    const bridge = window.NexoraAndroidBridge;
+    if (bridge && typeof bridge.pshubOpenOfficialInstall === 'function') {
+      bridge.pshubOpenOfficialInstall(preferPlayStore);
+    } else {
+      notify(
+        'Unduh PPSSPP Resmi',
+        preferPlayStore
+          ? 'Buka Google Play Store dan cari "PPSSPP - PSP emulator" (org.ppsspp.ppsspp).'
+          : 'Kunjungi https://www.ppsspp.org/download/ untuk instalasi resmi.'
+      );
+    }
+  };
+
+  const formatTimer = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  };
+
+  const scrollCarousel = (dir: -1 | 1) => {
+    carouselRef.current?.scrollBy({ left: dir * 320, behavior: 'smooth' });
+  };
+
+  return (
+    <div className="relative flex flex-col h-full w-full overflow-hidden bg-[#040818] text-slate-100 select-none">
+      {/* Dynamic Artwork Backdrop */}
+      <PsHubHeroBackdrop game={detailGame ?? activeGame} />
+
+      {/* Top Glass Header */}
+      <header className="relative z-20 shrink-0 h-14 px-3 sm:px-4 border-b border-sky-400/20 bg-[#050b20]/70 backdrop-blur-xl flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 via-indigo-600 to-sky-400 flex items-center justify-center shrink-0 shadow-[0_0_16px_rgba(56,189,248,0.5)]">
+            <Disc3 className="w-4 h-4 text-white" />
+          </span>
+          <div className="min-w-0 leading-tight">
+            <div className="text-xs sm:text-[14px] font-black tracking-wide text-white truncate">
+              NEXORA <span className="text-sky-300">PLAYSTATION HUB</span>
+            </div>
+            <div className="text-[10px] text-sky-200/70 truncate">Play PSP Games via PPSSPP</div>
+          </div>
+        </div>
+
+        {/* Center Horizontal Pill Navigation */}
+        <nav className="hidden lg:flex items-center gap-1 rounded-full border border-white/10 bg-black/35 p-1">
+          {(
+            [
+              ['home', 'Home', Home],
+              ['library', 'Library', Library],
+              ['favorites', 'Favorites', Star],
+              ['settings', 'Settings', Settings2],
+            ] as const
+          ).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setTab(id)}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-xs font-semibold transition-all ${
+                tab === id
+                  ? 'bg-gradient-to-r from-blue-600 to-sky-500 text-white shadow-[0_0_14px_rgba(56,189,248,0.45)]'
+                  : 'text-slate-300 hover:text-white hover:bg-white/5'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {label}
+            </button>
+          ))}
+        </nav>
+
+        {/* Right Controls */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {searchOpen ? (
+            <div className="flex items-center gap-1 rounded-full border border-sky-400/45 bg-[#050b20]/95 px-2.5 py-1">
+              <Search className="w-3.5 h-3.5 text-sky-300" />
+              <input
+                type="text"
+                autoFocus
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cari game..."
+                className="w-28 sm:w-36 bg-transparent text-xs text-white focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setSearchOpen(false);
+                }}
+                aria-label="Tutup pencarian"
+              >
+                <X className="w-3.5 h-3.5 text-slate-400" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              aria-label="Search Games"
+              className="w-8 h-8 rounded-full border border-white/15 bg-white/5 hover:bg-white/10 flex items-center justify-center text-slate-200"
+            >
+              <Search className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setTab('controller')}
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-sky-400/35 bg-[#071434]/85 px-2.5 py-1 text-[10.5px] font-semibold text-sky-100"
+          >
+            <Gamepad2 className="w-3.5 h-3.5 text-sky-300" />
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                connectedGamepads.length > 0 ? 'bg-emerald-400' : 'bg-slate-400'
+              }`}
+            />
+            {connectedGamepads.length > 0
+              ? `${connectedGamepads.length} Connected`
+              : 'No Gamepad'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => (onOpenSettings ? onOpenSettings() : setTab('settings'))}
+            aria-label="Profile & Settings"
+            className="w-8 h-8 rounded-full border border-sky-400/35 bg-gradient-to-br from-blue-600/60 to-indigo-700/60 flex items-center justify-center text-white"
+          >
+            <User className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Body */}
+      <div className="relative z-10 flex flex-1 min-h-0 flex-col md:flex-row">
+        {/* Left Slim Rail */}
+        <aside className="shrink-0 md:w-32 lg:w-36 border-b md:border-b-0 md:border-r border-sky-400/15 bg-[#040a1f]/75 backdrop-blur-lg p-2 flex md:flex-col justify-between gap-2 overflow-x-auto md:overflow-y-auto">
+          <nav className="flex md:flex-col gap-1.5 min-w-max md:min-w-0">
+            {LEFT_RAIL_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className={`flex md:flex-col items-center justify-center gap-1 rounded-2xl px-2.5 py-2.5 text-[10px] font-semibold transition-all text-center whitespace-nowrap ${
+                    active
+                      ? 'bg-gradient-to-b from-blue-600/90 to-indigo-700/90 text-white border border-sky-300/60 shadow-[0_0_20px_rgba(56,189,248,0.35)]'
+                      : 'text-slate-300 hover:text-white hover:bg-white/5 border border-transparent'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                  <span className="leading-tight">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          <button
+            type="button"
+            onClick={() => setOverlayOpen((v) => !v)}
+            className="hidden md:flex flex-col items-center gap-1 rounded-2xl border border-sky-400/25 bg-[#071333]/80 hover:bg-blue-900/45 p-2.5 text-[10px] font-semibold text-sky-200"
+          >
+            <Layers className="w-4 h-4 text-sky-300" />
+            <span>Overlay</span>
+          </button>
+        </aside>
+
+        {/* Main Workspace */}
+        <main className="flex-1 min-w-0 overflow-y-auto p-3 sm:p-4 space-y-4">
+          {tab === 'home' && (
+            <div className="space-y-4">
+              {/* Top Hero Showcase */}
+              <section className="relative flex flex-col justify-between min-h-[210px] sm:min-h-[230px] rounded-3xl border border-sky-400/20 bg-black/25 backdrop-blur-sm p-4 sm:p-6">
+                {/* Honest Telemetry Badges */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="rounded-full border border-sky-400/40 bg-blue-600/25 px-3 py-0.5 text-[10.5px] font-bold text-sky-100">
+                    {activeGame ? `PSP ${activeGame.format}` : 'PPSSPP Launcher'}
+                  </span>
+                  <div className="flex items-center gap-2 rounded-full border border-white/15 bg-black/55 px-3 py-1 text-[10.5px] font-semibold tabular-nums">
+                    <span className="text-emerald-300">UI FPS: {uiFps ?? 'N/A'}</span>
+                    <span className="text-slate-500">·</span>
+                    <span className="text-sky-200 inline-flex items-center gap-1">
+                      <BatteryCharging className="w-3 h-3" />
+                      {batteryPercent !== null ? `${batteryPercent}%` : 'N/A'}
+                      {batteryCharging ? '+' : ''}
+                    </span>
+                  </div>
+                </div>
+
+                {activeGame ? (
+                  <div className="mt-4 max-w-xl space-y-2.5">
+                    <h1 className="text-2xl sm:text-4xl font-black tracking-tight text-white drop-shadow-lg">
+                      {activeGame.title}
+                    </h1>
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-sky-100/90 font-medium">
+                      <span className="inline-flex items-center gap-1">
+                        <Gamepad2 className="w-3.5 h-3.5 text-sky-300" />
+                        {activeGame.platform}
+                      </span>
+                      {activeGame.gameId && (
+                        <span className="font-mono text-sky-300">{activeGame.gameId}</span>
+                      )}
+                      <span>{formatFileSizeBytes(activeGame.sizeBytes)}</span>
+                      <span className="inline-flex items-center gap-1">
+                        <Clock className="w-3.5 h-3.5 text-sky-300" />
+                        {formatPlaytimeMinutes(activeGame.playtimeMinutes)}
+                      </span>
+                    </div>
+                    <p className="text-xs sm:text-sm text-slate-200/85 line-clamp-2">
+                      {activeGame.description}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleLaunchGame(activeGame)}
+                        className="inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-blue-600 via-indigo-600 to-sky-500 hover:from-blue-500 hover:to-sky-400 px-6 py-2.5 text-sm font-black text-white shadow-[0_0_24px_rgba(56,189,248,0.45)] transition-transform active:scale-95"
+                      >
+                        <Play className="w-4 h-4 fill-white" />
+                        Play
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleFavorite(activeGame.id)}
+                        aria-label="Toggle Favorite"
+                        className={`w-10 h-10 rounded-full border flex items-center justify-center transition-colors ${
+                          activeGame.isFavorite
+                            ? 'border-rose-400 bg-rose-500/25 text-rose-200'
+                            : 'border-white/20 bg-white/5 hover:bg-white/15 text-slate-200'
+                        }`}
+                      >
+                        <Heart className={`w-4 h-4 ${activeGame.isFavorite ? 'fill-rose-300' : ''}`} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDetailGameId(activeGame.id)}
+                        className="rounded-full border border-white/20 bg-white/5 hover:bg-white/15 px-4 py-2 text-xs font-semibold text-white"
+                      >
+                        Details
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-4 max-w-xl space-y-2.5">
+                    <h1 className="text-2xl sm:text-3xl font-black text-white">
+                      Mulai Koleksi PSP Anda
+                    </h1>
+                    <p className="text-xs sm:text-sm text-slate-200/85">
+                      Pindai folder berisi file game <strong>.ISO</strong>, <strong>.CSO</strong>,
+                      atau <strong>.PBP</strong> milik Anda secara sah melalui SAF untuk dijalankan
+                      lewat emulator <strong>PPSSPP resmi</strong>.
+                    </p>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handlePickSafFolder}
+                        className="inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-blue-600 to-sky-500 px-5 py-2.5 text-xs font-black text-white shadow-[0_0_22px_rgba(56,189,248,0.4)]"
+                      >
+                        <FolderOpen className="w-4 h-4" /> Pilih Folder Game (SAF)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTab('scanner')}
+                        className="rounded-full border border-white/20 bg-white/5 hover:bg-white/15 px-4 py-2 text-xs font-semibold text-white"
+                      >
+                        Tambah / Scan Manual
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* Horizontal Game Library Carousel */}
+              <section className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-black text-white flex items-center gap-2">
+                    <span className="w-1 h-4 rounded-full bg-sky-400" />
+                    Game Library ({filteredGames.length})
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setTab('library')}
+                    className="text-xs font-semibold text-sky-300 hover:text-sky-200 inline-flex items-center gap-0.5"
+                  >
+                    View All <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {filteredGames.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-sky-400/30 bg-[#07112b]/60 p-6 text-center text-xs text-slate-300">
+                    Belum ada game yang dipindai. Klik <strong>Game Scanner</strong> untuk memilih
+                    folder ISO/CSO milik Anda.
+                  </div>
+                ) : (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => scrollCarousel(-1)}
+                      aria-label="Scroll kiri"
+                      className="hidden sm:flex absolute left-1 top-1/2 -translate-y-1/2 z-10 w-8 h-8 rounded-full bg-black/70 border border-white/20 items-center justify-center text-white hover:bg-blue-700/80"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <div
+                      ref={carouselRef}
+                      className="flex gap-3 overflow-x-auto pb-2 px-1 scroll-smooth snap-x"
+                    >
+                      {filteredGames.map((g) => (
+                        <div key={g.id} className="snap-start">
+                          <PsHubCoverTile
+                            game={g}
+                            selected={g.id === activeGame?.id}
+                            onClick={() => setSelectedId(g.id)}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => scrollCarousel(1)}
+                      aria-label="Scroll kanan"
+                      className="hidden sm:flex absolute right-1 top-1/2 -translate-y-1/2 z-10 w-8 h-8 rounded-full bg-black/70 border border-white/20 items-center justify-center text-white hover:bg-blue-700/80"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+              </section>
+
+              {/* Bottom 3-Card Strip matching reference: Quick Menu | Performance | Controller Tips */}
+              <section className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/80 backdrop-blur-md p-3.5 space-y-2.5">
+                  <div className="text-xs font-bold text-white">Quick Menu</div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        ['touch', 'Touch Mode', Hand],
+                        ['gamepad', 'Gamepad', Gamepad2],
+                        ['keyboard', 'Keyboard', Keyboard],
+                      ] as Array<[PsInputMode, string, typeof Hand]>
+                    ).map(([mode, label, Icon]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => {
+                          handleChangeSettings({ preferredInputMode: mode });
+                          notify('Input Mode', `${label} dipilih sebagai preferensi.`);
+                        }}
+                        className={`rounded-xl border py-2.5 px-1.5 flex flex-col items-center gap-1 text-[10px] font-semibold transition-colors ${
+                          settings.preferredInputMode === mode
+                            ? 'border-sky-300 bg-blue-600/35 text-white'
+                            : 'border-white/10 bg-[#04091e]/75 text-slate-300 hover:border-sky-400/40'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 text-sky-300" />
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/80 backdrop-blur-md p-3.5 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-white flex items-center gap-1.5">
+                      <MonitorCog className="w-3.5 h-3.5 text-sky-400" /> PPSSPP Config
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold ${
+                        ppssppStatus.installed ? 'text-emerald-300' : 'text-amber-300'
+                      }`}
+                    >
+                      {ppssppStatus.installed ? ppssppStatus.edition : 'PPSSPP Missing'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-slate-300">
+                    <span>Resolution</span>
+                    <select
+                      value={settings.renderingResolution}
+                      onChange={(e) =>
+                        handleChangeSettings({
+                          renderingResolution: Number(e.target.value) as 1 | 2 | 3 | 4,
+                        })
+                      }
+                      className="rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1 text-white text-[11px]"
+                    >
+                      <option value={1}>1x PSP</option>
+                      <option value={2}>2x PSP</option>
+                      <option value={3}>3x PSP</option>
+                      <option value={4}>4x PSP</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-slate-300">
+                    <span>Backend / Preset</span>
+                    <span className="font-semibold text-sky-200">
+                      {settings.renderingBackend} · {PPSSPP_PRESETS[settings.preset].label}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/80 backdrop-blur-md p-3.5 flex items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="text-xs font-bold text-white">Controller Tips</div>
+                    <p className="text-[11px] text-slate-300 leading-snug">
+                      Gunakan panah <strong>← / →</strong> untuk memilih game, atau buka{' '}
+                      <button
+                        type="button"
+                        onClick={() => onLaunchApp?.('keymapper')}
+                        className="text-sky-300 underline font-semibold"
+                      >
+                        NEXORA KEYMAPPER
+                      </button>{' '}
+                      untuk keyboard/mouse.
+                    </p>
+                  </div>
+                  <Gamepad2 className="w-10 h-10 text-sky-400/80 shrink-0" />
+                </div>
+              </section>
+            </div>
+          )}
+
+          {(tab === 'library' || tab === 'favorites' || tab === 'recent') && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-lg font-black text-white">
+                  {tab === 'favorites'
+                    ? 'Favorites'
+                    : tab === 'recent'
+                      ? 'Recently Played'
+                      : 'All Games'}
+                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  {tab === 'library' && (
+                    <select
+                      value={libraryFilter}
+                      onChange={(e) => setLibraryFilter(e.target.value as LibraryFilter)}
+                      className="rounded-lg bg-[#050c24] border border-sky-400/30 px-2.5 py-1.5 text-xs text-white"
+                    >
+                      <option value="all">Semua</option>
+                      <option value="psp">PSP Collection</option>
+                      <option value="installed">Installed</option>
+                      <option value="favorites">Favorites</option>
+                      <option value="recent">Recently Played</option>
+                    </select>
+                  )}
+                  <select
+                    value={librarySort}
+                    onChange={(e) => setLibrarySort(e.target.value as LibrarySort)}
+                    className="rounded-lg bg-[#050c24] border border-sky-400/30 px-2.5 py-1.5 text-xs text-white"
+                  >
+                    <option value="title">Urut: Judul</option>
+                    <option value="recent">Urut: Terakhir Dimainkan</option>
+                    <option value="playtime">Urut: Playtime</option>
+                    <option value="size">Urut: Ukuran</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleRescanSafFolder}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-100"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Rescan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTab('scanner')}
+                    className="rounded-lg bg-blue-600 hover:bg-blue-500 px-3 py-1.5 text-xs font-bold text-white"
+                  >
+                    Add Game
+                  </button>
+                </div>
+              </div>
+
+              {filteredGames.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-sky-400/30 bg-[#07112b]/65 p-10 text-center space-y-2">
+                  <Disc3 className="w-10 h-10 mx-auto text-sky-400/70" />
+                  <div className="text-sm font-bold text-white">Library Kosong</div>
+                  <p className="text-xs text-slate-400 max-w-md mx-auto">
+                    Tambahkan atau pindai file game <strong>.ISO</strong> / <strong>.CSO</strong>{' '}
+                    milik Anda lewat Game Scanner.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
+                  {filteredGames.map((g) => (
+                    <div
+                      key={g.id}
+                      className="rounded-2xl border border-white/10 bg-[#081230]/80 p-2.5 space-y-2 flex flex-col"
+                    >
+                      <div className="flex justify-center">
+                        <PsHubCoverTile
+                          game={g}
+                          selected={g.id === activeGame?.id}
+                          onClick={() => {
+                            setSelectedId(g.id);
+                            setDetailGameId(g.id);
+                          }}
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-xs font-bold text-white truncate">{g.title}</div>
+                        <div className="text-[10px] text-slate-400 truncate">
+                          {g.gameId || g.format} · {formatLastPlayed(g.lastPlayedAtMs)}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleLaunchGame(g)}
+                          className="flex-1 rounded-lg bg-blue-600 hover:bg-blue-500 py-1.5 text-[11px] font-bold text-white"
+                        >
+                          Play
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleFavorite(g.id)}
+                          className="p-1.5 rounded-lg border border-white/15 hover:bg-white/10"
+                          aria-label="Favorite"
+                        >
+                          <Heart
+                            className={`w-3.5 h-3.5 ${
+                              g.isFavorite ? 'fill-rose-400 text-rose-400' : 'text-slate-300'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === 'scanner' && (
+            <PsHubScannerPanel
+              games={games}
+              lastScan={lastScan}
+              isScanning={isScanning}
+              onPickSafFolder={handlePickSafFolder}
+              onRescanSafFolder={handleRescanSafFolder}
+              onBrowserFilesSelected={handleBrowserFilesSelected}
+              onAddManualGame={handleAddManualGame}
+              onRemoveGame={(id) => {
+                setGames((prev) => prev.filter((g) => g.id !== id));
+                if (selectedId === id) setSelectedId(null);
+              }}
+              onNotify={notify}
+            />
+          )}
+
+          {tab === 'controller' && (
+            <PsHubControllerPanel
+              profile={controllerProfile}
+              connectedGamepads={connectedGamepads}
+              onChangeProfile={(patch) =>
+                setControllerProfile((prev) => ({ ...prev, ...patch }))
+              }
+              onSaveProfile={() => {
+                savePsControllerProfile(controllerProfile);
+                notify('Controller Profile', `Profil "${controllerProfile.profileName}" disimpan.`);
+              }}
+              onLaunchApp={onLaunchApp}
+            />
+          )}
+
+          {tab === 'settings' && (
+            <PsHubSettingsPanel
+              ppssppStatus={ppssppStatus}
+              settings={settings}
+              onChangeSettings={handleChangeSettings}
+              onApplyPreset={handleApplyPreset}
+              onOpenOfficialInstall={handleOpenOfficialInstall}
+              onOpenPpssppApp={() => window.NexoraAndroidBridge?.pshubOpenPpssppSettings?.()}
+              onNotify={notify}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* PS5-Style Game Details Modal */}
+      {detailGame && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl rounded-3xl border border-sky-400/35 bg-[#06102b]/95 p-5 sm:p-6 space-y-4 shadow-[0_0_50px_rgba(14,165,233,0.28)]">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex flex-col sm:flex-row gap-4 min-w-0">
+                <PsHubCoverTile game={detailGame} size="lg" />
+                <div className="space-y-2 min-w-0">
+                  <div className="text-[11px] font-bold text-sky-300 uppercase tracking-widest">
+                    {detailGame.platform} · {detailGame.format}
+                  </div>
+                  <h2 className="text-2xl font-black text-white leading-tight">
+                    {detailGame.title}
+                  </h2>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    {detailGame.description}
+                  </p>
+                  <div className="text-[11px] text-slate-300 space-y-0.5">
+                    <div>Game ID: <span className="font-mono text-sky-200">{detailGame.gameId || 'Tidak terdeteksi'}</span></div>
+                    <div>Ukuran: {formatFileSizeBytes(detailGame.sizeBytes)}</div>
+                    <div>Total Playtime: {formatPlaytimeMinutes(detailGame.playtimeMinutes)}</div>
+                    <div>Last Played: {formatLastPlayed(detailGame.lastPlayedAtMs)}</div>
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailGameId(null)}
+                className="p-2 rounded-full border border-white/15 hover:bg-white/10 text-slate-200 shrink-0"
+                aria-label="Tutup detail"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => {
+                  setDetailGameId(null);
+                  handleLaunchGame(detailGame);
+                }}
+                className="inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-blue-600 to-sky-500 px-6 py-2 text-xs font-black text-white"
+              >
+                <Play className="w-3.5 h-3.5 fill-white" /> Play with PPSSPP
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleFavorite(detailGame.id)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/20 px-4 py-2 text-xs font-semibold text-white"
+              >
+                <Heart className={`w-3.5 h-3.5 ${detailGame.isFavorite ? 'fill-rose-400 text-rose-400' : ''}`} />
+                {detailGame.isFavorite ? 'Favorited' : 'Favorite'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDetailGameId(null);
+                  setTab('settings');
+                }}
+                className="rounded-full border border-sky-400/35 bg-sky-500/10 px-4 py-2 text-xs font-semibold text-sky-100"
+              >
+                Game Settings
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Smooth Launch Screen Animation */}
+      {launchingGame && (
+        <div className="fixed inset-0 z-[60] bg-[#030716]/95 backdrop-blur-xl flex flex-col items-center justify-center gap-4">
+          <Disc3 className="w-16 h-16 text-sky-400 animate-spin" />
+          <div className="text-lg font-black text-white">{launchingGame.title}</div>
+          <div className="text-xs text-sky-200">Menghubungkan ke emulator PPSSPP resmi...</div>
+        </div>
+      )}
+
+      {/* In-App Gaming Overlay */}
+      {overlayOpen && (
+        <div className="fixed right-4 top-16 z-50 w-64 rounded-2xl border border-sky-400/45 bg-[#050d26]/95 backdrop-blur-xl p-3 space-y-2.5 shadow-[0_0_28px_rgba(56,189,248,0.35)] text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-black text-white flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 text-sky-300" /> Hub Overlay
+            </span>
+            <button
+              type="button"
+              onClick={() => setOverlayOpen(false)}
+              className="p-0.5 rounded hover:bg-white/10 text-slate-300"
+              aria-label="Tutup Overlay"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums">
+            <div className="rounded-lg bg-black/40 p-2">
+              <div className="text-slate-400">UI FPS</div>
+              <div className="font-bold text-emerald-300">{uiFps ?? 'N/A'}</div>
+            </div>
+            <div className="rounded-lg bg-black/40 p-2">
+              <div className="text-slate-400">Battery</div>
+              <div className="font-bold text-sky-300">
+                {batteryPercent !== null ? `${batteryPercent}%` : 'N/A'}
+              </div>
+            </div>
+          </div>
+          <div className="flex justify-between text-[11px] text-slate-300">
+            <span>Session Timer</span>
+            <span className="font-mono font-bold text-white">{formatTimer(sessionElapsedSec)}</span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => setTab('settings')}
+              className="rounded-lg border border-sky-400/35 bg-sky-500/15 py-1.5 font-semibold text-sky-100"
+            >
+              Quick Settings
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSessionStartMs(null);
+                setSessionElapsedSec(0);
+                setOverlayOpen(false);
+              }}
+              className="rounded-lg border border-rose-400/45 bg-rose-600/25 py-1.5 font-bold text-rose-100"
+            >
+              Exit Session
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Status Bar */}
+      <footer className="relative z-20 shrink-0 h-8 px-3 sm:px-4 border-t border-sky-400/20 bg-[#04091d]/90 flex items-center justify-between gap-2 text-[10.5px] text-slate-300">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="w-4 h-4 rounded bg-gradient-to-br from-blue-600 to-sky-400 flex items-center justify-center text-[9px] font-black text-white shrink-0">
+            N
+          </span>
+          <span className="font-bold text-white shrink-0">NEXORA</span>
+          <span className="text-slate-600">|</span>
+          <span className="truncate text-sky-200">PSP Gaming Experience (PPSSPP)</span>
+        </div>
+        <div className="flex items-center gap-3 shrink-0 tabular-nums">
+          <span className={`inline-flex items-center gap-1 ${isOnline ? 'text-emerald-300' : 'text-amber-300'}`}>
+            {isOnline ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
+            {isOnline ? 'Online' : 'Offline'}
+          </span>
+          <span className="hidden sm:inline text-slate-400">{games.length} Games</span>
+          <span className="font-semibold text-slate-200">{clockText}</span>
+        </div>
+      </footer>
+    </div>
+  );
+}
