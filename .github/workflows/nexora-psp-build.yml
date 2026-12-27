@@ -317,8 +317,10 @@ jobs:
           unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libnexora_native.so" | grep -q "libnexora_native.so"
           unzip -Z1 "$DEBUG_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
           unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
-          unzip -Z1 "$DEBUG_ARM64" "assets/ppsspp/LICENSE.TXT" | grep -q "LICENSE.TXT"
-          unzip -Z1 "$DEBUG_ARM32" "assets/ppsspp/LICENSE.TXT" | grep -q "LICENSE.TXT"
+          for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+            unzip -Z1 "$DEBUG_ARM64" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+            unzip -Z1 "$DEBUG_ARM32" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+          done
           if unzip -Z1 "$DEBUG_ARM32" "lib/arm64-v8a/*" | grep -q .; then
             echo "ERROR: Contaminasi arm64-v8a ditemukan di APK ARMv7!" >&2
             exit 1
@@ -385,8 +387,10 @@ jobs:
           unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libnexora_native.so" | grep -q "libnexora_native.so"
           unzip -Z1 "$REL_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
           unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
-          unzip -Z1 "$REL_ARM64" "assets/ppsspp/LICENSE.TXT" | grep -q "LICENSE.TXT"
-          unzip -Z1 "$REL_ARM32" "assets/ppsspp/LICENSE.TXT" | grep -q "LICENSE.TXT"
+          for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+            unzip -Z1 "$REL_ARM64" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+            unzip -Z1 "$REL_ARM32" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+          done
           bash scripts/verify_apk_arm64.sh "$REL_ARM64" true "arm64-v8a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-arm64.txt"
           bash scripts/verify_apk_arm64.sh "$REL_ARM32" true "armeabi-v7a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-armv7.txt"
 
@@ -417,6 +421,7 @@ jobs:
             echo "Debug APK outcome: ${{ steps.build_debug.outcome }}"
             echo "Release APK outcome: ${{ steps.build_release.outcome }}"
             echo "Signed release: ${{ steps.keystore.outputs.signed || 'unknown' }}"
+            echo "Note: Only nexora-psp-build.yml bundles libppsspp_jni.so and official PPSSPP assets. Standard nexora-debug-ota.yml / nexora-android-build.yml APKs do not include PPSSPP."
             echo ""
             echo "APK Outputs:"
             ls -lh "$GITHUB_WORKSPACE/psp-artifacts/apks/" 2>/dev/null || echo "No APKs generated"

@@ -145,6 +145,8 @@ export function PlaystationHubApp({
     [onNotify]
   );
 
+  const [retryingCore, setRetryingCore] = useState(false);
+
   // Check real PPSSPP status & listen for Android SAF scan events
   const refreshPpssppStatus = useCallback(() => {
     const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
@@ -156,6 +158,35 @@ export function PlaystationHubApp({
       }
     }
   }, []);
+
+  const handleRetryCoreInit = useCallback(() => {
+    setRetryingCore(true);
+    try {
+      const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+      if (bridge && typeof bridge.pshubRetryCoreInitJson === 'function') {
+        const next = parsePpssppStatusJson(bridge.pshubRetryCoreInitJson());
+        setPpssppStatus(next);
+        if (next.coreAvailable) {
+          notify('PPSSPP Core', `CORE READY (${next.loadedAbi ?? next.deviceAbi ?? 'ARM'}).`);
+        } else {
+          notify(
+            'PPSSPP Core',
+            `Masih belum siap${next.errorCode ? ` [${next.errorCode}]` : ''}: ${next.technicalError ?? 'Komponen wajib belum tersedia.'}`
+          );
+        }
+      } else {
+        refreshPpssppStatus();
+        notify(
+          'PPSSPP Core',
+          'Bridge native Android tidak tersedia di mode preview web. Jalankan APK hasil workflow NEXORA PSP Emulator Build.'
+        );
+      }
+    } catch {
+      notify('PPSSPP Core', 'Gagal memeriksa ulang PPSSPP Core melalui bridge native.');
+    } finally {
+      window.setTimeout(() => setRetryingCore(false), 300);
+    }
+  }, [notify, refreshPpssppStatus]);
 
   const refreshSaveOverview = useCallback(() => {
     const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
@@ -1116,6 +1147,8 @@ export function PlaystationHubApp({
               ppssppStatus={ppssppStatus}
               settings={settings}
               controllerProfile={controllerProfile}
+              retryingCore={retryingCore}
+              onRetryCoreInit={handleRetryCoreInit}
               onChangeSettings={handleChangeSettings}
               onApplyPreset={handleApplyPreset}
               onOpenOfficialInstall={handleOpenOfficialInstall}

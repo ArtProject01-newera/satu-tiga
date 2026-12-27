@@ -80,10 +80,15 @@ test('parsePpssppStatusJson distinguishes CORE READY and CORE NOT AVAILABLE accu
       coreState: 'CORE READY',
       loadedAbi: 'arm64-v8a',
       deviceAbi: 'arm64-v8a',
+      abiMatched: true,
       nativeLibLoaded: true,
+      nativeBridgeLoaded: true,
       jniFunctionsReady: true,
-      rendererReady: true,
+      nativeBindingPresent: true,
       runtimeAssetsPresent: true,
+      assetsExtracted: true,
+      coreInitialized: true,
+      rendererReady: true,
       vulkanSupported: true,
       gles3Supported: true,
       audioBackend: 'AAudio',
@@ -92,25 +97,91 @@ test('parsePpssppStatusJson distinguishes CORE READY and CORE NOT AVAILABLE accu
   );
   assert.equal(ready.coreAvailable, true);
   assert.equal(ready.coreState, 'CORE READY');
+  assert.equal(ready.abiMatched, true);
   assert.equal(ready.nativeLibLoaded, true);
+  assert.equal(ready.nativeBridgeLoaded, true);
   assert.equal(ready.jniFunctionsReady, true);
+  assert.equal(ready.assetsExtracted, true);
+  assert.equal(ready.coreInitialized, true);
   assert.equal(ready.rendererReady, true);
+  assert.equal(ready.errorCode, null);
   assert.equal(ready.audioBackend, 'AAudio');
 
   const missing = parsePpssppStatusJson(
     JSON.stringify({
       installed: false,
       coreAvailable: false,
+      deviceAbi: 'arm64-v8a',
       nativeLibLoaded: false,
+      nativeBridgeLoaded: false,
       jniFunctionsReady: false,
+      runtimeAssetsPresent: false,
+      assetsExtracted: false,
+      rendererReady: true,
+      missingAssets: ['ppge_atlas.zim', 'ui_atlas.zim'],
+      initSteps: [
+        { id: 'native_lib', label: 'Load libppsspp_jni.so', status: 'missing', detail: 'not found' },
+      ],
       technicalError: 'dlopen failed: libppsspp_jni.so not found',
     })
   );
   assert.equal(missing.coreAvailable, false);
   assert.equal(missing.coreState, 'CORE NOT AVAILABLE');
+  assert.equal(missing.abiMatched, false);
+  assert.equal(missing.errorCode, 'library_missing');
+  assert.deepEqual(missing.missingAssets, ['ppge_atlas.zim', 'ui_atlas.zim']);
+  assert.equal(missing.initSteps.length, 1);
   assert.equal(missing.technicalError, 'dlopen failed: libppsspp_jni.so not found');
+
+  // Must downgrade even if upstream payload falsely reports coreAvailable: true
+  const lyingAssets = parsePpssppStatusJson(
+    JSON.stringify({
+      installed: true,
+      coreAvailable: true,
+      coreState: 'CORE READY',
+      loadedAbi: 'arm64-v8a',
+      deviceAbi: 'arm64-v8a',
+      nativeLibLoaded: true,
+      nativeBridgeLoaded: true,
+      jniFunctionsReady: true,
+      nativeBindingPresent: true,
+      runtimeAssetsPresent: false,
+      assetsExtracted: false,
+      coreInitialized: true,
+      rendererReady: true,
+    })
+  );
+  assert.equal(lyingAssets.coreAvailable, false);
+  assert.equal(lyingAssets.coreState, 'CORE NOT AVAILABLE');
+  assert.equal(lyingAssets.errorCode, 'assets_missing');
+
+  const abiMismatch = parsePpssppStatusJson(
+    JSON.stringify({
+      installed: true,
+      coreAvailable: true,
+      coreState: 'CORE READY',
+      loadedAbi: 'armeabi-v7a',
+      deviceAbi: 'arm64-v8a',
+      abiMatched: true,
+      nativeLibLoaded: true,
+      nativeBridgeLoaded: true,
+      jniFunctionsReady: true,
+      nativeBindingPresent: true,
+      runtimeAssetsPresent: true,
+      assetsExtracted: true,
+      coreInitialized: true,
+      rendererReady: true,
+    })
+  );
+  assert.equal(abiMismatch.coreAvailable, false);
+  assert.equal(abiMismatch.abiMatched, false);
+  assert.equal(abiMismatch.coreState, 'CORE NOT AVAILABLE');
+  assert.equal(abiMismatch.errorCode, 'abi_mismatch');
 
   const broken = parsePpssppStatusJson('{invalid-json');
   assert.equal(broken.coreAvailable, false);
   assert.equal(broken.coreState, 'CORE NOT AVAILABLE');
+  assert.equal(broken.gles3Supported, false);
+  assert.equal(broken.abiMatched, false);
+  assert.equal(broken.errorCode, 'library_missing');
 });

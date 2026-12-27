@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { buildSyntheticPeBytesForTest } from './peInspector';
 import { buildSyntheticMsiBytesForTest } from './msiInspector';
 import {
+  cancelSafStagingViaBridge,
   cancelWindowsPackageExecution,
   defaultMessageForBlockCode,
   executeWindowsPackageViaBridge,
@@ -20,6 +21,7 @@ import {
   removeInstalledWindowsApp,
   sanitizeWindowsPackageFileName,
   stageWindowsPackageViaBridge,
+  startWindowsPackageInstallAsyncViaBridge,
   type WindowsRuntimeAvailability,
 } from './windowsInstaller';
 
@@ -687,6 +689,50 @@ test('SAF scenario 4, 5, 6, 7 & 8: insufficient storage, cancelled picker, revok
     assert.equal(reopen.reusedExisting, true);
     assert.equal(reopen.persisted, true);
     assert.equal(reopen.message, 'File siap dibuka.');
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test('async Windows install pipeline and SAF staging cancel handle spaced filenames and reject traversal', () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const calls: Array<{ ref: string; id: string; mode: string }> = [];
+  const cancelled: string[] = [];
+  try {
+    (globalThis as { window?: unknown }).window = {
+      NexoraAndroidBridge: {
+        startWindowsInstallAsync: (ref: string, id: string, mode: string) => {
+          calls.push({ ref, id, mode });
+          return true;
+        },
+        cancelSafStaging: (ref: string) => {
+          cancelled.push(ref);
+          return true;
+        },
+      },
+    };
+    const spacedPkg = inspectWindowsPackageBytes(
+      'inkscape-1.4.4 installer signed.exe',
+      142_000_000,
+      buildSyntheticPeBytesForTest(0x8664, 0x020b, 2, false),
+      'content://com.android.providers.downloads.documents/document/msf%3A1234',
+      makeReadyRuntime()
+    );
+    const startRes = startWindowsPackageInstallAsyncViaBridge(spacedPkg, 'install', 'wininst-test1');
+    assert.equal(startRes.started, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].id, 'wininst-test1');
+    assert.equal(calls[0].mode, 'install');
+    assert.equal(cancelSafStagingViaBridge('wininst-test1'), true);
+    assert.deepEqual(cancelled, ['wininst-test1']);
+
+    const unsafe = startWindowsPackageInstallAsyncViaBridge(
+      { ...spacedPkg, filePath: '/sdcard/../evil.exe', stagedPath: undefined, sourceUri: undefined },
+      'install',
+      'wininst-bad'
+    );
+    assert.equal(unsafe.started, false);
+    assert.equal(unsafe.reason, 'unsafe_path');
   } finally {
     (globalThis as { window?: unknown }).window = prevWindow;
   }

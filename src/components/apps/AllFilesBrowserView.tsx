@@ -164,6 +164,10 @@ export function AllFilesBrowserView({
       } else {
         setErrorMessage(res.message);
       }
+    } else if (['exe', 'msi', 'bat', 'cmd', 'zip'].includes(entry.extension.toLowerCase())) {
+      setNotice(
+        `File "${entry.name}" (${formatBytes(entry.sizeBytes)}) ditemukan. Buka melalui tab SAF / tombol Pilih File agar disalin aman ke direktori privat sebelum dijalankan lewat Wine.`
+      );
     } else {
       setNotice(
         `File "${entry.name}" (${formatBytes(entry.sizeBytes)}) terdeteksi di penyimpanan perangkat.`

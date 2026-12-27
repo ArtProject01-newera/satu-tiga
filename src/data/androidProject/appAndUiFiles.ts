@@ -1002,6 +1002,8 @@ class MainActivity : ComponentActivity() {
         dispatchSafEvent("nexora:storage-permission-event", statusObj.toString())
     }
 
+    private val activeStagingCancels = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicBoolean>()
+
     private fun getWindowsStagingDir(): File =
         File(filesDir, "windows_staged").apply { if (!exists()) mkdirs() }
 
@@ -1489,8 +1491,12 @@ class MainActivity : ComponentActivity() {
                     onLaunchWindowsExe = { path -> executeWindowsExe(path) },
                     onInspectWindowsPackageJson = { path -> inspectWindowsPackage(path) },
                     onInstallWindowsPackageJson = { path, installId, mode -> installWindowsPackage(path, installId, mode) },
+                    onStartWindowsInstallAsync = { path, installId, mode -> startWindowsInstallAsync(path, installId, mode) },
+                    onCancelSafStaging = { ref -> cancelSafStaging(ref) },
                     onCancelWindowsInstall = { installId ->
-                        safeContainer()?.windowsExeLauncher?.cancelInstall(installId) ?: false
+                        val stageCancelled = cancelSafStaging(installId)
+                        val procCancelled = safeContainer()?.windowsExeLauncher?.cancelInstall(installId) ?: false
+                        stageCancelled || procCancelled
                     },
                     onGetInstalledWindowsAppsJson = { "[]" },
                     isNativeBrowserAvailable = { browserEngine != null },
@@ -1694,6 +1700,7 @@ class MainActivity : ComponentActivity() {
                     onKeymapperSetOverlayEditMode = { editing -> KeymapperOverlayService.setEditMode(this@MainActivity, editing) },
                     onKeymapperSetOverlayLocked = { locked -> KeymapperOverlayService.setLocked(this@MainActivity, locked) },
                     onPshubGetPpssppStatusJson = { ppssppManager?.getStatusJson() ?: """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE","coreMode":"integrated","technicalError":"PpssppIntegrationManager belum diinisialisasi."}""" },
+                    onPshubRetryCoreInitJson = { ppssppManager?.retryCoreInitializationJson() ?: """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE","coreMode":"integrated","errorCode":"jni_failed","technicalError":"PpssppIntegrationManager belum diinisialisasi."}""" },
                     onPshubLaunchGameUriJson = { uri, titleOrPkg ->
                         val settingsJson = psHubStore?.getSettingsJson()
                         ppssppManager?.launchGameUri(
@@ -2336,10 +2343,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchSafDocumentPicker(): Boolean = runCatching {
-        val intent = getSafFileManager().buildOpenDocumentIntent(
-            mimeTypes = arrayOf("*/*"),
-            allowMultiple = false
-        )
+        val intent = getSafFileManager().buildOpenWindowsDocumentIntent(allowMultiple = false)
         runOnUiThread {
             runCatching { safDocumentLauncher.launch(intent) }.onFailure { err ->
                 NexoraLogger.error("SAF", "Gagal membuka ACTION_OPEN_DOCUMENT", err)
@@ -2395,6 +2399,16 @@ class MainActivity : ComponentActivity() {
 
     private fun openSafDocumentExternal(docUri: String, mimeType: String): Boolean = runCatching {
         val uri = Uri.parse(docUri)
+        val leafName = uri.lastPathSegment?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+        val lowerMime = mimeType.lowercase(Locale.US)
+        val isWindowsPkg = leafName.endsWith(".exe") || leafName.endsWith(".msi") ||
+            leafName.endsWith(".bat") || leafName.endsWith(".cmd") ||
+            lowerMime.contains("msdownload") || lowerMime.contains("ms-installer") ||
+            lowerMime.contains("portable-executable") || lowerMime.contains("x-msi")
+        if (isWindowsPkg) {
+            // Never route Windows executables/installers to Android Package Installer.
+            return false
+        }
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mimeType.ifBlank { "*/*" })
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -3003,18 +3017,77 @@ class MainActivity : ComponentActivity() {
         return (inFiles || inCache) && !isSensitiveInternalPath(canonicalPath)
     }
 
-    private fun validateStagedPackageFile(file: File): ResolvedWindowsPackage? {
+    private fun cancelSafStaging(ref: String): Boolean {
+        val key = ref.trim()
+        if (key.isEmpty()) return false
+        val flag = activeStagingCancels[key]
+        if (flag != null) {
+            flag.set(true)
+            return true
+        }
+        return false
+    }
+
+    private fun validateStagedPackageFile(
+        file: File,
+        stagingDir: File = getWindowsStagingDir(),
+        cancelFlag: java.util.concurrent.atomic.AtomicBoolean? = null,
+    ): Pair<File?, ResolvedWindowsPackage?> {
         val ext = file.name.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext == "zip") {
+            return when (val extracted = getSafFileManager().extractZipWindowsPackage(file, stagingDir, cancelFlag)) {
+                is com.nexora.system.files.SafResult.Success -> Pair(extracted.value, null)
+                is com.nexora.system.files.SafResult.InsufficientStorage -> Pair(
+                    null,
+                    ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = "INSUFFICIENT_STORAGE",
+                        reasons = listOf(extracted.reason),
+                        alternatives = listOf("Kosongkan ruang penyimpanan internal perangkat lalu tekan Coba Lagi."),
+                    )
+                )
+                is com.nexora.system.files.SafResult.PermissionDenied -> Pair(
+                    null,
+                    ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = "FILE_ACCESS_DENIED",
+                        reasons = listOf(extracted.reason),
+                        alternatives = listOf("Pilih arsip ZIP Windows lain yang aman melalui tombol Pilih File."),
+                    )
+                )
+                is com.nexora.system.files.SafResult.NotFound -> Pair(
+                    null,
+                    ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = "FILE_NOT_FOUND",
+                        reasons = listOf(extracted.reason),
+                        alternatives = listOf("Pilih ulang arsip ZIP melalui tombol Pilih File."),
+                    )
+                )
+                is com.nexora.system.files.SafResult.IoError -> Pair(
+                    null,
+                    ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = if (extracted.reason.startsWith("CANCELLED:")) "CANCELLED" else "INVALID_FORMAT",
+                        reasons = listOf(extracted.reason),
+                        alternatives = listOf("Pastikan arsip ZIP tidak rusak dan berisi file .exe, .msi, .bat, atau .cmd."),
+                    )
+                )
+            }
+        }
         val allowedExt = ext == "exe" || ext == "msi" || ext == "bat" || ext == "cmd"
         if (!allowedExt && !hasSupportedBinaryHeader(file)) {
-            return ResolvedWindowsPackage(
-                file = null,
-                blockCode = "INVALID_FORMAT",
-                reasons = listOf("Berkas '\${file.name}' tidak berekstensi .exe/.msi/.bat/.cmd dan header binernya tidak dikenali sebagai PE atau OLE CFB."),
-                alternatives = listOf("Pilih file Windows (.exe, .msi, .bat, atau .cmd) yang valid melalui tombol Pilih File."),
+            return Pair(
+                null,
+                ResolvedWindowsPackage(
+                    file = null,
+                    blockCode = "INVALID_FORMAT",
+                    reasons = listOf("Berkas '\${file.name}' tidak berekstensi .exe/.msi/.zip/.bat/.cmd dan header binernya tidak dikenali sebagai PE atau OLE CFB."),
+                    alternatives = listOf("Pilih file Windows (.exe, .msi, .zip, .bat, atau .cmd) yang valid melalui tombol Pilih File."),
+                )
             )
         }
-        return null
+        return Pair(file, null)
     }
 
     /**
@@ -3024,6 +3097,8 @@ class MainActivity : ComponentActivity() {
     private fun resolveSafeWindowsPackageFile(
         rawPath: String,
         emitProgress: Boolean = false,
+        cancelFlag: java.util.concurrent.atomic.AtomicBoolean? = null,
+        onStageProgress: ((String, Long, Long) -> Unit)? = null,
     ): ResolvedWindowsPackage {
         val cleaned = rawPath.trim()
         if (cleaned.isEmpty() || cleaned.contains('\\u0000')) {
@@ -3059,8 +3134,10 @@ class MainActivity : ComponentActivity() {
             val staged = saf.stageDocumentToInternal(
                 uri = uri,
                 targetDir = stagingDir,
-                onProgress = if (emitProgress) {
-                    { stageMsg, copied, total ->
+                onProgress = { stageMsg, copied, total ->
+                    onStageProgress?.invoke(stageMsg, copied, total)
+                    if (emitProgress) {
+                        val pct = if (total > 0L) ((copied * 100L) / total).coerceIn(0L, 100L).toInt() else -1
                         dispatchSafEvent(
                             "nexora:saf-file-event",
                             JSONObject()
@@ -3069,26 +3146,30 @@ class MainActivity : ComponentActivity() {
                                 .put("message", stageMsg)
                                 .put("bytesCopied", copied)
                                 .put("totalBytes", total)
+                                .put("percent", pct)
                                 .toString()
                         )
                     }
-                } else {
-                    null
-                }
+                },
+                cancelFlag = cancelFlag,
             )
             return when (staged) {
                 is com.nexora.system.files.SafResult.Success -> {
-                    val formatErr = validateStagedPackageFile(staged.value.stagedFile)
-                    if (formatErr != null) {
+                    val (readyFile, formatErr) = validateStagedPackageFile(staged.value.stagedFile, stagingDir, cancelFlag)
+                    if (formatErr != null || readyFile == null) {
                         if (!staged.value.reusedExisting) {
                             runCatching { staged.value.stagedFile.delete() }
                             runCatching { File(stagingDir, "\${staged.value.stagedFile.name}.meta").delete() }
                         }
-                        formatErr
+                        formatErr ?: ResolvedWindowsPackage(
+                            file = null,
+                            blockCode = "INVALID_FORMAT",
+                            reasons = listOf("Berkas gagal divalidasi."),
+                        )
                     } else {
                         ResolvedWindowsPackage(
-                            file = staged.value.stagedFile,
-                            displayName = staged.value.displayName,
+                            file = readyFile,
+                            displayName = if (readyFile.name != staged.value.stagedFile.name) readyFile.name else staged.value.displayName,
                             sha256 = staged.value.sha256,
                             reusedExisting = staged.value.reusedExisting,
                             persistedPermission = staged.value.persistedPermission,
@@ -3124,7 +3205,7 @@ class MainActivity : ComponentActivity() {
                 )
                 is com.nexora.system.files.SafResult.IoError -> ResolvedWindowsPackage(
                     file = null,
-                    blockCode = "FILE_NOT_FOUND",
+                    blockCode = if (staged.reason.startsWith("CANCELLED:")) "CANCELLED" else "FILE_NOT_FOUND",
                     reasons = listOf(staged.reason),
                     alternatives = listOf("Tekan tombol Pilih File lalu Coba Lagi."),
                 )
@@ -3160,16 +3241,28 @@ class MainActivity : ComponentActivity() {
                         alternatives = listOf("Tekan tombol Pilih File untuk menyalin ulang file melalui SAF."),
                     )
                 }
-                val formatErr = validateStagedPackageFile(canonical)
-                if (formatErr != null) return formatErr
-                return ResolvedWindowsPackage(file = canonical, displayName = canonical.name, reusedExisting = true)
+                val (readyFile, formatErr) = validateStagedPackageFile(canonical, stagingDir, cancelFlag)
+                if (formatErr != null || readyFile == null) {
+                    return formatErr ?: ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = "INVALID_FORMAT",
+                        reasons = listOf("Berkas gagal divalidasi."),
+                    )
+                }
+                return ResolvedWindowsPackage(file = readyFile, displayName = readyFile.name, reusedExisting = true)
             }
         }
 
         // 3. Look up by filename inside already-persisted SAF folders (works after app restart).
-        val persistedMatch = saf.findFileByNameInPersistedTrees(normalizedSlashes)
+        val leafName = normalizedSlashes.substringAfterLast('/')
+        val persistedMatch = saf.findFileByNameInPersistedTrees(leafName)
         if (persistedMatch != null) {
-            return resolveSafeWindowsPackageFile(persistedMatch.toString(), emitProgress = emitProgress)
+            return resolveSafeWindowsPackageFile(
+                persistedMatch.toString(),
+                emitProgress = emitProgress,
+                cancelFlag = cancelFlag,
+                onStageProgress = onStageProgress,
+            )
         }
 
         // 4. Scoped Storage policy (Android 10+): never rely on hardcoded /storage/emulated/0/ reads.
@@ -3231,6 +3324,172 @@ class MainActivity : ComponentActivity() {
             .put("extensionMismatchNote", info.extensionMismatchNote ?: JSONObject.NULL)
             .put("reasons", JSONArray(info.reasons))
             .toString()
+    }
+
+    private fun dispatchWindowsInstallEvent(payload: JSONObject) {
+        dispatchSafEvent("nexora:windows-install-event", payload.toString())
+    }
+
+    private fun startWindowsInstallAsync(rawPath: String, installId: String, mode: String): Boolean {
+        if (runtimeExecutor.isShutdown) return false
+        val safeInstallId = installId.trim().take(64).ifEmpty { "wininst-default" }
+        val safeMode = if (mode.equals("run", ignoreCase = true)) "run" else "install"
+        val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        activeStagingCancels[safeInstallId] = cancelFlag
+
+        runtimeExecutor.execute {
+            try {
+                dispatchWindowsInstallEvent(
+                    JSONObject()
+                        .put("installId", safeInstallId)
+                        .put("status", "staging")
+                        .put("phaseLabel", "Sedang membaca file.")
+                        .put("message", "Memvalidasi dan menyalin file melalui Android SAF ke direktori privat NEXORA...")
+                        .put("percent", 0)
+                )
+                val appContainer = safeContainer()
+                if (appContainer == null) {
+                    dispatchWindowsInstallEvent(
+                        JSONObject()
+                            .put("installId", safeInstallId)
+                            .put("status", "blocked")
+                            .put("blockCode", "MISSING_RUNTIME")
+                            .put("reasons", JSONArray(listOf("Container runtime belum siap.")))
+                            .put("alternatives", JSONArray(listOf("Muat ulang aplikasi NEXORA.")))
+                    )
+                    return@execute
+                }
+                val resolved = resolveSafeWindowsPackageFile(
+                    rawPath = rawPath,
+                    emitProgress = false,
+                    cancelFlag = cancelFlag,
+                    onStageProgress = { msg, copied, total ->
+                        val pct = if (total > 0L) ((copied * 100L) / total).coerceIn(0L, 100L).toInt() else -1
+                        dispatchWindowsInstallEvent(
+                            JSONObject()
+                                .put("installId", safeInstallId)
+                                .put("status", "staging")
+                                .put("phaseLabel", msg)
+                                .put("message", msg)
+                                .put("bytesCopied", copied)
+                                .put("totalBytes", total)
+                                .put("percent", pct)
+                        )
+                    }
+                )
+                if (cancelFlag.get() || resolved.blockCode == "CANCELLED") {
+                    dispatchWindowsInstallEvent(
+                        JSONObject()
+                            .put("installId", safeInstallId)
+                            .put("status", "cancelled")
+                            .put("phaseLabel", "Dibatalkan")
+                            .put("message", "Penyalinan file dibatalkan oleh pengguna.")
+                    )
+                    return@execute
+                }
+                val pkgFile = resolved.file
+                if (pkgFile == null) {
+                    dispatchWindowsInstallEvent(
+                        JSONObject()
+                            .put("installId", safeInstallId)
+                            .put("status", "blocked")
+                            .put("blockCode", resolved.blockCode)
+                            .put("reasons", JSONArray(resolved.reasons))
+                            .put("alternatives", JSONArray(resolved.alternatives))
+                    )
+                    return@execute
+                }
+
+                activeStagingCancels.remove(safeInstallId)
+                dispatchWindowsInstallEvent(
+                    JSONObject()
+                        .put("installId", safeInstallId)
+                        .put("status", "installing")
+                        .put("phaseLabel", "Memeriksa Wine / Box64...")
+                        .put("message", "File siap dibuka. Menjalankan melalui Wine Engine...")
+                        .put("stagedPath", pkgFile.absolutePath)
+                        .put("sizeBytes", pkgFile.length())
+                        .put("sha256", resolved.sha256 ?: JSONObject.NULL)
+                        .put("percent", 100)
+                        .put("logLine", "[SAF] File terverifikasi di penyimpanan internal (\${pkgFile.length()} byte).")
+                )
+
+                val outcome = appContainer.windowsExeLauncher.installOrRunPackage(
+                    packageFile = pkgFile,
+                    profile = buildDeviceRuntimeProfile(),
+                    installId = safeInstallId,
+                    mode = safeMode,
+                    onLogLine = { line ->
+                        dispatchWindowsInstallEvent(
+                            JSONObject()
+                                .put("installId", safeInstallId)
+                                .put("status", if (safeMode == "run") "running" else "installing")
+                                .put("logLine", line)
+                        )
+                    }
+                )
+
+                when (outcome) {
+                    is WindowsInstallOutcome.Installed -> dispatchWindowsInstallEvent(
+                        JSONObject()
+                            .put("installId", safeInstallId)
+                            .put("status", "installed")
+                            .put("exitCode", outcome.exitCode)
+                            .put("installPath", outcome.installPath)
+                            .put("containerId", outcome.containerId)
+                            .put("guestArch", outcome.guestArch?.name ?: "UNKNOWN")
+                            .put("logs", JSONArray(outcome.logs))
+                            .put("message", outcome.message)
+                    )
+                    is WindowsInstallOutcome.Running -> dispatchWindowsInstallEvent(
+                        JSONObject()
+                            .put("installId", safeInstallId)
+                            .put("status", "running")
+                            .put("pid", outcome.pid)
+                            .put("guestArch", outcome.guestArch?.name ?: "UNKNOWN")
+                            .put("logs", JSONArray(outcome.logs))
+                            .put("message", outcome.message)
+                    )
+                    is WindowsInstallOutcome.Cancelled -> dispatchWindowsInstallEvent(
+                        JSONObject()
+                            .put("installId", safeInstallId)
+                            .put("status", "cancelled")
+                            .put("logs", JSONArray(outcome.logs))
+                            .put("message", outcome.message)
+                    )
+                    is WindowsInstallOutcome.Failed -> dispatchWindowsInstallEvent(
+                        JSONObject()
+                            .put("installId", safeInstallId)
+                            .put("status", "failed")
+                            .put("exitCode", outcome.exitCode)
+                            .put("logs", JSONArray(outcome.logs))
+                            .put("reasons", JSONArray(outcome.reasons))
+                            .put("alternatives", JSONArray(outcome.alternatives))
+                    )
+                    is WindowsInstallOutcome.Blocked -> dispatchWindowsInstallEvent(
+                        JSONObject()
+                            .put("installId", safeInstallId)
+                            .put("status", "blocked")
+                            .put("blockCode", outcome.blockCode)
+                            .put("guestArch", outcome.guestArch?.name ?: "UNKNOWN")
+                            .put("logs", JSONArray(outcome.logs))
+                            .put("reasons", JSONArray(outcome.reasons))
+                            .put("alternatives", JSONArray(outcome.alternatives))
+                    )
+                }
+            } catch (ex: Exception) {
+                dispatchWindowsInstallEvent(
+                    JSONObject()
+                        .put("installId", safeInstallId)
+                        .put("status", "failed")
+                        .put("reasons", JSONArray(listOf(ex.message ?: "Kesalahan tidak terduga saat instalasi Windows.")))
+                        .put("alternatives", JSONArray(listOf("Periksa log Wine/Box64 lalu tekan Coba Lagi.")))
+                )
+            } finally {
+                activeStagingCancels.remove(safeInstallId)
+            }
+        }
+        return true
     }
 
     private fun installWindowsPackage(rawPath: String, installId: String, mode: String): String {

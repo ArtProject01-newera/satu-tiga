@@ -155,6 +155,7 @@ export interface WindowsInstallEvent {
   errorReasons: string[];
   alternatives: string[];
   installedApp?: InstalledWindowsApp | null;
+  copyProgress?: { copiedBytes: number; totalBytes: number; percent: number } | null;
   startedAtMs: number;
   finishedAtMs?: number | null;
 }
@@ -1618,6 +1619,38 @@ export function executeWindowsPackageViaBridge(
       startedAtMs,
       finishedAtMs: Date.now(),
     };
+  }
+}
+
+export function startWindowsPackageInstallAsyncViaBridge(
+  inspection: WindowsPackageInspection,
+  mode: WindowsInstallMode,
+  installId: string
+): { started: boolean; reason?: string } {
+  const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+  if (!bridge || typeof bridge.startWindowsInstallAsync !== 'function') {
+    return { started: false, reason: 'unavailable' };
+  }
+  const targetRef = inspection.stagedPath || inspection.sourceUri || inspection.filePath;
+  if (!hasSafeWindowsPackagePath(targetRef)) {
+    return { started: false, reason: 'unsafe_path' };
+  }
+  try {
+    const ok = Boolean(bridge.startWindowsInstallAsync(targetRef, installId, mode));
+    return ok ? { started: true } : { started: false, reason: 'executor_rejected' };
+  } catch {
+    return { started: false, reason: 'bridge_error' };
+  }
+}
+
+export function cancelSafStagingViaBridge(ref: string): boolean {
+  if (typeof window === 'undefined' || !window.NexoraAndroidBridge?.cancelSafStaging) {
+    return false;
+  }
+  try {
+    return Boolean(window.NexoraAndroidBridge.cancelSafStaging(ref));
+  } catch {
+    return false;
   }
 }
 

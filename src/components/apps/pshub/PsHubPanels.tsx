@@ -333,6 +333,8 @@ export function PsHubSettingsPanel({
   ppssppStatus,
   settings,
   controllerProfile,
+  retryingCore = false,
+  onRetryCoreInit,
   onChangeSettings,
   onApplyPreset,
   onOpenOfficialInstall,
@@ -342,6 +344,8 @@ export function PsHubSettingsPanel({
   ppssppStatus: PpssppStatus;
   settings: PpssppSettingsConfig;
   controllerProfile: PsControllerProfile;
+  retryingCore?: boolean;
+  onRetryCoreInit?: () => void;
   onChangeSettings: (patch: Partial<PpssppSettingsConfig>) => void;
   onApplyPreset: (preset: PpssppPresetId) => void;
   onOpenOfficialInstall: (preferPlayStore: boolean) => void;
@@ -397,6 +401,17 @@ export function PsHubSettingsPanel({
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            {onRetryCoreInit && (
+              <button
+                type="button"
+                disabled={retryingCore}
+                onClick={onRetryCoreInit}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 px-3 py-2 text-xs font-semibold text-amber-100"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${retryingCore ? 'animate-spin' : ''}`} />
+                {retryingCore ? 'Memeriksa...' : 'Retry & Cek Ulang'}
+              </button>
+            )}
             {ppssppStatus.coreAvailable && (
               <button
                 type="button"
@@ -419,12 +434,20 @@ export function PsHubSettingsPanel({
         {/* Runtime Validation Matrix */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-white/10 text-[10.5px]">
           {[
-            ['libppsspp_jni.so', ppssppStatus.nativeLibLoaded],
-            ['ABI Match', Boolean(ppssppStatus.loadedAbi ?? ppssppStatus.deviceAbi)],
-            ['JNI Binding', ppssppStatus.jniFunctionsReady && ppssppStatus.nativeBindingPresent],
-            ['Renderer', ppssppStatus.rendererReady || ppssppStatus.vulkanSupported || ppssppStatus.gles3Supported],
-            ['Assets PPSSPP', ppssppStatus.runtimeAssetsPresent],
-            ['Core Init', ppssppStatus.coreAvailable],
+            ['PPSSPP JNI', ppssppStatus.nativeLibLoaded],
+            ['ABI Match', ppssppStatus.abiMatched],
+            [
+              'JNI Bridge',
+              ppssppStatus.nativeBridgeLoaded &&
+                ppssppStatus.jniFunctionsReady &&
+                ppssppStatus.nativeBindingPresent,
+            ],
+            ['Renderer', ppssppStatus.rendererReady],
+            [
+              'Assets PPSSPP',
+              ppssppStatus.runtimeAssetsPresent && ppssppStatus.assetsExtracted,
+            ],
+            ['Core Init', ppssppStatus.coreInitialized && ppssppStatus.coreAvailable],
           ].map(([label, ok]) => (
             <div
               key={String(label)}
@@ -439,6 +462,63 @@ export function PsHubSettingsPanel({
             </div>
           ))}
         </div>
+
+        {!ppssppStatus.coreAvailable &&
+          (ppssppStatus.errorCode ||
+            ppssppStatus.missingAssets.length > 0 ||
+            ppssppStatus.initSteps.length > 0) && (
+            <div className="rounded-xl border border-amber-400/25 bg-black/25 px-3 py-2 text-[11px] text-slate-200 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                {ppssppStatus.errorCode && (
+                  <span>
+                    Kode error:{' '}
+                    <span className="font-mono font-bold text-amber-300">
+                      {ppssppStatus.errorCode}
+                    </span>
+                  </span>
+                )}
+                {ppssppStatus.deviceAbi && (
+                  <span className="text-slate-300">
+                    ABI perangkat: <span className="font-mono">{ppssppStatus.deviceAbi}</span>
+                  </span>
+                )}
+                {ppssppStatus.missingAssets.length > 0 && (
+                  <span className="text-amber-200">
+                    Assets hilang:{' '}
+                    <span className="font-mono">{ppssppStatus.missingAssets.join(', ')}</span>
+                  </span>
+                )}
+              </div>
+              {ppssppStatus.initSteps.length > 0 && (
+                <div className="space-y-1 pt-1 border-t border-white/10">
+                  {ppssppStatus.initSteps.map((step) => (
+                    <div
+                      key={step.id}
+                      className="flex flex-wrap items-baseline justify-between gap-2 text-[10.5px]"
+                    >
+                      <span className="font-semibold text-slate-100">{step.label}</span>
+                      <span
+                        className={
+                          step.status === 'ok'
+                            ? 'text-emerald-300 font-bold'
+                            : step.status === 'error'
+                              ? 'text-rose-300 font-bold'
+                              : 'text-amber-300 font-bold'
+                        }
+                      >
+                        {step.status.toUpperCase()}
+                      </span>
+                      {step.detail && (
+                        <span className="w-full text-[10px] text-slate-300/85 font-mono break-all">
+                          {step.detail}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
       </div>
 
       {/* Sub-navigation: Emulator Settings | Graphics Settings | Audio Settings */}

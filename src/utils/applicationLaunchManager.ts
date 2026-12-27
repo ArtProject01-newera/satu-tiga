@@ -48,7 +48,9 @@ export interface NexoraAndroidBridge {
   launchWindowsExe?: (exePath: string) => string;
   inspectWindowsPackageJson?: (packagePath: string) => string;
   installWindowsPackageJson?: (packagePath: string, installId: string, mode: string) => string;
+  startWindowsInstallAsync?: (packagePath: string, installId: string, mode: string) => boolean;
   cancelWindowsInstall?: (installId: string) => boolean;
+  cancelSafStaging?: (ref: string) => boolean;
   getInstalledWindowsAppsJson?: () => string;
   // Android 10+ Storage Access Framework (SAF) & ContentResolver staging
   pickWindowsPackageDocument?: () => boolean;
@@ -194,6 +196,7 @@ export interface NexoraAndroidBridge {
   keymapperSetOverlayLocked?: (locked: boolean) => boolean;
   // NEXORA PLAYSTATION HUB (Official PPSSPP integration + SAF ISO/CSO scanner + local store)
   pshubGetPpssppStatusJson?: () => string;
+  pshubRetryCoreInitJson?: () => string;
   pshubLaunchGameUriJson?: (uri: string, preferredPackage: string) => string;
   pshubOpenOfficialInstall?: (preferPlayStore: boolean) => boolean;
   pshubOpenPpssppSettings?: () => boolean;

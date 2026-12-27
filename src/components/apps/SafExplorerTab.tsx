@@ -625,8 +625,16 @@ export function SafExplorerTab({
       }
       if (status === 'staging') {
         setLoading(true);
-        setStatusNotice(msg || 'Sedang menyalin file.');
-        setStagingNotice(msg || 'Sedang menyalin file.');
+        const pct = typeof detail.percent === 'number' && detail.percent >= 0 ? ` (${detail.percent}%)` : '';
+        const copied = typeof detail.bytesCopied === 'number' ? detail.bytesCopied : 0;
+        const total = typeof detail.totalBytes === 'number' ? detail.totalBytes : 0;
+        const sizeLabel =
+          copied > 0
+            ? ` · ${formatBytes(copied)}${total > 0 ? ` / ${formatBytes(total)}` : ''}`
+            : '';
+        const label = `${msg || 'Sedang menyalin file.'}${pct}${sizeLabel}`;
+        setStatusNotice(label);
+        setStagingNotice(label);
         return;
       }
       if (status === 'error') {
@@ -2870,7 +2878,8 @@ export function SafExplorerTab({
                         </>
                       )}
 
-                      {isWindowsExecutableFileName(selectedNode.name) && (
+                      {(isWindowsExecutableFileName(selectedNode.name) ||
+                        (selectedNode.extension === 'zip' && Boolean(selectedNode.uri))) && (
                         <div className="space-y-2 pt-1 border-t border-slate-200 dark:border-blue-400/15">
                           <button
                             type="button"
@@ -2878,7 +2887,11 @@ export function SafExplorerTab({
                             className="w-full h-8 px-3 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                           >
                             <Box className="w-3.5 h-3.5" />
-                            {selectedNode.extension === 'exe' ? 'Jalankan .EXE (Wine)' : 'Install / Run (Wine)'}
+                            {selectedNode.extension === 'exe'
+                              ? 'Jalankan .EXE (Wine)'
+                              : selectedNode.extension === 'zip'
+                                ? 'Ekstrak & Install (Wine)'
+                                : 'Install / Run (Wine)'}
                           </button>
                         </div>
                       )}

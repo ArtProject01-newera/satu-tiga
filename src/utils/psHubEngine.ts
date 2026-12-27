@@ -30,6 +30,23 @@ export interface PspGameEntry {
   sourceKind: 'saf' | 'local_preview' | 'manual';
 }
 
+export type PspCoreErrorCode =
+  | 'library_missing'
+  | 'abi_mismatch'
+  | 'jni_failed'
+  | 'assets_missing'
+  | 'assets_extract_failed'
+  | 'core_init_failed'
+  | 'renderer_unavailable'
+  | null;
+
+export interface PspCoreInitStep {
+  id: string;
+  label: string;
+  status: 'ok' | 'missing' | 'error';
+  detail: string;
+}
+
 export interface PpssppStatus {
   installed: boolean;
   coreAvailable: boolean;
@@ -38,16 +55,26 @@ export interface PpssppStatus {
   coreVersion: string;
   loadedAbi: string | null;
   deviceAbi: string | null;
+  abiMatched: boolean;
   vulkanSupported: boolean;
   gles3Supported: boolean;
   nativeLibLoaded: boolean;
+  nativeBridgeLoaded: boolean;
   jniFunctionsReady: boolean;
   nativeBindingPresent: boolean;
   embeddedActivityPresent: boolean;
   runtimeAssetsPresent: boolean;
+  assetsExtracted: boolean;
+  assetsExtractPath: string | null;
+  missingAssets: string[];
+  coreInitialized: boolean;
   rendererReady: boolean;
   audioBackend: string;
+  errorCode: PspCoreErrorCode;
   technicalError: string | null;
+  nativeLibDir: string | null;
+  initSteps: PspCoreInitStep[];
+  checkedAtMs: number | null;
   license: string;
   upstreamRepo: string;
   reason: string | null;
@@ -530,6 +557,15 @@ export function formatLastPlayed(ms: number | null): string {
 }
 
 export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
+  const validErrorCodes = new Set<NonNullable<PspCoreErrorCode>>([
+    'library_missing',
+    'abi_mismatch',
+    'jni_failed',
+    'assets_missing',
+    'assets_extract_failed',
+    'core_init_failed',
+    'renderer_unavailable',
+  ]);
   const fallback: PpssppStatus = {
     installed: false,
     coreAvailable: false,
@@ -538,16 +574,26 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
     coreVersion: PPSSPP_PINNED_VERSION,
     loadedAbi: null,
     deviceAbi: null,
+    abiMatched: false,
     vulkanSupported: false,
-    gles3Supported: true,
+    gles3Supported: false,
     nativeLibLoaded: false,
+    nativeBridgeLoaded: false,
     jniFunctionsReady: false,
     nativeBindingPresent: false,
     embeddedActivityPresent: false,
     runtimeAssetsPresent: false,
+    assetsExtracted: false,
+    assetsExtractPath: null,
+    missingAssets: [],
+    coreInitialized: false,
     rendererReady: false,
     audioBackend: 'Auto',
+    errorCode: 'library_missing',
     technicalError: 'libppsspp_jni.so belum dikompilasi/dikemas ke dalam build ini.',
+    nativeLibDir: null,
+    initSteps: [],
+    checkedAtMs: null,
     license: PPSSPP_LICENSE,
     upstreamRepo: PPSSPP_UPSTREAM_REPO,
     reason: 'native_core_not_bundled',
@@ -560,10 +606,82 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
   };
   try {
     const obj = JSON.parse(rawJson) as Record<string, unknown>;
-    const coreAvailable =
+    const loadedAbi = typeof obj.loadedAbi === 'string' && obj.loadedAbi.trim() ? obj.loadedAbi : null;
+    const deviceAbi = typeof obj.deviceAbi === 'string' && obj.deviceAbi.trim() ? obj.deviceAbi : null;
+
+    const nativeLibLoaded = obj.nativeLibLoaded === true;
+    const abiMatchedRaw =
+      typeof obj.abiMatched === 'boolean'
+        ? obj.abiMatched
+        : Boolean(nativeLibLoaded && loadedAbi && deviceAbi && loadedAbi === deviceAbi);
+    const abiMatched = Boolean(nativeLibLoaded && abiMatchedRaw && (!loadedAbi || !deviceAbi || loadedAbi === deviceAbi));
+
+    const nativeBridgeLoaded =
+      typeof obj.nativeBridgeLoaded === 'boolean' ? obj.nativeBridgeLoaded : nativeLibLoaded;
+    const jniFunctionsReady = obj.jniFunctionsReady === true;
+    const nativeBindingPresent =
+      typeof obj.nativeBindingPresent === 'boolean' ? obj.nativeBindingPresent : jniFunctionsReady;
+    const runtimeAssetsPresent = obj.runtimeAssetsPresent === true;
+    const assetsExtracted =
+      typeof obj.assetsExtracted === 'boolean' ? obj.assetsExtracted : runtimeAssetsPresent;
+    const rendererReady = obj.rendererReady === true;
+    const reportedCoreAvailable =
       typeof obj.coreAvailable === 'boolean' ? obj.coreAvailable : Boolean(obj.installed);
-    const coreState =
-      obj.coreState === 'CORE READY' || coreAvailable ? 'CORE READY' : 'CORE NOT AVAILABLE';
+    const coreInitialized =
+      typeof obj.coreInitialized === 'boolean' ? obj.coreInitialized : reportedCoreAvailable;
+
+    // Never allow CORE READY unless every mandatory component is genuinely ready.
+    const allMandatoryReady =
+      nativeLibLoaded &&
+      abiMatched &&
+      nativeBridgeLoaded &&
+      jniFunctionsReady &&
+      nativeBindingPresent &&
+      runtimeAssetsPresent &&
+      assetsExtracted &&
+      rendererReady &&
+      coreInitialized;
+
+    const coreAvailable = reportedCoreAvailable && allMandatoryReady;
+    const coreState = coreAvailable ? 'CORE READY' : 'CORE NOT AVAILABLE';
+
+    const missingAssets = Array.isArray(obj.missingAssets)
+      ? obj.missingAssets.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [];
+
+    const initSteps: PspCoreInitStep[] = Array.isArray(obj.initSteps)
+      ? obj.initSteps
+          .filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null)
+          .map((x) => {
+            const rawStatus = x.status;
+            const status: PspCoreInitStep['status'] =
+              rawStatus === 'ok' || rawStatus === 'error' || rawStatus === 'missing'
+                ? rawStatus
+                : 'missing';
+            return {
+              id: typeof x.id === 'string' ? x.id : 'step',
+              label: typeof x.label === 'string' ? x.label : 'Component',
+              status,
+              detail: typeof x.detail === 'string' ? x.detail : '',
+            };
+          })
+      : [];
+
+    const rawErrorCode = typeof obj.errorCode === 'string' ? obj.errorCode : null;
+    let errorCode: PspCoreErrorCode =
+      rawErrorCode && validErrorCodes.has(rawErrorCode as NonNullable<PspCoreErrorCode>)
+        ? (rawErrorCode as NonNullable<PspCoreErrorCode>)
+        : null;
+    if (!coreAvailable && !errorCode) {
+      if (!nativeLibLoaded) errorCode = 'library_missing';
+      else if (!abiMatched) errorCode = 'abi_mismatch';
+      else if (!nativeBridgeLoaded || !jniFunctionsReady || !nativeBindingPresent) errorCode = 'jni_failed';
+      else if (!runtimeAssetsPresent) errorCode = 'assets_missing';
+      else if (!assetsExtracted) errorCode = 'assets_extract_failed';
+      else if (!rendererReady) errorCode = 'renderer_unavailable';
+      else if (!coreInitialized) errorCode = 'core_init_failed';
+    }
+
     const techErr =
       typeof obj.technicalError === 'string' && obj.technicalError.trim()
         ? obj.technicalError
@@ -572,31 +690,54 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
           : coreAvailable
             ? null
             : fallback.technicalError;
+
     return {
-      installed: Boolean(obj.installed) || coreAvailable,
+      installed: coreAvailable,
       coreAvailable,
       coreState,
       coreMode: obj.coreMode === 'external_legacy' ? 'external_legacy' : 'integrated',
       coreVersion:
         typeof obj.coreVersion === 'string' ? obj.coreVersion : PPSSPP_PINNED_VERSION,
-      loadedAbi: typeof obj.loadedAbi === 'string' ? obj.loadedAbi : null,
-      deviceAbi: typeof obj.deviceAbi === 'string' ? obj.deviceAbi : null,
-      vulkanSupported: Boolean(obj.vulkanSupported),
-      gles3Supported: obj.gles3Supported !== false,
-      nativeLibLoaded: Boolean(obj.nativeLibLoaded) || coreAvailable,
-      jniFunctionsReady: Boolean(obj.jniFunctionsReady) || coreAvailable,
-      nativeBindingPresent: Boolean(obj.nativeBindingPresent) || coreAvailable,
-      embeddedActivityPresent: Boolean(obj.embeddedActivityPresent),
-      runtimeAssetsPresent: Boolean(obj.runtimeAssetsPresent) || coreAvailable,
-      rendererReady: Boolean(obj.rendererReady) || coreAvailable,
+      loadedAbi,
+      deviceAbi,
+      abiMatched,
+      vulkanSupported: obj.vulkanSupported === true,
+      gles3Supported: obj.gles3Supported === true,
+      nativeLibLoaded,
+      nativeBridgeLoaded,
+      jniFunctionsReady,
+      nativeBindingPresent,
+      embeddedActivityPresent: obj.embeddedActivityPresent === true,
+      runtimeAssetsPresent,
+      assetsExtracted,
+      assetsExtractPath:
+        typeof obj.assetsExtractPath === 'string' && obj.assetsExtractPath.trim()
+          ? obj.assetsExtractPath
+          : null,
+      missingAssets,
+      coreInitialized: coreInitialized && nativeLibLoaded,
+      rendererReady,
       audioBackend: typeof obj.audioBackend === 'string' ? obj.audioBackend : 'Auto',
-      technicalError: techErr,
+      errorCode: coreAvailable ? null : errorCode,
+      technicalError: coreAvailable ? null : techErr,
+      nativeLibDir:
+        typeof obj.nativeLibDir === 'string' && obj.nativeLibDir.trim()
+          ? obj.nativeLibDir
+          : null,
+      initSteps,
+      checkedAtMs: typeof obj.checkedAtMs === 'number' && Number.isFinite(obj.checkedAtMs)
+        ? obj.checkedAtMs
+        : null,
       license: typeof obj.license === 'string' ? obj.license : PPSSPP_LICENSE,
       upstreamRepo:
         typeof obj.upstreamRepo === 'string' ? obj.upstreamRepo : PPSSPP_UPSTREAM_REPO,
       reason: typeof obj.reason === 'string' ? obj.reason : null,
       packageName: typeof obj.packageName === 'string' ? obj.packageName : null,
-      edition: typeof obj.edition === 'string' ? obj.edition : fallback.edition,
+      edition: coreAvailable
+        ? typeof obj.edition === 'string'
+          ? obj.edition
+          : `PPSSPP Integrated (${PPSSPP_PINNED_VERSION})`
+        : 'CORE NOT AVAILABLE',
       versionName: typeof obj.versionName === 'string' ? obj.versionName : PPSSPP_PINNED_VERSION,
       supportedAbis: Array.isArray(obj.supportedAbis)
         ? obj.supportedAbis.filter((s): s is string => typeof s === 'string')

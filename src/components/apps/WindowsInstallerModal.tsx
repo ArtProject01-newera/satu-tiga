@@ -19,14 +19,18 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '../../utils/cryptoAndApk';
 import {
+  cancelSafStagingViaBridge,
   cancelWindowsPackageExecution,
   createInstallId,
   defaultAlternativesForBlockCode,
   defaultMessageForBlockCode,
   executeWindowsPackageViaBridge,
   getNativeSafBridgeCapabilities,
+  registerInstalledWindowsApp,
   stageWindowsPackageViaBridge,
+  startWindowsPackageInstallAsyncViaBridge,
   type InstalledWindowsApp,
+  type WindowsBlockCode,
   type WindowsInstallEvent,
   type WindowsInstallMode,
   type WindowsPackageInspection,
@@ -74,6 +78,162 @@ export function WindowsInstallerModal({
     setStagingMessage(inspection?.sourceUri || inspection?.stagedPath ? 'File siap dibuka.' : 'File berhasil dipilih.');
   }, [inspection?.filePath, inspection?.fileName, inspection?.sourceUri, inspection?.stagedPath]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || !inspection) return;
+    const onWinEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>).detail;
+      if (!detail || typeof detail !== 'object') return;
+      const evInstallId = typeof detail.installId === 'string' ? detail.installId : '';
+      if (!evInstallId) return;
+      setSession((prev) => {
+        if (!prev || prev.installId !== evInstallId) return prev;
+        const rawStatus = typeof detail.status === 'string' ? detail.status : prev.status;
+        const copied = typeof detail.bytesCopied === 'number' ? detail.bytesCopied : null;
+        const total = typeof detail.totalBytes === 'number' ? detail.totalBytes : null;
+        const pct = typeof detail.percent === 'number' ? detail.percent : null;
+        const nextCopyProgress =
+          copied !== null
+            ? {
+                copiedBytes: copied,
+                totalBytes: total ?? 0,
+                percent: pct !== null && pct >= 0 ? Math.min(100, pct) : -1,
+              }
+            : rawStatus === 'staging'
+              ? prev.copyProgress
+              : null;
+
+        let nextLogs = prev.logs;
+        if (typeof detail.logLine === 'string' && detail.logLine.trim()) {
+          nextLogs = [...prev.logs, detail.logLine].slice(-200);
+        } else if (Array.isArray(detail.logs)) {
+          const arr = detail.logs.filter((l): l is string => typeof l === 'string');
+          if (arr.length > 0) nextLogs = arr;
+        }
+
+        const reasons = Array.isArray(detail.reasons)
+          ? detail.reasons.filter((r): r is string => typeof r === 'string')
+          : prev.errorReasons;
+        const alts = Array.isArray(detail.alternatives)
+          ? detail.alternatives.filter((a): a is string => typeof a === 'string')
+          : prev.alternatives;
+        const blockCode = (detail.blockCode as WindowsBlockCode | undefined) ?? prev.blockCode;
+        const exitCode = typeof detail.exitCode === 'number' ? detail.exitCode : prev.exitCode;
+        const pid = typeof detail.pid === 'number' ? detail.pid : prev.pid;
+
+        if (rawStatus === 'installed') {
+          setIsProcessing(false);
+          setStagingMessage('Instalasi selesai.');
+          const installPath =
+            typeof detail.installPath === 'string' ? detail.installPath : inspection.filePath;
+          const containerId =
+            typeof detail.containerId === 'string' ? detail.containerId : 'default';
+          const installedApp = registerInstalledWindowsApp(inspection, installPath, containerId);
+          onInstalledApp?.(installedApp);
+          return {
+            ...prev,
+            status: 'succeeded',
+            phaseLabel: 'Instalasi Selesai',
+            message:
+              typeof detail.message === 'string'
+                ? detail.message
+                : 'Proses Wine selesai dengan exit code 0.',
+            exitCode: exitCode ?? 0,
+            logs: nextLogs,
+            copyProgress: null,
+            installedApp,
+            finishedAtMs: Date.now(),
+          };
+        }
+        if (rawStatus === 'running') {
+          setIsProcessing(false);
+          setStagingMessage('Aplikasi berjalan di Wine.');
+          return {
+            ...prev,
+            status: 'running',
+            phaseLabel: 'Berjalan di Wine Runtime',
+            message:
+              typeof detail.message === 'string'
+                ? detail.message
+                : 'Aplikasi Windows berjalan melalui Wine runtime.',
+            pid,
+            logs: nextLogs,
+            copyProgress: null,
+          };
+        }
+        if (rawStatus === 'cancelled') {
+          setIsProcessing(false);
+          setStagingMessage('Dibatalkan.');
+          return {
+            ...prev,
+            status: 'cancelled',
+            phaseLabel: 'Dibatalkan',
+            message:
+              typeof detail.message === 'string'
+                ? detail.message
+                : 'Proses dibatalkan oleh pengguna.',
+            logs: nextLogs,
+            copyProgress: null,
+            finishedAtMs: Date.now(),
+          };
+        }
+        if (rawStatus === 'failed') {
+          setIsProcessing(false);
+          setShowLogs(true);
+          setStagingMessage('Instalasi gagal.');
+          return {
+            ...prev,
+            status: 'failed',
+            phaseLabel: 'Proses Wine Gagal',
+            message: reasons[0] || 'Proses Wine berhenti dengan error.',
+            exitCode,
+            logs: nextLogs,
+            errorReasons: reasons,
+            alternatives: alts,
+            copyProgress: null,
+            finishedAtMs: Date.now(),
+          };
+        }
+        if (rawStatus === 'blocked') {
+          setIsProcessing(false);
+          setShowLogs(true);
+          const friendly = blockCode ? defaultMessageForBlockCode(blockCode) : 'Diblokir Runtime';
+          setStagingMessage(friendly);
+          return {
+            ...prev,
+            status: 'blocked',
+            blockCode,
+            phaseLabel: friendly,
+            message: reasons[0] || friendly,
+            logs: nextLogs,
+            errorReasons: reasons.length > 0 ? reasons : [friendly],
+            alternatives:
+              alts.length > 0 ? alts : blockCode ? defaultAlternativesForBlockCode(blockCode) : [],
+            copyProgress: null,
+            finishedAtMs: Date.now(),
+          };
+        }
+
+        const nextPhase =
+          typeof detail.phaseLabel === 'string' && detail.phaseLabel
+            ? detail.phaseLabel
+            : rawStatus === 'staging'
+              ? 'Sedang menyalin file.'
+              : 'Menjalankan Wine...';
+        setStagingMessage(nextPhase);
+        return {
+          ...prev,
+          status: rawStatus === 'staging' ? 'staging' : 'installing',
+          phaseLabel: nextPhase,
+          message: typeof detail.message === 'string' ? detail.message : prev.message,
+          logs: nextLogs,
+          copyProgress: nextCopyProgress,
+        };
+      });
+    };
+    window.addEventListener('nexora:windows-install-event', onWinEvent);
+    return () => window.removeEventListener('nexora:windows-install-event', onWinEvent);
+  }, [inspection, onInstalledApp]);
+
   if (!inspection) return null;
 
   const canRunDirectly =
@@ -113,10 +273,27 @@ export function WindowsInstallerModal({
   const handleStart = (mode: WindowsInstallMode) => {
     const installId = createInstallId();
     setIsProcessing(true);
+    setShowLogs(true);
     setStagingMessage('Sedang membaca file.');
 
-    // On Android native bridge, ensure the file is validated and copied to internal storage
-    // via ContentResolver BEFORE invoking Wine / Box64.
+    // Prefer non-blocking async native pipeline with throttled copy progress & live Wine logs.
+    const asyncStart = startWindowsPackageInstallAsyncViaBridge(inspection, mode, installId);
+    if (asyncStart.started) {
+      setSession({
+        installId,
+        status: 'staging',
+        phaseLabel: 'Sedang membaca file.',
+        message: 'Memvalidasi dan menyalin file melalui Android SAF ke direktori privat NEXORA...',
+        logs: ['[SAF] Memulai validasi dan penyalinan file melalui Android SAF...'],
+        errorReasons: [],
+        alternatives: [],
+        copyProgress: { copiedBytes: 0, totalBytes: inspection.sizeBytes || 0, percent: 0 },
+        startedAtMs: Date.now(),
+      });
+      return;
+    }
+
+    // Fallback for older APKs or web preview: synchronous staging + execution.
     const safCaps = getNativeSafBridgeCapabilities();
     let activeInspection = inspection;
     const preLogs: string[] = [];
@@ -193,14 +370,19 @@ export function WindowsInstallerModal({
   };
 
   const handleCancel = () => {
-    if (session?.installId && (isProcessing || session.status === 'installing' || session.status === 'running')) {
+    if (
+      session?.installId &&
+      (isProcessing || session.status === 'staging' || session.status === 'installing' || session.status === 'running')
+    ) {
+      cancelSafStagingViaBridge(session.installId);
       cancelWindowsPackageExecution(session.installId);
       setSession({
         ...session,
         status: 'cancelled',
         phaseLabel: 'Dibatalkan',
-        message: 'Permintaan pembatalan dikirim ke proses Wine runtime.',
+        message: 'Permintaan pembatalan dikirim ke proses penyalinan / Wine runtime.',
         logs: [...session.logs, 'CANCEL: Proses dibatalkan oleh pengguna.'],
+        copyProgress: null,
         finishedAtMs: Date.now(),
       });
       setIsProcessing(false);
@@ -357,15 +539,31 @@ export function WindowsInstallerModal({
                 )}
                 <span>{statusLabel}</span>
               </div>
-              {session?.exitCode !== undefined && session.exitCode !== null && (
-                <span className="text-[11px] font-mono text-white/55">
-                  exit {session.exitCode}
+              {session?.copyProgress && session.status === 'staging' ? (
+                <span className="text-[11px] font-mono text-[#7cc4fa]">
+                  {session.copyProgress.percent >= 0 ? `${session.copyProgress.percent}% · ` : ''}
+                  {formatBytes(session.copyProgress.copiedBytes)}
+                  {session.copyProgress.totalBytes > 0
+                    ? ` / ${formatBytes(session.copyProgress.totalBytes)}`
+                    : ''}
                 </span>
+              ) : (
+                session?.exitCode !== undefined &&
+                session.exitCode !== null && (
+                  <span className="text-[11px] font-mono text-white/55">
+                    exit {session.exitCode}
+                  </span>
+                )
               )}
             </div>
 
             <div className="w-full h-[3px] rounded-full bg-white/15 overflow-hidden">
-              {isProcessing || status === 'installing' || status === 'running' || status === 'staging' ? (
+              {session?.status === 'staging' && session.copyProgress && session.copyProgress.percent >= 0 ? (
+                <div
+                  className="h-full bg-[#4cc2ff] rounded-full transition-all duration-150"
+                  style={{ width: `${Math.max(4, session.copyProgress.percent)}%` }}
+                />
+              ) : isProcessing || status === 'installing' || status === 'running' || status === 'staging' ? (
                 <div className="h-full w-2/5 bg-[#4cc2ff] rounded-full animate-pulse" />
               ) : (
                 <div
@@ -573,7 +771,7 @@ export function WindowsInstallerModal({
             onClick={handleCancel}
             className="h-8 min-w-[84px] px-4 rounded-[5px] bg-[#2d2f35] hover:bg-[#383a42] border border-white/10 text-[12.5px] font-medium text-white transition-colors"
           >
-            {isProcessing || status === 'installing' || status === 'running'
+            {isProcessing || status === 'staging' || status === 'installing' || status === 'running'
               ? 'Batal'
               : 'Tutup'}
           </button>

@@ -1605,6 +1605,9 @@ test('Android SAF file access permission fix enforces ACTION_OPEN_DOCUMENT, Cont
     'FileNotFoundException',
     'SecurityException',
     'InsufficientStorage',
+    'buildOpenWindowsDocumentIntent',
+    'extractZipWindowsPackage',
+    'EXTRA_INITIAL_URI',
   ]) {
     assert.ok(safKt.content.includes(sym), `SafFileManager.kt must implement ${sym}`);
   }
@@ -1616,6 +1619,8 @@ test('Android SAF file access permission fix enforces ACTION_OPEN_DOCUMENT, Cont
     'listPersistedSafUrisJson',
     'listSafFolderEntriesJson',
     'stageWindowsPackageJson',
+    'startWindowsInstallAsync',
+    'cancelSafStaging',
     'releasePersistedSafUri',
     'cleanupStagedWindowsPackages',
   ]) {
@@ -1628,9 +1633,13 @@ test('Android SAF file access permission fix enforces ACTION_OPEN_DOCUMENT, Cont
     'safTreeLauncher',
     'nexora:saf-file-event',
     'nexora:saf-folder-event',
+    'nexora:windows-install-event',
+    'activeStagingCancels',
     'windows_staged',
     'stageWindowsPackageInternal',
     'cleanupStaleStagedFiles',
+    'buildOpenWindowsDocumentIntent',
+    'extractZipWindowsPackage',
   ]) {
     assert.ok(mainKt.content.includes(sym), `MainActivity.kt must include ${sym}`);
   }
@@ -1661,6 +1670,8 @@ test('Android SAF file access permission fix enforces ACTION_OPEN_DOCUMENT, Cont
   assert.ok(launcherKt.content.includes('INSUFFICIENT_STORAGE'));
   assert.ok(launcherKt.content.includes('SecurityException'));
   assert.ok(launcherKt.content.includes('FileNotFoundException'));
+  assert.ok(launcherKt.content.includes('onLogLine: ((String) -> Unit)? = null'));
+  assert.ok(launcherKt.content.includes('nexora-wine-log-'));
 
   const fs = await import('node:fs');
   const safTabSrc = fs.readFileSync('src/components/apps/SafExplorerTab.tsx', 'utf8');
@@ -2171,6 +2182,7 @@ test('Stage 23: NEXORA Integrated PSP Emulator native bridge, config, save manag
   const bridge = findSourceFileByPath('app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt')!;
   for (const fn of [
     'pshubGetPpssppStatusJson',
+    'pshubRetryCoreInitJson',
     'pshubLaunchGameUriJson',
     'pshubOpenOfficialInstall',
     'pshubOpenPpssppSettings',
@@ -2293,6 +2305,27 @@ test('Stage 23: NEXORA Integrated PSP Emulator native bridge, config, save manag
   assert.ok(diskWf.includes('id: native_checks'));
   assert.ok(diskWf.includes('GITHUB_STEP_SUMMARY'));
   assert.ok(!diskWf.includes('continue-on-error'), 'nexora-psp-build.yml must never hide errors with continue-on-error');
+  for (const requiredAsset of ['ppge_atlas.zim', 'ui_atlas.zim', 'compat.ini', 'nexora_ppsspp_manifest.json']) {
+    assert.ok(diskWf.includes(requiredAsset), `nexora-psp-build.yml must verify ${requiredAsset} inside APKs`);
+  }
+
+  const assetsMgr = findSourceFileByPath('core/system/src/main/java/com/nexora/system/pshub/PspAssetsManager.kt');
+  assert.ok(assetsMgr, 'Missing PspAssetsManager.kt');
+  assert.ok(assetsMgr!.content.includes('ppge_atlas.zim'));
+  assert.ok(assetsMgr!.content.includes('ui_atlas.zim'));
+  assert.ok(assetsMgr!.content.includes('compat.ini'));
+
+  const nativeBridgeKt = findSourceFileByPath('core/system/src/main/java/com/nexora/system/pshub/PspNativeBridge.kt')!;
+  assert.ok(nativeBridgeKt.content.includes('fun retryCoreInitialization('));
+  assert.ok(nativeBridgeKt.content.includes('PspAssetsManager.inspectAndExtract('));
+
+  const nativeCoreKt = findSourceFileByPath('core/system/src/main/java/com/nexora/system/pshub/PspNativeCore.kt')!;
+  assert.ok(nativeCoreKt.content.includes('fun setNativeLibDir('));
+  assert.ok(nativeCoreKt.content.includes('fun retryLoadLibraryJson('));
+
+  const buildScript = findSourceFileByPath('scripts/build_ppsspp_android.sh')!;
+  assert.ok(buildScript.content.includes('-DANDROID_STL=c++_static'));
+  assert.ok(buildScript.content.includes('nexora_ppsspp_manifest.json'));
 
   const hubUi = fs.readFileSync('src/components/apps/PlaystationHubApp.tsx', 'utf8');
   for (const token of [

@@ -4862,10 +4862,19 @@ class WindowsExeLauncher(
         profile: DeviceRuntimeProfile,
         installId: String,
         mode: String = "install",
+        onLogLine: ((String) -> Unit)? = null,
     ): WindowsInstallOutcome {
         val logs = mutableListOf<String>()
+        fun appendLog(line: String) {
+            val safe = line.take(400)
+            if (logs.size >= 200) {
+                logs.removeAt(0)
+            }
+            logs.add(safe)
+            onLogLine?.invoke(safe)
+        }
         val info = inspectPackage(packageFile)
-        logs.add("Paket terdeteksi: \${info.kind.name} (\${info.installerFamily}), arsitektur=\${info.guestArch?.name ?: "UNKNOWN"}")
+        appendLog("Paket terdeteksi: \${info.kind.name} (\${info.installerFamily}), arsitektur=\${info.guestArch?.name ?: "UNKNOWN"}")
         if (!info.msiTemplate.isNullOrBlank()) {
             logs.add("MSI PID_TEMPLATE: \${info.msiTemplate}")
         }
@@ -5061,10 +5070,21 @@ class WindowsExeLauncher(
         val cancelFlag = AtomicBoolean(false)
         cancelledIds[installId] = cancelFlag
 
+        runCatching { if (!activePrefixDir.exists()) activePrefixDir.mkdirs() }
+        val workingDir = (packageFile.parentFile ?: repository.runtimeRootDir()).also { dir ->
+            runCatching { if (!dir.exists()) dir.mkdirs() }
+        }
+        val tmpDir = File(repository.runtimeRootDir(), "tmp").also { dir ->
+            runCatching { if (!dir.exists()) dir.mkdirs() }
+        }
+
         val tuning = compatibilityManager.computeLowMemoryTuning(profile.totalRamBytes)
         val env = linkedMapOf(
             "WINEPREFIX" to activePrefixDir.absolutePath,
             "WINEARCH" to if (useArmv7Stack) "win32" else "win64",
+            "HOME" to activePrefixDir.absolutePath,
+            "TMPDIR" to tmpDir.absolutePath,
+            "WINEDEBUG" to "-all,+err,+fixme",
             "NEXORA_GRAPHICS_BACKEND" to decision.selectedGraphics.name,
         )
         if (useArmv7Stack) {
@@ -5081,9 +5101,13 @@ class WindowsExeLauncher(
         return runCatching {
             val pb = ProcessBuilder(command)
             pb.environment().putAll(env)
-            pb.directory(packageFile.parentFile ?: repository.runtimeRootDir())
+            pb.directory(workingDir)
             pb.redirectErrorStream(true)
-            logs.add("Menjalankan: \${command.joinToString(" ")}")
+            val displayCmd = command.joinToString(" ") { arg ->
+                if (arg.contains(' ') || arg.contains('\t')) "\\"\$arg\\"" else arg
+            }
+            appendLog("Working directory: \${workingDir.absolutePath}")
+            appendLog("Menjalankan: \$displayCmd")
             val process = pb.start()
             activeProcesses[installId] = process
 
@@ -5098,6 +5122,27 @@ class WindowsExeLauncher(
                 info.kind == WindowsPackageKind.CMD_SCRIPT
 
             if (!shouldWait) {
+                val drainThread = Thread({
+                    runCatching {
+                        BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                            var line = reader.readLine()
+                            while (line != null) {
+                                appendLog(line)
+                                if (cancelFlag.get()) {
+                                    process.destroy()
+                                    break
+                                }
+                                line = reader.readLine()
+                            }
+                        }
+                        val exitCode = process.waitFor()
+                        appendLog("Proses Wine selesai (exit code \$exitCode).")
+                    }
+                    activeProcesses.remove(installId)
+                    cancelledIds.remove(installId)
+                }, "nexora-wine-log-\$installId")
+                drainThread.isDaemon = true
+                drainThread.start()
                 return@runCatching WindowsInstallOutcome.Running(
                     installId = installId,
                     pid = pid,
@@ -5111,15 +5156,20 @@ class WindowsExeLauncher(
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line = reader.readLine()
                 while (line != null) {
-                    if (logs.size >= 80) {
-                        logs.removeAt(0)
-                    }
-                    logs.add(line.take(400))
+                    appendLog(line)
                     if (cancelFlag.get()) {
                         process.destroy()
                         break
                     }
                     line = reader.readLine()
+                }
+            }
+
+            if (cancelFlag.get()) {
+                runCatching {
+                    if (!process.waitFor(1500L, TimeUnit.MILLISECONDS)) {
+                        process.destroyForcibly()
+                    }
                 }
             }
 

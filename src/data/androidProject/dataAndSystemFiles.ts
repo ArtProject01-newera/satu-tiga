@@ -748,6 +748,8 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipInputStream
 
 enum class SafSortField(val displayLabel: String) {
     NAME("Nama"),
@@ -833,6 +835,42 @@ class SafFileManager(private val context: Context) {
         addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
     }
+
+    /**
+     * Opens Android 10–15+ SAF picker defaulting to Downloads (API 26+) for Windows packages
+     * (.exe, .msi, .zip, .bat, .cmd) without requiring MANAGE_EXTERNAL_STORAGE.
+     * Uses "*\/*" as primary type because Android document providers often report generic MIME
+     * types for .exe/.msi files.
+     */
+    fun buildOpenWindowsDocumentIntent(allowMultiple: Boolean = false): Intent =
+        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf(
+                    "application/x-msdownload",
+                    "application/x-ms-installer",
+                    "application/vnd.microsoft.portable-executable",
+                    "application/x-msi",
+                    "application/zip",
+                    "application/x-zip-compressed",
+                    "application/x-bat",
+                    "application/octet-stream",
+                    "*/*"
+                )
+            )
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val downloadsInitialUri = DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents",
+                    "primary:Download"
+                )
+                putExtra(DocumentsContract.EXTRA_INITIAL_URI, downloadsInitialUri)
+            }
+        }
 
     fun buildCreateDocumentIntent(
         suggestedName: String,
@@ -1416,7 +1454,8 @@ class SafFileManager(private val context: Context) {
         uri: Uri,
         targetDir: File,
         minReserveBytes: Long = 32L * 1024L * 1024L,
-        onProgress: ((String, Long, Long) -> Unit)? = null
+        onProgress: ((String, Long, Long) -> Unit)? = null,
+        cancelFlag: AtomicBoolean? = null
     ): SafResult<SafStagedFile> {
         if (!uri.scheme.equals("content", ignoreCase = true)) {
             return SafResult.PermissionDenied("Akses file ditolak: hanya URI SAF content:// yang diizinkan.")
@@ -1505,12 +1544,17 @@ class SafFileManager(private val context: Context) {
                 ?: return SafResult.PermissionDenied("Akses file ditolak: ContentResolver tidak dapat membuka aliran data URI.")
 
             inputStream.use { input ->
-                partFile.outputStream().use { output ->
+                java.io.FileOutputStream(partFile).use { output ->
                     val buffer = ByteArray(64 * 1024)
                     var read = input.read(buffer)
                     var lastSpaceCheck = 0L
+                    var lastProgressMs = 0L
+                    var lastProgressBytes = 0L
                     onProgress?.invoke("Sedang menyalin file.", 0L, metadata.sizeBytes)
                     while (read >= 0) {
+                        if (cancelFlag?.get() == true) {
+                            throw IOException("CANCELLED: Penyalinan file dibatalkan oleh pengguna.")
+                        }
                         if (read > 0) {
                             totalCopied += read
                             if (totalCopied - lastSpaceCheck >= 8L * 1024L * 1024L) {
@@ -1522,11 +1566,17 @@ class SafFileManager(private val context: Context) {
                             }
                             digest.update(buffer, 0, read)
                             output.write(buffer, 0, read)
-                            onProgress?.invoke("Sedang menyalin file.", totalCopied, metadata.sizeBytes)
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastProgressMs >= 150L || totalCopied - lastProgressBytes >= 2L * 1024L * 1024L) {
+                                lastProgressMs = nowMs
+                                lastProgressBytes = totalCopied
+                                onProgress?.invoke("Sedang menyalin file.", totalCopied, metadata.sizeBytes)
+                            }
                         }
                         read = input.read(buffer)
                     }
                     output.flush()
+                    runCatching { output.fd.sync() }
                 }
             }
 
@@ -1546,6 +1596,9 @@ class SafFileManager(private val context: Context) {
             if (!partFile.renameTo(destFile)) {
                 partFile.copyTo(destFile, overwrite = true)
                 runCatching { partFile.delete() }
+            }
+            if (!destFile.exists() || destFile.length() != totalCopied) {
+                return SafResult.IoError("Verifikasi ukuran salinan gagal di direktori internal (\${destFile.length()} dari \$totalCopied byte).")
             }
 
             val sha256 = digest.digest().joinToString("") { b -> "%02x".format(b) }
@@ -1583,7 +1636,9 @@ class SafFileManager(private val context: Context) {
         } catch (io: IOException) {
             runCatching { partFile.delete() }
             val msg = io.message.orEmpty()
-            if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space left", ignoreCase = true)) {
+            if (msg.startsWith("CANCELLED:")) {
+                SafResult.IoError(msg)
+            } else if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space left", ignoreCase = true)) {
                 val avail = getAvailableStorageBytes(targetDir)
                 SafResult.InsufficientStorage(
                     requiredBytes = requiredBytes,
@@ -1598,6 +1653,107 @@ class SafFileManager(private val context: Context) {
             runCatching { partFile.delete() }
             NexoraLogger.error("SafFileManager", "Kesalahan tidak terduga saat staging SAF", ex)
             SafResult.IoError(ex.message ?: "Gagal menyalin file ke direktori internal.")
+        }
+    }
+
+    /**
+     * Safely extracts a staged .zip package containing a Windows installer/executable (.exe/.msi/.bat/.cmd)
+     * using streaming ZipInputStream with Zip Slip protection, size limits, and cancellation support.
+     */
+    fun extractZipWindowsPackage(
+        zipFile: File,
+        stagingRootDir: File,
+        cancelFlag: AtomicBoolean? = null,
+        maxTotalExtractedBytes: Long = 2L * 1024L * 1024L * 1024L,
+        maxEntries: Int = 512
+    ): SafResult<File> {
+        val outDirName = "zip_" + sha256Hex(zipFile.name.toByteArray(Charsets.UTF_8)).take(12)
+        val outDir = File(stagingRootDir, outDirName)
+        val canonicalRoot = runCatching { outDir.canonicalPath }.getOrElse {
+            return SafResult.IoError("Direktori ekstraksi ZIP tidak valid.")
+        }
+        val availableBytes = getAvailableStorageBytes(stagingRootDir)
+        val minNeeded = (zipFile.length() * 2L).coerceAtLeast(32L * 1024L * 1024L)
+        if (availableBytes in 1L until minNeeded) {
+            return SafResult.InsufficientStorage(
+                requiredBytes = minNeeded,
+                availableBytes = availableBytes,
+                reason = "Penyimpanan tidak cukup untuk mengekstrak arsip ZIP (tersedia \${formatBytesSimple(availableBytes)})."
+            )
+        }
+        if (outDir.exists()) runCatching { outDir.deleteRecursively() }
+        if (!outDir.mkdirs()) {
+            return SafResult.IoError("Gagal membuat direktori ekstraksi internal untuk arsip ZIP.")
+        }
+
+        val candidates = mutableListOf<File>()
+        var totalExtracted = 0L
+        var entryCount = 0
+        return try {
+            ZipInputStream(zipFile.inputStream().buffered(64 * 1024)).use { zis ->
+                val buf = ByteArray(64 * 1024)
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (cancelFlag?.get() == true) {
+                        throw IOException("CANCELLED: Ekstraksi ZIP dibatalkan oleh pengguna.")
+                    }
+                    entryCount++
+                    if (entryCount > maxEntries) {
+                        throw IOException("Arsip ZIP memiliki terlalu banyak berkas (> \$maxEntries).")
+                    }
+                    val target = File(outDir, entry.name)
+                    val canonicalTarget = target.canonicalPath
+                    if (!canonicalTarget.startsWith(canonicalRoot + File.separator)) {
+                        throw SecurityException("Entri ZIP tidak aman (Zip Slip terdeteksi): \${entry.name}")
+                    }
+                    if (entry.isDirectory) {
+                        target.mkdirs()
+                    } else {
+                        target.parentFile?.mkdirs()
+                        java.io.FileOutputStream(target).use { out ->
+                            var read = zis.read(buf)
+                            while (read >= 0) {
+                                if (cancelFlag?.get() == true) {
+                                    throw IOException("CANCELLED: Ekstraksi ZIP dibatalkan oleh pengguna.")
+                                }
+                                if (read > 0) {
+                                    totalExtracted += read
+                                    if (totalExtracted > maxTotalExtractedBytes) {
+                                        throw IOException("Ukuran ekstraksi ZIP melebihi batas aman (2 GB).")
+                                    }
+                                    out.write(buf, 0, read)
+                                }
+                                read = zis.read(buf)
+                            }
+                            out.flush()
+                            runCatching { out.fd.sync() }
+                        }
+                        val ext = target.name.substringAfterLast('.', "").lowercase(Locale.US)
+                        if (target.length() > 0L && (ext == "exe" || ext == "msi" || ext == "bat" || ext == "cmd")) {
+                            candidates.add(target)
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+            if (candidates.isEmpty()) {
+                return SafResult.IoError("Arsip ZIP tidak berisi file executable Windows (.exe, .msi, .bat, atau .cmd).")
+            }
+            val preferred = candidates.firstOrNull {
+                val n = it.name.lowercase(Locale.US)
+                n.contains("setup") || n.contains("install")
+            } ?: candidates.firstOrNull { it.extension.equals("exe", ignoreCase = true) }
+                ?: candidates.firstOrNull { it.extension.equals("msi", ignoreCase = true) }
+                ?: candidates.first()
+            SafResult.Success(preferred)
+        } catch (sec: SecurityException) {
+            runCatching { outDir.deleteRecursively() }
+            SafResult.PermissionDenied(sec.message ?: "Arsip ZIP ditolak oleh pemeriksaan keamanan.")
+        } catch (io: IOException) {
+            runCatching { outDir.deleteRecursively() }
+            val msg = io.message.orEmpty()
+            SafResult.IoError(if (msg.startsWith("CANCELLED:")) msg else "Gagal mengekstrak arsip ZIP: \${msg.ifBlank { "arsip rusak" }}")
         }
     }
 
@@ -1660,7 +1816,7 @@ class SafFileManager(private val context: Context) {
 
         fun isWindowsPackageExtension(ext: String): Boolean {
             val normalized = ext.lowercase(Locale.US)
-            return normalized == "exe" || normalized == "msi" || normalized == "bat" || normalized == "cmd"
+            return normalized == "exe" || normalized == "msi" || normalized == "bat" || normalized == "cmd" || normalized == "zip"
         }
 
         fun sanitizeAndShortenFileName(
