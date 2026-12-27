@@ -34,6 +34,7 @@ export type ExplorerSidebarSection =
   | 'music'
   | 'recent'
   | 'favorites'
+  | 'all_files'
   | 'app_storage'
   | 'permissions';
 
@@ -63,6 +64,7 @@ export interface StorageLocationsSidebarProps {
   recentCount: number;
   overallStatusLabel: string;
   hasRevoked: boolean;
+  allFilesGranted?: boolean;
   onSelectSection: (section: ExplorerSidebarSection) => void;
 }
 
@@ -73,6 +75,7 @@ export function StorageLocationsSidebar({
   recentCount,
   overallStatusLabel,
   hasRevoked,
+  allFilesGranted = false,
   onSelectSection,
 }: StorageLocationsSidebarProps) {
   const usedPercent =
@@ -119,6 +122,24 @@ export function StorageLocationsSidebar({
         })}
 
         <div className="hidden md:block my-1.5 border-t border-slate-200 dark:border-blue-400/15" />
+
+        <button
+          type="button"
+          onClick={() => onSelectSection('all_files')}
+          className={`shrink-0 md:w-full h-8 px-2.5 rounded-lg flex items-center gap-2 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+            activeSection === 'all_files'
+              ? 'bg-gradient-to-r from-emerald-600/20 to-blue-600/20 text-emerald-700 dark:text-emerald-200 ring-1 ring-emerald-500/40'
+              : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-blue-500/12'
+          }`}
+        >
+          <HardDrive className={`w-3.5 h-3.5 shrink-0 ${allFilesGranted ? 'text-emerald-500' : 'opacity-85'}`} />
+          <span className="truncate flex-1 text-left">File HP (Semua File)</span>
+          {allFilesGranted && (
+            <span className="hidden md:inline text-[9px] font-semibold text-emerald-600 dark:text-emerald-300">
+              ON
+            </span>
+          )}
+        </button>
 
         <button
           type="button"
@@ -191,6 +212,9 @@ export interface StorageLocationsHomePanelProps {
   recentFiles: RecentFileRecord[];
   favorites: string[];
   isNativeAndroid: boolean;
+  allFilesGranted?: boolean;
+  onOpenAllFiles?: () => void;
+  onOpenAllFilesSettings?: () => void;
   onOpenLocation: (locationId: string) => void;
   onOpenGrantedFolder: (folder: SafGrantedFolderRecord) => void;
   onPickFolder: () => void;
@@ -205,6 +229,9 @@ export function StorageLocationsHomePanel({
   recentFiles,
   favorites,
   isNativeAndroid,
+  allFilesGranted = false,
+  onOpenAllFiles,
+  onOpenAllFilesSettings,
   onOpenLocation,
   onOpenGrantedFolder,
   onPickFolder,
@@ -243,6 +270,49 @@ export function StorageLocationsHomePanel({
           </button>
         </div>
       </div>
+
+      {/* All Files Access ("Akses semua file" in Android Settings) */}
+      <section className={`rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3 ${
+        allFilesGranted
+          ? 'border-emerald-400/40 bg-emerald-500/8'
+          : 'border-blue-400/35 bg-blue-500/8'
+      }`}>
+        <div className="space-y-0.5 min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+            <HardDrive className={`w-4 h-4 shrink-0 ${allFilesGranted ? 'text-emerald-500' : 'text-blue-500'}`} />
+            <span>Akses Semua File HP ({allFilesGranted ? 'Aktif' : 'Belum Aktif'})</span>
+          </div>
+          <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+            {allFilesGranted
+              ? 'NEXORA diizinkan membaca penyimpanan internal HP langsung dari File Manager.'
+              : 'Aktifkan NEXORA di Pengaturan Android → Akses semua file untuk melihat seluruh folder HP langsung di File Manager.'}
+          </p>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onOpenAllFilesSettings && (
+            <button
+              type="button"
+              onClick={onOpenAllFilesSettings}
+              className="h-7 px-2.5 rounded-lg border border-blue-400/40 bg-white/80 dark:bg-[#0c163a] hover:bg-blue-500/15 text-blue-700 dark:text-sky-200 text-[11px] font-medium cursor-pointer"
+            >
+              {allFilesGranted ? 'Kelola di Pengaturan' : 'Aktifkan di Pengaturan'}
+            </button>
+          )}
+          {onOpenAllFiles && (
+            <button
+              type="button"
+              onClick={onOpenAllFiles}
+              className={`h-7 px-2.5 rounded-lg text-white text-[11px] font-semibold cursor-pointer ${
+                allFilesGranted
+                  ? 'bg-emerald-600 hover:bg-emerald-500'
+                  : 'bg-blue-600 hover:bg-blue-500'
+              }`}
+            >
+              {allFilesGranted ? 'Buka File HP' : 'Lihat Panduan'}
+            </button>
+          )}
+        </div>
+      </section>
 
       {/* Storage Usage Card (when available) */}
       {report.usage && report.usage.totalBytes > 0 && (
@@ -384,13 +454,14 @@ export function StorageLocationsHomePanel({
         <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
         <div className="space-y-1">
           <div className="font-semibold">
-            Batasan Scoped Storage Android 11+ (Tanpa MANAGE_EXTERNAL_STORAGE)
+            Akses Penyimpanan Android 11+ (SAF &amp; Akses Semua File)
           </div>
           <p className="opacity-90 leading-relaxed">
-            NEXORA tidak menjanjikan akses ke folder yang diblokir OS seperti{' '}
+            Untuk membaca seluruh folder umum di HP, aktifkan{' '}
+            <strong>NEXORA</strong> pada menu <strong>Akses semua file</strong> di Pengaturan
+            Android. Folder sistem yang dikunci OS seperti{' '}
             <span className="font-mono">Android/data</span> dan{' '}
-            <span className="font-mono">Android/obb</span>. Hanya lokasi yang benar-benar diizinkan
-            oleh sistem yang dapat dibuka.
+            <span className="font-mono">Android/obb</span> tetap mengikuti kebijakan privasi Android.
           </p>
         </div>
       </section>

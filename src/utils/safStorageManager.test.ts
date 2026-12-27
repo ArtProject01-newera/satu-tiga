@@ -5,20 +5,28 @@ import {
   buildSafErrorGuidance,
   clearAppPrivateCacheViaBridge,
   copySafDocumentViaBridge,
+  createDeviceFolderViaBridge,
   createSafFolderViaBridge,
+  deleteDeviceEntryViaBridge,
   deleteSafDocumentViaBridge,
   deriveOverallSafStatus,
   filterAccessibleStorageLocations,
+  getAllFilesAccessStatusViaBridge,
   getAllGrantedSafFolders,
+  getDeviceStorageUsageViaBridge,
   getStorageLocationsReport,
   getStorageUsageViaBridge,
   inferUniqueName,
   isLikelyDownloadsFolder,
   listAppPrivateStorageViaBridge,
+  listDeviceFilesViaBridge,
   moveSafDocumentViaBridge,
+  openAllFilesAccessSettingsViaBridge,
   queryDownloadsViaBridge,
   queryMediaStoreViaBridge,
+  readDeviceTextViaBridge,
   readSafDocumentTextViaBridge,
+  renameDeviceEntryViaBridge,
   renameSafDocumentViaBridge,
   sanitizeSafEntryName,
   shouldShowSafFirstLaunchScreen,
@@ -348,4 +356,89 @@ test('3-layer Storage Locations, MediaStore, Downloads, App Private Storage, and
     }
   );
 });
+
+test('All Files Access (MANAGE_EXTERNAL_STORAGE) bridge helpers work end-to-end', () => {
+  let settingsOpened = false;
+  withMockWindow(
+    {
+      storageGetAllFilesStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          granted: true,
+          apiLevel: 34,
+          rootPath: '/storage/emulated/0',
+          canOpenSettings: true,
+          message: 'Akses semua file aktif.',
+        }),
+      storageOpenAllFilesSettings: () => {
+        settingsOpened = true;
+        return true;
+      },
+      storageListDeviceFilesJson: (rel: string) =>
+        JSON.stringify({
+          ok: true,
+          path: rel,
+          parentPath: '',
+          rootPath: '/storage/emulated/0',
+          totalCount: 1,
+          entries: [
+            {
+              id: 'device:Download/game.iso',
+              name: 'game.iso',
+              relativePath: 'Download/game.iso',
+              path: '/storage/emulated/0/Download/game.iso',
+              isDirectory: false,
+              sizeBytes: 1048576,
+              lastModified: 1700000000000,
+              extension: 'iso',
+              mimeType: 'application/octet-stream',
+              source: 'all_files',
+              isReadable: true,
+              isWritable: true,
+            },
+          ],
+        }),
+      storageReadDeviceTextJson: () =>
+        JSON.stringify({ ok: true, name: 'note.txt', content: 'halo hp', sizeBytes: 7, truncated: false }),
+      storageCreateDeviceFolderJson: (_p: string, name: string) =>
+        JSON.stringify({ ok: true, relativePath: `Download/${name}`, name }),
+      storageRenameDeviceEntryJson: (_r: string, newName: string) =>
+        JSON.stringify({ ok: true, relativePath: `Download/${newName}`, name: newName }),
+      storageDeleteDeviceEntryJson: () => JSON.stringify({ ok: true }),
+      storageGetDeviceUsageJson: () =>
+        JSON.stringify({ totalBytes: 128000, availableBytes: 64000, usedBytes: 64000 }),
+    },
+    () => {
+      const status = getAllFilesAccessStatusViaBridge();
+      assert.equal(status.granted, true);
+      assert.equal(status.rootPath, '/storage/emulated/0');
+      assert.equal(openAllFilesAccessSettingsViaBridge(), true);
+      assert.equal(settingsOpened, true);
+
+      const list = listDeviceFilesViaBridge('Download');
+      assert.equal(list.ok, true);
+      assert.equal(list.entries[0].name, 'game.iso');
+      assert.equal(list.entries[0].source, 'all_files');
+
+      const txt = readDeviceTextViaBridge('note.txt');
+      assert.equal(txt.ok, true);
+      assert.equal(txt.data?.content, 'halo hp');
+
+      const mkdir = createDeviceFolderViaBridge('Download', 'Games');
+      assert.equal(mkdir.ok, true);
+      assert.equal(mkdir.data?.relativePath, 'Download/Games');
+
+      const ren = renameDeviceEntryViaBridge('Download/Games', 'PSP');
+      assert.equal(ren.ok, true);
+      assert.equal(ren.data?.name, 'PSP');
+
+      assert.equal(deleteDeviceEntryViaBridge('Download/PSP').ok, true);
+
+      const usage = getDeviceStorageUsageViaBridge();
+      assert.equal(usage?.totalBytes, 128000);
+      assert.equal(usage?.usedBytes, 64000);
+    }
+  );
+});
+
 

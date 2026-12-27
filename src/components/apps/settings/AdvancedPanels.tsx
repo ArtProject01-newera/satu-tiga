@@ -43,6 +43,10 @@ import {
   savePersistedSmartSetupState,
 } from '../../../utils/smartSetupAction';
 import {
+  getAllFilesAccessStatusViaBridge,
+  openAllFilesAccessSettingsViaBridge,
+} from '../../../utils/safStorageManager';
+import {
   detectActualRuntimeArchitecture,
   formatArchDebugLogs,
 } from '../../../utils/dynamicRuntimeManifest';
@@ -806,8 +810,8 @@ export function SecurityPanel({
             title={isId ? 'Akses File SAF Saja' : 'SAF-Only File Access'}
             description={
               isId
-                ? 'Gunakan Storage Access Framework resmi tanpa izin MANAGE_EXTERNAL_STORAGE.'
-                : 'Use official Storage Access Framework only.'
+                ? 'Gunakan Storage Access Framework resmi bila Akses semua file tidak diaktifkan.'
+                : 'Use official Storage Access Framework when All Files Access is off.'
             }
             right={
               <SettingsToggle
@@ -815,6 +819,27 @@ export function SecurityPanel({
                 onChange={() => onUpdateSettings({ safOnlyPolicy: !settings.safOnlyPolicy })}
                 label="SAF-Only File Access"
               />
+            }
+          />
+          <SettingsRow
+            title={isId ? 'Akses Semua File (Android)' : 'All Files Access (Android)'}
+            description={
+              getAllFilesAccessStatusViaBridge().granted
+                ? isId
+                  ? 'Aktif — NEXORA dapat membaca seluruh file penyimpanan internal HP di File Manager.'
+                  : 'Enabled — NEXORA can read internal device storage inside File Manager.'
+                : isId
+                  ? 'Belum aktif — Buka Pengaturan Android → Akses semua file → aktifkan NEXORA.'
+                  : 'Not enabled — Open Android Settings → All files access → enable NEXORA.'
+            }
+            right={
+              <button
+                type="button"
+                onClick={() => openAllFilesAccessSettingsViaBridge()}
+                className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+              >
+                {isId ? 'Buka Pengaturan' : 'Open Settings'}
+              </button>
             }
           />
           <SettingsRow

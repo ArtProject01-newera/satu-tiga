@@ -405,6 +405,14 @@ class NexoraWebViewBridge(
     private val onStorageGetUsageJson: () -> String = { """{"totalBytes":0,"availableBytes":0,"usedBytes":0}""" },
     private val onStorageGetDetailedPermissionsJson: () -> String = { """{"ok":false,"folders":[]}""" },
     private val onStorageDeleteMediaUriJson: (String) -> String = { """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"MediaStore belum terhubung."}""" },
+    private val onStorageGetAllFilesStatusJson: () -> String = { """{"supported":true,"granted":false,"apiLevel":0,"rootPath":"","canOpenSettings":false,"message":"AllFilesStorageManager belum terhubung."}""" },
+    private val onStorageOpenAllFilesSettings: () -> Boolean = { false },
+    private val onStorageListDeviceFilesJson: (String, String, String, Boolean) -> String = { _, _, _, _ -> """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Akses semua file belum terhubung.","entries":[]}""" },
+    private val onStorageReadDeviceTextJson: (String) -> String = { """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Akses semua file belum terhubung."}""" },
+    private val onStorageCreateDeviceFolderJson: (String, String) -> String = { _, _ -> """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Akses semua file belum terhubung."}""" },
+    private val onStorageRenameDeviceEntryJson: (String, String) -> String = { _, _ -> """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Akses semua file belum terhubung."}""" },
+    private val onStorageDeleteDeviceEntryJson: (String) -> String = { """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Akses semua file belum terhubung."}""" },
+    private val onStorageGetDeviceUsageJson: () -> String = { """{"totalBytes":0,"availableBytes":0,"usedBytes":0}""" },
     private val onOtaGetAppInfoJson: () -> String = { "{}" },
     private val onOtaGetPrefsJson: () -> String = { """{"autoCheckUpdates":true,"channel":"stable","lastCheckedAt":"","dismissedVersionCode":-1}""" },
     private val onOtaSavePrefsJson: (String) -> Boolean = { false },
@@ -706,6 +714,38 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun storageDeleteMediaUriJson(uri: String): String =
         onStorageDeleteMediaUriJson(uri)
+
+    @JavascriptInterface
+    fun storageGetAllFilesStatusJson(): String =
+        onStorageGetAllFilesStatusJson()
+
+    @JavascriptInterface
+    fun storageOpenAllFilesSettings(): Boolean =
+        onStorageOpenAllFilesSettings()
+
+    @JavascriptInterface
+    fun storageListDeviceFilesJson(relativePath: String, query: String, sortBy: String, ascending: Boolean): String =
+        onStorageListDeviceFilesJson(relativePath, query, sortBy, ascending)
+
+    @JavascriptInterface
+    fun storageReadDeviceTextJson(relativePath: String): String =
+        onStorageReadDeviceTextJson(relativePath)
+
+    @JavascriptInterface
+    fun storageCreateDeviceFolderJson(parentRelPath: String, name: String): String =
+        onStorageCreateDeviceFolderJson(parentRelPath, name)
+
+    @JavascriptInterface
+    fun storageRenameDeviceEntryJson(relativePath: String, newName: String): String =
+        onStorageRenameDeviceEntryJson(relativePath, newName)
+
+    @JavascriptInterface
+    fun storageDeleteDeviceEntryJson(relativePath: String): String =
+        onStorageDeleteDeviceEntryJson(relativePath)
+
+    @JavascriptInterface
+    fun storageGetDeviceUsageJson(): String =
+        onStorageGetDeviceUsageJson()
 
     @JavascriptInterface
     fun launchAndroidAppMode(packageName: String): String =
