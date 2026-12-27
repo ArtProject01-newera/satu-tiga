@@ -358,14 +358,40 @@ class NexoraWebViewBridge(
     private val onLaunchNexoraApp: () -> Boolean = { false },
     private val onPickWindowsPackageDocument: () -> Boolean = { false },
     private val onPickSafFolderTree: () -> Boolean = { false },
+    private val onPickDownloadsFolderTree: () -> Boolean = { false },
+    private val onCreateSafDocument: (String, String) -> Boolean = { _, _ -> false },
     private val onListPersistedSafUrisJson: () -> String = { "[]" },
     private val onListSafFolderEntriesJson: (String) -> String = {
-        """{"ok":false,"errorCode":"FILE_ACCESS_DENIED","message":"Akses file ditolak.","entries":[]}"""
+        """{"ok":false,"errorCode":"FILE_ACCESS_DENIED","message":"Izin akses folder diperlukan.","entries":[]}"""
     },
+    private val onSafCreateFolderJson: (String, String) -> String = { _, _ ->
+        """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Bridge SAF belum terhubung."}"""
+    },
+    private val onSafRenameDocumentJson: (String, String) -> String = { _, _ ->
+        """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Bridge SAF belum terhubung."}"""
+    },
+    private val onSafDeleteDocumentJson: (String) -> String = {
+        """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Bridge SAF belum terhubung."}"""
+    },
+    private val onSafCopyDocumentJson: (String, String, String) -> String = { _, _, _ ->
+        """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Bridge SAF belum terhubung."}"""
+    },
+    private val onSafMoveDocumentJson: (String, String, String) -> String = { _, _, _ ->
+        """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Bridge SAF belum terhubung."}"""
+    },
+    private val onSafReadDocumentTextJson: (String, Int) -> String = { _, _ ->
+        """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Bridge SAF belum terhubung."}"""
+    },
+    private val onSafOpenDocumentExternal: (String, String) -> Boolean = { _, _ -> false },
+    private val onGetSafOnboardingStateJson: () -> String = {
+        """{"completed":false,"skipped":false,"lastCheckedAtMs":0,"primaryFolderUri":null,"downloadsFolderUri":null}"""
+    },
+    private val onSaveSafOnboardingStateJson: (String) -> Boolean = { false },
     private val onStageWindowsPackageJson: (String) -> String = {
-        """{"ok":false,"status":"blocked","blockCode":"FILE_ACCESS_DENIED","message":"Akses file ditolak.","reasons":["Bridge SAF belum terhubung."]}"""
+        """{"ok":false,"status":"blocked","blockCode":"FILE_ACCESS_DENIED","message":"Izin akses file diperlukan.","reasons":["Bridge SAF belum terhubung."]}"""
     },
     private val onReleasePersistedSafUri: (String) -> Boolean = { false },
+    private val onResetAllSafPermissions: () -> Boolean = { false },
     private val onCleanupStagedWindowsPackages: () -> Int = { 0 },
     private val onOtaGetAppInfoJson: () -> String = { "{}" },
     private val onOtaGetPrefsJson: () -> String = { """{"autoCheckUpdates":true,"channel":"stable","lastCheckedAt":"","dismissedVersionCode":-1}""" },
@@ -554,6 +580,14 @@ class NexoraWebViewBridge(
         onPickSafFolderTree()
 
     @JavascriptInterface
+    fun pickDownloadsFolderTree(): Boolean =
+        onPickDownloadsFolderTree()
+
+    @JavascriptInterface
+    fun createSafDocument(suggestedName: String, mimeType: String): Boolean =
+        onCreateSafDocument(suggestedName, mimeType)
+
+    @JavascriptInterface
     fun listPersistedSafUrisJson(): String =
         onListPersistedSafUrisJson()
 
@@ -562,12 +596,52 @@ class NexoraWebViewBridge(
         onListSafFolderEntriesJson(treeUri)
 
     @JavascriptInterface
+    fun safCreateFolderJson(parentTreeUri: String, folderName: String): String =
+        onSafCreateFolderJson(parentTreeUri, folderName)
+
+    @JavascriptInterface
+    fun safRenameDocumentJson(docUri: String, newName: String): String =
+        onSafRenameDocumentJson(docUri, newName)
+
+    @JavascriptInterface
+    fun safDeleteDocumentJson(docUri: String): String =
+        onSafDeleteDocumentJson(docUri)
+
+    @JavascriptInterface
+    fun safCopyDocumentJson(sourceUri: String, destParentTreeUri: String, targetName: String): String =
+        onSafCopyDocumentJson(sourceUri, destParentTreeUri, targetName)
+
+    @JavascriptInterface
+    fun safMoveDocumentJson(sourceUri: String, sourceParentUri: String, destParentTreeUri: String): String =
+        onSafMoveDocumentJson(sourceUri, sourceParentUri, destParentTreeUri)
+
+    @JavascriptInterface
+    fun safReadDocumentTextJson(docUri: String, maxBytes: Int): String =
+        onSafReadDocumentTextJson(docUri, maxBytes)
+
+    @JavascriptInterface
+    fun safOpenDocumentExternal(docUri: String, mimeType: String): Boolean =
+        onSafOpenDocumentExternal(docUri, mimeType)
+
+    @JavascriptInterface
+    fun getSafOnboardingStateJson(): String =
+        onGetSafOnboardingStateJson()
+
+    @JavascriptInterface
+    fun saveSafOnboardingStateJson(stateJson: String): Boolean =
+        onSaveSafOnboardingStateJson(stateJson)
+
+    @JavascriptInterface
     fun stageWindowsPackageJson(uriOrPath: String): String =
         onStageWindowsPackageJson(uriOrPath)
 
     @JavascriptInterface
     fun releasePersistedSafUri(uriString: String): Boolean =
         onReleasePersistedSafUri(uriString)
+
+    @JavascriptInterface
+    fun resetAllSafPermissions(): Boolean =
+        onResetAllSafPermissions()
 
     @JavascriptInterface
     fun cleanupStagedWindowsPackages(): Int =

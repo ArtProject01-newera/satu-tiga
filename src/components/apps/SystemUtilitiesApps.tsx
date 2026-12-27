@@ -18,6 +18,7 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
   Trash2,
   Upload,
@@ -93,14 +94,16 @@ export function WorkspaceFileManagerApp({
     initialFolder === 'Videos'
       ? initialFolder
       : 'Documents';
-  const [folder, setFolder] = useState<VirtualFolder | 'Source' | 'SAF' | 'Export'>(
+  const [folder, setFolder] = useState<VirtualFolder | 'Source' | 'SAF' | 'Permissions' | 'Export'>(
     initialSourcePath
       ? 'Source'
       : initialFolder === 'SAF'
         ? 'SAF'
-        : initialFolder === 'Export'
-          ? 'Export'
-          : validInit
+        : initialFolder === 'Permissions'
+          ? 'Permissions'
+          : initialFolder === 'Export'
+            ? 'Export'
+            : validInit
   );
   const [search, setSearch] = useState('');
   const [previewFile, setPreviewFile] = useState<WorkspaceFile | null>(null);
@@ -126,7 +129,7 @@ export function WorkspaceFileManagerApp({
   }, [files, folder, search]);
 
   const handleNewTextFile = () => {
-    if (folder === 'Source' || folder === 'SAF' || folder === 'Export') return;
+    if (folder === 'Source' || folder === 'SAF' || folder === 'Permissions' || folder === 'Export') return;
     const item: WorkspaceFile = {
       id: `file-${Date.now()}`,
       name: `Dokumen ${new Date().toLocaleTimeString('id-ID', { hour12: false }).replaceAll(':', '')}.txt`,
@@ -142,7 +145,7 @@ export function WorkspaceFileManagerApp({
 
   const handleUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = e.target.files?.[0];
-    if (!picked || folder === 'Source' || folder === 'SAF' || folder === 'Export') return;
+    if (!picked || folder === 'Source' || folder === 'SAF' || folder === 'Permissions' || folder === 'Export') return;
     const reader = new FileReader();
     reader.onload = () => {
       const isImg = picked.type.startsWith('image/');
@@ -217,6 +220,21 @@ export function WorkspaceFileManagerApp({
         <button
           type="button"
           onClick={() => {
+            setFolder('Permissions');
+            setPreviewFile(null);
+          }}
+          className={`px-3 py-2 rounded-xl flex items-center gap-2 text-xs font-medium whitespace-nowrap transition-colors ${
+            folder === 'Permissions'
+              ? 'nexora-accent-btn text-white'
+              : 'text-slate-700 dark:text-slate-300 hover:bg-blue-500/12'
+          }`}
+        >
+          <ShieldCheck className="w-4 h-4 shrink-0" />
+          Izin Penyimpanan
+        </button>
+        <button
+          type="button"
+          onClick={() => {
             setFolder('Source');
             setPreviewFile(null);
           }}
@@ -273,8 +291,10 @@ export function WorkspaceFileManagerApp({
           >
             <ExportLauncherPanel onRecordDownload={onAddFile} />
           </Suspense>
-        ) : folder === 'SAF' ? (
+        ) : folder === 'SAF' || folder === 'Permissions' ? (
           <SafExplorerTab
+            key={folder}
+            initialView={folder === 'Permissions' ? 'permissions' : 'explorer'}
             onInspectApkFile={onInspectApkFile}
             onOpenRuntimeManager={onOpenRuntimeManager}
           />
@@ -296,14 +316,24 @@ export function WorkspaceFileManagerApp({
                   <input type="file" onChange={handleUpload} className="hidden" />
                 </label>
                 {folder === 'Downloads' && (
-                  <button
-                    type="button"
-                    onClick={() => setFolder('Export')}
-                    className="h-8 px-3 rounded-lg border border-blue-400/40 bg-blue-600/10 hover:bg-blue-600/20 text-blue-700 dark:text-blue-300 text-xs font-medium inline-flex items-center gap-1.5"
-                  >
-                    <Package className="w-3.5 h-3.5" />
-                    Export APK
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setFolder('SAF')}
+                      className="h-8 px-3 rounded-lg border border-indigo-400/40 bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-700 dark:text-sky-200 text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      Akses Downloads Asli (SAF)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFolder('Export')}
+                      className="h-8 px-3 rounded-lg border border-blue-400/40 bg-blue-600/10 hover:bg-blue-600/20 text-blue-700 dark:text-blue-300 text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <Package className="w-3.5 h-3.5" />
+                      Export APK
+                    </button>
+                  </>
                 )}
               </div>
               <div className="relative w-full sm:w-56">
@@ -607,7 +637,7 @@ export function ThisPcApp({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">Arsitektur ABI</span>
-                  <span className="font-mono">arm64-v8a</span>
+                  <span className="font-mono">armeabi-v7a &amp; arm64-v8a</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-500">CPU Threads</span>
@@ -660,14 +690,23 @@ export function ThisPcApp({
           </section>
 
           {/* Scoped Storage / SAF Honesty Banner */}
-          <div className="rounded-2xl border border-amber-400/35 bg-amber-500/10 p-3.5 flex items-start gap-3 text-xs">
-            <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-            <div className="space-y-1 text-slate-700 dark:text-amber-100/90 leading-relaxed">
-              <div className="font-semibold">Kebijakan Android Scoped Storage (Non-Root)</div>
-              <p className="text-[11px]">
-                NEXORA tidak mengasumsikan akses bebas ke <span className="font-mono">Android/data</span> atau direktori privat aplikasi lain. Gunakan tombol <strong>Buka Folder SAF</strong> untuk memberikan izin baca resmi pada folder perangkat pilihan Anda.
-              </p>
+          <div className="rounded-2xl border border-amber-400/35 bg-amber-500/10 p-3.5 flex flex-wrap items-start justify-between gap-3 text-xs">
+            <div className="flex items-start gap-3 flex-1 min-w-[220px]">
+              <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-slate-700 dark:text-amber-100/90 leading-relaxed">
+                <div className="font-semibold">Kebijakan Android Scoped Storage (Non-Root)</div>
+                <p className="text-[11px]">
+                  NEXORA menggunakan Android Storage Access Framework (SAF) resmi untuk ARMv7 dan ARM64 tanpa meminta <span className="font-mono">MANAGE_EXTERNAL_STORAGE</span>. Klik <strong>Kelola Izin Penyimpanan</strong> untuk memberikan akses permanen ke folder perangkat atau Downloads.
+                </p>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={() => onLaunchApp('files', undefined, 'Permissions')}
+              className="h-8 px-3 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-100 text-xs font-medium whitespace-nowrap cursor-pointer shrink-0"
+            >
+              Kelola Izin Penyimpanan
+            </button>
           </div>
 
           <div className="flex flex-wrap gap-2 pt-1 border-t border-slate-200/70 dark:border-blue-400/20">

@@ -736,7 +736,9 @@ class GpuDetector {
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.StatFs
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.nexora.system.logging.NexoraLogger
@@ -813,6 +815,10 @@ sealed class SafResult<out T> {
 
 class SafFileManager(private val context: Context) {
 
+    private val prefs by lazy {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
     fun buildOpenDocumentIntent(
         mimeTypes: Array<String> = arrayOf("*/*"),
         allowMultiple: Boolean = false
@@ -824,27 +830,74 @@ class SafFileManager(private val context: Context) {
         }
         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
     }
 
-    fun buildOpenDocumentTreeIntent(): Intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+    fun buildCreateDocumentIntent(
+        suggestedName: String,
+        mimeType: String = "text/plain"
+    ): Intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = mimeType.ifBlank { "text/plain" }
+        putExtra(Intent.EXTRA_TITLE, suggestedName.ifBlank { "nexora-document.txt" })
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-        addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+    }
+
+    fun buildOpenDocumentTreeIntent(initialUri: Uri? = null): Intent =
+        Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+            if (initialUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri)
+            }
+        }
+
+    fun buildDownloadsTreeIntent(): Intent {
+        val downloadsInitialUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Download"
+            )
+        } else null
+        return buildOpenDocumentTreeIntent(downloadsInitialUri)
     }
 
     fun takePersistableReadPermission(uri: Uri, intentFlags: Int = 0): Boolean {
-        val flag = Intent.FLAG_GRANT_READ_URI_PERMISSION
-        // If intentFlags was explicitly provided without FLAG_GRANT_PERSISTABLE_URI_PERMISSION, skip throwing needlessly.
+        return takePersistablePermission(uri, intentFlags)
+    }
+
+    fun takePersistablePermission(uri: Uri, intentFlags: Int = 0): Boolean {
         if (intentFlags != 0 && (intentFlags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) == 0) {
             return false
         }
-        return runCatching {
-            context.contentResolver.takePersistableUriPermission(uri, flag)
+        val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val persisted = runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, rwFlags)
             true
-        }.onFailure {
-            NexoraLogger.warn("SafFileManager", "Provider tidak mendukung persistable read permission untuk URI: \${it.message}")
-        }.getOrDefault(false)
+        }.getOrElse {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                true
+            }.onFailure { err ->
+                NexoraLogger.warn("SafFileManager", "Provider tidak mendukung persistable permission: \${err.message}")
+            }.getOrDefault(false)
+        }
+        if (persisted) {
+            val isDl = isDownloadsTreeUri(uri)
+            val editor = prefs.edit()
+                .putBoolean(KEY_ONBOARDING_COMPLETED, true)
+                .putBoolean(KEY_ONBOARDING_SKIPPED, false)
+                .putString(KEY_PRIMARY_TREE_URI, uri.toString())
+                .putLong("granted_\${uri.toString().hashCode()}", System.currentTimeMillis())
+            if (isDl) editor.putString(KEY_DOWNLOADS_TREE_URI, uri.toString())
+            editor.apply()
+        }
+        return persisted
     }
 
     fun hasPersistedReadPermission(uri: Uri): Boolean = runCatching {
@@ -853,14 +906,71 @@ class SafFileManager(private val context: Context) {
         }
     }.getOrDefault(false)
 
-    fun releasePersistablePermission(treeUri: Uri) {
-        runCatching {
-            context.contentResolver.releasePersistableUriPermission(
-                treeUri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
+    fun hasPersistedWritePermission(uri: Uri): Boolean = runCatching {
+        context.contentResolver.persistedUriPermissions.any {
+            it.isWritePermission && it.uri == uri
         }
+    }.getOrDefault(false)
+
+    fun releasePersistablePermission(treeUri: Uri) {
+        val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching {
+            context.contentResolver.releasePersistableUriPermission(treeUri, rwFlags)
+        }.onFailure {
+            runCatching {
+                context.contentResolver.releasePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        val editor = prefs.edit()
+        if (prefs.getString(KEY_PRIMARY_TREE_URI, null) == treeUri.toString()) {
+            editor.remove(KEY_PRIMARY_TREE_URI)
+        }
+        if (prefs.getString(KEY_DOWNLOADS_TREE_URI, null) == treeUri.toString()) {
+            editor.remove(KEY_DOWNLOADS_TREE_URI)
+        }
+        editor.apply()
     }
+
+    fun resetAllPermissions(): Boolean = runCatching {
+        listPersistedReadUris().forEach { uri -> releasePersistablePermission(uri) }
+        prefs.edit().clear().apply()
+        true
+    }.getOrDefault(false)
+
+    fun getOnboardingStateJson(): String = JSONObject()
+        .put("completed", prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false))
+        .put("skipped", prefs.getBoolean(KEY_ONBOARDING_SKIPPED, false))
+        .put("lastCheckedAtMs", System.currentTimeMillis())
+        .put("primaryFolderUri", prefs.getString(KEY_PRIMARY_TREE_URI, null) ?: JSONObject.NULL)
+        .put("downloadsFolderUri", prefs.getString(KEY_DOWNLOADS_TREE_URI, null) ?: JSONObject.NULL)
+        .toString()
+
+    fun saveOnboardingStateJson(rawJson: String): Boolean = runCatching {
+        val obj = JSONObject(rawJson)
+        val editor = prefs.edit()
+            .putBoolean(KEY_ONBOARDING_COMPLETED, obj.optBoolean("completed", false))
+            .putBoolean(KEY_ONBOARDING_SKIPPED, obj.optBoolean("skipped", false))
+        val primary = obj.optString("primaryFolderUri", "")
+        if (primary.isNotBlank() && primary != "null") editor.putString(KEY_PRIMARY_TREE_URI, primary)
+        else if (obj.has("primaryFolderUri") && obj.isNull("primaryFolderUri")) editor.remove(KEY_PRIMARY_TREE_URI)
+        val dl = obj.optString("downloadsFolderUri", "")
+        if (dl.isNotBlank() && dl != "null") editor.putString(KEY_DOWNLOADS_TREE_URI, dl)
+        else if (obj.has("downloadsFolderUri") && obj.isNull("downloadsFolderUri")) editor.remove(KEY_DOWNLOADS_TREE_URI)
+        editor.apply()
+        true
+    }.getOrDefault(false)
+
+    fun isDownloadsTreeUri(uri: Uri): Boolean {
+        val raw = uri.toString().lowercase(Locale.US)
+        return raw.contains("com.android.providers.downloads") ||
+            raw.contains("%3adownload") ||
+            raw.contains(":download") ||
+            raw.endsWith("/download") ||
+            raw.endsWith("/downloads")
+    }
+
+    fun getGrantedTimestampMs(uri: Uri): Long =
+        prefs.getLong("granted_\${uri.toString().hashCode()}", 0L)
 
     fun listPersistedReadUris(): List<Uri> =
         runCatching {
@@ -868,6 +978,227 @@ class SafFileManager(private val context: Context) {
                 .filter { it.isReadPermission }
                 .map { it.uri }
         }.getOrDefault(emptyList())
+
+    fun createFolder(parentTreeUri: Uri, folderName: String): SafResult<SafEntry> {
+        val clean = sanitizeEntryName(folderName)
+            ?: return SafResult.IoError("Nama folder tidak valid.")
+        return try {
+            val parent = DocumentFile.fromTreeUri(context, parentTreeUri)
+                ?: return SafResult.NotFound("Folder induk SAF tidak ditemukan.")
+            if (!parent.canWrite()) {
+                return SafResult.PermissionDenied("Izin tulis tidak tersedia untuk folder ini.")
+            }
+            val existing = parent.findFile(clean)
+            if (existing != null) {
+                return SafResult.IoError("Folder '$clean' sudah ada.")
+            }
+            val created = parent.createDirectory(clean)
+                ?: return SafResult.IoError("DocumentFile gagal membuat folder '$clean'.")
+            SafResult.Success(
+                SafEntry(
+                    name = created.name ?: clean,
+                    uri = created.uri,
+                    isDirectory = true,
+                    sizeBytes = 0L,
+                    lastModifiedEpochMs = created.lastModified(),
+                    mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
+                    extension = "",
+                    isApk = false
+                )
+            )
+        } catch (sec: SecurityException) {
+            SafResult.PermissionDenied(sec.message ?: "Izin tulis folder ditolak oleh Android.")
+        } catch (ex: Exception) {
+            SafResult.IoError(ex.message ?: "Gagal membuat folder baru.")
+        }
+    }
+
+    fun renameDocument(docUri: Uri, newName: String): SafResult<SafEntry> {
+        val clean = sanitizeEntryName(newName)
+            ?: return SafResult.IoError("Nama baru tidak valid.")
+        return try {
+            val doc = DocumentFile.fromSingleUri(context, docUri)
+                ?: DocumentFile.fromTreeUri(context, docUri)
+                ?: return SafResult.NotFound("File atau folder tidak ditemukan.")
+            if (!doc.canWrite()) {
+                return SafResult.PermissionDenied("Izin ubah nama tidak tersedia pada dokumen ini.")
+            }
+            val renamed = doc.renameTo(clean)
+            if (!renamed) {
+                return SafResult.IoError("Gagal mengganti nama menjadi '$clean'.")
+            }
+            val ext = clean.substringAfterLast('.', "").lowercase(Locale.US)
+            SafResult.Success(
+                SafEntry(
+                    name = doc.name ?: clean,
+                    uri = doc.uri,
+                    isDirectory = doc.isDirectory,
+                    sizeBytes = doc.length(),
+                    lastModifiedEpochMs = doc.lastModified(),
+                    mimeType = doc.type,
+                    extension = if (doc.isDirectory) "" else ext,
+                    isApk = !doc.isDirectory && ext == "apk"
+                )
+            )
+        } catch (sec: SecurityException) {
+            SafResult.PermissionDenied(sec.message ?: "Izin ganti nama ditolak.")
+        } catch (ex: Exception) {
+            SafResult.IoError(ex.message ?: "Gagal mengganti nama dokumen.")
+        }
+    }
+
+    fun deleteDocument(docUri: Uri): SafResult<Boolean> {
+        return try {
+            val doc = DocumentFile.fromSingleUri(context, docUri)
+                ?: DocumentFile.fromTreeUri(context, docUri)
+                ?: return SafResult.NotFound("File atau folder tidak ditemukan.")
+            if (!doc.canWrite()) {
+                return SafResult.PermissionDenied("Izin hapus tidak tersedia untuk item ini.")
+            }
+            if (doc.delete()) SafResult.Success(true)
+            else SafResult.IoError("Gagal menghapus item melalui DocumentFile.")
+        } catch (sec: SecurityException) {
+            SafResult.PermissionDenied(sec.message ?: "Izin hapus ditolak oleh Android.")
+        } catch (ex: Exception) {
+            SafResult.IoError(ex.message ?: "Gagal menghapus item.")
+        }
+    }
+
+    fun copyDocument(sourceUri: Uri, destParentTreeUri: Uri, requestedName: String = ""): SafResult<SafEntry> {
+        return try {
+            val source = DocumentFile.fromSingleUri(context, sourceUri)
+                ?: DocumentFile.fromTreeUri(context, sourceUri)
+                ?: return SafResult.NotFound("Item sumber tidak ditemukan.")
+            val destParent = DocumentFile.fromTreeUri(context, destParentTreeUri)
+                ?: return SafResult.NotFound("Folder tujuan SAF tidak ditemukan.")
+            if (!source.canRead()) return SafResult.PermissionDenied("Izin baca sumber dicabut.")
+            if (!destParent.canWrite()) return SafResult.PermissionDenied("Folder tujuan tidak memiliki izin tulis.")
+            val targetName = sanitizeEntryName(requestedName.ifBlank { source.name ?: "salinan" })
+                ?: (source.name ?: "salinan")
+            if (source.isDirectory) {
+                val createdDir = copyDirectoryRecursive(source, destParent, targetName)
+                    ?: return SafResult.IoError("Gagal menyalin folder '$targetName'.")
+                return SafResult.Success(
+                    SafEntry(
+                        name = createdDir.name ?: targetName,
+                        uri = createdDir.uri,
+                        isDirectory = true,
+                        sizeBytes = 0L,
+                        lastModifiedEpochMs = createdDir.lastModified(),
+                        mimeType = DocumentsContract.Document.MIME_TYPE_DIR,
+                        extension = "",
+                        isApk = false
+                    )
+                )
+            }
+            val mime = source.type ?: context.contentResolver.getType(sourceUri) ?: "application/octet-stream"
+            val createdFile = destParent.createFile(mime, targetName)
+                ?: return SafResult.IoError("Gagal membuat file tujuan di folder '$targetName'.")
+            val input = context.contentResolver.openInputStream(sourceUri)
+                ?: return SafResult.PermissionDenied("ContentResolver gagal membuka file sumber.")
+            val output = context.contentResolver.openOutputStream(createdFile.uri)
+                ?: return SafResult.PermissionDenied("ContentResolver gagal menulis file tujuan.")
+            input.use { src -> output.use { dst -> src.copyTo(dst, 64 * 1024) } }
+            val ext = (createdFile.name ?: targetName).substringAfterLast('.', "").lowercase(Locale.US)
+            SafResult.Success(
+                SafEntry(
+                    name = createdFile.name ?: targetName,
+                    uri = createdFile.uri,
+                    isDirectory = false,
+                    sizeBytes = createdFile.length(),
+                    lastModifiedEpochMs = createdFile.lastModified(),
+                    mimeType = createdFile.type ?: mime,
+                    extension = ext,
+                    isApk = ext == "apk"
+                )
+            )
+        } catch (sec: SecurityException) {
+            SafResult.PermissionDenied(sec.message ?: "Izin salin ditolak oleh Android Scoped Storage.")
+        } catch (ex: Exception) {
+            SafResult.IoError(ex.message ?: "Gagal menyalin item.")
+        }
+    }
+
+    private fun copyDirectoryRecursive(src: DocumentFile, destParent: DocumentFile, name: String): DocumentFile? {
+        val targetDir = destParent.createDirectory(name) ?: return null
+        for (child in runCatching { src.listFiles() }.getOrDefault(emptyArray())) {
+            val childName = child.name ?: continue
+            if (child.isDirectory) {
+                copyDirectoryRecursive(child, targetDir, childName)
+            } else {
+                val mime = child.type ?: "application/octet-stream"
+                val outDoc = targetDir.createFile(mime, childName) ?: continue
+                runCatching {
+                    context.contentResolver.openInputStream(child.uri)?.use { i ->
+                        context.contentResolver.openOutputStream(outDoc.uri)?.use { o ->
+                            i.copyTo(o, 64 * 1024)
+                        }
+                    }
+                }
+            }
+        }
+        return targetDir
+    }
+
+    fun moveDocument(sourceUri: Uri, sourceParentUri: Uri?, destParentTreeUri: Uri): SafResult<SafEntry> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && sourceParentUri != null) {
+            val movedUri = runCatching {
+                DocumentsContract.moveDocument(
+                    context.contentResolver,
+                    sourceUri,
+                    sourceParentUri,
+                    destParentTreeUri
+                )
+            }.getOrNull()
+            if (movedUri != null) {
+                val doc = DocumentFile.fromSingleUri(context, movedUri)
+                val name = doc?.name ?: movedUri.lastPathSegment?.substringAfterLast('/') ?: "item"
+                val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+                return SafResult.Success(
+                    SafEntry(
+                        name = name,
+                        uri = movedUri,
+                        isDirectory = doc?.isDirectory ?: false,
+                        sizeBytes = doc?.length() ?: 0L,
+                        lastModifiedEpochMs = doc?.lastModified() ?: 0L,
+                        mimeType = doc?.type,
+                        extension = if (doc?.isDirectory == true) "" else ext,
+                        isApk = ext == "apk"
+                    )
+                )
+            }
+        }
+        // Fallback: safe ContentResolver copy + delete original
+        val copied = copyDocument(sourceUri, destParentTreeUri)
+        if (copied is SafResult.Success) {
+            deleteDocument(sourceUri)
+        }
+        return copied
+    }
+
+    fun readDocumentText(docUri: Uri, maxBytes: Int = 128 * 1024): SafResult<String> {
+        return try {
+            val stream = context.contentResolver.openInputStream(docUri)
+                ?: return SafResult.PermissionDenied("Tidak dapat membuka aliran file melalui ContentResolver.")
+            stream.use { input ->
+                val buf = ByteArray(maxBytes.coerceIn(1024, 512 * 1024))
+                val read = input.read(buf)
+                val text = if (read > 0) String(buf, 0, read, Charsets.UTF_8) else ""
+                SafResult.Success(text)
+            }
+        } catch (sec: SecurityException) {
+            SafResult.PermissionDenied(sec.message ?: "Izin baca file ditolak.")
+        } catch (ex: Exception) {
+            SafResult.IoError(ex.message ?: "Gagal membaca isi file teks.")
+        }
+    }
+
+    private fun sanitizeEntryName(raw: String): String? {
+        val clean = raw.trim()
+        if (clean.isEmpty() || clean == "." || clean == "..") return null
+        if (clean.contains('/') || clean.contains('\\\\') || clean.any { it.code < 32 }) return null
+        return clean.take(200)
+    }
 
     fun listDirectory(
         directoryUri: Uri,
@@ -1321,6 +1652,12 @@ class SafFileManager(private val context: Context) {
     }
 
     companion object {
+        private const val PREFS_NAME = "nexora_saf_prefs"
+        private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+        private const val KEY_ONBOARDING_SKIPPED = "onboarding_skipped"
+        private const val KEY_PRIMARY_TREE_URI = "primary_tree_uri"
+        private const val KEY_DOWNLOADS_TREE_URI = "downloads_tree_uri"
+
         fun isWindowsPackageExtension(ext: String): Boolean {
             val normalized = ext.lowercase(Locale.US)
             return normalized == "exe" || normalized == "msi" || normalized == "bat" || normalized == "cmd"

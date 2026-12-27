@@ -53,10 +53,22 @@ export interface NexoraAndroidBridge {
   // Android 10+ Storage Access Framework (SAF) & ContentResolver staging
   pickWindowsPackageDocument?: () => boolean;
   pickSafFolderTree?: () => boolean;
+  pickDownloadsFolderTree?: () => boolean;
+  createSafDocument?: (suggestedName: string, mimeType: string) => boolean;
   listPersistedSafUrisJson?: () => string;
   listSafFolderEntriesJson?: (treeUri: string) => string;
+  safCreateFolderJson?: (parentTreeUri: string, folderName: string) => string;
+  safRenameDocumentJson?: (docUri: string, newName: string) => string;
+  safDeleteDocumentJson?: (docUri: string) => string;
+  safCopyDocumentJson?: (sourceUri: string, destParentTreeUri: string, targetName: string) => string;
+  safMoveDocumentJson?: (sourceUri: string, sourceParentUri: string, destParentTreeUri: string) => string;
+  safReadDocumentTextJson?: (docUri: string, maxBytes: number) => string;
+  safOpenDocumentExternal?: (docUri: string, mimeType: string) => boolean;
+  getSafOnboardingStateJson?: () => string;
+  saveSafOnboardingStateJson?: (stateJson: string) => boolean;
   stageWindowsPackageJson?: (uriOrPath: string) => string;
   releasePersistedSafUri?: (uriString: string) => boolean;
+  resetAllSafPermissions?: () => boolean;
   cleanupStagedWindowsPackages?: () => number;
   getInstalledAndroidAppsJson?: () => string;
   getAndroidStorageSummaryJson?: () => string;

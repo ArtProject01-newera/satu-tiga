@@ -969,6 +969,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val safCreateDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uri = result.data?.data
+        if (result.resultCode != RESULT_OK || uri == null) {
+            dispatchSafEvent(
+                "nexora:saf-file-event",
+                JSONObject()
+                    .put("status", "cancelled")
+                    .put("message", "Pembuatan dokumen dibatalkan.")
+                    .toString()
+            )
+            return@registerForActivityResult
+        }
+        val persisted = getSafFileManager().takePersistablePermission(uri, result.data?.flags ?: 0)
+        dispatchSafEvent(
+            "nexora:saf-file-event",
+            JSONObject()
+                .put("status", "created")
+                .put("uri", uri.toString())
+                .put("persisted", persisted)
+                .put("message", "Dokumen baru berhasil dibuat melalui Android SAF.")
+                .toString()
+        )
+    }
+
     private val safTreeLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -985,7 +1011,7 @@ class MainActivity : ComponentActivity() {
             return@registerForActivityResult
         }
         val saf = getSafFileManager()
-        val persisted = saf.takePersistableReadPermission(treeUri, data.flags)
+        val persisted = saf.takePersistablePermission(treeUri, data.flags)
         if (!runtimeExecutor.isShutdown) {
             runtimeExecutor.execute {
                 val listingJson = listSafFolderEntriesJson(treeUri.toString(), persisted)
@@ -1458,9 +1484,31 @@ class MainActivity : ComponentActivity() {
                     },
                     onLaunchNexoraApp = { relaunchNexoraSelf() },
                     onPickWindowsPackageDocument = { launchSafDocumentPicker() },
-                    onPickSafFolderTree = { launchSafTreePicker() },
+                    onPickSafFolderTree = { launchSafTreePicker(downloadsHint = false) },
+                    onPickDownloadsFolderTree = { launchSafTreePicker(downloadsHint = true) },
+                    onCreateSafDocument = { name, mime -> launchSafCreateDocument(name, mime) },
                     onListPersistedSafUrisJson = { listPersistedSafUrisJson() },
                     onListSafFolderEntriesJson = { treeUri -> listSafFolderEntriesJson(treeUri, true) },
+                    onSafCreateFolderJson = { parentUri, name -> safResultToJson(getSafFileManager().createFolder(Uri.parse(parentUri), name)) },
+                    onSafRenameDocumentJson = { docUri, name -> safResultToJson(getSafFileManager().renameDocument(Uri.parse(docUri), name)) },
+                    onSafDeleteDocumentJson = { docUri -> safDeleteResultToJson(getSafFileManager().deleteDocument(Uri.parse(docUri))) },
+                    onSafCopyDocumentJson = { srcUri, destUri, name -> safResultToJson(getSafFileManager().copyDocument(Uri.parse(srcUri), Uri.parse(destUri), name)) },
+                    onSafMoveDocumentJson = { srcUri, srcParent, destUri ->
+                        val parentParsed = if (srcParent.isNotBlank()) runCatching { Uri.parse(srcParent) }.getOrNull() else null
+                        safResultToJson(getSafFileManager().moveDocument(Uri.parse(srcUri), parentParsed, Uri.parse(destUri)))
+                    },
+                    onSafReadDocumentTextJson = { docUri, maxBytes ->
+                        when (val res = getSafFileManager().readDocumentText(Uri.parse(docUri), maxBytes)) {
+                            is com.nexora.system.files.SafResult.Success -> JSONObject().put("ok", true).put("content", res.value).toString()
+                            is com.nexora.system.files.SafResult.PermissionDenied -> JSONObject().put("ok", false).put("errorCode", "PERMISSION_DENIED").put("message", res.reason).toString()
+                            is com.nexora.system.files.SafResult.NotFound -> JSONObject().put("ok", false).put("errorCode", "NOT_FOUND").put("message", res.reason).toString()
+                            is com.nexora.system.files.SafResult.InsufficientStorage -> JSONObject().put("ok", false).put("errorCode", "INSUFFICIENT_STORAGE").put("message", res.reason).toString()
+                            is com.nexora.system.files.SafResult.IoError -> JSONObject().put("ok", false).put("errorCode", "IO_ERROR").put("message", res.reason).toString()
+                        }
+                    },
+                    onSafOpenDocumentExternal = { docUri, mime -> openSafDocumentExternal(docUri, mime) },
+                    onGetSafOnboardingStateJson = { getSafFileManager().getOnboardingStateJson() },
+                    onSaveSafOnboardingStateJson = { json -> getSafFileManager().saveOnboardingStateJson(json) },
                     onStageWindowsPackageJson = { uriOrPath -> stageWindowsPackageInternal(uriOrPath, emitEvents = false) },
                     onReleasePersistedSafUri = { uriString ->
                         runCatching {
@@ -1468,6 +1516,7 @@ class MainActivity : ComponentActivity() {
                             true
                         }.getOrDefault(false)
                     },
+                    onResetAllSafPermissions = { getSafFileManager().resetAllPermissions() },
                     onCleanupStagedWindowsPackages = {
                         runCatching {
                             getSafFileManager().cleanupStaleStagedFiles(getWindowsStagingDir())
@@ -2191,8 +2240,9 @@ class MainActivity : ComponentActivity() {
         false
     }
 
-    private fun launchSafTreePicker(): Boolean = runCatching {
-        val intent = getSafFileManager().buildOpenDocumentTreeIntent()
+    private fun launchSafTreePicker(downloadsHint: Boolean = false): Boolean = runCatching {
+        val saf = getSafFileManager()
+        val intent = if (downloadsHint) saf.buildDownloadsTreeIntent() else saf.buildOpenDocumentTreeIntent()
         runOnUiThread {
             runCatching { safTreeLauncher.launch(intent) }.onFailure { err ->
                 NexoraLogger.error("SAF", "Gagal membuka ACTION_OPEN_DOCUMENT_TREE", err)
@@ -2201,8 +2251,8 @@ class MainActivity : ComponentActivity() {
                     JSONObject()
                         .put("ok", false)
                         .put("status", "error")
-                        .put("errorCode", "FILE_ACCESS_DENIED")
-                        .put("message", "Akses file ditolak: pemilih folder sistem tidak tersedia.")
+                        .put("errorCode", "PERMISSION_DENIED")
+                        .put("message", "Pemilih folder sistem tidak tersedia pada perangkat ini.")
                         .put("entries", JSONArray())
                         .toString()
                 )
@@ -2214,6 +2264,55 @@ class MainActivity : ComponentActivity() {
         false
     }
 
+    private fun launchSafCreateDocument(suggestedName: String, mimeType: String): Boolean = runCatching {
+        val intent = getSafFileManager().buildCreateDocumentIntent(suggestedName, mimeType)
+        runOnUiThread {
+            runCatching { safCreateDocumentLauncher.launch(intent) }.onFailure { err ->
+                NexoraLogger.error("SAF", "Gagal membuka ACTION_CREATE_DOCUMENT", err)
+            }
+        }
+        true
+    }.getOrDefault(false)
+
+    private fun openSafDocumentExternal(docUri: String, mimeType: String): Boolean = runCatching {
+        val uri = Uri.parse(docUri)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType.ifBlank { "*/*" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(Intent.createChooser(viewIntent, "Buka file dengan..."))
+        true
+    }.getOrDefault(false)
+
+    private fun safResultToJson(result: com.nexora.system.files.SafResult<com.nexora.system.files.SafEntry>): String =
+        when (result) {
+            is com.nexora.system.files.SafResult.Success -> JSONObject()
+                .put("ok", true)
+                .put("uri", result.value.uri.toString())
+                .put("name", result.value.name)
+                .put("isDirectory", result.value.isDirectory)
+                .put("message", "Operasi berhasil: \${result.value.name}")
+                .toString()
+            is com.nexora.system.files.SafResult.PermissionDenied -> JSONObject()
+                .put("ok", false).put("errorCode", "PERMISSION_DENIED").put("message", result.reason).toString()
+            is com.nexora.system.files.SafResult.NotFound -> JSONObject()
+                .put("ok", false).put("errorCode", "NOT_FOUND").put("message", result.reason).toString()
+            is com.nexora.system.files.SafResult.InsufficientStorage -> JSONObject()
+                .put("ok", false).put("errorCode", "INSUFFICIENT_STORAGE").put("message", result.reason).toString()
+            is com.nexora.system.files.SafResult.IoError -> JSONObject()
+                .put("ok", false).put("errorCode", "IO_ERROR").put("message", result.reason).toString()
+        }
+
+    private fun safDeleteResultToJson(result: com.nexora.system.files.SafResult<Boolean>): String =
+        when (result) {
+            is com.nexora.system.files.SafResult.Success -> JSONObject().put("ok", true).put("message", "Item berhasil dihapus.").toString()
+            is com.nexora.system.files.SafResult.PermissionDenied -> JSONObject().put("ok", false).put("errorCode", "PERMISSION_DENIED").put("message", result.reason).toString()
+            is com.nexora.system.files.SafResult.NotFound -> JSONObject().put("ok", false).put("errorCode", "NOT_FOUND").put("message", result.reason).toString()
+            is com.nexora.system.files.SafResult.InsufficientStorage -> JSONObject().put("ok", false).put("errorCode", "INSUFFICIENT_STORAGE").put("message", result.reason).toString()
+            is com.nexora.system.files.SafResult.IoError -> JSONObject().put("ok", false).put("errorCode", "IO_ERROR").put("message", result.reason).toString()
+        }
+
     private fun listPersistedSafUrisJson(): String {
         val arr = JSONArray()
         val saf = getSafFileManager()
@@ -2221,13 +2320,25 @@ class MainActivity : ComponentActivity() {
             val meta = saf.readMetadata(uri)
             val isOk = meta is com.nexora.system.files.SafResult.Success
             val item = meta as? com.nexora.system.files.SafResult.Success
+            val errReason = when (meta) {
+                is com.nexora.system.files.SafResult.PermissionDenied -> meta.reason
+                is com.nexora.system.files.SafResult.NotFound -> meta.reason
+                is com.nexora.system.files.SafResult.IoError -> meta.reason
+                else -> ""
+            }
             arr.put(
                 JSONObject()
                     .put("uri", uri.toString())
                     .put("name", item?.value?.name ?: (uri.lastPathSegment?.substringAfterLast(':') ?: "Folder SAF"))
                     .put("isDirectory", item?.value?.isDirectory ?: uri.toString().contains("/tree/"))
+                    .put("isDownloads", saf.isDownloadsTreeUri(uri))
                     .put("sizeBytes", item?.value?.sizeBytes ?: 0L)
                     .put("accessible", isOk)
+                    .put("canRead", item?.value?.canRead ?: isOk)
+                    .put("canWrite", saf.hasPersistedWritePermission(uri) || (item?.value?.canWrite ?: false))
+                    .put("persisted", true)
+                    .put("grantedAtMs", saf.getGrantedTimestampMs(uri))
+                    .put("errorReason", errReason)
             )
         }
         return arr.toString()
@@ -2244,6 +2355,8 @@ class MainActivity : ComponentActivity() {
                 .toString()
         val saf = getSafFileManager()
         val treeLabel = uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/') ?: "Folder SAF"
+        val isDownloads = saf.isDownloadsTreeUri(uri)
+        val canWriteTree = saf.hasPersistedWritePermission(uri)
         return when (val result = saf.listDirectory(uri)) {
             is com.nexora.system.files.SafResult.Success -> {
                 val arr = JSONArray()
@@ -2252,11 +2365,14 @@ class MainActivity : ComponentActivity() {
                         JSONObject()
                             .put("name", entry.name)
                             .put("uri", entry.uri.toString())
+                            .put("parentUri", uri.toString())
                             .put("isDirectory", entry.isDirectory)
                             .put("sizeBytes", entry.sizeBytes)
                             .put("lastModifiedMs", entry.lastModifiedEpochMs)
                             .put("mimeType", entry.mimeType ?: "application/octet-stream")
                             .put("extension", entry.extension)
+                            .put("canRead", true)
+                            .put("canWrite", canWriteTree)
                             .put("isApk", entry.isApk)
                             .put("isWindowsPackage", entry.isWindowsPackage)
                     )
@@ -2267,6 +2383,8 @@ class MainActivity : ComponentActivity() {
                     .put("treeUri", uri.toString())
                     .put("treeLabel", treeLabel)
                     .put("persisted", persisted)
+                    .put("canWrite", canWriteTree)
+                    .put("isDownloads", isDownloads)
                     .put("message", "Folder berhasil dibuka.")
                     .put("entries", arr)
                     .toString()
@@ -2276,7 +2394,7 @@ class MainActivity : ComponentActivity() {
                 .put("status", "error")
                 .put("treeUri", uri.toString())
                 .put("errorCode", "FILE_ACCESS_DENIED")
-                .put("message", "Akses file ditolak.")
+                .put("message", "Izin akses folder diperlukan.")
                 .put("reason", result.reason)
                 .put("entries", JSONArray())
                 .toString()

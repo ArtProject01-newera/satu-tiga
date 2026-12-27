@@ -194,16 +194,25 @@ export interface PersistedSafUriEntry {
   isDirectory: boolean;
   sizeBytes: number;
   accessible: boolean;
+  canRead?: boolean;
+  canWrite?: boolean;
+  persisted?: boolean;
+  isDownloads?: boolean;
+  grantedAtMs?: number;
+  errorReason?: string;
 }
 
 export interface NativeSafFolderEntry {
   name: string;
   uri: string;
+  parentUri?: string;
   isDirectory: boolean;
   sizeBytes: number;
   lastModifiedMs: number;
   mimeType: string;
   extension: string;
+  canRead?: boolean;
+  canWrite?: boolean;
   isApk: boolean;
   isWindowsPackage: boolean;
 }
@@ -214,6 +223,8 @@ export interface NativeSafFolderResult {
   treeUri?: string;
   treeLabel?: string;
   persisted?: boolean;
+  canWrite?: boolean;
+  isDownloads?: boolean;
   errorCode?: string;
   message: string;
   reason?: string;

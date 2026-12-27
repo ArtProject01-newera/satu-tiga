@@ -3,22 +3,31 @@ import {
   ArrowLeft,
   ArrowUpDown,
   Box,
+  Check,
   ChevronRight,
+  ClipboardPaste,
+  Copy,
   Download,
+  Edit3,
+  ExternalLink,
   FileCode2,
+  FilePlus,
   Folder,
   FolderOpen,
+  FolderPlus,
   FolderUp,
   Home,
   MoreHorizontal,
   Package,
   Play,
   RefreshCw,
+  Scissors,
   Search,
   Settings,
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -30,24 +39,53 @@ import {
 import { computeSha256Hex, formatBytes } from '../../utils/cryptoAndApk';
 import { triggerSafeBlobDownload } from '../../utils/launcherExport';
 import {
+  buildSafErrorGuidance,
+  copySafDocumentViaBridge,
+  createSafDocumentViaBridge,
+  createSafFolderViaBridge,
+  deleteSafDocumentViaBridge,
+  deriveOverallSafStatus,
+  getAllGrantedSafFolders,
+  getSafFullCapabilities,
+  inferUniqueName,
+  isLikelyDownloadsFolder,
+  loadSafOnboardingState,
+  moveSafDocumentViaBridge,
+  openSafDocumentExternalViaBridge,
+  pickDownloadsFolderViaBridge,
+  readSafDocumentTextViaBridge,
+  renameSafDocumentViaBridge,
+  resetAllSafPermissions,
+  revokeSafPermission,
+  sanitizeSafEntryName,
+  saveSafOnboardingState,
+  saveWebPersistedFolderRecord,
+  shouldShowSafFirstLaunchScreen,
+  type SafClipboardItem,
+  type SafGrantedFolderRecord,
+  type SafOnboardingState,
+} from '../../utils/safStorageManager';
+import {
   defaultAlternativesForBlockCode,
   defaultMessageForBlockCode,
   getNativeSafBridgeCapabilities,
   inspectWindowsPackageBytes,
   inspectWindowsPackageFile,
   isWindowsExecutableFileName,
-  listPersistedSafUrisViaBridge,
   listSafFolderEntriesViaBridge,
   pickSafFolderViaBridge,
   pickWindowsDocumentViaBridge,
   probeWindowsRuntimeAvailability,
   stageWindowsPackageViaBridge,
   type NativeSafFolderEntry,
-  type PersistedSafUriEntry,
   type WindowsBlockCode,
   type WindowsInstallMode,
   type WindowsPackageInspection,
 } from '../../utils/windowsInstaller';
+import {
+  SafFirstLaunchPermissionView,
+  SafPermissionManagerPanel,
+} from './SafPermissionPanels';
 import { WindowsInstallerModal } from './WindowsInstallerModal';
 
 export interface LocalSafNode {
@@ -62,6 +100,9 @@ export interface LocalSafNode {
   file?: File;
   /** Original Android SAF content:// URI when loaded via ACTION_OPEN_DOCUMENT / ACTION_OPEN_DOCUMENT_TREE. */
   uri?: string;
+  parentUri?: string;
+  canRead?: boolean;
+  canWrite?: boolean;
   /** Verified internal staged path copied by ContentResolver when ready. */
   stagedPath?: string;
 }
@@ -69,6 +110,8 @@ export interface LocalSafNode {
 interface SafExplorerTabProps {
   onInspectApkFile: (file: File) => void;
   onOpenRuntimeManager?: () => void;
+  initialView?: 'explorer' | 'permissions';
+  autoPromptDownloads?: boolean;
 }
 
 interface DirectoryPickerHandle {
@@ -111,6 +154,18 @@ const TEXT_EXTENSIONS = new Set([
   'sh',
 ]);
 
+type InlineDialogState =
+  | { kind: 'new_folder'; value: string }
+  | { kind: 'new_file'; value: string }
+  | { kind: 'rename'; target: LocalSafNode; value: string }
+  | { kind: 'delete'; target: LocalSafNode }
+  | null;
+
+interface NativeCrumb {
+  label: string;
+  uri: string;
+}
+
 async function walkDirectoryHandle(
   handle: DirectoryPickerHandle | FileSystemHandleLike,
   prefix: string,
@@ -131,6 +186,8 @@ async function walkDirectoryHandle(
           lastModifiedMs: 0,
           mimeType: 'inode/directory',
           extension: '',
+          canRead: true,
+          canWrite: false,
         });
       }
       await walkDirectoryHandle(entry, relPath, map, depth + 1);
@@ -146,6 +203,8 @@ async function walkDirectoryHandle(
         mimeType: file.type || 'application/octet-stream',
         extension: getFileExtension(file.name),
         file,
+        canRead: true,
+        canWrite: false,
       });
     }
   }
@@ -165,7 +224,6 @@ function buildNodesFromFileList(files: FileList): { rootName: string; nodes: Loc
     const cleanParts = parts.length > 1 ? parts.slice(1) : parts;
     const fullRel = cleanParts.join('/');
 
-    // Ensure intermediate directory nodes exist
     let running = '';
     for (let j = 0; j < cleanParts.length - 1; j++) {
       const parent = running;
@@ -180,6 +238,8 @@ function buildNodesFromFileList(files: FileList): { rootName: string; nodes: Loc
           lastModifiedMs: 0,
           mimeType: 'inode/directory',
           extension: '',
+          canRead: true,
+          canWrite: true,
         });
       }
     }
@@ -195,6 +255,8 @@ function buildNodesFromFileList(files: FileList): { rootName: string; nodes: Loc
       mimeType: file.type || 'application/octet-stream',
       extension: getFileExtension(file.name),
       file,
+      canRead: true,
+      canWrite: true,
     });
   }
 
@@ -204,8 +266,14 @@ function buildNodesFromFileList(files: FileList): { rootName: string; nodes: Loc
 export function SafExplorerTab({
   onInspectApkFile,
   onOpenRuntimeManager,
+  initialView = 'explorer',
 }: SafExplorerTabProps) {
+  const [view, setView] = useState<'explorer' | 'permissions'>(initialView);
   const [rootLabel, setRootLabel] = useState<string | null>(null);
+  const [activeTreeUri, setActiveTreeUri] = useState<string | null>(null);
+  const [activeTreeCanWrite, setActiveTreeCanWrite] = useState<boolean>(true);
+  const [activeTreePersisted, setActiveTreePersisted] = useState<boolean>(false);
+  const [nativeCrumbs, setNativeCrumbs] = useState<NativeCrumb[]>([]);
   const [nodes, setNodes] = useState<LocalSafNode[]>([]);
   const [currentPath, setCurrentPath] = useState<string>('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -214,7 +282,12 @@ export function SafExplorerTab({
   const [sortField, setSortField] = useState<ExplorerSortField>('name');
   const [sortAscending, setSortAscending] = useState(true);
   const [permissionState, setPermissionState] = useState<'idle' | 'granted' | 'denied'>('idle');
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<{
+    title: string;
+    description: string;
+    actionLabel: string;
+    errorCode?: string;
+  } | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [shaCache, setShaCache] = useState<Record<string, string>>({});
@@ -224,28 +297,38 @@ export function SafExplorerTab({
   const [winCache, setWinCache] = useState<Record<string, WindowsPackageInspection>>({});
   const [winModalMode, setWinModalMode] = useState<WindowsInstallMode>('install');
   const [openWithPath, setOpenWithPath] = useState<string | null>(null);
-  const [persistedSafUris, setPersistedSafUris] = useState<PersistedSafUriEntry[]>([]);
+  const [grantedRecords, setGrantedRecords] = useState<SafGrantedFolderRecord[]>(() =>
+    getAllGrantedSafFolders()
+  );
+  const [onboarding, setOnboarding] = useState<SafOnboardingState>(() => loadSafOnboardingState());
+  const [clipboard, setClipboard] = useState<SafClipboardItem | null>(null);
+  const [inlineDialog, setInlineDialog] = useState<InlineDialogState>(null);
   const [lastRetryAction, setLastRetryAction] = useState<{
-    kind: 'file' | 'folder' | 'uri';
+    kind: 'file' | 'folder' | 'downloads' | 'uri';
     target?: string;
     name?: string;
   } | null>(null);
   const [stagingNotice, setStagingNotice] = useState<string | null>(null);
+  const [didAutoRestore, setDidAutoRestore] = useState(false);
 
   const dirInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingDownloadsFlagRef = useRef(false);
 
   const nativeSafCaps = useMemo(() => getNativeSafBridgeCapabilities(), []);
+  const fullSafCaps = useMemo(() => getSafFullCapabilities(), []);
 
-  const canUseNativePicker =
-    typeof window !== 'undefined' &&
-    'showDirectoryPicker' in window &&
-    window.self === window.top;
+  const refreshPermissionRecords = useCallback(() => {
+    const nextRecords = getAllGrantedSafFolders();
+    const nextOnboarding = loadSafOnboardingState();
+    setGrantedRecords(nextRecords);
+    setOnboarding(nextOnboarding);
+    return { nextRecords, nextOnboarding };
+  }, []);
 
-  const refreshPersistedUris = useCallback(() => {
-    if (!nativeSafCaps.canListPersisted) return;
-    setPersistedSafUris(listPersistedSafUrisViaBridge());
-  }, [nativeSafCaps.canListPersisted]);
+  const showError = useCallback((errorCode?: string, rawReason?: string) => {
+    setErrorBanner(buildSafErrorGuidance(errorCode, rawReason));
+  }, []);
 
   const buildInspectionFromNativeEvent = useCallback(
     (payload: {
@@ -316,7 +399,19 @@ export function SafExplorerTab({
   );
 
   const applyNativeFolderEntries = useCallback(
-    (label: string, entries: NativeSafFolderEntry[]) => {
+    (
+      label: string,
+      entries: NativeSafFolderEntry[],
+      meta?: {
+        treeUri?: string;
+        persisted?: boolean;
+        canWrite?: boolean;
+        isDownloads?: boolean;
+        resetCrumbs?: boolean;
+        pushCrumb?: boolean;
+      }
+    ) => {
+      const treeUri = meta?.treeUri || activeTreeUri || undefined;
       const mapped: LocalSafNode[] = entries.map((item) => ({
         path: item.uri,
         parentPath: '',
@@ -327,8 +422,25 @@ export function SafExplorerTab({
         mimeType: item.mimeType || 'application/octet-stream',
         extension: item.extension || getFileExtension(item.name),
         uri: item.uri,
+        parentUri: item.parentUri || treeUri,
+        canRead: item.canRead ?? true,
+        canWrite: item.canWrite ?? meta?.canWrite ?? true,
       }));
       setRootLabel(label);
+      setActiveTreeUri(treeUri ?? null);
+      setActiveTreeCanWrite(Boolean(meta?.canWrite ?? true));
+      setActiveTreePersisted(Boolean(meta?.persisted ?? false));
+      if (treeUri) {
+        if (meta?.resetCrumbs !== false && !meta?.pushCrumb) {
+          setNativeCrumbs([{ label, uri: treeUri }]);
+        } else if (meta?.pushCrumb) {
+          setNativeCrumbs((prev) => {
+            const existingIdx = prev.findIndex((c) => c.uri === treeUri);
+            if (existingIdx >= 0) return prev.slice(0, existingIdx + 1);
+            return [...prev, { label, uri: treeUri }];
+          });
+        }
+      }
       setNodes(mapped);
       setCurrentPath('');
       setSelectedPath(null);
@@ -336,9 +448,21 @@ export function SafExplorerTab({
       setSearchQuery('');
       setPermissionState('granted');
       setErrorBanner(null);
-      setStatusNotice(`Folder "${label}" berhasil dibuka (${mapped.length} item).`);
+      setView('explorer');
+      setStatusNotice(`Folder "${label}" aktif (${mapped.length} item).`);
+
+      if (treeUri) {
+        const isDl = meta?.isDownloads ?? isLikelyDownloadsFolder(label, treeUri);
+        const saved = saveSafOnboardingState({
+          completed: true,
+          skipped: false,
+          primaryFolderUri: treeUri,
+          ...(isDl ? { downloadsFolderUri: treeUri } : {}),
+        });
+        setOnboarding(saved);
+      }
     },
-    []
+    [activeTreeUri]
   );
 
   const openNativeUriForWindows = useCallback(
@@ -356,7 +480,7 @@ export function SafExplorerTab({
           const detail = staged.reasons[0] || '';
           const alt = staged.alternatives[0] || defaultAlternativesForBlockCode(code)[0] || '';
           if (code === 'FILE_ACCESS_DENIED') setPermissionState('denied');
-          setErrorBanner([friendly, detail, alt].filter(Boolean).join(' '));
+          showError(code, [friendly, detail, alt].filter(Boolean).join(' '));
           setStatusNotice(friendly);
           setStagingNotice(friendly);
           return;
@@ -373,16 +497,45 @@ export function SafExplorerTab({
         setPermissionState('granted');
         setStatusNotice('File siap dibuka.');
         setStagingNotice('File siap dibuka.');
-        refreshPersistedUris();
+        refreshPermissionRecords();
       } finally {
         setLoading(false);
       }
     },
-    [buildInspectionFromNativeEvent, refreshPersistedUris]
+    [buildInspectionFromNativeEvent, refreshPermissionRecords, showError]
   );
 
+  // Listen to native Android SAF ActivityResult events
   useEffect(() => {
-    refreshPersistedUris();
+    const { nextRecords, nextOnboarding } = refreshPermissionRecords();
+
+    // Auto-open valid persisted Android SAF folder on first load (no repeated prompts!)
+    if (!didAutoRestore && nativeSafCaps.canListPersisted) {
+      setDidAutoRestore(true);
+      const preferredUri =
+        nextOnboarding.downloadsFolderUri ||
+        nextOnboarding.primaryFolderUri ||
+        nextRecords.find((r) => r.isDirectory && r.accessible)?.uri;
+      if (preferredUri) {
+        const match = nextRecords.find((r) => r.uri === preferredUri);
+        if (!match || match.accessible) {
+          const result = listSafFolderEntriesViaBridge(preferredUri);
+          if (result.ok) {
+            applyNativeFolderEntries(result.treeLabel || match?.name || 'Folder SAF', result.entries, {
+              treeUri: result.treeUri || preferredUri,
+              persisted: result.persisted ?? true,
+              canWrite: result.canWrite ?? match?.canWrite ?? true,
+              isDownloads: result.isDownloads ?? match?.isDownloads,
+              resetCrumbs: true,
+            });
+          } else {
+            setPermissionState('denied');
+            refreshPermissionRecords();
+          }
+        }
+      }
+    }
+
     if (typeof window === 'undefined') return;
 
     const onSafFileEvent = (ev: Event) => {
@@ -405,6 +558,13 @@ export function SafExplorerTab({
         setStagingNotice('File berhasil dipilih.');
         return;
       }
+      if (status === 'created') {
+        setLoading(false);
+        setErrorBanner(null);
+        setStatusNotice(msg || 'File baru berhasil disimpan melalui Android SAF.');
+        refreshPermissionRecords();
+        return;
+      }
       if (status === 'staging') {
         setLoading(true);
         setStatusNotice(msg || 'Sedang menyalin file.');
@@ -419,7 +579,7 @@ export function SafExplorerTab({
           ? detail.reasons.filter((r): r is string => typeof r === 'string')
           : [];
         if (code === 'FILE_ACCESS_DENIED') setPermissionState('denied');
-        setErrorBanner([friendly, reasons[0]].filter(Boolean).join(' '));
+        showError(code, [friendly, reasons[0]].filter(Boolean).join(' '));
         setStatusNotice(friendly);
         setStagingNotice(friendly);
         return;
@@ -449,7 +609,7 @@ export function SafExplorerTab({
         setErrorBanner(null);
         setStatusNotice('File siap dibuka.');
         setStagingNotice('File siap dibuka.');
-        refreshPersistedUris();
+        refreshPermissionRecords();
       }
     };
 
@@ -461,6 +621,7 @@ export function SafExplorerTab({
       setLoading(false);
 
       if (status === 'cancelled') {
+        pendingDownloadsFlagRef.current = false;
         setStatusNotice(msg || 'Pemilihan folder dibatalkan.');
         return;
       }
@@ -472,13 +633,28 @@ export function SafExplorerTab({
           typeof detail.treeLabel === 'string' && detail.treeLabel
             ? detail.treeLabel
             : 'Folder SAF';
-        applyNativeFolderEntries(label, entries);
-        refreshPersistedUris();
+        const treeUri = typeof detail.treeUri === 'string' ? detail.treeUri : undefined;
+        const isDl =
+          Boolean(detail.isDownloads) ||
+          pendingDownloadsFlagRef.current ||
+          isLikelyDownloadsFolder(label, treeUri);
+        pendingDownloadsFlagRef.current = false;
+        applyNativeFolderEntries(label, entries, {
+          treeUri,
+          persisted: Boolean(detail.persisted),
+          canWrite: typeof detail.canWrite === 'boolean' ? detail.canWrite : true,
+          isDownloads: isDl,
+          resetCrumbs: true,
+        });
+        refreshPermissionRecords();
         return;
       }
+      pendingDownloadsFlagRef.current = false;
       setPermissionState('denied');
       const reason = typeof detail.reason === 'string' ? detail.reason : '';
-      setErrorBanner([msg || 'Akses file ditolak.', reason].filter(Boolean).join(' '));
+      const errorCode = typeof detail.errorCode === 'string' ? detail.errorCode : 'PERMISSION_DENIED';
+      showError(errorCode, [msg, reason].filter(Boolean).join(' '));
+      refreshPermissionRecords();
     };
 
     window.addEventListener('nexora:saf-file-event', onSafFileEvent);
@@ -487,7 +663,14 @@ export function SafExplorerTab({
       window.removeEventListener('nexora:saf-file-event', onSafFileEvent);
       window.removeEventListener('nexora:saf-folder-event', onSafFolderEvent);
     };
-  }, [applyNativeFolderEntries, buildInspectionFromNativeEvent, refreshPersistedUris]);
+  }, [
+    applyNativeFolderEntries,
+    buildInspectionFromNativeEvent,
+    didAutoRestore,
+    nativeSafCaps.canListPersisted,
+    refreshPermissionRecords,
+    showError,
+  ]);
 
   const handlePickFile = () => {
     setErrorBanner(null);
@@ -496,57 +679,94 @@ export function SafExplorerTab({
       setStatusNotice('Membuka pemilih file Android SAF...');
       const launched = pickWindowsDocumentViaBridge();
       if (launched) return;
-      setErrorBanner(
-        'Akses file ditolak. Pemilih dokumen Android tidak dapat dibuka saat ini.'
-      );
+      showError('PERMISSION_DENIED', 'Pemilih dokumen sistem Android tidak dapat dibuka saat ini.');
       return;
     }
     filesInputRef.current?.click();
   };
 
-  const handleOpenFolder = async () => {
+  const handleOpenFolder = async (hintDownloads = false) => {
     setErrorBanner(null);
-    setLastRetryAction({ kind: 'folder' });
+    setLastRetryAction({ kind: hintDownloads ? 'downloads' : 'folder' });
+    if (hintDownloads && fullSafCaps.canPickDownloads && nativeSafCaps.canPickFolder) {
+      pendingDownloadsFlagRef.current = true;
+      setStatusNotice('Membuka pemilih folder Downloads Android SAF...');
+      const launched = pickDownloadsFolderViaBridge();
+      if (launched) return;
+      pendingDownloadsFlagRef.current = false;
+      showError('PERMISSION_DENIED', 'Pemilih folder Downloads Android tidak dapat dibuka saat ini.');
+      return;
+    }
     if (nativeSafCaps.canPickFolder) {
+      pendingDownloadsFlagRef.current = false;
       setStatusNotice('Membuka pemilih folder Android SAF...');
       const launched = pickSafFolderViaBridge();
       if (launched) return;
-      setErrorBanner(
-        'Akses file ditolak. Pemilih folder Android tidak dapat dibuka saat ini.'
-      );
+      showError('PERMISSION_DENIED', 'Pemilih folder Android tidak dapat dibuka saat ini.');
       return;
     }
-    if (canUseNativePicker) {
+    if (fullSafCaps.hasWebDirectoryPicker) {
       try {
         setLoading(true);
         const picker = (
           window as unknown as {
-            showDirectoryPicker: (opts?: { mode?: 'read' }) => Promise<DirectoryPickerHandle>;
+            showDirectoryPicker: (opts?: { mode?: 'read' | 'readwrite'; startIn?: string }) => Promise<DirectoryPickerHandle>;
           }
         ).showDirectoryPicker;
-        const handle = await picker({ mode: 'read' });
+        const handle = await picker(hintDownloads ? { mode: 'read', startIn: 'downloads' } : { mode: 'read' });
         const map = new Map<string, LocalSafNode>();
         await walkDirectoryHandle(handle, '', map, 0);
         setRootLabel(handle.name);
+        setActiveTreeUri(null);
+        setActiveTreeCanWrite(true);
+        setActiveTreePersisted(false);
+        setNativeCrumbs([]);
         setNodes(Array.from(map.values()));
         setCurrentPath('');
         setSelectedPath(null);
         setTextPreview(null);
         setSearchQuery('');
         setPermissionState('granted');
-        setStatusNotice(`Folder "${handle.name}" berhasil dibuka.`);
+        setView('explorer');
+        setStatusNotice(`Folder "${handle.name}" berhasil dibuka (${map.size} item).`);
+
+        const pseudoUri = `web-folder://${encodeURIComponent(handle.name)}`;
+        const isDl = hintDownloads || isLikelyDownloadsFolder(handle.name);
+        saveWebPersistedFolderRecord({
+          uri: pseudoUri,
+          name: handle.name,
+          isDirectory: true,
+          isDownloads: isDl,
+          canRead: true,
+          canWrite: true,
+          persisted: false,
+          accessible: true,
+          sizeBytes: 0,
+          grantedAtMs: Date.now(),
+          source: 'web_fs_access',
+        });
+        const saved = saveSafOnboardingState({
+          completed: true,
+          skipped: false,
+          primaryFolderUri: pseudoUri,
+          ...(isDl ? { downloadsFolderUri: pseudoUri } : {}),
+        });
+        setOnboarding(saved);
+        refreshPermissionRecords();
       } catch (err) {
         const name = err instanceof Error ? err.name : '';
         if (name === 'AbortError') {
           setStatusNotice('Pemilihan folder dibatalkan.');
         } else if (name === 'NotAllowedError' || name === 'SecurityError') {
           setPermissionState('denied');
-          setErrorBanner(
-            'Akses file ditolak. Berikan izin baca folder melalui tombol Buka Folder atau Pilih File.'
+          showError(
+            'PERMISSION_DENIED',
+            'Izin baca folder belum diberikan. Pilih folder melalui tombol Pilih Folder untuk mengaktifkan akses.'
           );
         } else {
-          setErrorBanner(
-            `File tidak ditemukan atau folder gagal dibuka: ${err instanceof Error ? err.message : 'kesalahan tidak dikenal'}.`
+          showError(
+            'IO_ERROR',
+            `Folder gagal dibuka: ${err instanceof Error ? err.message : 'kesalahan tidak dikenal'}.`
           );
         }
       } finally {
@@ -558,33 +778,84 @@ export function SafExplorerTab({
     dirInputRef.current?.click();
   };
 
-  const handleReopenPersistedSaf = (entry: PersistedSafUriEntry) => {
+  const handleSkipOnboarding = () => {
+    const saved = saveSafOnboardingState({ skipped: true });
+    setOnboarding(saved);
+    setStatusNotice('Izin dilewati sementara. Gunakan "Pilih Folder" atau "Izin Penyimpanan" kapan saja.');
+  };
+
+  const handleOpenFolderRecord = (entry: SafGrantedFolderRecord) => {
     setErrorBanner(null);
-    if (entry.isDirectory) {
+    if (entry.source === 'android_saf' && nativeSafCaps.canListPersisted) {
+      if (entry.isDirectory) {
+        setLoading(true);
+        setLastRetryAction({ kind: 'uri', target: entry.uri, name: entry.name });
+        const result = listSafFolderEntriesViaBridge(entry.uri);
+        setLoading(false);
+        if (!result.ok) {
+          setPermissionState('denied');
+          showError(result.errorCode || 'PERMISSION_DENIED', result.reason || result.message);
+          refreshPermissionRecords();
+          return;
+        }
+        applyNativeFolderEntries(result.treeLabel || entry.name, result.entries, {
+          treeUri: result.treeUri || entry.uri,
+          persisted: result.persisted ?? entry.persisted,
+          canWrite: result.canWrite ?? entry.canWrite,
+          isDownloads: result.isDownloads ?? entry.isDownloads,
+          resetCrumbs: true,
+        });
+        return;
+      }
+      openNativeUriForWindows(entry.uri, entry.name);
+      return;
+    }
+
+    // Web preview fallback record requires user re-selecting directory handle per browser security policy
+    setView('explorer');
+    void handleOpenFolder(entry.isDownloads);
+  };
+
+  const handleRefreshCurrentFolder = useCallback(() => {
+    setErrorBanner(null);
+    refreshPermissionRecords();
+    if (activeTreeUri && nativeSafCaps.canListPersisted) {
       setLoading(true);
-      setLastRetryAction({ kind: 'uri', target: entry.uri, name: entry.name });
-      const result = listSafFolderEntriesViaBridge(entry.uri);
+      const result = listSafFolderEntriesViaBridge(activeTreeUri);
       setLoading(false);
       if (!result.ok) {
         setPermissionState('denied');
-        setErrorBanner(
-          [result.message || 'Akses file ditolak.', result.reason].filter(Boolean).join(' ')
-        );
-        refreshPersistedUris();
+        showError(result.errorCode || 'PERMISSION_DENIED', result.reason || result.message);
+        refreshPermissionRecords();
         return;
       }
-      applyNativeFolderEntries(result.treeLabel || entry.name, result.entries);
+      applyNativeFolderEntries(result.treeLabel || rootLabel || 'Folder SAF', result.entries, {
+        treeUri: result.treeUri || activeTreeUri,
+        persisted: result.persisted ?? activeTreePersisted,
+        canWrite: result.canWrite ?? activeTreeCanWrite,
+        resetCrumbs: false,
+      });
+      setStatusNotice('Folder berhasil diperbarui.');
       return;
     }
-    openNativeUriForWindows(entry.uri, entry.name);
-  };
+    setStatusNotice('Daftar folder diperbarui.');
+  }, [
+    activeTreeCanWrite,
+    activeTreePersisted,
+    activeTreeUri,
+    applyNativeFolderEntries,
+    nativeSafCaps.canListPersisted,
+    refreshPermissionRecords,
+    rootLabel,
+    showError,
+  ]);
 
   const handleRetryLastAction = () => {
     setErrorBanner(null);
     if (lastRetryAction?.kind === 'uri' && lastRetryAction.target) {
-      const existing = persistedSafUris.find((p) => p.uri === lastRetryAction.target);
+      const existing = grantedRecords.find((p) => p.uri === lastRetryAction.target);
       if (existing) {
-        handleReopenPersistedSaf(existing);
+        handleOpenFolderRecord(existing);
         return;
       }
       openNativeUriForWindows(lastRetryAction.target, lastRetryAction.name || 'package.exe');
@@ -594,7 +865,11 @@ export function SafExplorerTab({
       handlePickFile();
       return;
     }
-    void handleOpenFolder();
+    if (lastRetryAction?.kind === 'downloads') {
+      void handleOpenFolder(true);
+      return;
+    }
+    void handleOpenFolder(false);
   };
 
   const handleFallbackFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -602,20 +877,47 @@ export function SafExplorerTab({
     if (!files || files.length === 0) return;
     setLoading(true);
     setErrorBanner(null);
-    setStatusNotice('File berhasil dipilih.');
     try {
       const { rootName, nodes: parsed } = buildNodesFromFileList(files);
       setRootLabel(rootName);
+      setActiveTreeUri(null);
+      setActiveTreeCanWrite(true);
+      setActiveTreePersisted(false);
+      setNativeCrumbs([]);
       setNodes(parsed);
       setCurrentPath('');
       setSelectedPath(null);
       setTextPreview(null);
       setSearchQuery('');
       setPermissionState('granted');
-      setStatusNotice('File siap dibuka.');
+      setView('explorer');
+      setStatusNotice(`Folder "${rootName}" siap dikelola (${parsed.length} item).`);
+
+      const pseudoUri = `web-input://${encodeURIComponent(rootName)}`;
+      saveWebPersistedFolderRecord({
+        uri: pseudoUri,
+        name: rootName,
+        isDirectory: true,
+        isDownloads: isLikelyDownloadsFolder(rootName),
+        canRead: true,
+        canWrite: true,
+        persisted: false,
+        accessible: true,
+        sizeBytes: 0,
+        grantedAtMs: Date.now(),
+        source: 'web_file_input',
+      });
+      const saved = saveSafOnboardingState({
+        completed: true,
+        skipped: false,
+        primaryFolderUri: pseudoUri,
+      });
+      setOnboarding(saved);
+      refreshPermissionRecords();
     } catch (err) {
-      setErrorBanner(
-        `Akses file ditolak. Gagal membaca berkas lokal: ${err instanceof Error ? err.message : 'kesalahan tidak dikenal'}.`
+      showError(
+        'IO_ERROR',
+        `Gagal membaca berkas lokal: ${err instanceof Error ? err.message : 'kesalahan tidak dikenal'}.`
       );
     } finally {
       setLoading(false);
@@ -623,17 +925,379 @@ export function SafExplorerTab({
     }
   };
 
+  // --- File Operations (Create Folder, Create File, Rename, Delete, Copy, Move, Paste) ---
+  const handleSubmitNewFolder = (rawName: string) => {
+    const clean = sanitizeSafEntryName(rawName);
+    if (!clean) {
+      showError('INVALID_NAME', 'Nama folder tidak boleh kosong atau mengandung karakter / \\.');
+      return;
+    }
+
+    if (activeTreeUri && fullSafCaps.canCreateFolder) {
+      const res = createSafFolderViaBridge(activeTreeUri, clean);
+      if (!res.ok) {
+        showError(res.errorCode, res.reason || res.message);
+        return;
+      }
+      setInlineDialog(null);
+      setStatusNotice(res.message);
+      handleRefreshCurrentFolder();
+      return;
+    }
+
+    const relPath = currentPath ? `${currentPath}/${clean}` : clean;
+    if (nodes.some((n) => n.path.toLowerCase() === relPath.toLowerCase())) {
+      showError('ALREADY_EXISTS', `Folder "${clean}" sudah ada di lokasi ini.`);
+      return;
+    }
+    setNodes((prev) => [
+      ...prev,
+      {
+        path: relPath,
+        parentPath: currentPath,
+        name: clean,
+        isDirectory: true,
+        sizeBytes: 0,
+        lastModifiedMs: Date.now(),
+        mimeType: 'inode/directory',
+        extension: '',
+        canRead: true,
+        canWrite: true,
+      },
+    ]);
+    setInlineDialog(null);
+    setSelectedPath(relPath);
+    setErrorBanner(null);
+    setStatusNotice(`Folder "${clean}" berhasil dibuat.`);
+  };
+
+  const handleSubmitNewFile = (rawName: string) => {
+    const clean = sanitizeSafEntryName(rawName);
+    if (!clean) {
+      showError('INVALID_NAME', 'Nama file tidak boleh kosong atau mengandung karakter / \\.');
+      return;
+    }
+    if (fullSafCaps.canCreateDocument) {
+      const ext = getFileExtension(clean);
+      const mime = ext === 'json' ? 'application/json' : ext === 'md' ? 'text/markdown' : 'text/plain';
+      const launched = createSafDocumentViaBridge(clean, mime);
+      setInlineDialog(null);
+      if (launched) {
+        setStatusNotice('Membuka pemilih penyimpanan Android (ACTION_CREATE_DOCUMENT)...');
+      } else {
+        showError('PERMISSION_DENIED', 'Tidak dapat membuka dialog penyimpanan dokumen Android.');
+      }
+      return;
+    }
+
+    const relPath = currentPath ? `${currentPath}/${clean}` : clean;
+    if (nodes.some((n) => n.path.toLowerCase() === relPath.toLowerCase())) {
+      showError('ALREADY_EXISTS', `File "${clean}" sudah ada di lokasi ini.`);
+      return;
+    }
+    const ext = getFileExtension(clean);
+    const fileObj = new File([''], clean, { type: 'text/plain;charset=utf-8' });
+    setNodes((prev) => [
+      ...prev,
+      {
+        path: relPath,
+        parentPath: currentPath,
+        name: clean,
+        isDirectory: false,
+        sizeBytes: 0,
+        lastModifiedMs: Date.now(),
+        mimeType: 'text/plain',
+        extension: ext,
+        file: fileObj,
+        canRead: true,
+        canWrite: true,
+      },
+    ]);
+    setInlineDialog(null);
+    setSelectedPath(relPath);
+    setErrorBanner(null);
+    setStatusNotice(`File "${clean}" berhasil dibuat.`);
+  };
+
+  const handleSubmitRename = (target: LocalSafNode, rawName: string) => {
+    const clean = sanitizeSafEntryName(rawName);
+    if (!clean) {
+      showError('INVALID_NAME', 'Nama baru tidak boleh kosong atau mengandung karakter / \\.');
+      return;
+    }
+    if (clean === target.name) {
+      setInlineDialog(null);
+      return;
+    }
+
+    if (target.uri && fullSafCaps.canRename) {
+      const res = renameSafDocumentViaBridge(target.uri, clean);
+      if (!res.ok) {
+        showError(res.errorCode, res.reason || res.message);
+        return;
+      }
+      setInlineDialog(null);
+      setStatusNotice(res.message);
+      handleRefreshCurrentFolder();
+      return;
+    }
+
+    const newPath = target.parentPath ? `${target.parentPath}/${clean}` : clean;
+    if (nodes.some((n) => n.path !== target.path && n.path.toLowerCase() === newPath.toLowerCase())) {
+      showError('ALREADY_EXISTS', `Nama "${clean}" sudah digunakan di folder ini.`);
+      return;
+    }
+    const oldPrefix = `${target.path}/`;
+    setNodes((prev) =>
+      prev.map((n) => {
+        if (n.path === target.path) {
+          return {
+            ...n,
+            path: newPath,
+            name: clean,
+            extension: n.isDirectory ? '' : getFileExtension(clean),
+            lastModifiedMs: Date.now(),
+          };
+        }
+        if (target.isDirectory && n.path.startsWith(oldPrefix)) {
+          const suffix = n.path.slice(oldPrefix.length);
+          const updatedPath = `${newPath}/${suffix}`;
+          const updatedParent = updatedPath.includes('/')
+            ? updatedPath.slice(0, updatedPath.lastIndexOf('/'))
+            : '';
+          return { ...n, path: updatedPath, parentPath: updatedParent };
+        }
+        return n;
+      })
+    );
+    setSelectedPath(newPath);
+    setInlineDialog(null);
+    setErrorBanner(null);
+    setStatusNotice(`Berhasil diubah namanya menjadi "${clean}".`);
+  };
+
+  const handleConfirmDelete = (target: LocalSafNode) => {
+    if (target.uri && fullSafCaps.canDelete) {
+      const res = deleteSafDocumentViaBridge(target.uri);
+      if (!res.ok) {
+        showError(res.errorCode, res.reason || res.message);
+        setInlineDialog(null);
+        return;
+      }
+      setInlineDialog(null);
+      setSelectedPath(null);
+      setTextPreview(null);
+      setStatusNotice(res.message);
+      handleRefreshCurrentFolder();
+      return;
+    }
+
+    const prefix = `${target.path}/`;
+    setNodes((prev) =>
+      prev.filter((n) => n.path !== target.path && !(target.isDirectory && n.path.startsWith(prefix)))
+    );
+    if (selectedPath === target.path || selectedPath?.startsWith(prefix)) {
+      setSelectedPath(null);
+      setTextPreview(null);
+    }
+    if (clipboard && (clipboard.path === target.path || clipboard.path.startsWith(prefix))) {
+      setClipboard(null);
+    }
+    setInlineDialog(null);
+    setErrorBanner(null);
+    setStatusNotice(`"${target.name}" berhasil dihapus.`);
+  };
+
+  const handleStageClipboard = (node: LocalSafNode, mode: 'copy' | 'move') => {
+    setClipboard({
+      mode,
+      path: node.path,
+      uri: node.uri,
+      name: node.name,
+      isDirectory: node.isDirectory,
+      parentPath: node.parentPath,
+      parentUri: node.parentUri || activeTreeUri || undefined,
+    });
+    setStatusNotice(
+      mode === 'copy'
+        ? `"${node.name}" disalin ke clipboard. Buka folder tujuan lalu klik Tempel.`
+        : `"${node.name}" siap dipindahkan. Buka folder tujuan lalu klik Tempel.`
+    );
+  };
+
+  const handlePaste = () => {
+    if (!clipboard) return;
+    setErrorBanner(null);
+
+    if (clipboard.uri && activeTreeUri && fullSafCaps.canCopyMove) {
+      if (clipboard.mode === 'copy') {
+        const res = copySafDocumentViaBridge(clipboard.uri, activeTreeUri, clipboard.name);
+        if (!res.ok) {
+          showError(res.errorCode, res.reason || res.message);
+          return;
+        }
+        setStatusNotice(res.message);
+        handleRefreshCurrentFolder();
+        return;
+      }
+      const res = moveSafDocumentViaBridge(
+        clipboard.uri,
+        clipboard.parentUri || '',
+        activeTreeUri
+      );
+      if (!res.ok) {
+        showError(res.errorCode, res.reason || res.message);
+        return;
+      }
+      setClipboard(null);
+      setStatusNotice(res.message);
+      handleRefreshCurrentFolder();
+      return;
+    }
+
+    const sourceNode = nodes.find((n) => n.path === clipboard.path);
+    if (!sourceNode) {
+      showError('NOT_FOUND', 'Item sumber di clipboard sudah tidak tersedia.');
+      setClipboard(null);
+      return;
+    }
+    if (
+      sourceNode.isDirectory &&
+      (currentPath === sourceNode.path || currentPath.startsWith(`${sourceNode.path}/`))
+    ) {
+      showError('IO_ERROR', 'Tidak dapat menempelkan folder ke dalam dirinya sendiri.');
+      return;
+    }
+
+    const siblingNames = new Set(
+      nodes
+        .filter((n) => n.parentPath === currentPath)
+        .map((n) => n.name.toLowerCase())
+    );
+    const targetName = inferUniqueName(siblingNames, sourceNode.name);
+    const destPath = currentPath ? `${currentPath}/${targetName}` : targetName;
+    const oldPrefix = `${sourceNode.path}/`;
+
+    if (clipboard.mode === 'copy') {
+      const copies: LocalSafNode[] = [
+        {
+          ...sourceNode,
+          path: destPath,
+          parentPath: currentPath,
+          name: targetName,
+          lastModifiedMs: Date.now(),
+        },
+      ];
+      if (sourceNode.isDirectory) {
+        for (const child of nodes) {
+          if (child.path.startsWith(oldPrefix)) {
+            const suffix = child.path.slice(oldPrefix.length);
+            const newChildPath = `${destPath}/${suffix}`;
+            const newChildParent = newChildPath.includes('/')
+              ? newChildPath.slice(0, newChildPath.lastIndexOf('/'))
+              : '';
+            copies.push({
+              ...child,
+              path: newChildPath,
+              parentPath: newChildParent,
+              lastModifiedMs: Date.now(),
+            });
+          }
+        }
+      }
+      setNodes((prev) => [...prev, ...copies]);
+      setSelectedPath(destPath);
+      setStatusNotice(`"${targetName}" berhasil disalin.`);
+      return;
+    }
+
+    // Move
+    setNodes((prev) =>
+      prev.map((n) => {
+        if (n.path === sourceNode.path) {
+          return {
+            ...n,
+            path: destPath,
+            parentPath: currentPath,
+            name: targetName,
+            lastModifiedMs: Date.now(),
+          };
+        }
+        if (sourceNode.isDirectory && n.path.startsWith(oldPrefix)) {
+          const suffix = n.path.slice(oldPrefix.length);
+          const newChildPath = `${destPath}/${suffix}`;
+          const newChildParent = newChildPath.includes('/')
+            ? newChildPath.slice(0, newChildPath.lastIndexOf('/'))
+            : '';
+          return {
+            ...n,
+            path: newChildPath,
+            parentPath: newChildParent,
+          };
+        }
+        return n;
+      })
+    );
+    setSelectedPath(destPath);
+    setClipboard(null);
+    setStatusNotice(`"${targetName}" berhasil dipindahkan.`);
+  };
+
+  const handleOpenFileNode = async (node: LocalSafNode) => {
+    if (node.isDirectory) return;
+    if (node.extension === 'apk' && node.file) {
+      onInspectApkFile(node.file);
+      return;
+    }
+    if (isWindowsExecutableFileName(node.name)) {
+      void handleOpenWindowsPackage(node);
+      return;
+    }
+    if (node.uri && fullSafCaps.canOpenExternal) {
+      const opened = openSafDocumentExternalViaBridge(node.uri, node.mimeType);
+      if (opened) {
+        setStatusNotice(`Membuka "${node.name}" dengan aplikasi sistem Android.`);
+        return;
+      }
+    }
+    if (node.uri && TEXT_EXTENSIONS.has(node.extension)) {
+      const res = readSafDocumentTextViaBridge(node.uri);
+      if (res.ok && res.data !== undefined) {
+        setTextPreview({ path: node.path, content: res.data.slice(0, 6000) });
+        setStatusNotice(`Menampilkan isi "${node.name}".`);
+        return;
+      }
+      showError(res.errorCode, res.message);
+      return;
+    }
+    if (node.file) {
+      if (TEXT_EXTENSIONS.has(node.extension) && node.sizeBytes <= 256 * 1024) {
+        const text = await node.file.text();
+        setTextPreview({ path: node.path, content: text.slice(0, 6000) });
+        setStatusNotice(`Menampilkan pratinjau "${node.name}".`);
+      } else {
+        triggerSafeBlobDownload(node.file, node.name);
+        setStatusNotice(`Menyimpan/membuka salinan "${node.name}".`);
+      }
+    }
+  };
+
   const breadcrumbs = useMemo(() => {
+    if (activeTreeUri && nativeCrumbs.length > 0) {
+      return nativeCrumbs.map((c) => ({ label: c.label, path: c.uri, isNative: true }));
+    }
     if (!rootLabel) return [];
     const parts = currentPath ? currentPath.split('/') : [];
-    const crumbs: Array<{ label: string; path: string }> = [{ label: rootLabel, path: '' }];
+    const crumbs: Array<{ label: string; path: string; isNative: boolean }> = [
+      { label: rootLabel, path: '', isNative: false },
+    ];
     let running = '';
     for (const part of parts) {
       running = running ? `${running}/${part}` : part;
-      crumbs.push({ label: part, path: running });
+      crumbs.push({ label: part, path: running, isNative: false });
     }
     return crumbs;
-  }, [rootLabel, currentPath]);
+  }, [activeTreeUri, nativeCrumbs, rootLabel, currentPath]);
 
   const visibleEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -642,12 +1306,14 @@ export function SafExplorerTab({
           const matchesQuery =
             n.name.toLowerCase().includes(q) || n.path.toLowerCase().includes(q);
           if (!matchesQuery) return false;
-          if (recursiveSearch) return true;
+          if (recursiveSearch || activeTreeUri) return true;
           return n.parentPath === currentPath;
         })
-      : nodes.filter((n) => n.parentPath === currentPath);
+      : activeTreeUri
+        ? nodes
+        : nodes.filter((n) => n.parentPath === currentPath);
     return sortExplorerEntries(filtered, sortField, sortAscending);
-  }, [nodes, currentPath, searchQuery, recursiveSearch, sortField, sortAscending]);
+  }, [activeTreeUri, nodes, currentPath, searchQuery, recursiveSearch, sortField, sortAscending]);
 
   const selectedNode = useMemo(
     () => (selectedPath ? nodes.find((n) => n.path === selectedPath) ?? null : null),
@@ -663,12 +1329,15 @@ export function SafExplorerTab({
         setLoading(false);
         if (!result.ok) {
           setPermissionState('denied');
-          setErrorBanner(
-            [result.message || 'Akses file ditolak.', result.reason].filter(Boolean).join(' ')
-          );
+          showError(result.errorCode || 'PERMISSION_DENIED', result.reason || result.message);
           return;
         }
-        applyNativeFolderEntries(result.treeLabel || node.name, result.entries);
+        applyNativeFolderEntries(result.treeLabel || node.name, result.entries, {
+          treeUri: result.treeUri || node.uri,
+          persisted: result.persisted ?? activeTreePersisted,
+          canWrite: result.canWrite ?? node.canWrite ?? activeTreeCanWrite,
+          pushCrumb: true,
+        });
         return;
       }
       setCurrentPath(node.path);
@@ -693,8 +1362,11 @@ export function SafExplorerTab({
       }
       return;
     }
-    if (node.uri && isWindowsExecutableFileName(node.name)) {
-      setStatusNotice('File berhasil dipilih.');
+    if (node.uri && TEXT_EXTENSIONS.has(node.extension) && node.sizeBytes <= 128 * 1024) {
+      const res = readSafDocumentTextViaBridge(node.uri);
+      if (res.ok && res.data !== undefined) {
+        setTextPreview({ path: node.path, content: res.data.slice(0, 4000) });
+      }
       return;
     }
     if (node.file && node.sizeBytes <= 128 * 1024 && TEXT_EXTENSIONS.has(node.extension)) {
@@ -730,8 +1402,9 @@ export function SafExplorerTab({
       setStatusNotice('File siap dibuka.');
       setStagingNotice(null);
     } catch (err) {
-      setErrorBanner(
-        `Akses file ditolak. Gagal membaca paket Windows: ${err instanceof Error ? err.message : 'kesalahan tidak dikenal'}.`
+      showError(
+        'PERMISSION_DENIED',
+        `Gagal membaca paket Windows: ${err instanceof Error ? err.message : 'kesalahan tidak dikenal'}.`
       );
       setStatusNotice('Akses file ditolak.');
       setStagingNotice('Akses file ditolak.');
@@ -746,7 +1419,8 @@ export function SafExplorerTab({
       const digest = await computeSha256Hex(buf);
       setShaCache((prev) => ({ ...prev, [node.path]: digest }));
     } catch (err) {
-      setErrorBanner(
+      showError(
+        'IO_ERROR',
         `Gagal menghitung SHA-256: ${err instanceof Error ? err.message : 'stream gagal dibaca'}.`
       );
     } finally {
@@ -755,6 +1429,21 @@ export function SafExplorerTab({
   };
 
   const goUp = () => {
+    if (activeTreeUri && nativeCrumbs.length > 1) {
+      const parent = nativeCrumbs[nativeCrumbs.length - 2];
+      const result = listSafFolderEntriesViaBridge(parent.uri);
+      if (result.ok) {
+        applyNativeFolderEntries(parent.label, result.entries, {
+          treeUri: parent.uri,
+          persisted: result.persisted ?? activeTreePersisted,
+          canWrite: result.canWrite ?? activeTreeCanWrite,
+          pushCrumb: true,
+        });
+      } else {
+        showError(result.errorCode || 'PERMISSION_DENIED', result.reason || result.message);
+      }
+      return;
+    }
     if (!currentPath) return;
     const idx = currentPath.lastIndexOf('/');
     setCurrentPath(idx === -1 ? '' : currentPath.slice(0, idx));
@@ -771,9 +1460,12 @@ export function SafExplorerTab({
   };
 
   const hasLoaded = rootLabel !== null;
+  const overallStatus = deriveOverallSafStatus(grantedRecords, onboarding);
+  const showFirstLaunch =
+    view === 'explorer' && shouldShowSafFirstLaunchScreen(grantedRecords, onboarding, hasLoaded);
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col bg-white dark:bg-slate-950">
+    <div className="flex-1 min-h-0 flex flex-col bg-slate-50 dark:bg-[#060d24] text-slate-900 dark:text-slate-100">
       {/* Hidden inputs for cross-browser / iframe-safe folder & file selection */}
       <input
         ref={(el) => {
@@ -798,176 +1490,434 @@ export function SafExplorerTab({
         aria-label="Pilih beberapa berkas lokal"
       />
 
-      {/* Action & Navigation Bar */}
-      <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2 bg-slate-50/70 dark:bg-slate-900/40">
-        <button
-          type="button"
-          onClick={goUp}
-          disabled={!currentPath}
-          aria-label="Naik satu folder"
-          className="h-7 w-7 rounded-md border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" />
-        </button>
+      {/* Top Action & Navigation Bar */}
+      <div className="px-3.5 py-2 border-b border-slate-200 dark:border-blue-400/20 flex flex-wrap items-center gap-1.5 bg-white/80 dark:bg-[#091230]">
+        {view === 'explorer' && !showFirstLaunch && (
+          <>
+            <button
+              type="button"
+              onClick={goUp}
+              disabled={activeTreeUri ? nativeCrumbs.length <= 1 : !currentPath}
+              aria-label="Naik satu folder"
+              className="h-7 w-7 rounded-lg border border-slate-200 dark:border-blue-400/25 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-blue-500/12 disabled:opacity-35 transition-colors cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (activeTreeUri && nativeCrumbs[0]) {
+                  const root = nativeCrumbs[0];
+                  const res = listSafFolderEntriesViaBridge(root.uri);
+                  if (res.ok) {
+                    applyNativeFolderEntries(root.label, res.entries, {
+                      treeUri: root.uri,
+                      persisted: res.persisted ?? activeTreePersisted,
+                      canWrite: res.canWrite ?? activeTreeCanWrite,
+                      resetCrumbs: true,
+                    });
+                  }
+                } else {
+                  setCurrentPath('');
+                  setSelectedPath(null);
+                  setSearchQuery('');
+                }
+              }}
+              disabled={!hasLoaded}
+              aria-label="Kembali ke root folder"
+              className="h-7 w-7 rounded-lg border border-slate-200 dark:border-blue-400/25 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-blue-500/12 disabled:opacity-35 transition-colors cursor-pointer"
+            >
+              <Home className="w-3.5 h-3.5" />
+            </button>
+          </>
+        )}
 
         <button
           type="button"
-          onClick={() => {
-            setCurrentPath('');
-            setSelectedPath(null);
-            setSearchQuery('');
-          }}
-          disabled={!hasLoaded}
-          aria-label="Kembali ke root folder"
-          className="h-7 w-7 rounded-md border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors"
-        >
-          <Home className="w-3.5 h-3.5" />
-        </button>
-
-        <button
-          type="button"
-          onClick={handleOpenFolder}
-          className="h-7 px-2.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          onClick={() => void handleOpenFolder(false)}
+          className="h-7 px-2.5 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all cursor-pointer"
         >
           <FolderUp className="w-3.5 h-3.5" />
-          {hasLoaded ? 'Ganti Folder SAF' : 'Pilih Folder SAF'}
+          {hasLoaded ? 'Ganti Folder' : 'Buka Folder'}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handleOpenFolder(true)}
+          className="h-7 px-2.5 rounded-lg border border-indigo-400/40 bg-indigo-500/12 hover:bg-indigo-500/20 text-indigo-700 dark:text-sky-200 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+        >
+          <Download className="w-3.5 h-3.5" />
+          Downloads
         </button>
 
         <button
           type="button"
           onClick={handlePickFile}
-          className="h-7 px-2.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          className="h-7 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/10 text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
         >
           <Upload className="w-3.5 h-3.5" />
           Pilih File
         </button>
 
-        <div className="ml-auto flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+        <button
+          type="button"
+          onClick={() => {
+            refreshPermissionRecords();
+            setView((prev) => (prev === 'permissions' ? 'explorer' : 'permissions'));
+          }}
+          className={`h-7 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+            view === 'permissions'
+              ? 'border-purple-400/60 bg-purple-600/20 text-purple-700 dark:text-purple-200'
+              : overallStatus === 'revoked'
+                ? 'border-amber-400/50 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                : 'border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/10 text-slate-700 dark:text-slate-200'
+          }`}
+        >
+          {overallStatus === 'granted' || overallStatus === 'readonly' ? (
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+          ) : overallStatus === 'revoked' ? (
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-500" />
+          ) : (
+            <ShieldCheck className="w-3.5 h-3.5 text-sky-400" />
+          )}
+          Izin Penyimpanan
+        </button>
+
+        <div className="ml-auto hidden lg:flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 max-w-[260px] truncate">
           {permissionState === 'granted' ? (
             <>
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-              <span>{statusNotice || 'Izin baca SAF aktif'}</span>
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <span className="truncate">{statusNotice || 'Izin SAF aktif'}</span>
             </>
           ) : permissionState === 'denied' ? (
             <>
-              <ShieldAlert className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
-              <span>{statusNotice || 'Akses file ditolak.'}</span>
+              <ShieldAlert className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span className="truncate">{statusNotice || 'Izin folder diperlukan'}</span>
             </>
           ) : (
-            <span>{statusNotice || 'Android SAF / ContentResolver (tanpa root)'}</span>
+            <span className="truncate">{statusNotice || 'Android SAF · Scoped Storage'}</span>
           )}
         </div>
       </div>
 
-      {/* Persisted SAF URIs Quick Reopen (Android 10+ across restarts) */}
-      {persistedSafUris.length > 0 && (
-        <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-900/30 flex items-center gap-2 overflow-x-auto nexora-scrollbar">
+      {/* Persisted SAF Folders Quick Reopen Bar */}
+      {grantedRecords.length > 0 && view === 'explorer' && !showFirstLaunch && (
+        <div className="px-3.5 py-1.5 border-b border-slate-200 dark:border-blue-400/15 bg-white/50 dark:bg-[#070e28] flex items-center gap-1.5 overflow-x-auto nexora-scrollbar">
           <span className="text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
-            Akses Tersimpan:
+            Folder Tersimpan:
           </span>
-          {persistedSafUris.map((item) => (
+          {grantedRecords.map((item) => (
             <button
               key={item.uri}
               type="button"
-              onClick={() => handleReopenPersistedSaf(item)}
-              className={`h-6 px-2 rounded border text-[10.5px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+              onClick={() => handleOpenFolderRecord(item)}
+              className={`h-6 px-2 rounded-md border text-[10.5px] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 item.accessible
                   ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
                   : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
               }`}
-              title={item.accessible ? 'Izin SAF aktif — klik untuk membuka ulang' : 'Izin dicabut — klik untuk memilih ulang'}
+              title={
+                item.accessible
+                  ? 'Izin SAF aktif — klik untuk membuka ulang'
+                  : 'Izin dicabut — klik untuk memberikan izin ulang'
+              }
             >
-              {item.isDirectory ? <Folder className="w-3 h-3" /> : <Box className="w-3 h-3" />}
+              {item.isDownloads ? (
+                <Download className="w-3 h-3" />
+              ) : item.isDirectory ? (
+                <Folder className="w-3 h-3" />
+              ) : (
+                <Box className="w-3 h-3" />
+              )}
               <span className="max-w-[140px] truncate">{item.name}</span>
             </button>
           ))}
         </div>
       )}
 
-      {/* Error Recovery Banner */}
+      {/* Single Actionable Recovery Banner (no repeating dialogs) */}
       {errorBanner && (
         <div
           role="alert"
-          className="mx-4 mt-3 p-3 rounded-lg border border-red-300 dark:border-red-900/70 bg-red-50 dark:bg-red-950/35 space-y-2 text-xs text-red-800 dark:text-red-200"
+          className="mx-3.5 mt-2.5 p-3 rounded-xl border border-amber-400/40 dark:border-amber-400/35 bg-amber-50 dark:bg-amber-950/35 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-900 dark:text-amber-100"
         >
-          <div className="leading-relaxed">{errorBanner}</div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handlePickFile}
-              className="h-7 px-2.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white font-medium inline-flex items-center gap-1 whitespace-nowrap"
-            >
-              <Upload className="w-3 h-3" />
-              Pilih File
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleOpenFolder()}
-              className="h-7 px-2.5 rounded-md bg-slate-700 hover:bg-slate-600 text-white font-medium inline-flex items-center gap-1 whitespace-nowrap"
-            >
-              <FolderOpen className="w-3 h-3" />
-              Buka Folder
-            </button>
+          <div className="space-y-0.5 min-w-0">
+            <div className="font-semibold flex items-center gap-1.5">
+              <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0" />
+              {errorBanner.title}
+            </div>
+            <p className="text-[11px] opacity-90 leading-relaxed">{errorBanner.description}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={handleRetryLastAction}
-              className="h-7 px-2.5 rounded-md bg-red-600 hover:bg-red-700 text-white font-medium inline-flex items-center gap-1 whitespace-nowrap"
+              className="h-7 px-2.5 rounded-lg bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 text-white font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               <RefreshCw className="w-3 h-3" />
-              Coba Lagi
+              {errorBanner.actionLabel || 'Coba Lagi'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('permissions')}
+              className="h-7 px-2.5 rounded-lg border border-amber-400/40 hover:bg-amber-500/15 font-medium whitespace-nowrap cursor-pointer"
+            >
+              Izin Penyimpanan
             </button>
             <button
               type="button"
               onClick={() => setErrorBanner(null)}
-              className="h-7 px-2.5 rounded-md border border-red-300 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900/40 font-medium inline-flex items-center gap-1 whitespace-nowrap"
+              aria-label="Tutup pesan"
+              className="h-7 w-7 rounded-lg border border-amber-400/30 hover:bg-amber-500/15 inline-flex items-center justify-center cursor-pointer"
             >
-              <X className="w-3 h-3" />
-              Tutup
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       )}
 
-      {!hasLoaded ? (
-        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
-          <div className="w-12 h-12 rounded-2xl bg-blue-600/12 text-blue-600 dark:text-blue-400 flex items-center justify-center">
-            <FolderOpen className="w-6 h-6" />
+      {/* Main Content Switch: Permission Manager | First-Launch Screen | File Explorer */}
+      {view === 'permissions' ? (
+        <SafPermissionManagerPanel
+          records={grantedRecords}
+          onboarding={onboarding}
+          isNativeAndroid={fullSafCaps.hasNativeBridge}
+          onBack={() => setView('explorer')}
+          onGrantAccess={() => void handleOpenFolder(true)}
+          onPickDownloads={() => void handleOpenFolder(true)}
+          onChangeFolder={() => void handleOpenFolder(false)}
+          onOpenFolderRecord={handleOpenFolderRecord}
+          onRevokeOne={(uri) => {
+            revokeSafPermission(uri);
+            if (activeTreeUri === uri) {
+              setRootLabel(null);
+              setActiveTreeUri(null);
+              setNodes([]);
+              setNativeCrumbs([]);
+              setPermissionState('idle');
+            }
+            refreshPermissionRecords();
+            setStatusNotice('Izin folder dicabut.');
+          }}
+          onResetAll={() => {
+            resetAllSafPermissions();
+            setRootLabel(null);
+            setActiveTreeUri(null);
+            setNodes([]);
+            setNativeCrumbs([]);
+            setSelectedPath(null);
+            setPermissionState('idle');
+            refreshPermissionRecords();
+            setStatusNotice('Seluruh izin penyimpanan telah direset.');
+          }}
+          onRefresh={() => {
+            refreshPermissionRecords();
+            setStatusNotice('Status izin penyimpanan diperbarui.');
+          }}
+        />
+      ) : showFirstLaunch ? (
+        <SafFirstLaunchPermissionView
+          hasRevokedRecord={grantedRecords.some((r) => !r.accessible)}
+          isNativeAndroid={fullSafCaps.hasNativeBridge}
+          onPickFolder={() => void handleOpenFolder(false)}
+          onGrantAccess={() => void handleOpenFolder(true)}
+          onSkip={handleSkipOnboarding}
+          onOpenPermissionManager={() => setView('permissions')}
+        />
+      ) : !hasLoaded ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3.5">
+          <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-blue-600/20 to-purple-600/20 border border-indigo-400/25 text-sky-500 flex items-center justify-center">
+            <FolderOpen className="w-7 h-7" />
           </div>
           <div className="space-y-1 max-w-md">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Explorer Berkas Lokal (Android Storage Access Framework)
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Belum Ada Folder Terbuka
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              Pilih folder atau berkas <span className="font-mono">.exe</span> /{' '}
-              <span className="font-mono">.msi</span> / <span className="font-mono">.apk</span>{' '}
-              melalui <span className="font-mono">ACTION_OPEN_DOCUMENT</span> dan{' '}
-              <span className="font-mono">ACTION_OPEN_DOCUMENT_TREE</span>. Kompatibel Android 10+,
-              tanpa root dan tanpa path hardcoded.
+              Pilih folder perangkat atau Downloads melalui Android Storage Access Framework
+              (<span className="font-mono">ACTION_OPEN_DOCUMENT_TREE</span>) untuk mengelola file,
+              membuat folder, menyalin, memindahkan, dan membuka dokumen dengan aman.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
             <button
               type="button"
-              onClick={() => void handleOpenFolder()}
-              className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium inline-flex items-center gap-2 transition-colors"
+              onClick={() => void handleOpenFolder(false)}
+              className="h-9 px-4 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
             >
               <FolderUp className="w-4 h-4" />
-              Buka Folder
+              Pilih Folder
             </button>
             <button
               type="button"
-              onClick={handlePickFile}
-              className="h-9 px-4 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-200 inline-flex items-center gap-2 transition-colors"
+              onClick={() => void handleOpenFolder(true)}
+              className="h-9 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
             >
-              <Upload className="w-4 h-4" />
-              Pilih File
+              <Download className="w-4 h-4" />
+              Buka Downloads
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('permissions')}
+              className="h-9 px-4 rounded-xl border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/10 text-xs font-medium text-slate-800 dark:text-slate-200 inline-flex items-center gap-2 cursor-pointer"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              Kelola Izin
             </button>
           </div>
         </div>
       ) : (
         <div className="flex-1 min-h-0 flex flex-col">
+          {/* File Operations Toolbar */}
+          <div className="px-3.5 py-2 border-b border-slate-200 dark:border-blue-400/15 bg-white/60 dark:bg-[#081029] flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setInlineDialog({ kind: 'new_folder', value: 'Folder Baru' })}
+              disabled={!activeTreeCanWrite && Boolean(activeTreeUri)}
+              className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12 disabled:opacity-40 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+            >
+              <FolderPlus className="w-3.5 h-3.5 text-blue-500" />
+              Folder Baru
+            </button>
+            <button
+              type="button"
+              onClick={() => setInlineDialog({ kind: 'new_file', value: 'catatan.txt' })}
+              className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+            >
+              <FilePlus className="w-3.5 h-3.5 text-indigo-400" />
+              File Baru
+            </button>
+            {selectedNode && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setInlineDialog({ kind: 'rename', target: selectedNode, value: selectedNode.name })
+                  }
+                  className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Edit3 className="w-3.5 h-3.5 text-sky-400" />
+                  Rename
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleStageClipboard(selectedNode, 'copy')}
+                  className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5 text-emerald-400" />
+                  Salin
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleStageClipboard(selectedNode, 'move')}
+                  className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Scissors className="w-3.5 h-3.5 text-purple-400" />
+                  Pindah
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInlineDialog({ kind: 'delete', target: selectedNode })}
+                  className="h-7 px-2.5 rounded-lg border border-rose-400/35 text-rose-600 dark:text-rose-300 hover:bg-rose-500/12 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Hapus
+                </button>
+              </>
+            )}
+            {clipboard && (
+              <button
+                type="button"
+                onClick={handlePaste}
+                className="h-7 px-2.5 rounded-lg bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+              >
+                <ClipboardPaste className="w-3.5 h-3.5" />
+                Tempel ({clipboard.mode === 'copy' ? 'Salin' : 'Pindah'}: {clipboard.name})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleRefreshCurrentFolder}
+              aria-label="Muat ulang folder"
+              className="ml-auto h-7 px-2 rounded-lg border border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </div>
+
+          {/* Inline Dialog for Create Folder / Create File / Rename / Delete */}
+          {inlineDialog && (
+            <div className="px-3.5 py-2.5 border-b border-indigo-400/30 bg-indigo-50 dark:bg-indigo-950/40 flex flex-wrap items-center gap-2 text-xs">
+              {inlineDialog.kind === 'delete' ? (
+                <>
+                  <span className="font-medium text-rose-700 dark:text-rose-200">
+                    Hapus "{inlineDialog.target.name}" secara permanen?
+                  </span>
+                  <div className="flex items-center gap-1.5 ml-auto">
+                    <button
+                      type="button"
+                      onClick={() => handleConfirmDelete(inlineDialog.target)}
+                      className="h-7 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-medium cursor-pointer"
+                    >
+                      Ya, Hapus
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInlineDialog(null)}
+                      className="h-7 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/30 font-medium cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (inlineDialog.kind === 'new_folder') handleSubmitNewFolder(inlineDialog.value);
+                    else if (inlineDialog.kind === 'new_file') handleSubmitNewFile(inlineDialog.value);
+                    else if (inlineDialog.kind === 'rename')
+                      handleSubmitRename(inlineDialog.target, inlineDialog.value);
+                  }}
+                  className="flex flex-wrap items-center gap-2 w-full"
+                >
+                  <label className="font-semibold text-indigo-800 dark:text-sky-200 whitespace-nowrap">
+                    {inlineDialog.kind === 'new_folder'
+                      ? 'Nama Folder Baru:'
+                      : inlineDialog.kind === 'new_file'
+                        ? 'Nama File Baru:'
+                        : `Rename "${inlineDialog.target.name}":`}
+                  </label>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={inlineDialog.value}
+                    onChange={(e) => setInlineDialog({ ...inlineDialog, value: e.target.value })}
+                    className="flex-1 min-w-[160px] h-7 px-2.5 rounded-lg bg-white dark:bg-[#060d24] border border-indigo-400/40 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                  <button
+                    type="submit"
+                    className="h-7 px-3 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Simpan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInlineDialog(null)}
+                    className="h-7 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/30 font-medium cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+
           {/* Breadcrumbs + Search + Sort */}
-          <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 space-y-2">
+          <div className="px-3.5 py-2 border-b border-slate-200 dark:border-blue-400/15 space-y-2 bg-white/40 dark:bg-[#060d24]">
             <div className="flex items-center gap-1 overflow-x-auto text-xs nexora-scrollbar">
               {breadcrumbs.map((crumb, idx) => (
                 <div key={crumb.path || 'root'} className="flex items-center gap-1 shrink-0">
@@ -975,13 +1925,27 @@ export function SafExplorerTab({
                   <button
                     type="button"
                     onClick={() => {
+                      if (crumb.isNative && nativeSafCaps.canListPersisted) {
+                        const res = listSafFolderEntriesViaBridge(crumb.path);
+                        if (res.ok) {
+                          applyNativeFolderEntries(crumb.label, res.entries, {
+                            treeUri: crumb.path,
+                            persisted: res.persisted ?? activeTreePersisted,
+                            canWrite: res.canWrite ?? activeTreeCanWrite,
+                            pushCrumb: true,
+                          });
+                        } else {
+                          showError(res.errorCode || 'PERMISSION_DENIED', res.reason || res.message);
+                        }
+                        return;
+                      }
                       setCurrentPath(crumb.path);
                       setSelectedPath(null);
                       setTextPreview(null);
                     }}
-                    className={`px-1.5 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap ${
+                    className={`px-1.5 py-0.5 rounded hover:bg-blue-500/12 whitespace-nowrap cursor-pointer ${
                       idx === breadcrumbs.length - 1
-                        ? 'font-semibold text-slate-900 dark:text-slate-100'
+                        ? 'font-semibold text-slate-900 dark:text-white'
                         : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
@@ -1006,16 +1970,16 @@ export function SafExplorerTab({
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Cari nama file..."
                   aria-label="Cari file lokal"
-                  className="w-full h-7 pl-8 pr-2.5 rounded-md bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full h-7 pl-8 pr-2.5 rounded-lg bg-white dark:bg-[#0c163a] border border-slate-200 dark:border-blue-400/25 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
               </div>
 
-              <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400 cursor-pointer whitespace-nowrap">
+              <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer whitespace-nowrap">
                 <input
                   type="checkbox"
                   checked={recursiveSearch}
                   onChange={(e) => setRecursiveSearch(e.target.checked)}
-                  className="rounded border-slate-300 dark:border-slate-700"
+                  className="rounded border-slate-300 dark:border-blue-400/40"
                 />
                 Subfolder
               </label>
@@ -1029,21 +1993,14 @@ export function SafExplorerTab({
                       type="button"
                       onClick={() => toggleSort(opt.field)}
                       aria-pressed={active}
-                      className={`h-7 px-2 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                      className={`h-7 px-2 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
                         active
-                          ? 'border-blue-500/60 bg-blue-600/10 text-blue-700 dark:text-blue-300'
-                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-700 dark:text-sky-200'
+                          : 'border-slate-200 dark:border-blue-400/20 text-slate-600 dark:text-slate-300 hover:bg-blue-500/10'
                       }`}
                     >
                       {opt.label}
-                      {active && (
-                        <ArrowUpDown className="w-3 h-3 opacity-80" aria-hidden="true" />
-                      )}
-                      {active && (
-                        <span className="sr-only">
-                          {sortAscending ? 'ascending' : 'descending'}
-                        </span>
-                      )}
+                      {active && <ArrowUpDown className="w-3 h-3 opacity-80" aria-hidden="true" />}
                     </button>
                   );
                 })}
@@ -1051,18 +2008,21 @@ export function SafExplorerTab({
             </div>
           </div>
 
-          {/* Listing + Metadata Inspector */}
+          {/* Listing + File Information Sidebar */}
           <div className="flex-1 min-h-0 flex flex-col md:flex-row">
-            <div className="flex-1 min-w-0 overflow-y-auto nexora-scrollbar divide-y divide-slate-100 dark:divide-slate-900">
+            <div className="flex-1 min-w-0 overflow-y-auto nexora-scrollbar divide-y divide-slate-200/70 dark:divide-blue-400/10">
               {loading ? (
-                <div className="p-6 text-center text-xs text-slate-500">
-                  Membaca isi direktori...
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Membaca isi direktori melalui DocumentFile...
                 </div>
               ) : visibleEntries.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-500">
-                  {searchQuery.trim()
-                    ? 'Tidak ada berkas cocok dengan pencarian.'
-                    : 'Folder ini kosong.'}
+                <div className="p-8 text-center space-y-2">
+                  <FolderOpen className="w-8 h-8 text-slate-400 dark:text-slate-600 mx-auto" />
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    {searchQuery.trim()
+                      ? 'Tidak ada berkas cocok dengan pencarian.'
+                      : 'Folder ini kosong.'}
+                  </div>
                 </div>
               ) : (
                 visibleEntries.map((entry) => {
@@ -1074,31 +2034,30 @@ export function SafExplorerTab({
                   return (
                     <div
                       key={entry.path}
-                      className={`relative px-4 py-2 flex items-center gap-3 text-xs transition-colors ${
+                      className={`relative px-3.5 py-2 flex items-center gap-3 text-xs transition-colors ${
                         isSelected
-                          ? 'bg-blue-600/10'
-                          : 'hover:bg-slate-50 dark:hover:bg-slate-900/50'
+                          ? 'bg-indigo-600/15 dark:bg-indigo-500/20'
+                          : 'hover:bg-slate-100 dark:hover:bg-[#0c163a]/70'
                       }`}
                     >
                       <button
                         type="button"
-                        onClick={() => handleSelectEntry(entry)}
+                        onClick={() => void handleSelectEntry(entry)}
                         onDoubleClick={() => {
-                          if (isWinPkg && (entry.file || entry.uri)) {
-                            void handleOpenWindowsPackage(entry);
-                          }
+                          if (entry.isDirectory) return;
+                          void handleOpenFileNode(entry);
                         }}
-                        className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                        className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
                       >
                         {entry.isDirectory ? (
-                          <Folder className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                          <Folder className="w-4 h-4 text-sky-500 shrink-0" />
                         ) : isApk ? (
-                          <Package className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          <Package className="w-4 h-4 text-emerald-500 shrink-0" />
                         ) : isWinPkg ? (
                           isScript ? (
                             <Terminal className="w-4 h-4 text-amber-500 shrink-0" />
                           ) : (
-                            <Box className="w-4 h-4 text-sky-500 shrink-0" />
+                            <Box className="w-4 h-4 text-indigo-400 shrink-0" />
                           )
                         ) : (
                           <FileCode2 className="w-4 h-4 text-slate-400 shrink-0" />
@@ -1125,7 +2084,7 @@ export function SafExplorerTab({
                       <span className="hidden sm:inline text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap w-20 text-right">
                         {entry.isDirectory ? 'Folder' : formatBytes(entry.sizeBytes)}
                       </span>
-                      <span className="hidden lg:inline text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap w-28 text-right">
+                      <span className="hidden lg:inline text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap w-24 text-right">
                         {entry.lastModifiedMs > 0
                           ? new Date(entry.lastModifiedMs).toLocaleDateString('id-ID')
                           : '–'}
@@ -1135,7 +2094,7 @@ export function SafExplorerTab({
                         <button
                           type="button"
                           onClick={() => onInspectApkFile(entry.file!)}
-                          className="h-6 px-2 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors"
+                          className="h-6 px-2 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
                         >
                           Inspeksi APK
                         </button>
@@ -1146,7 +2105,7 @@ export function SafExplorerTab({
                           <button
                             type="button"
                             onClick={() => void handleOpenWindowsPackage(entry)}
-                            className="h-6 px-2.5 rounded bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                            className="h-6 px-2.5 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer"
                           >
                             <Play className="w-3 h-3" />
                             {cachedWin?.isInstaller || entry.extension === 'msi'
@@ -1159,17 +2118,17 @@ export function SafExplorerTab({
                               setOpenWithPath((prev) => (prev === entry.path ? null : entry.path))
                             }
                             aria-label={`Open With ${entry.name}`}
-                            className="h-6 w-6 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center text-slate-600 dark:text-slate-300"
+                            className="h-6 w-6 rounded-md border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/12 inline-flex items-center justify-center text-slate-600 dark:text-slate-300 cursor-pointer"
                           >
                             <MoreHorizontal className="w-3.5 h-3.5" />
                           </button>
 
                           {openWithPath === entry.path && (
-                            <div className="absolute right-0 top-7 z-30 w-56 rounded-lg bg-white dark:bg-[#141926] border border-slate-200 dark:border-slate-700 shadow-xl p-1 text-[11.5px] space-y-0.5">
+                            <div className="absolute right-0 top-7 z-30 w-56 rounded-xl bg-white dark:bg-[#0c163a] border border-slate-200 dark:border-blue-400/30 shadow-2xl p-1 text-[11.5px] space-y-0.5">
                               <button
                                 type="button"
                                 onClick={() => void handleOpenWindowsPackage(entry, 'install')}
-                                className="w-full px-2.5 py-1.5 rounded hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100"
+                                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100 cursor-pointer"
                               >
                                 <Box className="w-3.5 h-3.5 text-sky-500" />
                                 Install dengan Wine Runtime
@@ -1177,7 +2136,7 @@ export function SafExplorerTab({
                               <button
                                 type="button"
                                 onClick={() => void handleOpenWindowsPackage(entry, 'run')}
-                                className="w-full px-2.5 py-1.5 rounded hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100"
+                                className="w-full px-2.5 py-1.5 rounded-lg hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100 cursor-pointer"
                               >
                                 <Play className="w-3.5 h-3.5 text-sky-500" />
                                 Jalankan di Wine Container
@@ -1189,7 +2148,7 @@ export function SafExplorerTab({
                                     setOpenWithPath(null);
                                     onOpenRuntimeManager();
                                   }}
-                                  className="w-full px-2.5 py-1.5 rounded hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100"
+                                  className="w-full px-2.5 py-1.5 rounded-lg hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100 cursor-pointer"
                                 >
                                   <Settings className="w-3.5 h-3.5 text-slate-400" />
                                   Buka Runtime &amp; Components
@@ -1202,7 +2161,7 @@ export function SafExplorerTab({
                                     setOpenWithPath(null);
                                     triggerSafeBlobDownload(entry.file!, entry.name);
                                   }}
-                                  className="w-full px-2.5 py-1.5 rounded hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100"
+                                  className="w-full px-2.5 py-1.5 rounded-lg hover:bg-sky-500/15 text-left flex items-center gap-2 text-slate-800 dark:text-slate-100 cursor-pointer"
                                 >
                                   <Download className="w-3.5 h-3.5 text-slate-400" />
                                   Simpan Salinan
@@ -1218,43 +2177,55 @@ export function SafExplorerTab({
               )}
             </div>
 
-            {/* Metadata Details Sidebar */}
-            <aside className="w-full md:w-72 shrink-0 border-t md:border-t-0 md:border-l border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/30 p-3.5 overflow-y-auto nexora-scrollbar max-h-56 md:max-h-none">
-              <h4 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-2">
-                Metadata Berkas
+            {/* File Information Sidebar */}
+            <aside className="w-full md:w-72 shrink-0 border-t md:border-t-0 md:border-l border-slate-200 dark:border-blue-400/20 bg-white/70 dark:bg-[#081029] p-3.5 overflow-y-auto nexora-scrollbar max-h-60 md:max-h-none">
+              <h4 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-sky-300/80 mb-2">
+                Informasi File
               </h4>
               {selectedNode ? (
                 <div className="space-y-3 text-xs">
-                  <div className="font-semibold text-slate-900 dark:text-slate-100 break-words">
+                  <div className="font-semibold text-slate-900 dark:text-white break-words">
                     {selectedNode.name}
                   </div>
                   <dl className="space-y-1.5 text-[11px]">
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Path</dt>
-                      <dd className="font-mono text-slate-800 dark:text-slate-200 truncate text-right">
-                        {selectedNode.path}
+                      <dt className="text-slate-500 dark:text-slate-400">URI / Path</dt>
+                      <dd
+                        className="font-mono text-slate-800 dark:text-slate-200 truncate text-right max-w-[165px]"
+                        title={selectedNode.uri || selectedNode.path}
+                      >
+                        {selectedNode.uri || selectedNode.path}
                       </dd>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Ukuran</dt>
+                      <dt className="text-slate-500 dark:text-slate-400">Ukuran</dt>
                       <dd className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                        {formatBytes(selectedNode.sizeBytes)} ({selectedNode.sizeBytes.toLocaleString('id-ID')} B)
+                        {selectedNode.isDirectory
+                          ? 'Folder'
+                          : `${formatBytes(selectedNode.sizeBytes)} (${selectedNode.sizeBytes.toLocaleString('id-ID')} B)`}
                       </dd>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">MIME</dt>
+                      <dt className="text-slate-500 dark:text-slate-400">MIME</dt>
                       <dd className="font-mono text-slate-800 dark:text-slate-200 truncate text-right">
                         {selectedNode.mimeType}
                       </dd>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Ekstensi</dt>
-                      <dd className="font-mono text-slate-800 dark:text-slate-200">
-                        {selectedNode.extension ? `.${selectedNode.extension}` : '–'}
+                      <dt className="text-slate-500 dark:text-slate-400">Izin</dt>
+                      <dd className="text-emerald-600 dark:text-emerald-400 font-medium">
+                        {selectedNode.canRead === false ? 'Ditolak' : 'Baca'}
+                        {selectedNode.canWrite ? ' & Tulis' : ''}
                       </dd>
                     </div>
                     <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Diubah</dt>
+                      <dt className="text-slate-500 dark:text-slate-400">Akses</dt>
+                      <dd className="text-slate-800 dark:text-slate-200">
+                        {activeTreePersisted ? 'Permanen (SAF)' : 'Sesi Aktif'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-slate-500 dark:text-slate-400">Diubah</dt>
                       <dd className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
                         {selectedNode.lastModifiedMs > 0
                           ? new Date(selectedNode.lastModifiedMs).toLocaleString('id-ID')
@@ -1263,15 +2234,26 @@ export function SafExplorerTab({
                     </div>
                   </dl>
 
+                  {!selectedNode.isDirectory && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenFileNode(selectedNode)}
+                      className="w-full h-8 px-3 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Buka File
+                    </button>
+                  )}
+
                   {(selectedNode.file || (selectedNode.uri && isWindowsExecutableFileName(selectedNode.name))) && (
                     <div className="space-y-2 pt-1">
                       {selectedNode.file && (
                         <>
                           <button
                             type="button"
-                            onClick={() => handleComputeSha(selectedNode)}
+                            onClick={() => void handleComputeSha(selectedNode)}
                             disabled={hashingPath === selectedNode.path}
-                            className="w-full h-7 px-2.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors"
+                            className="w-full h-7 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/10 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
                           >
                             {hashingPath === selectedNode.path
                               ? 'Menghitung SHA-256...'
@@ -1281,7 +2263,7 @@ export function SafExplorerTab({
                           </button>
 
                           {shaCache[selectedNode.path] && (
-                            <div className="p-2 rounded bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[10px] break-all text-slate-700 dark:text-slate-300">
+                            <div className="p-2 rounded-lg bg-slate-100 dark:bg-[#060d24] border border-slate-200 dark:border-blue-400/20 font-mono text-[10px] break-all text-slate-700 dark:text-slate-300">
                               {shaCache[selectedNode.path]}
                             </div>
                           )}
@@ -1290,7 +2272,7 @@ export function SafExplorerTab({
                             <button
                               type="button"
                               onClick={() => onInspectApkFile(selectedNode.file!)}
-                              className="w-full h-8 px-3 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                              className="w-full h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                             >
                               <Package className="w-3.5 h-3.5" />
                               Inspeksi di APK Manager
@@ -1300,70 +2282,15 @@ export function SafExplorerTab({
                       )}
 
                       {isWindowsExecutableFileName(selectedNode.name) && (
-                        <div className="space-y-2 pt-1 border-t border-slate-200 dark:border-slate-800">
-                          {winCache[selectedNode.path] && (() => {
-                            const info = winCache[selectedNode.path];
-                            const isMsi = info.kind === 'MSI_INSTALLER';
-                            const basePath =
-                              info.architecture === 'X86'
-                                ? 'Box86 + Wine 32-bit (ARMv7)'
-                                : info.architecture === 'ARM64'
-                                  ? 'Wine ARM64'
-                                  : 'Box64 + Wine 64-bit (ARM64)';
-                            return (
-                              <div className="text-[11px] space-y-1 text-slate-600 dark:text-slate-300">
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="font-semibold text-sky-600 dark:text-sky-400">
-                                    {info.kindLabel}
-                                  </span>
-                                  {info.architecture === 'X86' && (
-                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-mono text-amber-700 dark:text-amber-300">
-                                      x86 32-bit
-                                    </span>
-                                  )}
-                                </div>
-                                <div>
-                                  Arsitektur: {info.architectureLabel}
-                                  {info.msi?.templateRaw ? ` (${info.msi.templateRaw})` : ''}
-                                </div>
-                                <div>
-                                  Jalur Runtime: {isMsi ? `${basePath} + msiexec` : basePath}
-                                </div>
-                                {isMsi && info.runtime.msiexecReady !== undefined && (
-                                  <div>
-                                    msiexec:{' '}
-                                    {info.runtime.msiexecReady
-                                      ? 'Tersedia pada runtime Wine'
-                                      : 'Belum tersedia pada runtime Wine'}
-                                  </div>
-                                )}
-                                <div>Status: {info.compatibilityLabel}</div>
-                                {info.extensionMismatchNote && (
-                                  <div className="text-[10.5px] text-amber-600 dark:text-amber-300 leading-snug">
-                                    {info.extensionMismatchNote}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })()}
+                        <div className="space-y-2 pt-1 border-t border-slate-200 dark:border-blue-400/15">
                           <button
                             type="button"
                             onClick={() => void handleOpenWindowsPackage(selectedNode)}
-                            className="w-full h-8 px-3 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                            className="w-full h-8 px-3 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                           >
                             <Box className="w-3.5 h-3.5" />
                             {selectedNode.extension === 'exe' ? 'Jalankan .EXE (Wine)' : 'Install / Run (Wine)'}
                           </button>
-                          {onOpenRuntimeManager && (
-                            <button
-                              type="button"
-                              onClick={onOpenRuntimeManager}
-                              className="w-full h-7 px-2.5 rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 transition-colors"
-                            >
-                              <Settings className="w-3 h-3" />
-                              Buka Runtime Manager
-                            </button>
-                          )}
                         </div>
                       )}
                     </div>
@@ -1374,7 +2301,7 @@ export function SafExplorerTab({
                       <div className="text-[10px] font-semibold text-slate-500 uppercase">
                         Pratinjau Teks
                       </div>
-                      <pre className="p-2 rounded bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[10px] font-mono leading-4 overflow-x-auto max-h-40 whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300">
+                      <pre className="p-2 rounded-lg bg-slate-100 dark:bg-[#060d24] border border-slate-200 dark:border-blue-400/20 text-[10px] font-mono leading-4 overflow-x-auto max-h-40 whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300">
                         {textPreview.content}
                       </pre>
                     </div>
@@ -1382,8 +2309,8 @@ export function SafExplorerTab({
                 </div>
               ) : (
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Pilih salah satu berkas untuk melihat metadata lengkap, hash SHA-256,
-                  memeriksa kompatibilitas APK ARM64, atau menjalankan paket Windows (.exe, .msi, .bat, .cmd).
+                  Pilih file untuk melihat informasi lengkap, status izin SAF, hash SHA-256,
+                  operasi salin/pindah/rename/hapus, atau inspeksi APK/EXE.
                 </p>
               )}
             </aside>
@@ -1400,7 +2327,7 @@ export function SafExplorerTab({
         }}
         onOpenRuntimeManager={onOpenRuntimeManager}
         onPickFile={handlePickFile}
-        onOpenFolder={() => void handleOpenFolder()}
+        onOpenFolder={() => void handleOpenFolder(false)}
         stagingNotice={stagingNotice}
         onDownloadCopy={(info) => {
           if (info.fileRef) {
