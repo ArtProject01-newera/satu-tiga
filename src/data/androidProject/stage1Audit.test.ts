@@ -1717,6 +1717,138 @@ test('Android SAF file access permission fix enforces ACTION_OPEN_DOCUMENT, Cont
   }
 });
 
+test('all Kotlin source files pass strict comment/string/delimiter lexer audit (prevents premature KDoc close like "*/*")', () => {
+  for (const file of ALL_ANDROID_SOURCE_FILES) {
+    if (!file.path.endsWith('.kt')) continue;
+    const code = file.content;
+    let i = 0;
+    let line = 1;
+    let blockDepth = 0;
+    let blockStartLine = 0;
+    let braceDepth = 0;
+    let parenDepth = 0;
+    let inLineComment = false;
+    let inString = false;
+    let inRawString = false;
+    let inChar = false;
+
+    while (i < code.length) {
+      const ch = code[i];
+      const next = code[i + 1];
+      const next2 = code[i + 2];
+
+      if (inLineComment) {
+        if (ch === '\n') {
+          inLineComment = false;
+          line++;
+        }
+        i++;
+        continue;
+      }
+
+      if (blockDepth > 0) {
+        if (ch === '/' && next === '*') {
+          assert.fail(
+            `${file.path}:${line}: nested "/*" inside block comment opened at line ${blockStartLine}`
+          );
+        }
+        if (ch === '*' && next === '/') {
+          blockDepth--;
+          i += 2;
+          continue;
+        }
+        if (ch === '\n') line++;
+        i++;
+        continue;
+      }
+
+      if (inRawString) {
+        if (ch === '"' && next === '"' && next2 === '"') {
+          inRawString = false;
+          i += 3;
+          continue;
+        }
+        if (ch === '\n') line++;
+        i++;
+        continue;
+      }
+
+      if (inString) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === '"') {
+          inString = false;
+          i++;
+          continue;
+        }
+        if (ch === '\n') {
+          assert.fail(`${file.path}:${line}: unclosed string literal`);
+        }
+        i++;
+        continue;
+      }
+
+      if (inChar) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === "'") {
+          inChar = false;
+          i++;
+          continue;
+        }
+        if (ch === '\n') {
+          assert.fail(`${file.path}:${line}: unclosed char literal`);
+        }
+        i++;
+        continue;
+      }
+
+      if (ch === '/' && next === '/') {
+        inLineComment = true;
+        i += 2;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        blockDepth = 1;
+        blockStartLine = line;
+        i += 2;
+        continue;
+      }
+      if (ch === '"' && next === '"' && next2 === '"') {
+        inRawString = true;
+        i += 3;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        i++;
+        continue;
+      }
+      if (ch === "'") {
+        inChar = true;
+        i++;
+        continue;
+      }
+      if (ch === '{') braceDepth++;
+      else if (ch === '}') braceDepth--;
+      else if (ch === '(') parenDepth++;
+      else if (ch === ')') parenDepth--;
+      if (ch === '\n') line++;
+      i++;
+    }
+
+    assert.equal(blockDepth, 0, `${file.path}: unclosed block comment`);
+    assert.equal(inRawString, false, `${file.path}: unclosed raw string`);
+    assert.equal(inString, false, `${file.path}: unclosed string literal`);
+    assert.equal(braceDepth, 0, `${file.path}: unbalanced curly braces (depth=${braceDepth})`);
+    assert.equal(parenDepth, 0, `${file.path}: unbalanced parentheses (depth=${parenDepth})`);
+  }
+});
+
 test('NEXORA Browser forces Windows 11 Chrome desktop User-Agent, Client Hints, and >=1280px desktop viewport', async () => {
   const engine = findSourceFileByPath('app/src/main/java/com/nexora/desktop/browser/NexoraBrowserEngine.kt')!;
   assert.ok(
