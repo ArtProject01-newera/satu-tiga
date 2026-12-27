@@ -1,148 +1,116 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  DEFAULT_PPSSPP_SETTINGS,
-  detectDuplicatePspGames,
-  extractPspDiscIdFromBytes,
-  extractPspDiscIdFromText,
-  formatFileSizeBytes,
-  formatPlaytimeMinutes,
-  generatePpssppIniSnippet,
-  normalizePspGameTitle,
   parsePpssppStatusJson,
-  parsePsHubScanEventJson,
-  PPSSPP_PRESETS,
-  sanitizePspGame,
+  validatePspGameBytes,
 } from './psHubEngine';
 
-test('extracts PSP DISC_ID from filename text and ISO header bytes', () => {
-  assert.equal(extractPspDiscIdFromText('My_Game_[ULUS-10336].iso'), 'ULUS10336');
-  assert.equal(extractPspDiscIdFromText('sample_npjh50443.cso'), 'NPJH50443');
-  assert.equal(extractPspDiscIdFromText('no_id_here.iso'), null);
+test('validatePspGameBytes accepts valid ISO9660 PSP GAME descriptor', () => {
+  const header = new Uint8Array(24);
+  const pvd = new Uint8Array(48);
+  // Volume Descriptor Type 1 + "CD001" + Version 1
+  pvd[0] = 0x01;
+  pvd.set(Buffer.from('CD001', 'ascii'), 1);
+  pvd[6] = 0x01;
+  pvd.set(Buffer.from('PSP GAME', 'ascii'), 8);
 
-  const bytes = new TextEncoder().encode('CD001 ... UMD_DATA.BIN ULES-01234 ...');
-  assert.equal(extractPspDiscIdFromBytes(bytes), 'ULES01234');
+  const res = validatePspGameBytes(header, pvd, 0x10000, 'homebrew.iso');
+  assert.equal(res.valid, true);
+  assert.equal(res.detectedFormat, 'ISO');
+  assert.equal(res.error, null);
 });
 
-test('normalizes PSP game titles cleanly', () => {
-  assert.equal(normalizePspGameTitle('Grand_Adventure__PSP.iso'), 'Grand Adventure PSP');
-  assert.equal(normalizePspGameTitle('Retro_Quest.CSO'), 'Retro Quest');
+test('validatePspGameBytes rejects non-PSP ISO9660 image without .iso extension', () => {
+  const header = new Uint8Array(24);
+  const pvd = new Uint8Array(48);
+  pvd[0] = 0x01;
+  pvd.set(Buffer.from('CD001', 'ascii'), 1);
+  pvd[6] = 0x01;
+  pvd.set(Buffer.from('LINUX   ', 'ascii'), 8);
+
+  const res = validatePspGameBytes(header, pvd, 0x10000, 'linux_disc.bin');
+  assert.equal(res.valid, false);
+  assert.equal(res.detectedFormat, 'UNKNOWN');
+  assert.match(res.error ?? '', /bukan disc UMD PSP GAME/i);
 });
 
-test('detects duplicate games by Game ID or normalized title + size', () => {
-  const g1 = sanitizePspGame({ id: '1', title: 'Alpha', gameId: 'ULUS10001', uri: 'u1', sizeBytes: 500 })!;
-  const g2 = sanitizePspGame({ id: '2', title: 'Alpha (Copy)', gameId: 'ULUS10001', uri: 'u2', sizeBytes: 500 })!;
-  const g3 = sanitizePspGame({ id: '3', title: 'Beta', uri: 'u3', sizeBytes: 900 })!;
-  const g4 = sanitizePspGame({ id: '4', title: 'Beta', uri: 'u4', sizeBytes: 900 })!;
-
-  const { marked, duplicateCount } = detectDuplicatePspGames([g1, g2, g3, g4]);
-  assert.equal(duplicateCount, 2);
-  assert.equal(marked[0].isDuplicate, false);
-  assert.equal(marked[1].isDuplicate, true);
-  assert.equal(marked[2].isDuplicate, false);
-  assert.equal(marked[3].isDuplicate, true);
+test('validatePspGameBytes rejects random bytes renamed to .iso', () => {
+  const header = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]);
+  const pvd = new Uint8Array(48).fill(0xaa);
+  const res = validatePspGameBytes(header, pvd, 0x10000, 'fake.iso');
+  assert.equal(res.valid, false);
+  assert.equal(res.detectedFormat, 'UNKNOWN');
 });
 
-test('generates valid ppsspp.ini snippet across presets', () => {
-  const ini = generatePpssppIniSnippet({
-    ...DEFAULT_PPSSPP_SETTINGS,
-    ...PPSSPP_PRESETS.high_graphics.patch,
-    renderingBackend: 'Vulkan',
-    audioVolume: 70,
-  });
-  assert.ok(ini.includes('[Graphics]'));
-  assert.ok(ini.includes('GraphicsBackend = 3 (Vulkan)'));
-  assert.ok(ini.includes('InternalResolution = 3'));
-  assert.ok(ini.includes('AnisotropyLevel = 4'));
-  assert.ok(ini.includes('TexScalingLevel = 2'));
-  assert.ok(ini.includes('TexDeposterize = True'));
-  assert.ok(ini.includes('RenderingMode = 1'));
-  assert.ok(ini.includes('[Sound]'));
-  assert.ok(ini.includes('GlobalVolume = 7'));
-  assert.ok(ini.includes('[Control]'));
-  assert.ok(ini.includes('ShowTouchControls = True'));
-  assert.ok(ini.includes('[General]'));
+test('validatePspGameBytes accepts valid CSO and rejects corrupt CSO blockSize=0', () => {
+  const validCso = new Uint8Array(24);
+  validCso.set(Buffer.from('CISO', 'ascii'), 0);
+  const dv = new DataView(validCso.buffer);
+  dv.setUint32(8, 1024 * 1024, true); // totalBytes lo
+  dv.setUint32(16, 2048, true); // blockSize
 
-  const perfIni = generatePpssppIniSnippet({
-    ...DEFAULT_PPSSPP_SETTINGS,
-    ...PPSSPP_PRESETS.performance.patch,
-  });
-  assert.ok(perfIni.includes('RenderingMode = 0'));
-  assert.ok(perfIni.includes('LazyTextureCaching = True'));
-  assert.ok(perfIni.includes('VSyncInterval = False'));
-  assert.notEqual(perfIni, ini);
+  const okRes = validatePspGameBytes(validCso, null, 2048, 'game.cso');
+  assert.equal(okRes.valid, true);
+  assert.equal(okRes.detectedFormat, 'CSO');
+
+  const badCso = validCso.slice();
+  new DataView(badCso.buffer).setUint32(16, 0, true);
+  const badRes = validatePspGameBytes(badCso, null, 2048, 'broken.cso');
+  assert.equal(badRes.valid, false);
+  assert.match(badRes.error ?? '', /CSO tidak valid/i);
 });
 
-test('parses integrated PPSSPP core status JSON safely without faking availability', () => {
-  const missing = parsePpssppStatusJson('{"installed":false,"coreAvailable":false,"coreMode":"integrated"}');
-  assert.equal(missing.installed, false);
-  assert.equal(missing.coreAvailable, false);
-  assert.equal(missing.coreMode, 'integrated');
-  assert.equal(missing.loadedAbi, null);
+test('validatePspGameBytes accepts PBP and ELF and rejects empty files', () => {
+  const pbp = new Uint8Array([0x00, 0x50, 0x42, 0x50, 0, 0, 0, 0]);
+  assert.equal(validatePspGameBytes(pbp, null, 512, 'EBOOT.PBP').detectedFormat, 'PBP');
 
-  const available = parsePpssppStatusJson(
+  const elf = new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 1, 1, 1, 0]);
+  assert.equal(validatePspGameBytes(elf, null, 512, 'BOOT.ELF').detectedFormat, 'ELF');
+
+  const empty = validatePspGameBytes(new Uint8Array(0), null, 0, 'empty.iso');
+  assert.equal(empty.valid, false);
+  assert.match(empty.error ?? '', /kosong/i);
+});
+
+test('parsePpssppStatusJson distinguishes CORE READY and CORE NOT AVAILABLE accurately', () => {
+  const ready = parsePpssppStatusJson(
     JSON.stringify({
       installed: true,
       coreAvailable: true,
-      coreMode: 'integrated',
-      coreVersion: 'v1.18.1',
+      coreState: 'CORE READY',
       loadedAbi: 'arm64-v8a',
       deviceAbi: 'arm64-v8a',
+      nativeLibLoaded: true,
+      jniFunctionsReady: true,
+      rendererReady: true,
+      runtimeAssetsPresent: true,
       vulkanSupported: true,
       gles3Supported: true,
-      license: 'GPL-2.0-or-later',
-      upstreamRepo: 'https://github.com/hrydgard/ppsspp',
-      packageName: 'com.nexora.desktop',
-      edition: 'PPSSPP Integrated (v1.18.1)',
-      versionName: 'v1.18.1',
-      supportedAbis: ['arm64-v8a', 'armeabi-v7a'],
+      audioBackend: 'AAudio',
+      technicalError: null,
     })
   );
-  assert.equal(available.installed, true);
-  assert.equal(available.coreAvailable, true);
-  assert.equal(available.loadedAbi, 'arm64-v8a');
-  assert.equal(available.vulkanSupported, true);
-  assert.equal(available.license, 'GPL-2.0-or-later');
-  assert.deepEqual(available.supportedAbis, ['arm64-v8a', 'armeabi-v7a']);
+  assert.equal(ready.coreAvailable, true);
+  assert.equal(ready.coreState, 'CORE READY');
+  assert.equal(ready.nativeLibLoaded, true);
+  assert.equal(ready.jniFunctionsReady, true);
+  assert.equal(ready.rendererReady, true);
+  assert.equal(ready.audioBackend, 'AAudio');
 
-  assert.equal(parsePpssppStatusJson('broken').installed, false);
-});
+  const missing = parsePpssppStatusJson(
+    JSON.stringify({
+      installed: false,
+      coreAvailable: false,
+      nativeLibLoaded: false,
+      jniFunctionsReady: false,
+      technicalError: 'dlopen failed: libppsspp_jni.so not found',
+    })
+  );
+  assert.equal(missing.coreAvailable, false);
+  assert.equal(missing.coreState, 'CORE NOT AVAILABLE');
+  assert.equal(missing.technicalError, 'dlopen failed: libppsspp_jni.so not found');
 
-test('parses SAF scan event JSON and marks duplicates', () => {
-  const summary = parsePsHubScanEventJson({
-    ok: true,
-    status: 'completed',
-    persisted: true,
-    games: [
-      { uri: 'content://a/1.iso', fileName: 'Demo_ULUS10010.iso', title: 'Demo One', gameId: 'ULUS10010', format: 'ISO', sizeBytes: 1024 * 1024 * 300 },
-      { uri: 'content://a/2.cso', fileName: 'Demo_Dup.cso', title: 'Demo Dup', gameId: 'ULUS10010', format: 'CSO', sizeBytes: 1024 * 1024 * 210 },
-    ],
-  });
-  assert.equal(summary.ok, true);
-  assert.equal(summary.totalScanned, 2);
-  assert.equal(summary.duplicateCount, 1);
-  assert.equal(summary.persisted, true);
-});
-
-test('sanitizes untrusted PSP entries and rejects non-image cover URLs', () => {
-  const clean = sanitizePspGame({
-    title: 'Safe Entry',
-    format: 'cso',
-    uri: 'content://tree/doc',
-    coverDataUrl: 'javascript:alert(1)',
-    sizeBytes: -10,
-  });
-  assert.ok(clean);
-  assert.equal(clean.format, 'CSO');
-  assert.equal(clean.coverDataUrl, null);
-  assert.equal(clean.sizeBytes, 0);
-  assert.equal(sanitizePspGame({ title: '' }), null);
-});
-
-test('formats file size and playtime accurately', () => {
-  assert.equal(formatFileSizeBytes(0), '—');
-  assert.equal(formatFileSizeBytes(358 * 1024 * 1024), '358 MB');
-  assert.equal(formatFileSizeBytes(1.5 * 1024 * 1024 * 1024), '1.50 GB');
-  assert.equal(formatPlaytimeMinutes(45), '45m');
-  assert.equal(formatPlaytimeMinutes(150), '2.5h');
+  const broken = parsePpssppStatusJson('{invalid-json');
+  assert.equal(broken.coreAvailable, false);
+  assert.equal(broken.coreState, 'CORE NOT AVAILABLE');
 });

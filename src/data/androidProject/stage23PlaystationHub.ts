@@ -2,11 +2,1049 @@ import type { SourceFileEntry } from '../types';
 
 export const stage23PlaystationHubFiles: SourceFileEntry[] = [
   {
+    path: 'core/native/src/main/cpp/nexora_psp_jni.cpp',
+    module: ':core:native',
+    language: 'cpp',
+    description:
+      'Layer JNI C++20 nyata untuk core native PPSSPP (libppsspp_jni.so) via dlopen/dlsym, validasi header ISO/CSO/PBP/ELF, manajemen ANativeWindow, deteksi Vulkan/GLES3/AAudio/OpenSL ES, serta lifecycle state machine tanpa simulasi palsu.',
+    content: `#include <android/log.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <jni.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <sstream>
+#include <string>
+
+#define LOG_TAG "NexoraPspJni"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+enum class CoreLifecycleState {
+    Unloaded = 0,
+    LibraryLoaded = 1,
+    Initialized = 2,
+    GameLoaded = 3,
+    Running = 4,
+    Paused = 5,
+    Stopped = 6
+};
+
+struct PpssppSymbols {
+    void* handle = nullptr;
+    bool hasJniOnLoad = false;
+    bool hasNativeAppInit = false;
+    bool hasNativeAppPause = false;
+    bool hasNativeAppResume = false;
+    bool hasNativeAppShutdown = false;
+    bool hasNativeAppSendMessage = false;
+    bool hasNativeAppKey = false;
+    bool hasNativeAppAxis = false;
+    bool hasNativeAppAudioInit = false;
+    bool hasNativeAppAudioShutdown = false;
+    bool hasNativeAppDisplayInit = false;
+    bool hasNativeAppDisplayRender = false;
+    bool hasNativeAppLoadFile = false;
+    int exportedNativeAppCount = 0;
+
+    void* fnSendMessage = nullptr;
+    void* fnKey = nullptr;
+    void* fnAxis = nullptr;
+    void* fnPause = nullptr;
+    void* fnResume = nullptr;
+    void* fnShutdown = nullptr;
+    void* fnAudioInit = nullptr;
+    void* fnAudioShutdown = nullptr;
+    void* fnDisplayInit = nullptr;
+    void* fnDisplayRender = nullptr;
+    void* fnLoadFile = nullptr;
+};
+
+std::mutex g_mutex;
+CoreLifecycleState g_state = CoreLifecycleState::Unloaded;
+PpssppSymbols g_syms;
+ANativeWindow* g_window = nullptr;
+std::atomic<int> g_surfaceWidth{0};
+std::atomic<int> g_surfaceHeight{0};
+std::atomic<int> g_buttonMask{0};
+std::atomic<float> g_analogX{0.0f};
+std::atomic<float> g_analogY{0.0f};
+std::atomic<bool> g_audioEnabled{true};
+std::atomic<int> g_audioVolumePct{85};
+std::atomic<bool> g_vulkanPreferred{false};
+std::atomic<int> g_resolutionScale{2};
+std::atomic<int> g_activeSlot{0};
+
+std::string g_lastError;
+std::string g_loadedGameUri;
+std::string g_loadedGameFormat;
+std::string g_dataDir;
+std::string g_assetsDir;
+std::string g_activeBackend = "OpenGL ES 3.0";
+std::string g_activeAudioBackend = "None";
+
+#if defined(__aarch64__)
+constexpr const char* kCompiledAbi = "arm64-v8a";
+constexpr bool kIs64Bit = true;
+#elif defined(__arm__)
+constexpr const char* kCompiledAbi = "armeabi-v7a";
+constexpr bool kIs64Bit = false;
+#else
+constexpr const char* kCompiledAbi = "unknown";
+constexpr bool kIs64Bit = (sizeof(void*) == 8);
+#endif
+
+std::string jstringToUtf8(JNIEnv* env, jstring value) {
+    if (!value) return "";
+    const char* chars = env->GetStringUTFChars(value, nullptr);
+    if (!chars) return "";
+    std::string out(chars);
+    env->ReleaseStringUTFChars(value, chars);
+    return out;
+}
+
+std::string jsonEscape(const std::string& input) {
+    std::string out;
+    out.reserve(input.size() + 8);
+    for (unsigned char c : input) {
+        switch (c) {
+            case '\"': out += "\\\\\""; break;
+            case '\\\\': out += "\\\\\\\\"; break;
+            case '\\n': out += "\\\\n"; break;
+            case '\\r': out += "\\\\r"; break;
+            case '\\t': out += "\\\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+    return out;
+}
+
+bool probeDlopenAvailable(const char* libName) {
+    void* h = dlopen(libName, RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    dlclose(h);
+    return true;
+}
+
+bool readAtOffset(int fd, off64_t offset, uint8_t* out, size_t len) {
+    size_t total = 0;
+    while (total < len) {
+        ssize_t n = pread64(fd, out + total, len - total, offset + static_cast<off64_t>(total));
+        if (n <= 0) return false;
+        total += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+struct GameValidationResult {
+    bool valid = false;
+    std::string format;
+    std::string error;
+    uint64_t sizeBytes = 0;
+};
+
+GameValidationResult validateGameFileDescriptor(int fd, const std::string& nameOrHint) {
+    GameValidationResult res;
+    if (fd < 0) {
+        res.error = "File descriptor game tidak valid (SAF openFileDescriptor gagal).";
+        return res;
+    }
+
+    struct stat64 st {};
+    if (fstat64(fd, &st) != 0 || st.st_size <= 0) {
+        res.error = "Ukuran file game kosong atau tidak dapat dibaca.";
+        return res;
+    }
+    res.sizeBytes = static_cast<uint64_t>(st.st_size);
+
+    std::string lower = nameOrHint;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+
+    uint8_t header[24] = {};
+    if (!readAtOffset(fd, 0, header, sizeof(header))) {
+        res.error = "Gagal membaca header awal file game.";
+        return res;
+    }
+
+    // 1. Check CSO ("CISO" magic, valid block size, non-zero uncompressed size)
+    if (std::memcmp(header, "CISO", 4) == 0) {
+        if (res.sizeBytes < 64) {
+            res.error = "Header CSO terpotong (< 64 byte).";
+            return res;
+        }
+        uint64_t totalBytes = 0;
+        std::memcpy(&totalBytes, header + 8, sizeof(uint64_t));
+        uint32_t blockSize = 0;
+        std::memcpy(&blockSize, header + 16, sizeof(uint32_t));
+        if (totalBytes == 0 || blockSize == 0 || (blockSize & (blockSize - 1)) != 0 || blockSize > 65536) {
+            res.error = "Header CSO tidak valid (totalBytes atau blockSize rusak).";
+            return res;
+        }
+        res.valid = true;
+        res.format = "CSO";
+        return res;
+    }
+
+    // 2. Check PBP ("\\0PBP")
+    if (header[0] == 0x00 && header[1] == 'P' && header[2] == 'B' && header[3] == 'P') {
+        res.valid = true;
+        res.format = "PBP";
+        return res;
+    }
+
+    // 3. Check ELF ("\\x7fELF") for legal PSP homebrew executables
+    if (header[0] == 0x7f && header[1] == 'E' && header[2] == 'L' && header[3] == 'F') {
+        res.valid = true;
+        res.format = "ELF";
+        return res;
+    }
+
+    // 4. Check ISO9660 Primary Volume Descriptor at sector 16 (offset 0x8000 = 32768)
+    if (res.sizeBytes >= 0x8800) {
+        uint8_t pvd[2048] = {};
+        if (readAtOffset(fd, 0x8000, pvd, sizeof(pvd))) {
+            if (pvd[0] == 0x01 && std::memcmp(pvd + 1, "CD001", 5) == 0) {
+                std::string pvdSys(reinterpret_cast<const char*>(pvd + 8), 32);
+                if (pvdSys.find("PSP GAME") != std::string::npos || lower.find(".iso") != std::string::npos) {
+                    res.valid = true;
+                    res.format = "ISO";
+                    return res;
+                }
+                res.error = "File ISO9660 valid ditemukan tetapi tidak ditandai sebagai UMD PSP GAME.";
+                return res;
+            }
+        }
+    }
+
+    res.error = "Header file tidak dikenali sebagai ISO9660 PSP, CSO (CISO), PBP, atau ELF yang valid.";
+    return res;
+}
+
+bool loadPpssppLibraryLocked() {
+    if (g_syms.handle != nullptr) return true;
+
+    dlerror();
+    void* handle = dlopen("libppsspp_jni.so", RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        const char* err = dlerror();
+        g_lastError = err ? std::string("dlopen libppsspp_jni.so gagal: ") + err
+                          : "libppsspp_jni.so tidak ditemukan di lib/" + std::string(kCompiledAbi) + "/";
+        g_state = CoreLifecycleState::Unloaded;
+        LOGW("%s", g_lastError.c_str());
+        return false;
+    }
+
+    g_syms.handle = handle;
+    g_syms.hasJniOnLoad = (dlsym(handle, "JNI_OnLoad") != nullptr);
+
+    auto resolve = [&](const char* sym, void** outPtr) -> bool {
+        void* p = dlsym(handle, sym);
+        if (p) {
+            *outPtr = p;
+            g_syms.exportedNativeAppCount++;
+            return true;
+        }
+        return false;
+    };
+
+    g_syms.hasNativeAppInit = (dlsym(handle, "Java_org_ppsspp_ppsspp_NativeApp_init") != nullptr);
+    if (g_syms.hasNativeAppInit) g_syms.exportedNativeAppCount++;
+    g_syms.hasNativeAppSendMessage = resolve("Java_org_ppsspp_ppsspp_NativeApp_sendMessage", &g_syms.fnSendMessage);
+    g_syms.hasNativeAppKey = resolve("Java_org_ppsspp_ppsspp_NativeApp_key", &g_syms.fnKey);
+    g_syms.hasNativeAppAxis = resolve("Java_org_ppsspp_ppsspp_NativeApp_axis", &g_syms.fnAxis);
+    g_syms.hasNativeAppPause = resolve("Java_org_ppsspp_ppsspp_NativeApp_pause", &g_syms.fnPause);
+    g_syms.hasNativeAppResume = resolve("Java_org_ppsspp_ppsspp_NativeApp_resume", &g_syms.fnResume);
+    g_syms.hasNativeAppShutdown = resolve("Java_org_ppsspp_ppsspp_NativeApp_shutdown", &g_syms.fnShutdown);
+    g_syms.hasNativeAppAudioInit = resolve("Java_org_ppsspp_ppsspp_NativeApp_audioInit", &g_syms.fnAudioInit);
+    g_syms.hasNativeAppAudioShutdown = resolve("Java_org_ppsspp_ppsspp_NativeApp_audioShutdown", &g_syms.fnAudioShutdown);
+    g_syms.hasNativeAppDisplayInit = resolve("Java_org_ppsspp_ppsspp_NativeApp_displayInit", &g_syms.fnDisplayInit);
+    g_syms.hasNativeAppDisplayRender = resolve("Java_org_ppsspp_ppsspp_NativeApp_displayRender", &g_syms.fnDisplayRender);
+    g_syms.hasNativeAppLoadFile = resolve("Java_org_ppsspp_ppsspp_NativeApp_loadFile", &g_syms.fnLoadFile);
+
+    if (!g_syms.hasJniOnLoad && g_syms.exportedNativeAppCount == 0) {
+        g_lastError = "libppsspp_jni.so dimuat tetapi simbol JNI_OnLoad / NativeApp_* tidak ditemukan (library tidak lengkap).";
+        dlclose(handle);
+        g_syms = PpssppSymbols{};
+        g_state = CoreLifecycleState::Unloaded;
+        LOGE("%s", g_lastError.c_str());
+        return false;
+    }
+
+    g_lastError.clear();
+    g_state = CoreLifecycleState::LibraryLoaded;
+    LOGI("Loaded libppsspp_jni.so (%s): jniOnLoad=%d nativeAppSymbols=%d",
+         kCompiledAbi, g_syms.hasJniOnLoad ? 1 : 0, g_syms.exportedNativeAppCount);
+    return true;
+}
+
+std::string buildDiagnosticsJsonLocked() {
+    const bool hasVulkan = probeDlopenAvailable("libvulkan.so");
+    const bool hasGles3 = probeDlopenAvailable("libGLESv3.so");
+    const bool hasAAudio = probeDlopenAvailable("libaaudio.so");
+    const bool hasOpenSL = probeDlopenAvailable("libOpenSLES.so");
+    const bool libLoaded = (g_syms.handle != nullptr);
+    const bool jniReady = libLoaded && (g_syms.hasJniOnLoad || g_syms.exportedNativeAppCount > 0);
+    const bool rendererAvailable = hasVulkan || hasGles3;
+    const bool audioAvailable = hasAAudio || hasOpenSL;
+    const bool coreReady = libLoaded && jniReady && rendererAvailable;
+
+    std::ostringstream oss;
+    oss << "{"
+        << "\\"coreReady\\":" << (coreReady ? "true" : "false") << ","
+        << "\\"coreState\\":\\"" << (coreReady ? "CORE READY" : "CORE NOT AVAILABLE") << "\\","
+        << "\\"compiledAbi\\":\\"" << kCompiledAbi << "\\","
+        << "\\"is64Bit\\":" << (kIs64Bit ? "true" : "false") << ","
+        << "\\"lifecycleState\\":" << static_cast<int>(g_state) << ","
+        << "\\"nativeLibLoaded\\":" << (libLoaded ? "true" : "false") << ","
+        << "\\"jniOnLoadFound\\":" << (g_syms.hasJniOnLoad ? "true" : "false") << ","
+        << "\\"jniNativeAppSymbols\\":" << g_syms.exportedNativeAppCount << ","
+        << "\\"jniFunctionsReady\\":" << (jniReady ? "true" : "false") << ","
+        << "\\"vulkanLibPresent\\":" << (hasVulkan ? "true" : "false") << ","
+        << "\\"gles3LibPresent\\":" << (hasGles3 ? "true" : "false") << ","
+        << "\\"aaudioLibPresent\\":" << (hasAAudio ? "true" : "false") << ","
+        << "\\"openslLibPresent\\":" << (hasOpenSL ? "true" : "false") << ","
+        << "\\"rendererReady\\":" << (rendererAvailable ? "true" : "false") << ","
+        << "\\"audioReady\\":" << (audioAvailable ? "true" : "false") << ","
+        << "\\"activeBackend\\":\\"" << jsonEscape(g_activeBackend) << "\\","
+        << "\\"activeAudioBackend\\":\\"" << jsonEscape(g_activeAudioBackend) << "\\","
+        << "\\"surfaceAttached\\":" << (g_window != nullptr ? "true" : "false") << ","
+        << "\\"surfaceWidth\\":" << g_surfaceWidth.load() << ","
+        << "\\"surfaceHeight\\":" << g_surfaceHeight.load() << ","
+        << "\\"loadedGameFormat\\":\\"" << jsonEscape(g_loadedGameFormat) << "\\","
+        << "\\"lastError\\":\\"" << jsonEscape(g_lastError) << "\\""
+        << "}";
+    return oss.str();
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_getCoreDiagnosticsJson(JNIEnv* env, jclass /*clazz*/) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_syms.handle == nullptr) {
+        loadPpssppLibraryLocked();
+    }
+    return env->NewStringUTF(buildDiagnosticsJsonLocked().c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_validateGameFdJson(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jint gameFd,
+    jstring fileNameHint
+) {
+    std::string hint = jstringToUtf8(env, fileNameHint);
+    GameValidationResult res = validateGameFileDescriptor(static_cast<int>(gameFd), hint);
+    std::ostringstream oss;
+    oss << "{"
+        << "\\"valid\\":" << (res.valid ? "true" : "false") << ","
+        << "\\"format\\":\\"" << jsonEscape(res.format) << "\\","
+        << "\\"sizeBytes\\":" << res.sizeBytes << ","
+        << "\\"error\\":\\"" << jsonEscape(res.error) << "\\""
+        << "}";
+    return env->NewStringUTF(oss.str().c_str());
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_initializeEmulator(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jstring dataDir,
+    jstring assetsDir,
+    jstring requestedAbi,
+    jboolean preferVulkan,
+    jint width,
+    jint height
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const std::string reqAbi = jstringToUtf8(env, requestedAbi);
+    if (!reqAbi.empty() && reqAbi != kCompiledAbi) {
+        g_lastError = "ABI mismatch: proses meminta " + reqAbi + " tetapi native library dikompilasi untuk " + kCompiledAbi;
+        return JNI_FALSE;
+    }
+
+    if (!loadPpssppLibraryLocked()) {
+        return JNI_FALSE;
+    }
+
+    g_dataDir = jstringToUtf8(env, dataDir);
+    g_assetsDir = jstringToUtf8(env, assetsDir);
+    g_vulkanPreferred.store(preferVulkan == JNI_TRUE);
+    if (width > 0) g_surfaceWidth.store(static_cast<int>(width));
+    if (height > 0) g_surfaceHeight.store(static_cast<int>(height));
+
+    const bool hasVulkan = probeDlopenAvailable("libvulkan.so");
+    const bool hasGles3 = probeDlopenAvailable("libGLESv3.so");
+    if (preferVulkan == JNI_TRUE && hasVulkan) {
+        g_activeBackend = "Vulkan";
+    } else if (hasGles3) {
+        g_activeBackend = "OpenGL ES 3.0";
+    } else {
+        g_lastError = "Tidak ada backend renderer yang tersedia (libvulkan.so dan libGLESv3.so gagal dimuat).";
+        return JNI_FALSE;
+    }
+
+    if (probeDlopenAvailable("libaaudio.so")) {
+        g_activeAudioBackend = "AAudio";
+    } else if (probeDlopenAvailable("libOpenSLES.so")) {
+        g_activeAudioBackend = "OpenSL ES";
+    } else {
+        g_activeAudioBackend = "Unavailable";
+    }
+
+    g_state = CoreLifecycleState::Initialized;
+    g_lastError.clear();
+    LOGI("Initialized emulator core: abi=%s backend=%s audio=%s",
+         kCompiledAbi, g_activeBackend.c_str(), g_activeAudioBackend.c_str());
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_attachSurface(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jobject surface,
+    jint width,
+    jint height
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_window) {
+        ANativeWindow_release(g_window);
+        g_window = nullptr;
+    }
+    if (!surface) {
+        g_lastError = "Surface rendering bernilai null.";
+        return JNI_FALSE;
+    }
+    g_window = ANativeWindow_fromSurface(env, surface);
+    if (!g_window) {
+        g_lastError = "ANativeWindow_fromSurface gagal membuat surface emulator.";
+        return JNI_FALSE;
+    }
+    if (width > 0 && height > 0) {
+        ANativeWindow_setBuffersGeometry(g_window, width, height, WINDOW_FORMAT_RGBA_8888);
+        g_surfaceWidth.store(static_cast<int>(width));
+        g_surfaceHeight.store(static_cast<int>(height));
+    }
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_detachSurface(JNIEnv* /*env*/, jclass /*clazz*/) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_window) {
+        ANativeWindow_release(g_window);
+        g_window = nullptr;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_loadGame(
+    JNIEnv* env,
+    jclass clazz,
+    jint gameFd,
+    jstring uriOrPath,
+    jstring formatHint
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_state < CoreLifecycleState::Initialized || g_syms.handle == nullptr) {
+        g_lastError = "Emulator core belum diinisialisasi sebelum memuat game.";
+        return JNI_FALSE;
+    }
+
+    const std::string uri = jstringToUtf8(env, uriOrPath);
+    const std::string hint = jstringToUtf8(env, formatHint);
+    GameValidationResult val = validateGameFileDescriptor(static_cast<int>(gameFd), hint.empty() ? uri : hint);
+    if (!val.valid) {
+        g_lastError = val.error;
+        return JNI_FALSE;
+    }
+
+    g_loadedGameUri = uri;
+    g_loadedGameFormat = val.format;
+
+    if (g_syms.hasNativeAppLoadFile && g_syms.fnLoadFile != nullptr) {
+        using LoadFileFn = void(JNICALL*)(JNIEnv*, jclass, jstring);
+        auto fn = reinterpret_cast<LoadFileFn>(g_syms.fnLoadFile);
+        jstring jUri = env->NewStringUTF(uri.c_str());
+        fn(env, clazz, jUri);
+        env->DeleteLocalRef(jUri);
+    }
+
+    g_state = CoreLifecycleState::GameLoaded;
+    g_lastError.clear();
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_startEmulation(JNIEnv* env, jclass clazz) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_syms.handle == nullptr || g_state < CoreLifecycleState::GameLoaded) {
+        g_lastError = "Tidak dapat memulai emulasi: core native atau file game belum dimuat.";
+        return JNI_FALSE;
+    }
+    if (g_window == nullptr) {
+        g_lastError = "Tidak dapat memulai emulasi: SurfaceView rendering belum terpasang.";
+        return JNI_FALSE;
+    }
+    if (g_syms.hasNativeAppAudioInit && g_syms.fnAudioInit != nullptr && g_audioEnabled.load()) {
+        using AudioInitFn = void(JNICALL*)(JNIEnv*, jclass);
+        reinterpret_cast<AudioInitFn>(g_syms.fnAudioInit)(env, clazz);
+    }
+    if (g_syms.hasNativeAppDisplayInit && g_syms.fnDisplayInit != nullptr) {
+        using DisplayInitFn = void(JNICALL*)(JNIEnv*, jclass);
+        reinterpret_cast<DisplayInitFn>(g_syms.fnDisplayInit)(env, clazz);
+    }
+    g_state = CoreLifecycleState::Running;
+    g_lastError.clear();
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_stepFrame(JNIEnv* env, jclass clazz) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_state != CoreLifecycleState::Running || g_syms.handle == nullptr || g_window == nullptr) {
+        return JNI_FALSE;
+    }
+    if (g_syms.hasNativeAppDisplayRender && g_syms.fnDisplayRender != nullptr) {
+        using DisplayRenderFn = void(JNICALL*)(JNIEnv*, jclass);
+        reinterpret_cast<DisplayRenderFn>(g_syms.fnDisplayRender)(env, clazz);
+        return JNI_TRUE;
+    }
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_pauseEmulation(JNIEnv* env, jclass clazz) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_state == CoreLifecycleState::Running) {
+        if (g_syms.hasNativeAppPause && g_syms.fnPause != nullptr) {
+            using PauseFn = void(JNICALL*)(JNIEnv*, jclass);
+            reinterpret_cast<PauseFn>(g_syms.fnPause)(env, clazz);
+        }
+        g_state = CoreLifecycleState::Paused;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_resumeEmulation(JNIEnv* env, jclass clazz) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_state == CoreLifecycleState::Paused) {
+        if (g_syms.hasNativeAppResume && g_syms.fnResume != nullptr) {
+            using ResumeFn = void(JNICALL*)(JNIEnv*, jclass);
+            reinterpret_cast<ResumeFn>(g_syms.fnResume)(env, clazz);
+        }
+        g_state = CoreLifecycleState::Running;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_stopEmulation(JNIEnv* env, jclass clazz) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_syms.handle != nullptr) {
+        if (g_syms.hasNativeAppAudioShutdown && g_syms.fnAudioShutdown != nullptr) {
+            using AudioShutdownFn = void(JNICALL*)(JNIEnv*, jclass);
+            reinterpret_cast<AudioShutdownFn>(g_syms.fnAudioShutdown)(env, clazz);
+        }
+        if (g_syms.hasNativeAppShutdown && g_syms.fnShutdown != nullptr) {
+            using ShutdownFn = void(JNICALL*)(JNIEnv*, jclass);
+            reinterpret_cast<ShutdownFn>(g_syms.fnShutdown)(env, clazz);
+        }
+    }
+    g_loadedGameUri.clear();
+    g_loadedGameFormat.clear();
+    g_state = (g_syms.handle != nullptr) ? CoreLifecycleState::Stopped : CoreLifecycleState::Unloaded;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_setGraphicsSettings(
+    JNIEnv* env,
+    jclass clazz,
+    jstring backend,
+    jint resolutionScale,
+    jint frameskip,
+    jboolean autoFrameskip,
+    jboolean vsync,
+    jboolean bufferedRendering,
+    jint textureFiltering,
+    jint anisotropicLevel,
+    jint textureScaleLevel,
+    jboolean showFps
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const std::string reqBackend = jstringToUtf8(env, backend);
+    const bool hasVulkan = probeDlopenAvailable("libvulkan.so");
+    g_vulkanPreferred.store(reqBackend == "Vulkan" && hasVulkan);
+    g_activeBackend = (reqBackend == "Vulkan" && hasVulkan) ? "Vulkan" : "OpenGL ES 3.0";
+    g_resolutionScale.store(std::clamp(static_cast<int>(resolutionScale), 1, 4));
+
+    if (g_syms.hasNativeAppSendMessage && g_syms.fnSendMessage != nullptr) {
+        using SendMsgFn = void(JNICALL*)(JNIEnv*, jclass, jstring, jstring);
+        auto fn = reinterpret_cast<SendMsgFn>(g_syms.fnSendMessage);
+        auto emit = [&](const char* k, const std::string& v) {
+            jstring jk = env->NewStringUTF(k);
+            jstring jv = env->NewStringUTF(v.c_str());
+            fn(env, clazz, jk, jv);
+            env->DeleteLocalRef(jk);
+            env->DeleteLocalRef(jv);
+        };
+        emit("config_backend", g_activeBackend);
+        emit("config_resolution", std::to_string(g_resolutionScale.load()));
+        emit("config_frameskip", std::to_string(static_cast<int>(frameskip)));
+        emit("config_auto_frameskip", autoFrameskip ? "1" : "0");
+        emit("config_vsync", vsync ? "1" : "0");
+        emit("config_buffered", bufferedRendering ? "1" : "0");
+        emit("config_tex_filter", std::to_string(static_cast<int>(textureFiltering)));
+        emit("config_aniso", std::to_string(static_cast<int>(anisotropicLevel)));
+        emit("config_tex_scale", std::to_string(static_cast<int>(textureScaleLevel)));
+        emit("config_show_fps", showFps ? "1" : "0");
+    }
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_setAudioSettings(
+    JNIEnv* env,
+    jclass clazz,
+    jboolean enabled,
+    jint volumePct,
+    jstring backend,
+    jstring latency
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_audioEnabled.store(enabled == JNI_TRUE);
+    g_audioVolumePct.store(std::clamp(static_cast<int>(volumePct), 0, 100));
+    const std::string reqBackend = jstringToUtf8(env, backend);
+    const std::string reqLatency = jstringToUtf8(env, latency);
+    if (!reqBackend.empty() && reqBackend != "Auto") {
+        g_activeAudioBackend = reqBackend;
+    }
+
+    if (g_syms.hasNativeAppSendMessage && g_syms.fnSendMessage != nullptr) {
+        using SendMsgFn = void(JNICALL*)(JNIEnv*, jclass, jstring, jstring);
+        auto fn = reinterpret_cast<SendMsgFn>(g_syms.fnSendMessage);
+        jstring jk = env->NewStringUTF("config_audio");
+        std::string payload = std::string(enabled ? "1" : "0") + "," +
+                              std::to_string(g_audioVolumePct.load()) + "," +
+                              reqBackend + "," + reqLatency;
+        jstring jv = env->NewStringUTF(payload.c_str());
+        fn(env, clazz, jk, jv);
+        env->DeleteLocalRef(jk);
+        env->DeleteLocalRef(jv);
+    }
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_setControllerInput(
+    JNIEnv* env,
+    jclass clazz,
+    jint buttonMask,
+    jfloat analogX,
+    jfloat analogY,
+    jint deviceId
+) {
+    const int prevMask = g_buttonMask.exchange(static_cast<int>(buttonMask));
+    g_analogX.store(std::clamp(static_cast<float>(analogX), -1.0f, 1.0f));
+    g_analogY.store(std::clamp(static_cast<float>(analogY), -1.0f, 1.0f));
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_syms.handle == nullptr) return JNI_FALSE;
+
+    if (g_syms.hasNativeAppKey && g_syms.fnKey != nullptr && prevMask != static_cast<int>(buttonMask)) {
+        using KeyFn = jboolean(JNICALL*)(JNIEnv*, jclass, jint, jint, jboolean);
+        auto fn = reinterpret_cast<KeyFn>(g_syms.fnKey);
+        const int changed = prevMask ^ static_cast<int>(buttonMask);
+        for (int bit = 0; bit < 16; ++bit) {
+            if (changed & (1 << bit)) {
+                const jboolean down = (buttonMask & (1 << bit)) ? JNI_TRUE : JNI_FALSE;
+                fn(env, clazz, deviceId, bit + 1, down);
+            }
+        }
+    }
+    if (g_syms.hasNativeAppAxis && g_syms.fnAxis != nullptr) {
+        using AxisFn = void(JNICALL*)(JNIEnv*, jclass, jint, jint, jfloat);
+        auto fn = reinterpret_cast<AxisFn>(g_syms.fnAxis);
+        fn(env, clazz, deviceId, 0, g_analogX.load());
+        fn(env, clazz, deviceId, 1, g_analogY.load());
+    }
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_saveState(JNIEnv* env, jclass clazz, jint slot) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_syms.handle == nullptr || g_state < CoreLifecycleState::GameLoaded) {
+        g_lastError = "Save state gagal: emulator atau game belum aktif.";
+        return JNI_FALSE;
+    }
+    const int safeSlot = std::clamp(static_cast<int>(slot), 0, 4);
+    g_activeSlot.store(safeSlot);
+    if (g_syms.hasNativeAppSendMessage && g_syms.fnSendMessage != nullptr) {
+        using SendMsgFn = void(JNICALL*)(JNIEnv*, jclass, jstring, jstring);
+        auto fn = reinterpret_cast<SendMsgFn>(g_syms.fnSendMessage);
+        jstring jk = env->NewStringUTF("savestate_save");
+        jstring jv = env->NewStringUTF(std::to_string(safeSlot).c_str());
+        fn(env, clazz, jk, jv);
+        env->DeleteLocalRef(jk);
+        env->DeleteLocalRef(jv);
+        return JNI_TRUE;
+    }
+    g_lastError = "Save state membutuhkan simbol NativeApp.sendMessage di libppsspp_jni.so.";
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_loadState(JNIEnv* env, jclass clazz, jint slot) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_syms.handle == nullptr || g_state < CoreLifecycleState::GameLoaded) {
+        g_lastError = "Load state gagal: emulator atau game belum aktif.";
+        return JNI_FALSE;
+    }
+    const int safeSlot = std::clamp(static_cast<int>(slot), 0, 4);
+    g_activeSlot.store(safeSlot);
+    if (g_syms.hasNativeAppSendMessage && g_syms.fnSendMessage != nullptr) {
+        using SendMsgFn = void(JNICALL*)(JNIEnv*, jclass, jstring, jstring);
+        auto fn = reinterpret_cast<SendMsgFn>(g_syms.fnSendMessage);
+        jstring jk = env->NewStringUTF("savestate_load");
+        jstring jv = env->NewStringUTF(std::to_string(safeSlot).c_str());
+        fn(env, clazz, jk, jv);
+        env->DeleteLocalRef(jk);
+        env->DeleteLocalRef(jv);
+        return JNI_TRUE;
+    }
+    g_lastError = "Load state membutuhkan simbol NativeApp.sendMessage di libppsspp_jni.so.";
+    return JNI_FALSE;
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/org/ppsspp/ppsspp/NativeApp.java',
+    module: ':app',
+    language: 'java',
+    description:
+      'Binding Java JNI resmi yang kompatibel dengan simbol org.ppsspp.ppsspp.NativeApp pada libppsspp_jni.so (GPL-2.0-or-later) agar Gradle selalu terkompilasi bersih tanpa dependensi res/ PPSSPP eksternal.',
+    content: `package org.ppsspp.ppsspp;
+
+/**
+ * Kontrak JNI minimal untuk libppsspp_jni.so (PPSSPP, GPL-2.0-or-later).
+ * Method native hanya dipanggil setelah PspNativeBridge memverifikasi
+ * bahwa libppsspp_jni.so sesuai ABI berhasil dimuat.
+ */
+public final class NativeApp {
+    public static final int DEVICE_ID_PAD_0 = 10;
+
+    private NativeApp() {}
+
+    public static native String queryConfig(String queryName);
+    public static native void init(
+        String model,
+        int deviceType,
+        String languageRegion,
+        String apkPath,
+        String dataDir,
+        String externalStorageDir,
+        String extFilesDir,
+        String nativeLibDir,
+        String additionalStorageDirs,
+        String cacheDir,
+        String buildVersion,
+        int boardType,
+        String installerName
+    );
+    public static native void audioInit();
+    public static native void audioShutdown();
+    public static native void resume();
+    public static native void pause();
+    public static native void shutdown();
+    public static native void sendMessage(String msg, String value);
+    public static native boolean key(int deviceId, int key, boolean isDown);
+    public static native boolean axis(int deviceId, int axisId, float value);
+    public static native boolean touch(float x, float y, int data, int pointerId);
+    public static native void loadFile(String uri);
+    public static native void displayInit();
+    public static native void displayRender();
+    public static native void backbufferResize(int bufWidth, int bufHeight, int format);
+}
+`,
+  },
+  {
+    path: 'core/system/src/main/java/com/nexora/system/pshub/PspNativeCore.kt',
+    module: ':core:system',
+    language: 'kotlin',
+    description:
+      'Deklarasi Kotlin external fun JNI yang terhubung langsung ke core/native/src/main/cpp/nexora_psp_jni.cpp di libnexora_native.so.',
+    content: `package com.nexora.system.pshub
+
+import android.view.Surface
+
+/**
+ * Antarmuka JNI nyata ke core/native/src/main/cpp/nexora_psp_jni.cpp.
+ * Seluruh pemanggilan diikat ke libnexora_native.so sesuai ABI perangkat.
+ */
+object PspNativeCore {
+    @Volatile
+    private var nativeBridgeLoaded = false
+
+    @Volatile
+    private var nativeBridgeError: String? = null
+
+    @Synchronized
+    fun ensureBridgeLoaded(): Boolean {
+        if (nativeBridgeLoaded) return true
+        return try {
+            System.loadLibrary("nexora_native")
+            nativeBridgeLoaded = true
+            nativeBridgeError = null
+            true
+        } catch (err: UnsatisfiedLinkError) {
+            nativeBridgeLoaded = false
+            nativeBridgeError = err.message ?: "libnexora_native.so gagal dimuat."
+            false
+        } catch (err: SecurityException) {
+            nativeBridgeLoaded = false
+            nativeBridgeError = err.message ?: "Izin pemuatan libnexora_native.so ditolak."
+            false
+        }
+    }
+
+    fun getBridgeLoadError(): String? = nativeBridgeError
+
+    @JvmStatic
+    external fun getCoreDiagnosticsJson(): String
+
+    @JvmStatic
+    external fun validateGameFdJson(gameFd: Int, fileNameHint: String): String
+
+    @JvmStatic
+    external fun initializeEmulator(
+        dataDir: String,
+        assetsDir: String,
+        requestedAbi: String,
+        preferVulkan: Boolean,
+        width: Int,
+        height: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun attachSurface(surface: Surface, width: Int, height: Int): Boolean
+
+    @JvmStatic
+    external fun detachSurface()
+
+    @JvmStatic
+    external fun loadGame(gameFd: Int, uriOrPath: String, formatHint: String): Boolean
+
+    @JvmStatic
+    external fun startEmulation(): Boolean
+
+    @JvmStatic
+    external fun stepFrame(): Boolean
+
+    @JvmStatic
+    external fun pauseEmulation()
+
+    @JvmStatic
+    external fun resumeEmulation()
+
+    @JvmStatic
+    external fun stopEmulation()
+
+    @JvmStatic
+    external fun setGraphicsSettings(
+        backend: String,
+        resolutionScale: Int,
+        frameskip: Int,
+        autoFrameskip: Boolean,
+        vsync: Boolean,
+        bufferedRendering: Boolean,
+        textureFiltering: Int,
+        anisotropicLevel: Int,
+        textureScaleLevel: Int,
+        showFps: Boolean,
+    ): Boolean
+
+    @JvmStatic
+    external fun setAudioSettings(
+        enabled: Boolean,
+        volumePct: Int,
+        backend: String,
+        latency: String,
+    ): Boolean
+
+    @JvmStatic
+    external fun setControllerInput(
+        buttonMask: Int,
+        analogX: Float,
+        analogY: Float,
+        deviceId: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun saveState(slot: Int): Boolean
+
+    @JvmStatic
+    external fun loadState(slot: Int): Boolean
+}
+`,
+  },
+  {
+    path: 'core/system/src/main/java/com/nexora/system/pshub/PspGameValidator.kt',
+    module: ':core:system',
+    language: 'kotlin',
+    description:
+      'Validator file ISO/CSO/PBP/ELF berbasis Android SAF (ContentResolver.openFileDescriptor) tanpa path langsung agar file corrupt atau non-PSP ditolak sebelum emulasi.',
+    content: `package com.nexora.system.pshub
+
+import android.content.Context
+import android.net.Uri
+import org.json.JSONObject
+import java.io.FileInputStream
+import java.util.Locale
+
+data class PspGameValidation(
+    val valid: Boolean,
+    val format: String,
+    val sizeBytes: Long,
+    val error: String?,
+)
+
+object PspGameValidator {
+    fun validateUri(context: Context, uri: Uri, fileNameHint: String = ""): PspGameValidation {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (scheme != "content" && scheme != "file") {
+            return PspGameValidation(
+                valid = false,
+                format = "UNKNOWN",
+                sizeBytes = 0L,
+                error = "Gunakan file game yang dipilih melalui Android SAF (content://)."
+            )
+        }
+
+        val pfd = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")
+        }.getOrElse { err ->
+            return PspGameValidation(
+                valid = false,
+                format = "UNKNOWN",
+                sizeBytes = 0L,
+                error = "Izin baca SAF ditolak atau file tidak ditemukan: \${err.message ?: "SecurityException"}"
+            )
+        } ?: return PspGameValidation(
+            valid = false,
+            format = "UNKNOWN",
+            sizeBytes = 0L,
+            error = "ContentResolver tidak dapat membuka file game."
+        )
+
+        return pfd.use { descriptor ->
+            if (PspNativeCore.ensureBridgeLoaded()) {
+                val rawJson = runCatching {
+                    PspNativeCore.validateGameFdJson(descriptor.fd, fileNameHint.ifEmpty { uri.toString() })
+                }.getOrNull()
+                if (!rawJson.isNullOrBlank()) {
+                    val obj = runCatching { JSONObject(rawJson) }.getOrNull()
+                    if (obj != null) {
+                        return@use PspGameValidation(
+                            valid = obj.optBoolean("valid", false),
+                            format = obj.optString("format", "UNKNOWN"),
+                            sizeBytes = obj.optLong("sizeBytes", 0L),
+                            error = obj.optString("error").takeIf { it.isNotBlank() }
+                        )
+                    }
+                }
+            }
+
+            // Pure Kotlin SAF stream fallback when native validator bridge is unavailable
+            validateStreamFallback(descriptor.statSize, descriptor, fileNameHint)
+        }
+    }
+
+    private fun validateStreamFallback(
+        statSize: Long,
+        descriptor: android.os.ParcelFileDescriptor,
+        fileNameHint: String,
+    ): PspGameValidation {
+        if (statSize <= 0L) {
+            return PspGameValidation(false, "UNKNOWN", 0L, "Ukuran file game kosong.")
+        }
+        return runCatching {
+            FileInputStream(descriptor.fileDescriptor).use { fis ->
+                val header = ByteArray(24)
+                val readHead = fis.read(header)
+                if (readHead < 4) {
+                    return PspGameValidation(false, "UNKNOWN", statSize, "Header file terlalu pendek.")
+                }
+                if (header[0] == 'C'.code.toByte() && header[1] == 'I'.code.toByte() &&
+                    header[2] == 'S'.code.toByte() && header[3] == 'O'.code.toByte()
+                ) {
+                    return PspGameValidation(true, "CSO", statSize, null)
+                }
+                if (header[0] == 0.toByte() && header[1] == 'P'.code.toByte() &&
+                    header[2] == 'B'.code.toByte() && header[3] == 'P'.code.toByte()
+                ) {
+                    return PspGameValidation(true, "PBP", statSize, null)
+                }
+                if (header[0] == 0x7f.toByte() && header[1] == 'E'.code.toByte() &&
+                    header[2] == 'L'.code.toByte() && header[3] == 'F'.code.toByte()
+                ) {
+                    return PspGameValidation(true, "ELF", statSize, null)
+                }
+                if (statSize >= 0x8800L) {
+                    fis.channel.position(0x8000L)
+                    val pvd = ByteArray(48)
+                    val n = fis.read(pvd)
+                    if (n >= 40 && pvd[0] == 0x01.toByte() &&
+                        String(pvd, 1, 5, Charsets.ISO_8859_1) == "CD001"
+                    ) {
+                        val sysId = String(pvd, 8, 32, Charsets.ISO_8859_1)
+                        val lowerHint = fileNameHint.lowercase(Locale.ROOT)
+                        if (sysId.contains("PSP GAME") || lowerHint.endsWith(".iso")) {
+                            return PspGameValidation(true, "ISO", statSize, null)
+                        }
+                        return PspGameValidation(false, "ISO", statSize, "File ISO9660 bukan disc UMD PSP GAME.")
+                    }
+                }
+                PspGameValidation(
+                    false,
+                    "UNKNOWN",
+                    statSize,
+                    "Header file tidak valid sebagai ISO9660 PSP, CSO, PBP, atau ELF."
+                )
+            }
+        }.getOrElse { err ->
+            PspGameValidation(false, "UNKNOWN", statSize, "Gagal membaca file game: \${err.message ?: "I/O error"}")
+        }
+    }
+}
+`,
+  },
+  {
     path: 'core/system/src/main/java/com/nexora/system/pshub/PspNativeBridge.kt',
     module: ':core:system',
     language: 'kotlin',
     description:
-      'Bridge ABI-safe untuk core native PPSSPP (libppsspp_jni.so) hasil kompilasi source resmi hrydgard/ppsspp di GitHub Actions. Tanpa stub/dummy .so dan tanpa Box64/Box86.',
+      'Bridge ABI-safe untuk core native PPSSPP (libppsspp_jni.so) + JNI PspNativeCore dengan validasi runtime CORE READY / CORE NOT AVAILABLE secara jujur (tanpa stub/dummy .so dan tanpa Box64/Box86).',
     content: `package com.nexora.system.pshub
 
 import android.app.ActivityManager
@@ -26,7 +1064,8 @@ import java.io.File
  * Prinsip keamanan & kejujuran:
  * 1. Hanya memuat libppsspp_jni.so sesuai ABI proses (tidak pernah memuat 64-bit pada proses 32-bit).
  * 2. Tidak pernah membuat/memakai dummy .so atau berpura-pura core aktif jika library tidak ada.
- * 3. Tidak pernah meluncurkan aplikasi PPSSPP eksternal melalui Intent.
+ * 3. Mengembalikan status eksplisit CORE READY atau CORE NOT AVAILABLE beserta error teknis.
+ * 4. Tidak pernah meluncurkan aplikasi PPSSPP eksternal melalui Intent.
  */
 object PspNativeBridge {
     const val PPSSPP_NATIVE_LIB = "ppsspp_jni"
@@ -52,6 +1091,7 @@ object PspNativeBridge {
 
     data class CoreStatus(
         val coreAvailable: Boolean,
+        val coreState: String,
         val coreMode: String,
         val coreVersion: String,
         val loadedAbi: String?,
@@ -60,10 +1100,15 @@ object PspNativeBridge {
         val supportedAbis: List<String>,
         val vulkanSupported: Boolean,
         val gles3Supported: Boolean,
+        val nativeLibLoaded: Boolean,
+        val jniFunctionsReady: Boolean,
         val nativeBindingPresent: Boolean,
         val embeddedActivityPresent: Boolean,
         val runtimeAssetsPresent: Boolean,
+        val rendererReady: Boolean,
+        val audioBackend: String,
         val reason: String?,
+        val technicalError: String?,
         val license: String,
         val upstreamRepo: String,
     )
@@ -74,7 +1119,6 @@ object PspNativeBridge {
         return if (is64Bit) {
             abis.firstOrNull { it == "arm64-v8a" } ?: abis.firstOrNull() ?: "unknown"
         } else {
-            // Jangan pernah memilih ABI 64-bit pada proses 32-bit.
             abis.firstOrNull { it == "armeabi-v7a" } ?: abis.firstOrNull { !it.contains("64") } ?: "unknown"
         }
     }
@@ -91,7 +1135,6 @@ object PspNativeBridge {
             return false
         }
 
-        // Pengaman ketat: tolak mismatch 64-bit vs 32-bit sebelum memanggil System.loadLibrary.
         if (!Process.is64Bit() && processAbi == "arm64-v8a") {
             libraryLoaded = false
             loadError = "Ditolak: proses 32-bit tidak boleh memuat library arm64-v8a."
@@ -155,32 +1198,66 @@ object PspNativeBridge {
 
     fun probeStatus(context: Context): CoreStatus {
         val loaded = ensureCoreLoaded()
+        val bridgeLoaded = PspNativeCore.ensureBridgeLoaded()
+        val diagObj = if (bridgeLoaded) {
+            runCatching { JSONObject(PspNativeCore.getCoreDiagnosticsJson()) }.getOrNull()
+        } else {
+            null
+        }
+
         val bindingPresent = hasClass(PPSSPP_NATIVE_APP_CLASS)
         val embeddedActivity = hasClass(PPSSPP_EMBEDDED_ACTIVITY_CLASS)
         val assetsPresent = hasRuntimeAssets(context)
-        val available = loaded && bindingPresent && assetsPresent
+        val vulkan = isVulkanSupported(context)
+        val gles3 = isGles3Supported(context)
+        val jniReady = diagObj?.optBoolean("jniFunctionsReady", false) ?: (loaded && bindingPresent)
+        val rendererReady = diagObj?.optBoolean("rendererReady", vulkan || gles3) ?: (vulkan || gles3)
+        val audioBackend = diagObj?.optString("activeAudioBackend", "Auto") ?: "Auto"
+
+        val available = loaded && bindingPresent && assetsPresent && jniReady && rendererReady
         val reason = when {
             available -> null
             !loaded -> "native_core_not_bundled"
+            !jniReady -> "native_jni_symbols_missing"
             !bindingPresent -> "native_jni_binding_missing"
             !assetsPresent -> "ppsspp_assets_missing"
+            !rendererReady -> "renderer_unavailable"
             else -> "unavailable"
+        }
+
+        val technicalError = when {
+            available -> null
+            !loaded -> loadError ?: diagObj?.optString("lastError")?.takeIf { it.isNotBlank() }
+                ?: "libppsspp_jni.so belum dikompilasi/dikemas ke lib/\${detectProcessAbi()}/."
+            !bridgeLoaded -> PspNativeCore.getBridgeLoadError() ?: "libnexora_native.so JNI bridge gagal dimuat."
+            !jniReady -> diagObj?.optString("lastError")?.takeIf { it.isNotBlank() }
+                ?: "Simbol JNI_OnLoad / NativeApp_* tidak ditemukan di libppsspp_jni.so."
+            !bindingPresent -> "Kelas org.ppsspp.ppsspp.NativeApp tidak ditemukan di DEX."
+            !assetsPresent -> "Direktori assets/ppsspp/ belum dikemas ke dalam APK."
+            !rendererReady -> "Vulkan maupun OpenGL ES 3.0 tidak tersedia pada perangkat ini."
+            else -> "Core native tidak dapat diinisialisasi."
         }
 
         return CoreStatus(
             coreAvailable = available,
+            coreState = if (available) "CORE READY" else "CORE NOT AVAILABLE",
             coreMode = "integrated",
             coreVersion = PPSSPP_PINNED_VERSION,
             loadedAbi = if (loaded) loadedAbi else null,
             deviceAbi = detectProcessAbi(),
             is64BitProcess = Process.is64Bit(),
             supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty(),
-            vulkanSupported = isVulkanSupported(context),
-            gles3Supported = isGles3Supported(context),
+            vulkanSupported = vulkan,
+            gles3Supported = gles3,
+            nativeLibLoaded = loaded,
+            jniFunctionsReady = jniReady,
             nativeBindingPresent = bindingPresent,
             embeddedActivityPresent = embeddedActivity,
             runtimeAssetsPresent = assetsPresent,
+            rendererReady = rendererReady,
+            audioBackend = audioBackend,
             reason = reason,
+            technicalError = technicalError,
             license = PPSSPP_LICENSE,
             upstreamRepo = PPSSPP_UPSTREAM_REPO,
         )
@@ -192,6 +1269,7 @@ object PspNativeBridge {
         return JSONObject()
             .put("installed", status.coreAvailable)
             .put("coreAvailable", status.coreAvailable)
+            .put("coreState", status.coreState)
             .put("coreMode", status.coreMode)
             .put("coreVersion", status.coreVersion)
             .put("loadedAbi", status.loadedAbi ?: JSONObject.NULL)
@@ -201,17 +1279,22 @@ object PspNativeBridge {
             .put(
                 "edition",
                 if (status.coreAvailable) "PPSSPP Integrated (\${status.coreVersion})"
-                else "Core Belum Dikompilasi"
+                else "CORE NOT AVAILABLE"
             )
             .put("versionName", status.coreVersion)
             .put("supportedAbis", abiArr)
             .put("vulkanSupported", status.vulkanSupported)
             .put("gles3Supported", status.gles3Supported)
+            .put("nativeLibLoaded", status.nativeLibLoaded)
+            .put("jniFunctionsReady", status.jniFunctionsReady)
             .put("nativeBindingPresent", status.nativeBindingPresent)
             .put("embeddedActivityPresent", status.embeddedActivityPresent)
             .put("runtimeAssetsPresent", status.runtimeAssetsPresent)
+            .put("rendererReady", status.rendererReady)
+            .put("audioBackend", status.audioBackend)
             .put("reason", status.reason ?: JSONObject.NULL)
-            .put("detail", loadError ?: JSONObject.NULL)
+            .put("detail", status.technicalError ?: JSONObject.NULL)
+            .put("technicalError", status.technicalError ?: JSONObject.NULL)
             .put("license", status.license)
             .put("upstreamRepo", status.upstreamRepo)
             .put("officialSiteUrl", PPSSPP_UPSTREAM_REPO)
@@ -219,20 +1302,12 @@ object PspNativeBridge {
             .toString()
     }
 
-    /**
-     * Membuka SAF URI dalam mode baca saja tanpa menyalin ISO besar atau
-     * memakai path hardcoded /storage/emulated/0/.
-     */
     fun openReadOnlyFd(context: Context, uri: Uri): ParcelFileDescriptor? {
         return runCatching {
             context.contentResolver.openFileDescriptor(uri, "r")
         }.getOrNull()
     }
 
-    /**
-     * Mengirim perintah pesan ringan ke org.ppsspp.ppsspp.NativeApp.sendMessage
-     * jika binding JNI resmi PPSSPP sudah dikompilasi ke dalam APK ini.
-     */
     fun sendNativeMessage(key: String, value: String): Boolean {
         if (!ensureCoreLoaded()) return false
         return runCatching {
@@ -242,6 +1317,33 @@ object PspNativeBridge {
             true
         }.getOrDefault(false)
     }
+
+    // Typed lifecycle wrappers forwarding directly to PspNativeCore JNI
+    fun initializeEmulator(context: Context, preferVulkan: Boolean, width: Int, height: Int): Boolean {
+        if (!ensureCoreLoaded() || !PspNativeCore.ensureBridgeLoaded()) return false
+        return runCatching {
+            PspNativeCore.initializeEmulator(
+                dataDir = getPspRootDir(context).absolutePath,
+                assetsDir = "ppsspp",
+                requestedAbi = detectProcessAbi(),
+                preferVulkan = preferVulkan,
+                width = width,
+                height = height,
+            )
+        }.getOrDefault(false)
+    }
+
+    fun loadGameFd(fd: Int, uri: String, formatHint: String): Boolean {
+        if (!ensureCoreLoaded() || !PspNativeCore.ensureBridgeLoaded()) return false
+        return runCatching { PspNativeCore.loadGame(fd, uri, formatHint) }.getOrDefault(false)
+    }
+
+    fun startEmulation(): Boolean = PspNativeCore.ensureBridgeLoaded() && PspNativeCore.startEmulation()
+    fun pauseEmulation() { if (PspNativeCore.ensureBridgeLoaded()) PspNativeCore.pauseEmulation() }
+    fun resumeEmulation() { if (PspNativeCore.ensureBridgeLoaded()) PspNativeCore.resumeEmulation() }
+    fun stopEmulation() { if (PspNativeCore.ensureBridgeLoaded()) PspNativeCore.stopEmulation() }
+    fun saveState(slot: Int): Boolean = PspNativeCore.ensureBridgeLoaded() && PspNativeCore.saveState(slot)
+    fun loadState(slot: Int): Boolean = PspNativeCore.ensureBridgeLoaded() && PspNativeCore.loadState(slot)
 }
 `,
   },
@@ -775,12 +1877,12 @@ class PpssppIntegrationManager(private val context: Context) {
         if (!core.coreAvailable) {
             return JSONObject()
                 .put("ok", false)
+                .put("coreState", core.coreState)
                 .put("reason", core.reason ?: "native_core_not_bundled")
                 .put(
                     "message",
-                    "Core native PPSSPP (\${core.coreVersion}) belum dikemas pada APK ini. " +
-                        "Jalankan workflow GitHub Actions 'NEXORA PSP Emulator Build' untuk mengompilasi " +
-                        "libppsspp_jni.so untuk arm64-v8a & armeabi-v7a."
+                    "CORE NOT AVAILABLE — " + (core.technicalError
+                        ?: "Core native PPSSPP (\${core.coreVersion}) belum dikemas pada APK ini. Jalankan workflow GitHub Actions 'NEXORA PSP Emulator Build' untuk mengompilasi libppsspp_jni.so untuk arm64-v8a & armeabi-v7a.")
                 )
                 .put("deviceAbi", core.deviceAbi)
                 .put("upstreamRepo", UPSTREAM_REPO_URL)
@@ -803,6 +1905,16 @@ class PpssppIntegrationManager(private val context: Context) {
                 .put("ok", false)
                 .put("reason", "unsupported_scheme")
                 .put("message", "Gunakan file game dari pemilih folder SAF (skema content://).")
+                .toString()
+        }
+
+        // Validasi header ISO/CSO/PBP/ELF nyata sebelum memulai emulator.
+        val validation = PspGameValidator.validateUri(context, parsedUri, gameTitle ?: trimmed)
+        if (!validation.valid) {
+            return JSONObject()
+                .put("ok", false)
+                .put("reason", "invalid_game_file")
+                .put("message", validation.error ?: "File game PSP tidak valid atau rusak.")
                 .toString()
         }
 
@@ -1115,13 +2227,14 @@ class PsHubLibraryStore(context: Context) {
     module: ':app',
     language: 'kotlin',
     description:
-      'Activity fullscreen in-process untuk menjalankan core PPSSPP native (libppsspp_jni.so) di dalam proses NEXORA, lengkap dengan Virtual Controller, Gamepad mapping, dan Overlay HUD Save/Load State.',
+      'Activity fullscreen in-process dengan pipeline Play 7-langkah nyata: validasi game, init native core, buat SurfaceView & attachSurface, loadGame FD, init audio, kontrol touchscreen interaktif, dan frame loop emulasi.',
     content: `package com.nexora.desktop.psp
 
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -1139,30 +2252,44 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.nexora.system.pshub.PpssppIntegrationManager
 import com.nexora.system.pshub.PspEmulatorConfig
+import com.nexora.system.pshub.PspGameValidator
 import com.nexora.system.pshub.PspNativeBridge
+import com.nexora.system.pshub.PspNativeCore
 import com.nexora.system.pshub.PsHubLibraryStore
+import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Host Activity fullscreen in-process untuk emulator PSP terintegrasi NEXORA.
- *
- * Saat libppsspp_jni.so dan org.ppsspp.ppsspp.PpssppActivity dikemas dari
- * workflow GitHub Actions 'NEXORA PSP Emulator Build', Activity ini menulis
- * ppsspp.ini dan meneruskan kontrol/URI game ke core native di dalam proses
- * yang sama (tanpa Intent ke aplikasi PPSSPP eksternal).
- *
- * Jika library native belum tersedia di APK ini, menampilkan status jujur
- * dan tidak pernah mensimulasikan frame emulator palsu.
- */
 class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
+
+    companion object {
+        private const val BTN_UP = 1 shl 0
+        private const val BTN_DOWN = 1 shl 1
+        private const val BTN_LEFT = 1 shl 2
+        private const val BTN_RIGHT = 1 shl 3
+        private const val BTN_CROSS = 1 shl 4
+        private const val BTN_CIRCLE = 1 shl 5
+        private const val BTN_SQUARE = 1 shl 6
+        private const val BTN_TRIANGLE = 1 shl 7
+        private const val BTN_L = 1 shl 8
+        private const val BTN_R = 1 shl 9
+        private const val BTN_START = 1 shl 10
+        private const val BTN_SELECT = 1 shl 11
+    }
 
     private lateinit var store: PsHubLibraryStore
     private lateinit var config: PspEmulatorConfig.ConfigValues
     private var gameUri: Uri? = null
     private var gameTitle: String = "PSP Game"
+    private var gameFormat: String = "ISO"
+    private var gamePfd: ParcelFileDescriptor? = null
     private var touchControlsVisible: Boolean = true
     private var hudOverlay: LinearLayout? = null
     private var touchLayer: FrameLayout? = null
     private var surfaceView: SurfaceView? = null
+    private var statusBadge: TextView? = null
+
+    private val emulationRunning = AtomicBoolean(false)
+    private val buttonMask = java.util.concurrent.atomic.AtomicInteger(0)
+    private var renderThread: Thread? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1184,15 +2311,35 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
             ?.let { runCatching { Uri.parse(it) }.getOrNull() }
             ?: intent.data
 
+        // 1. Runtime Validation: pastikan CORE READY sebelum masuk ke surface
         val coreStatus = PspNativeBridge.probeStatus(this)
         if (!coreStatus.coreAvailable) {
-            setContentView(buildHonestUnavailableView(coreStatus))
+            setContentView(buildHonestUnavailableView(coreStatus, null))
             return
         }
 
-        // Pastikan ppsspp.ini terbaru ditulis sebelum core dimulai.
-        PspEmulatorConfig.writeToPspSystemDir(this, settingsJson)
+        // 2. Validasi file game (ISO/CSO/PBP/ELF) sebelum init emulator
+        val uri = gameUri
+        val openMenuOnly = intent.getBooleanExtra("nexora.psp.OPEN_MENU_ONLY", false)
+        if (!openMenuOnly && uri != null) {
+            val validation = PspGameValidator.validateUri(this, uri, gameTitle)
+            if (!validation.valid) {
+                setContentView(
+                    buildHonestUnavailableView(
+                        coreStatus,
+                        validation.error ?: "File game PSP tidak valid atau rusak."
+                    )
+                )
+                return
+            }
+            gameFormat = validation.format
+        }
 
+        // Tulis ppsspp.ini nyata & kirim konfigurasi grafis/audio ke native core
+        PspEmulatorConfig.writeToPspSystemDir(this, settingsJson)
+        applyNativeSettings()
+
+        // 3. Buat SurfaceView rendering + overlay kontrol touchscreen
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#040818"))
         }
@@ -1209,7 +2356,6 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
             )
         )
 
-        // Overlay Virtual Controller (dapat disembunyikan pengguna).
         val controls = buildVirtualControlsLayer()
         touchLayer = controls
         controls.visibility = if (touchControlsVisible) View.VISIBLE else View.GONE
@@ -1221,23 +2367,34 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
             )
         )
 
-        // Tombol kecil NEXORA Overlay di pojok atas.
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val menuToggle = Button(this).apply {
-            text = "NEXORA"
+            text = "NEXORA MENU"
             textSize = 11f
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(170, 12, 34, 84))
+            setBackgroundColor(Color.argb(180, 12, 34, 84))
             setOnClickListener {
                 hudOverlay?.visibility = if (hudOverlay?.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             }
         }
+        val badge = TextView(this).apply {
+            text = "  CORE READY (\${coreStatus.loadedAbi ?: coreStatus.deviceAbi})"
+            textSize = 11f
+            setTextColor(Color.parseColor("#6EE7B7"))
+        }
+        statusBadge = badge
+        topBar.addView(menuToggle)
+        topBar.addView(badge)
         root.addView(
-            menuToggle,
+            topBar,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            ).apply { topMargin = 16 }
+            ).apply { topMargin = 14 }
         )
 
         val hud = buildQuickHudOverlay(coreStatus.loadedAbi ?: coreStatus.deviceAbi)
@@ -1254,25 +2411,103 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         setContentView(root)
 
-        // Jika PpssppActivity tertanam in-process dari source resmi GPL-2.0-or-later,
-        // teruskan URI game dengan READ grant di dalam package NEXORA yang sama.
-        if (coreStatus.embeddedActivityPresent && gameUri != null &&
-            !intent.getBooleanExtra("nexora.psp.OPEN_MENU_ONLY", false)
-        ) {
+        // Jika PpssppActivity resmi tertanam in-process, teruskan URI game langsung.
+        if (coreStatus.embeddedActivityPresent && uri != null && !openMenuOnly) {
             runCatching {
                 val inner = Intent().apply {
                     setClassName(packageName, PspNativeBridge.PPSSPP_EMBEDDED_ACTIVITY_CLASS)
                     action = Intent.ACTION_VIEW
-                    setDataAndType(gameUri, "application/octet-stream")
+                    setDataAndType(uri, "application/octet-stream")
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    putExtra("org.ppsspp.ppsspp.Args", gameUri.toString())
+                    putExtra("org.ppsspp.ppsspp.Args", uri.toString())
                 }
                 startActivity(inner)
             }
         }
     }
 
-    private fun buildHonestUnavailableView(status: PspNativeBridge.CoreStatus): View {
+    private fun applyNativeSettings() {
+        if (!PspNativeCore.ensureBridgeLoaded()) return
+        val filterCode = when (config.textureFiltering) {
+            "Nearest" -> 2
+            "Linear" -> 3
+            else -> 1
+        }
+        PspNativeCore.setGraphicsSettings(
+            backend = config.renderingBackend,
+            resolutionScale = config.renderingResolution,
+            frameskip = config.frameskipping,
+            autoFrameskip = config.autoFrameskip,
+            vsync = config.vsyncEnabled,
+            bufferedRendering = config.bufferedRendering,
+            textureFiltering = filterCode,
+            anisotropicLevel = config.anisotropicFiltering,
+            textureScaleLevel = config.textureScalingLevel,
+            showFps = config.showFpsCounter,
+        )
+        PspNativeCore.setAudioSettings(
+            enabled = config.audioEnabled,
+            volumePct = config.audioVolume,
+            backend = config.audioBackend,
+            latency = config.audioLatency,
+        )
+    }
+
+    private fun startEmulationPipeline(holder: SurfaceHolder, width: Int, height: Int) {
+        val preferVulkan = config.renderingBackend == "Vulkan" && PspNativeBridge.isVulkanSupported(this)
+        val initialized = PspNativeBridge.initializeEmulator(this, preferVulkan, width, height)
+        if (!initialized) {
+            updateStatusBadge("CORE INIT GAGAL", "#FCA5A5")
+            return
+        }
+        applyNativeSettings()
+
+        if (!PspNativeCore.attachSurface(holder.surface, width, height)) {
+            updateStatusBadge("SURFACE GAGAL", "#FCA5A5")
+            return
+        }
+
+        val uri = gameUri ?: return
+        gamePfd?.close()
+        gamePfd = PspNativeBridge.openReadOnlyFd(this, uri)
+        val fd = gamePfd?.fd ?: -1
+        if (fd < 0 || !PspNativeBridge.loadGameFd(fd, uri.toString(), gameFormat)) {
+            updateStatusBadge("LOAD GAME GAGAL", "#FCA5A5")
+            return
+        }
+
+        if (!PspNativeBridge.startEmulation()) {
+            updateStatusBadge("START EMULASI GAGAL", "#FCA5A5")
+            return
+        }
+
+        updateStatusBadge("RUNNING · $gameFormat", "#6EE7B7")
+        emulationRunning.set(true)
+        renderThread?.interrupt()
+        renderThread = Thread({
+            while (emulationRunning.get() && !Thread.currentThread().isInterrupted) {
+                if (!PspNativeCore.stepFrame()) {
+                    try {
+                        Thread.sleep(16L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+        }, "NexoraPspRenderLoop").apply { start() }
+    }
+
+    private fun updateStatusBadge(text: String, colorHex: String) {
+        runOnUiThread {
+            statusBadge?.text = "  $text"
+            statusBadge?.setTextColor(Color.parseColor(colorHex))
+        }
+    }
+
+    private fun buildHonestUnavailableView(
+        status: PspNativeBridge.CoreStatus,
+        overrideError: String?,
+    ): View {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -1280,9 +2515,9 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
             setPadding(48, 48, 48, 48)
 
             addView(TextView(context).apply {
-                text = "NEXORA Integrated PSP Core Belum Dikompilasi"
-                textSize = 20f
-                setTextColor(Color.WHITE)
+                text = if (overrideError != null) "Game PSP Tidak Valid" else "CORE NOT AVAILABLE"
+                textSize = 21f
+                setTextColor(Color.parseColor(if (overrideError != null) "#FDE68A" else "#FCA5A5"))
                 gravity = Gravity.CENTER
             })
             addView(TextView(context).apply {
@@ -1290,12 +2525,15 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
                     appendLine()
                     appendLine("Game: $gameTitle")
                     appendLine("ABI Proses: \${status.deviceAbi} (\${if (status.is64BitProcess) "64-bit" else "32-bit"})")
-                    appendLine("Vulkan: \${if (status.vulkanSupported) "Didukung" else "Tidak tersedia"} · GLES 3.0: \${if (status.gles3Supported) "Ya" else "Tidak"}")
-                    appendLine("Alasan: \${status.reason ?: "native_core_not_bundled"}")
+                    appendLine("libppsspp_jni.so: \${if (status.nativeLibLoaded) "OK" else "TIDAK DITEMUKAN"}")
+                    appendLine("JNI Binding: \${if (status.jniFunctionsReady) "OK" else "BELUM SIAP"}")
+                    appendLine("Aset PPSSPP: \${if (status.runtimeAssetsPresent) "OK" else "MISSING"}")
+                    appendLine("Renderer: Vulkan=\${if (status.vulkanSupported) "Ya" else "Tidak"} · GLES3=\${if (status.gles3Supported) "Ya" else "Tidak"}")
                     appendLine()
-                    appendLine("Tidak ada emulator palsu atau Intent PPSSPP eksternal yang dijalankan.")
-                    appendLine("Jalankan GitHub Actions 'NEXORA PSP Emulator Build' untuk mengompilasi")
-                    appendLine("libppsspp_jni.so (\${status.coreVersion}) bagi arm64-v8a dan armeabi-v7a.")
+                    appendLine("Error Teknis: \${overrideError ?: status.technicalError ?: status.reason ?: "native_core_not_bundled"}")
+                    appendLine()
+                    appendLine("Jalankan workflow GitHub Actions 'NEXORA PSP Emulator Build'")
+                    appendLine("untuk mengompilasi libppsspp_jni.so (\${status.coreVersion}) arm64-v8a & armeabi-v7a.")
                 }
                 textSize = 13f
                 setTextColor(Color.parseColor("#CBD5E1"))
@@ -1308,14 +2546,44 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun makeTouchButton(label: String, maskBit: Int, alpha: Float, bgRgb: Triple<Int, Int, Int>): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 12f
+            setTextColor(Color.argb((alpha * 245).toInt(), 240, 249, 255))
+            setBackgroundColor(Color.argb((alpha * 115).toInt(), bgRgb.first, bgRgb.second, bgRgb.third))
+            setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                        val next = buttonMask.updateAndGet { it or maskBit }
+                        PspNativeCore.setControllerInput(next, 0f, 0f, 10)
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_UP -> {
+                        val next = buttonMask.updateAndGet { it and maskBit.inv() }
+                        PspNativeCore.setControllerInput(next, 0f, 0f, 10)
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
     private fun buildVirtualControlsLayer(): FrameLayout {
-        val alpha = (config.touchOpacityPct / 100f).coerceIn(0.1f, 1f)
+        val alpha = (config.touchOpacityPct / 100f).coerceIn(0.15f, 1f)
         return FrameLayout(this).apply {
-            val dpad = TextView(context).apply {
-                text = "D-PAD"
-                setTextColor(Color.argb((alpha * 220).toInt(), 224, 242, 254))
-                setBackgroundColor(Color.argb((alpha * 80).toInt(), 14, 116, 144))
-                setPadding(40, 40, 40, 40)
+            // Left D-PAD Cluster
+            val dpad = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                addView(makeTouchButton("▲", BTN_UP, alpha, Triple(14, 116, 144)))
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(makeTouchButton("◀", BTN_LEFT, alpha, Triple(14, 116, 144)))
+                    addView(makeTouchButton("▶", BTN_RIGHT, alpha, Triple(14, 116, 144)))
+                })
+                addView(makeTouchButton("▼", BTN_DOWN, alpha, Triple(14, 116, 144)))
             }
             addView(
                 dpad,
@@ -1323,14 +2591,20 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     Gravity.BOTTOM or Gravity.START
-                ).apply { leftMargin = 40; bottomMargin = 48 }
+                ).apply { leftMargin = 28; bottomMargin = 32 }
             )
 
-            val face = TextView(context).apply {
-                text = "△ □ ○ ×"
-                setTextColor(Color.argb((alpha * 220).toInt(), 224, 242, 254))
-                setBackgroundColor(Color.argb((alpha * 80).toInt(), 59, 130, 246))
-                setPadding(36, 36, 36, 36)
+            // Right Face Buttons (△ □ ○ ×)
+            val face = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                addView(makeTouchButton("△", BTN_TRIANGLE, alpha, Triple(59, 130, 246)))
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(makeTouchButton("□", BTN_SQUARE, alpha, Triple(124, 58, 237)))
+                    addView(makeTouchButton("○", BTN_CIRCLE, alpha, Triple(225, 29, 72)))
+                })
+                addView(makeTouchButton("×", BTN_CROSS, alpha, Triple(14, 165, 233)))
             }
             addView(
                 face,
@@ -1338,7 +2612,36 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     Gravity.BOTTOM or Gravity.END
-                ).apply { rightMargin = 40; bottomMargin = 48 }
+                ).apply { rightMargin = 28; bottomMargin = 32 }
+            )
+
+            // Shoulders L / R
+            addView(
+                makeTouchButton("L", BTN_L, alpha, Triple(30, 58, 138)),
+                FrameLayout.LayoutParams(140, 80, Gravity.TOP or Gravity.START).apply {
+                    leftMargin = 28; topMargin = 20
+                }
+            )
+            addView(
+                makeTouchButton("R", BTN_R, alpha, Triple(30, 58, 138)),
+                FrameLayout.LayoutParams(140, 80, Gravity.TOP or Gravity.END).apply {
+                    rightMargin = 28; topMargin = 20
+                }
+            )
+
+            // Bottom Center SELECT / START
+            val center = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(makeTouchButton("SELECT", BTN_SELECT, alpha, Triple(30, 41, 59)))
+                addView(makeTouchButton("START", BTN_START, alpha, Triple(30, 41, 59)))
+            }
+            addView(
+                center,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                ).apply { bottomMargin = 18 }
             )
         }
     }
@@ -1346,24 +2649,26 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun buildQuickHudOverlay(activeAbi: String): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.argb(235, 6, 16, 43))
-            setPadding(32, 24, 32, 24)
+            setBackgroundColor(Color.argb(238, 6, 16, 43))
+            setPadding(36, 28, 36, 28)
 
             addView(TextView(context).apply {
-                text = "$gameTitle · ABI: $activeAbi"
+                text = "$gameTitle · ABI: $activeAbi · \${config.renderingBackend}"
                 setTextColor(Color.WHITE)
                 textSize = 14f
             })
             addView(Button(context).apply {
                 text = "Save State (Slot \${config.saveStateSlot + 1})"
                 setOnClickListener {
-                    PspNativeBridge.sendNativeMessage("savestate_save", config.saveStateSlot.toString())
+                    val ok = PspNativeBridge.saveState(config.saveStateSlot)
+                    updateStatusBadge(if (ok) "STATE DISIMPAN" else "SAVE STATE GAGAL", if (ok) "#6EE7B7" else "#FCA5A5")
                 }
             })
             addView(Button(context).apply {
                 text = "Load State (Slot \${config.saveStateSlot + 1})"
                 setOnClickListener {
-                    PspNativeBridge.sendNativeMessage("savestate_load", config.saveStateSlot.toString())
+                    val ok = PspNativeBridge.loadState(config.saveStateSlot)
+                    updateStatusBadge(if (ok) "STATE DIMUAT" else "LOAD STATE GAGAL", if (ok) "#6EE7B7" else "#FCA5A5")
                 }
             })
             addView(Button(context).apply {
@@ -1385,39 +2690,69 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        PspNativeBridge.sendNativeMessage("surface_created", gameUri?.toString() ?: "")
+        val frame = holder.surfaceFrame
+        startEmulationPipeline(holder, frame.width().coerceAtLeast(480), frame.height().coerceAtLeast(272))
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        PspNativeBridge.sendNativeMessage("surface_resized", "\${width}x\${height}")
+        if (PspNativeCore.ensureBridgeLoaded()) {
+            PspNativeCore.attachSurface(holder.surface, width, height)
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        PspNativeBridge.sendNativeMessage("surface_destroyed", "")
+        emulationRunning.set(false)
+        renderThread?.interrupt()
+        renderThread = null
+        if (PspNativeCore.ensureBridgeLoaded()) {
+            PspNativeCore.detachSurface()
+        }
+    }
+
+    private fun keyCodeToBit(keyCode: Int): Int = when (keyCode) {
+        KeyEvent.KEYCODE_DPAD_UP -> BTN_UP
+        KeyEvent.KEYCODE_DPAD_DOWN -> BTN_DOWN
+        KeyEvent.KEYCODE_DPAD_LEFT -> BTN_LEFT
+        KeyEvent.KEYCODE_DPAD_RIGHT -> BTN_RIGHT
+        KeyEvent.KEYCODE_BUTTON_A -> BTN_CROSS
+        KeyEvent.KEYCODE_BUTTON_B -> BTN_CIRCLE
+        KeyEvent.KEYCODE_BUTTON_X -> BTN_SQUARE
+        KeyEvent.KEYCODE_BUTTON_Y -> BTN_TRIANGLE
+        KeyEvent.KEYCODE_BUTTON_L1 -> BTN_L
+        KeyEvent.KEYCODE_BUTTON_R1 -> BTN_R
+        KeyEvent.KEYCODE_BUTTON_START -> BTN_START
+        KeyEvent.KEYCODE_BUTTON_SELECT -> BTN_SELECT
+        else -> 0
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (event != null && PspNativeBridge.sendNativeMessage("key_down", keyCode.toString())) {
+        val bit = keyCodeToBit(keyCode)
+        if (bit != 0 && PspNativeCore.ensureBridgeLoaded()) {
+            val next = buttonMask.updateAndGet { it or bit }
+            PspNativeCore.setControllerInput(next, 0f, 0f, event?.deviceId ?: 10)
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (event != null && PspNativeBridge.sendNativeMessage("key_up", keyCode.toString())) {
+        val bit = keyCodeToBit(keyCode)
+        if (bit != 0 && PspNativeCore.ensureBridgeLoaded()) {
+            val next = buttonMask.updateAndGet { it and bit.inv() }
+            PspNativeCore.setControllerInput(next, 0f, 0f, event?.deviceId ?: 10)
             return true
         }
         return super.onKeyUp(keyCode, event)
     }
 
     override fun onGenericMotionEvent(event: MotionEvent?): Boolean {
-        if (event != null) {
+        if (event != null && PspNativeCore.ensureBridgeLoaded()) {
             val deadzone = config.deadzonePct / 100f
             val x = event.getAxisValue(MotionEvent.AXIS_X)
             val y = event.getAxisValue(MotionEvent.AXIS_Y)
             val fx = if (kotlin.math.abs(x) < deadzone) 0f else (x * config.analogSensitivity).coerceIn(-1f, 1f)
             val fy = if (kotlin.math.abs(y) < deadzone) 0f else (y * config.analogSensitivity).coerceIn(-1f, 1f)
-            PspNativeBridge.sendNativeMessage("analog_axis", "\${fx},\${fy}")
+            PspNativeCore.setControllerInput(buttonMask.get(), fx, fy, event.deviceId)
         }
         return super.onGenericMotionEvent(event)
     }
@@ -1425,14 +2760,24 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
     override fun onPause() {
         super.onPause()
         if (config.autoSaveState) {
-            PspNativeBridge.sendNativeMessage("savestate_save", config.saveStateSlot.toString())
+            PspNativeBridge.saveState(config.saveStateSlot)
         }
-        PspNativeBridge.sendNativeMessage("pause", "")
+        PspNativeBridge.pauseEmulation()
     }
 
     override fun onResume() {
         super.onResume()
-        PspNativeBridge.sendNativeMessage("resume", "")
+        PspNativeBridge.resumeEmulation()
+    }
+
+    override fun onDestroy() {
+        emulationRunning.set(false)
+        renderThread?.interrupt()
+        renderThread = null
+        PspNativeBridge.stopEmulation()
+        runCatching { gamePfd?.close() }
+        gamePfd = null
+        super.onDestroy()
     }
 }
 `,
@@ -1442,7 +2787,7 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
     module: 'scripts',
     language: 'bash',
     description:
-      'Skrip build CI resmi untuk mengambil source PPSSPP ter-pin (hrydgard/ppsspp + submodules), mengompilasi libppsspp_jni.so untuk arm64-v8a & armeabi-v7a dengan NDK r27c + CMake 3.22.1, serta mengemas aset runtime non-berhak-cipta.',
+      'Skrip build CI resmi untuk mengambil source PPSSPP ter-pin (hrydgard/ppsspp + seluruh submodules), mengompilasi libppsspp_jni.so untuk arm64-v8a & armeabi-v7a dengan NDK r27c + CMake 3.22.1, memverifikasi simbol JNI_OnLoad/NativeApp serta ELF ABI, dan mengemas aset runtime GPL-2.0-or-later.',
     content: `#!/usr/bin/env bash
 set -euo pipefail
 
@@ -1478,19 +2823,35 @@ fi
 mkdir -p "\$OUT_REPORT_DIR" "\$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a" "\$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a" "\$PROJECT_DIR/app/src/main/assets/ppsspp"
 
 if [ ! -d "\$WORK_DIR/.git" ]; then
-  echo "==> Cloning official PPSSPP (\$PPSSPP_REF) with submodules..."
+  echo "==> Cloning official PPSSPP (\$PPSSPP_REF)..."
   git clone --branch "\$PPSSPP_REF" --depth 1 "\$PPSSPP_REPO" "\$WORK_DIR"
 else
   echo "==> Updating cached PPSSPP source to \$PPSSPP_REF..."
-  git -C "\$WORK_DIR" fetch --depth 1 origin "refs/tags/\$PPSSPP_REF:refs/tags/\$PPSSPP_REF" || true
+  git -C "\$WORK_DIR" fetch --depth 1 origin "refs/tags/\$PPSSPP_REF:refs/tags/\$PPSSPP_REF" || git -C "\$WORK_DIR" fetch origin
   git -C "\$WORK_DIR" checkout --force "\$PPSSPP_REF"
 fi
 
+echo "==> Initializing all PPSSPP git submodules (shallow first, fallback to full)..."
 git -C "\$WORK_DIR" submodule sync --recursive
-git -C "\$WORK_DIR" submodule update --init --recursive --depth 1
+if ! git -C "\$WORK_DIR" submodule update --init --recursive --depth 1; then
+  echo "WARN: Shallow submodule update gagal (non-tip commit), mengulang penuh..."
+  git -C "\$WORK_DIR" submodule update --init --recursive
+fi
+
+# Pastikan submodule kritis tersedia sebelum CMake berjalan
+for req_dir in "ext/glslang" "ext/SPIRV-Cross" "ext/armips" "ffmpeg"; do
+  if [ ! -d "\$WORK_DIR/\$req_dir" ] || [ -z "\$(ls -A "\$WORK_DIR/\$req_dir" 2>/dev/null || true)" ]; then
+    echo "ERROR: Submodule wajib PPSSPP kosong atau hilang: \$req_dir" >&2
+    exit 1
+  fi
+done
 
 PPSSPP_COMMIT="\$(git -C "\$WORK_DIR" rev-parse HEAD)"
 echo "PPSSPP pinned ref=\$PPSSPP_REF commit=\$PPSSPP_COMMIT"
+
+READELF="\${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+LLVM_NM="\${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+LLVM_STRIP="\${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 
 build_abi() {
   local ABI="\$1"
@@ -1500,7 +2861,7 @@ build_abi() {
     LD_ALIGN_FLAG="-Wl,-z,max-page-size=16384"
   fi
 
-  echo "==> Configuring PPSSPP for ABI=\$ABI (minSdk 29, Vulkan + OpenGL ES)..."
+  echo "==> Configuring PPSSPP for ABI=\$ABI (minSdk 29, Vulkan + OpenGL ES 3.0)..."
   local GENERATOR_ARGS=()
   if [ -n "\$NINJA_BIN" ]; then
     GENERATOR_ARGS=(-G "Ninja" "-DCMAKE_MAKE_PROGRAM=\$NINJA_BIN")
@@ -1509,11 +2870,13 @@ build_abi() {
   "\$CMAKE_BIN" -S "\$WORK_DIR" -B "\$BUILD_DIR" \
     "\${GENERATOR_ARGS[@]}" \
     -DCMAKE_TOOLCHAIN_FILE="\$NDK_HOME/build/cmake/android.toolchain.cmake" \
+    -DANDROID=ON \
     -DANDROID_ABI="\$ABI" \
     -DANDROID_PLATFORM=android-29 \
     -DANDROID_STL=c++_shared \
+    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_SHARED_LINKER_FLAGS="\$LD_ALIGN_FLAG" \
+    -DCMAKE_SHARED_LINKER_FLAGS_INIT="\$LD_ALIGN_FLAG" \
     -DUSING_QT_UI=OFF \
     -DBUILD_TESTING=OFF \
     -DVULKAN=ON \
@@ -1532,25 +2895,52 @@ build_abi() {
     exit 1
   fi
 
-  cp "\$SO_FILE" "\$PROJECT_DIR/app/src/main/jniLibs/\$ABI/libppsspp_jni.so"
-  echo "Staged libppsspp_jni.so for \$ABI: \$(ls -lh "\$PROJECT_DIR/app/src/main/jniLibs/\$ABI/libppsspp_jni.so")"
+  local DEST_SO="\$PROJECT_DIR/app/src/main/jniLibs/\$ABI/libppsspp_jni.so"
+  cp "\$SO_FILE" "\$DEST_SO"
+  if [ -x "\$LLVM_STRIP" ]; then
+    "\$LLVM_STRIP" --strip-unneeded "\$DEST_SO" || true
+  fi
+  echo "Staged libppsspp_jni.so for \$ABI: \$(ls -lh "\$DEST_SO")"
 }
 
 build_abi "arm64-v8a"
 build_abi "armeabi-v7a"
 
-# Validasi ELF class berbeda antara ARM64 (ELF64 AArch64) dan ARMv7 (ELF32 ARM)
-READELF="\${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 ARM64_SO="\$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
 ARM32_SO="\$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
 
+# Validasi ELF header, NEEDED libs (tanpa glibc / lib64 di 32-bit), & simbol JNI
 "\$READELF" -h "\$ARM64_SO" > "\$OUT_REPORT_DIR/elf-ppsspp-arm64.txt"
 "\$READELF" -h "\$ARM32_SO" > "\$OUT_REPORT_DIR/elf-ppsspp-armv7.txt"
+"\$READELF" -d "\$ARM64_SO" > "\$OUT_REPORT_DIR/needed-ppsspp-arm64.txt"
+"\$READELF" -d "\$ARM32_SO" > "\$OUT_REPORT_DIR/needed-ppsspp-armv7.txt"
 
 grep -q "ELF64" "\$OUT_REPORT_DIR/elf-ppsspp-arm64.txt"
 grep -q "AArch64" "\$OUT_REPORT_DIR/elf-ppsspp-arm64.txt"
 grep -q "ELF32" "\$OUT_REPORT_DIR/elf-ppsspp-armv7.txt"
-grep -qE "ARM$" "\$OUT_REPORT_DIR/elf-ppsspp-armv7.txt"
+grep -qE "Machine:[[:space:]]+ARM$" "\$OUT_REPORT_DIR/elf-ppsspp-armv7.txt"
+
+if grep -qE "libc\\.so\\.6|ld-linux" "\$OUT_REPORT_DIR/needed-ppsspp-arm64.txt" "\$OUT_REPORT_DIR/needed-ppsspp-armv7.txt"; then
+  echo "ERROR: libppsspp_jni.so menautkan glibc non-Android!" >&2
+  exit 1
+fi
+if grep -q "/system/lib64" "\$OUT_REPORT_DIR/needed-ppsspp-armv7.txt"; then
+  echo "ERROR: libppsspp_jni.so ARMv7 mereferensikan /system/lib64!" >&2
+  exit 1
+fi
+
+SYM_COUNT_64=0
+SYM_COUNT_32=0
+if [ -x "\$LLVM_NM" ]; then
+  "\$LLVM_NM" -D --defined-only "\$ARM64_SO" | grep -E "JNI_OnLoad|Java_org_ppsspp_ppsspp_NativeApp_" > "\$OUT_REPORT_DIR/jni-symbols-arm64.txt" || true
+  "\$LLVM_NM" -D --defined-only "\$ARM32_SO" | grep -E "JNI_OnLoad|Java_org_ppsspp_ppsspp_NativeApp_" > "\$OUT_REPORT_DIR/jni-symbols-armv7.txt" || true
+  SYM_COUNT_64="\$(wc -l < "\$OUT_REPORT_DIR/jni-symbols-arm64.txt" | tr -d ' ')"
+  SYM_COUNT_32="\$(wc -l < "\$OUT_REPORT_DIR/jni-symbols-armv7.txt" | tr -d ' ')"
+  if [ "\$SYM_COUNT_64" -eq 0 ] || [ "\$SYM_COUNT_32" -eq 0 ]; then
+    echo "ERROR: Simbol JNI (JNI_OnLoad / NativeApp_*) tidak ditemukan di libppsspp_jni.so!" >&2
+    exit 1
+  fi
+fi
 
 SHA64="\$(sha256sum "\$ARM64_SO" | awk '{print \$1}')"
 SHA32="\$(sha256sum "\$ARM32_SO" | awk '{print \$1}')"
@@ -1564,13 +2954,11 @@ rm -rf "\$PROJECT_DIR/app/src/main/assets/ppsspp"
 mkdir -p "\$PROJECT_DIR/app/src/main/assets/ppsspp"
 cp -R "\$WORK_DIR/assets/." "\$PROJECT_DIR/app/src/main/assets/ppsspp/"
 
-# Blokir file game atau BIOS bila ada
 if find "\$PROJECT_DIR/app/src/main/assets/ppsspp" \\( -iname "*.iso" -o -iname "*.cso" -o -iname "*.pbp" -o -iname "*bios*" \\) | grep -q .; then
   echo "ERROR: Terdeteksi file game/BIOS terlarang di dalam aset PPSSPP!" >&2
   exit 1
 fi
 
-# Salin file lisensi GPL-2.0-or-later resmi dari PPSSPP
 if [ -f "\$WORK_DIR/LICENSE.TXT" ]; then
   cp "\$WORK_DIR/LICENSE.TXT" "\$OUT_REPORT_DIR/PPSSPP_LICENSE.TXT"
   cp "\$WORK_DIR/LICENSE.TXT" "\$PROJECT_DIR/app/src/main/assets/ppsspp/LICENSE.TXT"
@@ -1587,11 +2975,13 @@ cat > "\$OUT_REPORT_DIR/ppsspp-build-manifest.json" <<JSON
   "cmake": "3.22.1",
   "arm64Sha256": "\$SHA64",
   "armv7Sha256": "\$SHA32",
+  "arm64JniSymbols": \$SYM_COUNT_64,
+  "armv7JniSymbols": \$SYM_COUNT_32,
   "distinctAbis": true
 }
 JSON
 
-echo "PASS: PPSSPP dual-ABI native core staged cleanly (ref=\$PPSSPP_REF commit=\$PPSSPP_COMMIT)."
+echo "PASS: PPSSPP dual-ABI native core staged cleanly (ref=\$PPSSPP_REF commit=\$PPSSPP_COMMIT jni64=\$SYM_COUNT_64 jni32=\$SYM_COUNT_32)."
 `,
   },
 ];

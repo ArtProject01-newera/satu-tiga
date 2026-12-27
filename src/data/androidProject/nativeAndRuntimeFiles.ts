@@ -71,6 +71,7 @@ add_library(nexora_native SHARED
     cpu_features.cpp
     runtime_installer_jni.cpp
     runtime_engine_probe_jni.cpp
+    nexora_psp_jni.cpp
 )
 
 # Release-safe size and symbol visibility optimizations without altering floating-point math.
@@ -100,10 +101,12 @@ endif()
 
 find_library(log-lib log)
 find_library(dl-lib dl)
+find_library(android-lib android)
 
 target_link_libraries(nexora_native
     \${log-lib}
     \${dl-lib}
+    \${android-lib}
 )
 `,
   },

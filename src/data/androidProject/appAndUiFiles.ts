@@ -1577,7 +1577,7 @@ class MainActivity : ComponentActivity() {
                     onKeymapperUpdateOverlayConfigJson = { profileJson -> KeymapperOverlayService.updateProfileJson(this@MainActivity, profileJson) },
                     onKeymapperSetOverlayEditMode = { editing -> KeymapperOverlayService.setEditMode(this@MainActivity, editing) },
                     onKeymapperSetOverlayLocked = { locked -> KeymapperOverlayService.setLocked(this@MainActivity, locked) },
-                    onPshubGetPpssppStatusJson = { ppssppManager?.getStatusJson() ?: """{"installed":false,"coreAvailable":false,"coreMode":"integrated"}""" },
+                    onPshubGetPpssppStatusJson = { ppssppManager?.getStatusJson() ?: """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE","coreMode":"integrated","technicalError":"PpssppIntegrationManager belum diinisialisasi."}""" },
                     onPshubLaunchGameUriJson = { uri, titleOrPkg ->
                         val settingsJson = psHubStore?.getSettingsJson()
                         ppssppManager?.launchGameUri(

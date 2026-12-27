@@ -33,12 +33,21 @@ export interface PspGameEntry {
 export interface PpssppStatus {
   installed: boolean;
   coreAvailable: boolean;
+  coreState: 'CORE READY' | 'CORE NOT AVAILABLE';
   coreMode: 'integrated' | 'external_legacy';
   coreVersion: string;
   loadedAbi: string | null;
   deviceAbi: string | null;
   vulkanSupported: boolean;
   gles3Supported: boolean;
+  nativeLibLoaded: boolean;
+  jniFunctionsReady: boolean;
+  nativeBindingPresent: boolean;
+  embeddedActivityPresent: boolean;
+  runtimeAssetsPresent: boolean;
+  rendererReady: boolean;
+  audioBackend: string;
+  technicalError: string | null;
   license: string;
   upstreamRepo: string;
   reason: string | null;
@@ -48,6 +57,12 @@ export interface PpssppStatus {
   supportedAbis: string[];
   officialSiteUrl: string;
   playStoreUrl: string;
+}
+
+export interface PspGameValidationResult {
+  valid: boolean;
+  detectedFormat: PspGameFormat | 'UNKNOWN';
+  error: string | null;
 }
 
 export interface PspSaveStateFile {
@@ -295,6 +310,104 @@ export function extractPspDiscIdFromBytes(bytes: Uint8Array): string | null {
   return extractPspDiscIdFromText(text);
 }
 
+/**
+ * Validasi header biner game PSP secara nyata (ISO9660 CD001 di offset 0x8000,
+ * CSO CISO magic + blockSize, PBP \\0PBP, dan ELF \\x7fELF) sebelum launch.
+ */
+export function validatePspGameBytes(
+  headerBytes: Uint8Array,
+  pvdBytes: Uint8Array | null,
+  fileSizeBytes: number,
+  fileName: string
+): PspGameValidationResult {
+  if (!Number.isFinite(fileSizeBytes) || fileSizeBytes <= 0) {
+    return { valid: false, detectedFormat: 'UNKNOWN', error: 'Ukuran file game kosong (0 byte).' };
+  }
+  if (headerBytes.length < 4) {
+    return { valid: false, detectedFormat: 'UNKNOWN', error: 'Header file terlalu pendek.' };
+  }
+
+  // CSO ("CISO" magic)
+  if (
+    headerBytes[0] === 0x43 &&
+    headerBytes[1] === 0x49 &&
+    headerBytes[2] === 0x53 &&
+    headerBytes[3] === 0x4f
+  ) {
+    if (fileSizeBytes < 64 || headerBytes.length < 20) {
+      return { valid: false, detectedFormat: 'UNKNOWN', error: 'Header CSO terpotong (< 64 byte).' };
+    }
+    const dv = new DataView(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength);
+    const totalLo = dv.getUint32(8, true);
+    const totalHi = dv.getUint32(12, true);
+    const blockSize = dv.getUint32(16, true);
+    if (
+      (totalLo === 0 && totalHi === 0) ||
+      blockSize === 0 ||
+      (blockSize & (blockSize - 1)) !== 0 ||
+      blockSize > 65536
+    ) {
+      return {
+        valid: false,
+        detectedFormat: 'UNKNOWN',
+        error: 'Header CSO tidak valid (totalBytes atau blockSize rusak).',
+      };
+    }
+    return { valid: true, detectedFormat: 'CSO', error: null };
+  }
+
+  // PBP ("\0PBP")
+  if (
+    headerBytes[0] === 0x00 &&
+    headerBytes[1] === 0x50 &&
+    headerBytes[2] === 0x42 &&
+    headerBytes[3] === 0x50
+  ) {
+    return { valid: true, detectedFormat: 'PBP', error: null };
+  }
+
+  // ELF ("\x7fELF")
+  if (
+    headerBytes[0] === 0x7f &&
+    headerBytes[1] === 0x45 &&
+    headerBytes[2] === 0x4c &&
+    headerBytes[3] === 0x46
+  ) {
+    return { valid: true, detectedFormat: 'ELF', error: null };
+  }
+
+  // ISO9660 Primary Volume Descriptor at sector 16 (offset 0x8000 = 32768)
+  if (fileSizeBytes >= 0x8800 && pvdBytes && pvdBytes.length >= 40) {
+    const isCd001 =
+      pvdBytes[0] === 0x01 &&
+      pvdBytes[1] === 0x43 &&
+      pvdBytes[2] === 0x44 &&
+      pvdBytes[3] === 0x30 &&
+      pvdBytes[4] === 0x30 &&
+      pvdBytes[5] === 0x31;
+    if (isCd001) {
+      let sysId = '';
+      for (let i = 8; i < Math.min(40, pvdBytes.length); i++) {
+        sysId += String.fromCharCode(pvdBytes[i]);
+      }
+      if (sysId.includes('PSP GAME') || fileName.toLowerCase().endsWith('.iso')) {
+        return { valid: true, detectedFormat: 'ISO', error: null };
+      }
+      return {
+        valid: false,
+        detectedFormat: 'UNKNOWN',
+        error: 'File ISO9660 valid tetapi bukan disc UMD PSP GAME.',
+      };
+    }
+  }
+
+  return {
+    valid: false,
+    detectedFormat: 'UNKNOWN',
+    error: 'Header file tidak dikenali sebagai ISO9660 PSP, CSO (CISO), PBP, atau ELF yang valid.',
+  };
+}
+
 export function hashAccentHue(input: string): number {
   let hash = 0;
   for (let i = 0; i < input.length; i++) {
@@ -420,17 +533,26 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
   const fallback: PpssppStatus = {
     installed: false,
     coreAvailable: false,
+    coreState: 'CORE NOT AVAILABLE',
     coreMode: 'integrated',
     coreVersion: PPSSPP_PINNED_VERSION,
     loadedAbi: null,
     deviceAbi: null,
     vulkanSupported: false,
     gles3Supported: true,
+    nativeLibLoaded: false,
+    jniFunctionsReady: false,
+    nativeBindingPresent: false,
+    embeddedActivityPresent: false,
+    runtimeAssetsPresent: false,
+    rendererReady: false,
+    audioBackend: 'Auto',
+    technicalError: 'libppsspp_jni.so belum dikompilasi/dikemas ke dalam build ini.',
     license: PPSSPP_LICENSE,
     upstreamRepo: PPSSPP_UPSTREAM_REPO,
     reason: 'native_core_not_bundled',
     packageName: null,
-    edition: 'Core Belum Dikompilasi',
+    edition: 'CORE NOT AVAILABLE',
     versionName: PPSSPP_PINNED_VERSION,
     supportedAbis: [],
     officialSiteUrl: PPSSPP_UPSTREAM_REPO,
@@ -440,9 +562,20 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
     const obj = JSON.parse(rawJson) as Record<string, unknown>;
     const coreAvailable =
       typeof obj.coreAvailable === 'boolean' ? obj.coreAvailable : Boolean(obj.installed);
+    const coreState =
+      obj.coreState === 'CORE READY' || coreAvailable ? 'CORE READY' : 'CORE NOT AVAILABLE';
+    const techErr =
+      typeof obj.technicalError === 'string' && obj.technicalError.trim()
+        ? obj.technicalError
+        : typeof obj.detail === 'string' && obj.detail.trim()
+          ? obj.detail
+          : coreAvailable
+            ? null
+            : fallback.technicalError;
     return {
       installed: Boolean(obj.installed) || coreAvailable,
       coreAvailable,
+      coreState,
       coreMode: obj.coreMode === 'external_legacy' ? 'external_legacy' : 'integrated',
       coreVersion:
         typeof obj.coreVersion === 'string' ? obj.coreVersion : PPSSPP_PINNED_VERSION,
@@ -450,6 +583,14 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
       deviceAbi: typeof obj.deviceAbi === 'string' ? obj.deviceAbi : null,
       vulkanSupported: Boolean(obj.vulkanSupported),
       gles3Supported: obj.gles3Supported !== false,
+      nativeLibLoaded: Boolean(obj.nativeLibLoaded) || coreAvailable,
+      jniFunctionsReady: Boolean(obj.jniFunctionsReady) || coreAvailable,
+      nativeBindingPresent: Boolean(obj.nativeBindingPresent) || coreAvailable,
+      embeddedActivityPresent: Boolean(obj.embeddedActivityPresent),
+      runtimeAssetsPresent: Boolean(obj.runtimeAssetsPresent) || coreAvailable,
+      rendererReady: Boolean(obj.rendererReady) || coreAvailable,
+      audioBackend: typeof obj.audioBackend === 'string' ? obj.audioBackend : 'Auto',
+      technicalError: techErr,
       license: typeof obj.license === 'string' ? obj.license : PPSSPP_LICENSE,
       upstreamRepo:
         typeof obj.upstreamRepo === 'string' ? obj.upstreamRepo : PPSSPP_UPSTREAM_REPO,
@@ -648,26 +789,46 @@ export async function scanBrowserFilesForPspGames(files: FileList | File[]): Pro
     const ext = (file.name.split('.').pop()?.toUpperCase() ?? 'ISO') as PspGameFormat;
     const stem = file.name.replace(/\.[^.]+$/, '');
     let discId = extractPspDiscIdFromText(file.name);
-    if (!discId && ext === 'ISO') {
-      try {
+    let validation: PspGameValidationResult = {
+      valid: false,
+      detectedFormat: 'UNKNOWN',
+      error: 'Header file belum terbaca.',
+    };
+    try {
+      const headerBuf = await file.slice(0, 24).arrayBuffer();
+      const headerBytes = new Uint8Array(headerBuf);
+      let pvdBytes: Uint8Array | null = null;
+      if (ext === 'ISO' && file.size >= 0x8800) {
+        const pvdBuf = await file.slice(0x8000, 0x8030).arrayBuffer();
+        pvdBytes = new Uint8Array(pvdBuf);
+      }
+      validation = validatePspGameBytes(headerBytes, pvdBytes, file.size, file.name);
+      if (!discId && ext === 'ISO' && validation.valid) {
         const slice = await file.slice(0, 131072).arrayBuffer();
         discId = extractPspDiscIdFromBytes(new Uint8Array(slice));
-      } catch {
-        // ignore read errors on unsupported streams
       }
+    } catch {
+      validation = {
+        valid: false,
+        detectedFormat: 'UNKNOWN',
+        error: 'Gagal membaca header file dari browser stream.',
+      };
     }
     const matchedCover = coverMap.get(stem.toLowerCase());
     const coverDataUrl = matchedCover ? await readAsDataUrl(matchedCover) : null;
+    const description = validation.valid
+      ? `Header ${validation.detectedFormat} valid. Untuk bermain penuh, jalankan di APK Android hasil build NEXORA PSP Emulator Build.`
+      : `Validasi gagal: ${validation.error ?? 'Format tidak valid.'}`;
     entries.push({
       id: `local-${Date.now()}-${i}-${stem.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12)}`,
       title: normalizePspGameTitle(file.name),
       gameId: discId,
       fileName: file.name,
       uri: file.name,
-      format: ext,
+      format: validation.valid && validation.detectedFormat !== 'UNKNOWN' ? validation.detectedFormat : ext,
       platform: 'PSP',
       sizeBytes: file.size,
-      description: `File lokal ${ext} terdeteksi melalui browser scanner. Untuk bermain penuh, pindai dari APK Android dengan PPSSPP resmi.`,
+      description,
       coverDataUrl,
       accentHue: hashAccentHue(file.name),
       isFavorite: false,

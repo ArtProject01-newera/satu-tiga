@@ -443,8 +443,9 @@ export function PlaystationHubApp({
           } else {
             setTab('settings');
             notify(
-              'Core Native Belum Tersedia',
+              'CORE NOT AVAILABLE',
               res.message ||
+                ppssppStatus.technicalError ||
                 'Jalankan workflow GitHub Actions "NEXORA PSP Emulator Build" untuk mengompilasi libppsspp_jni.so.'
             );
           }
@@ -456,8 +457,9 @@ export function PlaystationHubApp({
       setLaunchingGame(null);
       setTab('settings');
       notify(
-        'Pratinjau Web',
-        `Peluncuran "${game.title}" membutuhkan APK Android hasil build GitHub Actions 'NEXORA PSP Emulator Build' dengan libppsspp_jni.so. Tidak ada emulator palsu yang dijalankan di WebView.`
+        'CORE NOT AVAILABLE',
+        ppssppStatus.technicalError ||
+          `Peluncuran "${game.title}" membutuhkan APK Android hasil build GitHub Actions 'NEXORA PSP Emulator Build' dengan libppsspp_jni.so. Tidak ada emulator palsu yang dijalankan di WebView.`
       );
     }, 500);
   };
@@ -904,8 +906,8 @@ export function PlaystationHubApp({
                       }`}
                     >
                       {ppssppStatus.coreAvailable
-                        ? `Core ${ppssppStatus.loadedAbi ?? ppssppStatus.coreVersion}`
-                        : 'Core CI Pending'}
+                        ? `${ppssppStatus.coreState} (${ppssppStatus.loadedAbi ?? ppssppStatus.coreVersion})`
+                        : ppssppStatus.coreState}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[11px] text-slate-300">

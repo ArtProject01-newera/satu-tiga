@@ -163,7 +163,7 @@ export interface DesktopSettings {
 export interface SourceFileEntry {
   path: string;
   module: string;
-  language: 'kotlin' | 'cpp' | 'cmake' | 'xml' | 'yaml' | 'markdown' | 'properties' | 'toml' | 'gradle' | 'bash' | 'json';
+  language: 'kotlin' | 'java' | 'cpp' | 'cmake' | 'xml' | 'yaml' | 'markdown' | 'properties' | 'toml' | 'gradle' | 'bash' | 'json';
   description: string;
   content: string;
 }

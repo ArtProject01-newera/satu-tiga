@@ -219,6 +219,7 @@ set -euo pipefail
 APK="\${1:-}"
 REQUIRE_RELEASE_SIGNATURE="\${2:-false}"
 EXPECTED_ABI="\${3:-arm64-v8a}"
+REQUIRE_PSP_CORE="\${4:-false}"
 
 if [ -z "$APK" ] || [ ! -f "$APK" ]; then
   echo "ERROR: Berkas APK tidak ditemukan: $APK" >&2
@@ -230,7 +231,7 @@ if [ "$EXPECTED_ABI" != "arm64-v8a" ] && [ "$EXPECTED_ABI" != "armeabi-v7a" ]; t
   exit 1
 fi
 
-echo "==> Memvalidasi APK: $APK (expected ABI: $EXPECTED_ABI)"
+echo "==> Memvalidasi APK: $APK (expected ABI: $EXPECTED_ABI, require PSP core: $REQUIRE_PSP_CORE)"
 ABIS=$(unzip -Z1 "$APK" "lib/*" 2>/dev/null | cut -d/ -f2 | sort -u || true)
 echo "ABI native terdeteksi: \${ABIS:-<none>}"
 
@@ -253,6 +254,21 @@ fi
 if ! grep -qx "lib/$EXPECTED_ABI/libc++_shared.so" <<< "$SO_LIST"; then
   echo "ERROR: lib/$EXPECTED_ABI/libc++_shared.so tidak ditemukan di APK!" >&2
   exit 1
+fi
+if [ "$REQUIRE_PSP_CORE" = "true" ]; then
+  if ! grep -qx "lib/$EXPECTED_ABI/libppsspp_jni.so" <<< "$SO_LIST"; then
+    echo "ERROR: lib/$EXPECTED_ABI/libppsspp_jni.so tidak ditemukan di APK PSP!" >&2
+    exit 1
+  fi
+  PSP_ASSETS=$(unzip -Z1 "$APK" "assets/ppsspp/*" 2>/dev/null || true)
+  if [ -z "$PSP_ASSETS" ]; then
+    echo "ERROR: Direktori assets/ppsspp/ kosong atau hilang di APK PSP!" >&2
+    exit 1
+  fi
+  if ! grep -qx "assets/ppsspp/LICENSE.TXT" <<< "$PSP_ASSETS"; then
+    echo "ERROR: assets/ppsspp/LICENSE.TXT (GPL-2.0-or-later) hilang di APK PSP!" >&2
+    exit 1
+  fi
 fi
 
 READELF_BIN=""

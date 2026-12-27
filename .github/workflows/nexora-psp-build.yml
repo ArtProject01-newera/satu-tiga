@@ -166,12 +166,18 @@ jobs:
           cp "$DEBUG_ARM32" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit-debug.apk"
           unzip -Z1 "$DEBUG_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
           unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+          unzip -Z1 "$DEBUG_ARM64" "assets/ppsspp/LICENSE.TXT" | grep -q "LICENSE.TXT"
+          unzip -Z1 "$DEBUG_ARM32" "assets/ppsspp/LICENSE.TXT" | grep -q "LICENSE.TXT"
           if unzip -Z1 "$DEBUG_ARM32" "lib/arm64-v8a/*" | grep -q .; then
             echo "ERROR: Contaminasi arm64-v8a ditemukan di APK ARMv7!" >&2
             exit 1
           fi
-          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM64" false "arm64-v8a" | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-arm64.txt"
-          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM32" false "armeabi-v7a" | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-armv7.txt"
+          if unzip -Z1 "$DEBUG_ARM64" "lib/armeabi-v7a/*" | grep -q .; then
+            echo "ERROR: Contaminasi armeabi-v7a ditemukan di APK ARM64!" >&2
+            exit 1
+          fi
+          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM64" false "arm64-v8a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-arm64.txt"
+          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM32" false "armeabi-v7a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-armv7.txt"
 
       - name: Decode Release Keystore from GitHub Secrets (if configured)
         id: keystore
@@ -224,8 +230,10 @@ jobs:
           cp "$REL_ARM32" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit.apk"
           unzip -Z1 "$REL_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
           unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
-          bash scripts/verify_apk_arm64.sh "$REL_ARM64" true "arm64-v8a" | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-arm64.txt"
-          bash scripts/verify_apk_arm64.sh "$REL_ARM32" true "armeabi-v7a" | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-armv7.txt"
+          unzip -Z1 "$REL_ARM64" "assets/ppsspp/LICENSE.TXT" | grep -q "LICENSE.TXT"
+          unzip -Z1 "$REL_ARM32" "assets/ppsspp/LICENSE.TXT" | grep -q "LICENSE.TXT"
+          bash scripts/verify_apk_arm64.sh "$REL_ARM64" true "arm64-v8a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-arm64.txt"
+          bash scripts/verify_apk_arm64.sh "$REL_ARM32" true "armeabi-v7a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-armv7.txt"
 
       - name: Securely delete temporary keystore
         if: always()
