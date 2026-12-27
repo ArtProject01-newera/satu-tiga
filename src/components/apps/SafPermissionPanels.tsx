@@ -635,15 +635,15 @@ export function SafPermissionManagerPanel({
             </dd>
           </div>
           <div className="flex justify-between items-center gap-2">
-            <dt className="text-slate-500 dark:text-slate-400">MANAGE_EXTERNAL_STORAGE</dt>
-            <dd className="font-medium text-blue-600 dark:text-sky-300">
-              Opsional via Pengaturan (Akses semua file)
+            <dt className="text-slate-500 dark:text-slate-400">Izin Akses Semua File</dt>
+            <dd className="font-medium text-emerald-600 dark:text-emerald-400">
+              Tidak digunakan (dihapus)
             </dd>
           </div>
           <div className="flex justify-between gap-2">
             <dt className="text-slate-500 dark:text-slate-400">Mekanisme Utama</dt>
             <dd className="font-mono text-slate-800 dark:text-slate-100">
-              Akses Semua File / SAF / MediaStore
+              SAF / MediaStore / Private Storage
             </dd>
           </div>
         </dl>

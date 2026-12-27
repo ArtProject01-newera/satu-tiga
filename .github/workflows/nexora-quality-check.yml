@@ -113,7 +113,7 @@ jobs:
           ns = "{http://schemas.android.com/apk/res/android}"
           perms = [p.attrib.get(ns + "name", "") for p in root.findall("uses-permission")]
           print("Permissions:", perms)
-          forbidden = {"android.permission.ACCESS_SUPERUSER", "android.permission.WRITE_EXTERNAL_STORAGE"}
+          forbidden = {"android.permission.ACCESS_SUPERUSER", "android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.MANAGE_EXTERNAL_STORAGE"}
           bad = [p for p in perms if p in forbidden]
           if bad:
               raise SystemExit(f"ERROR: Forbidden permissions detected: {bad}")

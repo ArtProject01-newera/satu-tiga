@@ -838,7 +838,7 @@ class SafFileManager(private val context: Context) {
 
     /**
      * Opens Android 10–15+ SAF picker defaulting to Downloads (API 26+) for Windows packages
-     * (.exe, .msi, .zip, .bat, .cmd) without requiring MANAGE_EXTERNAL_STORAGE.
+     * (.exe, .msi, .zip, .bat, .cmd) via official Storage Access Framework (zero special permissions).
      * Uses "*\/*" as primary type because Android document providers often report generic MIME
      * types for .exe/.msi files.
      */

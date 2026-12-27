@@ -79,9 +79,6 @@ import {
   saveWebPersistedFolderRecord,
   shouldShowSafFirstLaunchScreen,
   toggleFavoritePath,
-  getAllFilesAccessStatusViaBridge,
-  openAllFilesAccessSettingsViaBridge,
-  type AllFilesAccessStatus,
   type MediaPermissionStatus,
   type RecentFileRecord,
   type SafClipboardItem,
@@ -89,7 +86,6 @@ import {
   type SafOnboardingState,
   type StorageMediaEntry,
 } from '../../utils/safStorageManager';
-import { AllFilesBrowserView } from './AllFilesBrowserView';
 import {
   defaultAlternativesForBlockCode,
   defaultMessageForBlockCode,
@@ -352,16 +348,6 @@ export function SafExplorerTab({
   const [mediaStatus, setMediaStatus] = useState<MediaPermissionStatus | null>(() =>
     getMediaPermissionStatusViaBridge()
   );
-  const [allFilesStatus, setAllFilesStatus] = useState<AllFilesAccessStatus>(() =>
-    getAllFilesAccessStatusViaBridge()
-  );
-  const [deviceBrowserPath, setDeviceBrowserPath] = useState<string | null>(null);
-
-  useEffect(() => {
-    const syncAllFiles = () => setAllFilesStatus(getAllFilesAccessStatusViaBridge());
-    window.addEventListener('nexora:all-files-event', syncAllFiles as EventListener);
-    return () => window.removeEventListener('nexora:all-files-event', syncAllFiles as EventListener);
-  }, []);
 
   const dirInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
@@ -1622,7 +1608,6 @@ export function SafExplorerTab({
     setConfirmBatchDelete(false);
 
     if (section === 'permissions') {
-      setDeviceBrowserPath(null);
       refreshPermissionRecords();
       setView('permissions');
       return;
@@ -1630,34 +1615,21 @@ export function SafExplorerTab({
 
     setView('explorer');
 
-    if (section === 'all_files') {
-      setAllFilesStatus(getAllFilesAccessStatusViaBridge());
-      setDeviceBrowserPath('');
+    if (section === 'imported') {
+      const res = listAppPrivateStorageViaBridge('files', 'windows_staged', '', 'date', false);
+      if (res.ok && res.data) {
+        applyMediaEntries('Imported Files (App Storage)', res.data);
+        setStatusNotice(`Menampilkan ${res.data.length} file impor di penyimpanan privat.`);
+      } else {
+        applyMediaEntries('Imported Files (App Storage)', []);
+        setStatusNotice(
+          fullSafCaps.hasNativeBridge
+            ? 'Belum ada file impor di penyimpanan privat aplikasi.'
+            : 'Daftar file impor native tersedia di APK Android. Gunakan Pilih File untuk mengimpor.'
+        );
+      }
       return;
     }
-
-    if (
-      allFilesStatus.granted &&
-      (section === 'internal' ||
-        section === 'downloads' ||
-        section === 'documents' ||
-        section === 'pictures' ||
-        section === 'videos' ||
-        section === 'music')
-    ) {
-      const map: Record<string, string> = {
-        internal: '',
-        downloads: 'Download',
-        documents: 'Documents',
-        pictures: 'Pictures',
-        videos: 'Movies',
-        music: 'Music',
-      };
-      setDeviceBrowserPath(map[section] ?? '');
-      return;
-    }
-
-    setDeviceBrowserPath(null);
 
     if (section === 'home') {
       setRootLabel(null);
@@ -2035,7 +2007,6 @@ export function SafExplorerTab({
                 : 'Belum ada folder SAF'
         }
         hasRevoked={overallStatus === 'revoked'}
-        allFilesGranted={allFilesStatus.granted}
         onSelectSection={handleSelectSidebarSection}
       />
 
@@ -2094,15 +2065,6 @@ export function SafExplorerTab({
             setStatusNotice('Status izin penyimpanan diperbarui.');
           }}
         />
-      ) : deviceBrowserPath !== null ? (
-        <AllFilesBrowserView
-          initialPath={deviceBrowserPath}
-          onBack={() => {
-            setDeviceBrowserPath(null);
-            setSidebarSection('home');
-          }}
-          onStatusChange={setAllFilesStatus}
-        />
       ) : showFirstLaunch ? (
         <SafFirstLaunchPermissionView
           hasRevokedRecord={grantedRecords.some((r) => !r.accessible)}
@@ -2119,20 +2081,6 @@ export function SafExplorerTab({
           recentFiles={recentFiles}
           favorites={favorites}
           isNativeAndroid={fullSafCaps.hasNativeBridge}
-          allFilesGranted={allFilesStatus.granted}
-          onOpenAllFiles={() => {
-            setAllFilesStatus(getAllFilesAccessStatusViaBridge());
-            setSidebarSection('all_files');
-            setDeviceBrowserPath('');
-          }}
-          onOpenAllFilesSettings={() => {
-            const opened = openAllFilesAccessSettingsViaBridge();
-            setStatusNotice(
-              opened
-                ? 'Membuka Pengaturan Android → Akses semua file. Aktifkan NEXORA lalu kembali.'
-                : 'Buka di APK Android untuk mengakses Pengaturan Akses semua file.'
-            );
-          }}
           onOpenLocation={(locId) => {
             if (
               locId === 'internal' ||

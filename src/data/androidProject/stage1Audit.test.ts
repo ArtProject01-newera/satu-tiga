@@ -1657,14 +1657,34 @@ test('Android SAF file access permission fix enforces ACTION_OPEN_DOCUMENT, Cont
 
   const manifest = findSourceFileByPath('app/src/main/AndroidManifest.xml')!;
   assert.ok(!manifest.content.includes('WRITE_EXTERNAL_STORAGE'), 'Manifest must not request WRITE_EXTERNAL_STORAGE');
-  assert.ok(manifest.content.includes('android.permission.MANAGE_EXTERNAL_STORAGE'), 'Manifest must declare MANAGE_EXTERNAL_STORAGE so NEXORA appears in Android All files access Settings');
-  assert.ok(manifest.content.includes('tools:ignore="ScopedStorage"'), 'MANAGE_EXTERNAL_STORAGE must include tools:ignore="ScopedStorage"');
-  const allFilesKt = findSourceFileByPath('core/system/src/main/java/com/nexora/system/files/AllFilesStorageManager.kt');
-  assert.ok(allFilesKt, 'AllFilesStorageManager.kt must exist');
-  assert.ok(allFilesKt!.content.includes('Environment.isExternalStorageManager()'));
-  assert.ok(allFilesKt!.content.includes('ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION'));
-  assert.ok(allFilesKt!.content.includes('ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION'));
-  assert.ok(allFilesKt!.content.includes('canonicalFile'));
+  assert.ok(!manifest.content.includes('MANAGE_EXTERNAL_STORAGE'), 'Manifest must NOT declare MANAGE_EXTERNAL_STORAGE');
+  assert.ok(!manifest.content.includes('tools:ignore="ScopedStorage"'), 'Manifest must NOT suppress ScopedStorage warnings');
+  assert.equal(
+    findSourceFileByPath('core/system/src/main/java/com/nexora/system/files/AllFilesStorageManager.kt'),
+    undefined,
+    'AllFilesStorageManager.kt must be removed'
+  );
+  for (const file of ALL_ANDROID_SOURCE_FILES) {
+    if (file.path.endsWith('nexora-quality-check.yml')) continue;
+    assert.ok(
+      !file.content.includes('Environment.isExternalStorageManager'),
+      `${file.path} must not call Environment.isExternalStorageManager()`
+    );
+    assert.ok(
+      !file.content.includes('ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION'),
+      `${file.path} must not reference ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION`
+    );
+    assert.ok(
+      !file.content.includes('ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION'),
+      `${file.path} must not reference ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION`
+    );
+    if (file.path.endsWith('.xml') || file.path.endsWith('.kt') || file.path.endsWith('.java')) {
+      assert.ok(
+        !file.content.includes('android.permission.MANAGE_EXTERNAL_STORAGE'),
+        `${file.path} must not reference android.permission.MANAGE_EXTERNAL_STORAGE`
+      );
+    }
+  }
 
   const launcherKt = findSourceFileByPath('runtime/builtin/src/main/java/com/nexora/runtime/builtin/WindowsExeLauncher.kt')!;
   assert.ok(launcherKt.content.includes('INSUFFICIENT_STORAGE'));

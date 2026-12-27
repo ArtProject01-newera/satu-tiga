@@ -85,15 +85,6 @@ export interface NexoraAndroidBridge {
   storageGetUsageJson?: () => string;
   storageGetDetailedPermissionsJson?: () => string;
   storageDeleteMediaUriJson?: (uri: string) => string;
-  // Optional user-enabled All Files Access ("Akses semua file" in Android 11+ Settings)
-  storageGetAllFilesStatusJson?: () => string;
-  storageOpenAllFilesSettings?: () => boolean;
-  storageListDeviceFilesJson?: (relativePath: string, query: string, sortBy: string, ascending: boolean) => string;
-  storageReadDeviceTextJson?: (relativePath: string) => string;
-  storageCreateDeviceFolderJson?: (parentRelPath: string, name: string) => string;
-  storageRenameDeviceEntryJson?: (relativePath: string, newName: string) => string;
-  storageDeleteDeviceEntryJson?: (relativePath: string) => string;
-  storageGetDeviceUsageJson?: () => string;
   getInstalledAndroidAppsJson?: () => string;
   getAndroidStorageSummaryJson?: () => string;
   openAndroidAppSettings?: (packageName: string) => boolean;

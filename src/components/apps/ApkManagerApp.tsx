@@ -418,10 +418,10 @@ export function ApkManagerApp({
           </div>
           <div className="px-4 py-2.5 flex flex-wrap justify-between gap-2">
             <span className="font-mono text-slate-800 dark:text-slate-200">
-              MANAGE_EXTERNAL_STORAGE
+              Izin Akses Semua File
             </span>
             <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-              Tidak digunakan (SAF)
+              Dihapus (SAF saja)
             </span>
           </div>
           <div className="px-4 py-2.5 flex flex-wrap justify-between gap-2">

@@ -6,7 +6,7 @@
  * operations across native Android APK (ARMv7 & ARM64) and Web Preview.
  *
  * Never uses direct /storage/emulated/0 filesystem paths for protected folders
- * and never requests MANAGE_EXTERNAL_STORAGE.
+ * and uses strictly scoped Android Storage Access Framework (SAF) & app-private storage.
  */
 
 import type { NexoraAndroidBridge } from './applicationLaunchManager';
@@ -832,7 +832,7 @@ export const SAF_ANDROID_COMPATIBILITY_INFO = {
   note:
     'Izin penyimpanan dikelola sepenuhnya oleh Android Storage Access Framework (SAF), MediaStore API, dan App Private Storage — berjalan identik di ARMv7 (armeabi-v7a) maupun ARM64 (arm64-v8a).',
   specialAccessNote:
-    'Folder terproteksi seperti Android/data dan Android/obb dibatasi oleh OS Android 11+ untuk privasi aplikasi lain. NEXORA tidak meminta MANAGE_EXTERNAL_STORAGE secara otomatis dan hanya menampilkan lokasi yang benar-benar dapat diakses.',
+    'Folder terproteksi seperti Android/data dan Android/obb dibatasi oleh OS Android 11+ untuk privasi aplikasi lain. NEXORA tidak mendeklarasikan maupun meminta izin akses semua file, dan hanya mengakses penyimpanan privat aplikasi serta folder/file yang Anda izinkan melalui SAF atau MediaStore.',
 } as const;
 
 export type StorageBackendKind = 'saf' | 'mediastore' | 'app_private';
@@ -1060,11 +1060,11 @@ export function getStorageLocationsReport(
     restrictedPaths: [
       {
         path: 'Android/data',
-        reason: 'Dibatasi oleh Android 11+ Scoped Storage. NEXORA tidak meminta MANAGE_EXTERNAL_STORAGE.',
+        reason: 'Dibatasi oleh Android 11+ Scoped Storage. NEXORA hanya mengakses folder yang diizinkan pengguna via SAF.',
       },
       {
         path: 'Android/obb',
-        reason: 'Dibatasi oleh Android 11+ Scoped Storage. NEXORA tidak meminta MANAGE_EXTERNAL_STORAGE.',
+        reason: 'Dibatasi oleh Android 11+ Scoped Storage. NEXORA hanya mengakses folder yang diizinkan pengguna via SAF.',
       },
     ],
     usage: getStorageUsageViaBridge(),
@@ -1351,251 +1351,3 @@ export function isFavoritePath(pathOrUri: string, favorites?: string[]): boolean
   const list = favorites ?? loadFavoritePaths();
   return list.includes(pathOrUri);
 }
-
-// --- Android 11+ All Files Access ("Akses semua file" / MANAGE_EXTERNAL_STORAGE) ---
-
-export interface AllFilesAccessStatus {
-  supported: boolean;
-  granted: boolean;
-  apiLevel: number;
-  rootPath: string;
-  canOpenSettings: boolean;
-  message: string;
-}
-
-export interface DeviceFileEntry {
-  id: string;
-  name: string;
-  relativePath: string;
-  path: string;
-  isDirectory: boolean;
-  sizeBytes: number;
-  lastModified: number;
-  extension: string;
-  mimeType: string;
-  source: 'all_files';
-  isReadable: boolean;
-  isWritable: boolean;
-}
-
-export interface DeviceDirectoryListing {
-  ok: boolean;
-  path: string;
-  parentPath: string;
-  rootPath: string;
-  totalCount: number;
-  entries: DeviceFileEntry[];
-  errorCode?: SafErrorCode;
-  message?: string;
-}
-
-export function getAllFilesAccessStatusViaBridge(): AllFilesAccessStatus {
-  const bridge = getBridge();
-  if (!bridge?.storageGetAllFilesStatusJson) {
-    return {
-      supported: false,
-      granted: false,
-      apiLevel: 0,
-      rootPath: '',
-      canOpenSettings: false,
-      message: 'Berjalan di pratinjau web. Di APK Android, aktifkan NEXORA di Pengaturan → Akses semua file untuk membaca file HP.',
-    };
-  }
-  try {
-    const parsed = JSON.parse(bridge.storageGetAllFilesStatusJson());
-    return {
-      supported: Boolean(parsed.supported),
-      granted: Boolean(parsed.granted),
-      apiLevel: Number(parsed.apiLevel || 0),
-      rootPath: String(parsed.rootPath || ''),
-      canOpenSettings: Boolean(parsed.canOpenSettings),
-      message: String(parsed.message || ''),
-    };
-  } catch {
-    return {
-      supported: false,
-      granted: false,
-      apiLevel: 0,
-      rootPath: '',
-      canOpenSettings: false,
-      message: 'Gagal memeriksa status Akses semua file.',
-    };
-  }
-}
-
-export function openAllFilesAccessSettingsViaBridge(): boolean {
-  const bridge = getBridge();
-  if (!bridge?.storageOpenAllFilesSettings) return false;
-  try {
-    return Boolean(bridge.storageOpenAllFilesSettings());
-  } catch {
-    return false;
-  }
-}
-
-export function listDeviceFilesViaBridge(
-  relativePath = '',
-  query = '',
-  sortBy: 'name' | 'size' | 'date' = 'name',
-  ascending = true
-): DeviceDirectoryListing {
-  const bridge = getBridge();
-  if (!bridge?.storageListDeviceFilesJson) {
-    return {
-      ok: false,
-      path: relativePath,
-      parentPath: '',
-      rootPath: '',
-      totalCount: 0,
-      entries: [],
-      errorCode: 'UNSUPPORTED',
-      message: 'Bridge Akses semua file hanya tersedia di aplikasi Android NEXORA.',
-    };
-  }
-  try {
-    const parsed = JSON.parse(bridge.storageListDeviceFilesJson(relativePath, query, sortBy, ascending));
-    return {
-      ok: Boolean(parsed.ok),
-      path: String(parsed.path ?? relativePath),
-      parentPath: String(parsed.parentPath ?? ''),
-      rootPath: String(parsed.rootPath ?? ''),
-      totalCount: Number(parsed.totalCount ?? 0),
-      entries: Array.isArray(parsed.entries) ? parsed.entries : [],
-      errorCode: parsed.errorCode,
-      message: parsed.message ? String(parsed.message) : undefined,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      path: relativePath,
-      parentPath: '',
-      rootPath: '',
-      totalCount: 0,
-      entries: [],
-      errorCode: 'READ_FAILED',
-      message: err instanceof Error ? err.message : 'Gagal membaca folder perangkat.',
-    };
-  }
-}
-
-export function readDeviceTextViaBridge(
-  relativePath: string
-): SafOperationResult<{ name: string; content: string; sizeBytes: number; truncated: boolean }> {
-  const bridge = getBridge();
-  if (!bridge?.storageReadDeviceTextJson) {
-    return { ok: false, errorCode: 'UNSUPPORTED', message: 'Bridge Akses semua file tidak tersedia.' };
-  }
-  try {
-    const parsed = JSON.parse(bridge.storageReadDeviceTextJson(relativePath));
-    if (!parsed.ok) {
-      return {
-        ok: false,
-        errorCode: parsed.errorCode || 'READ_FAILED',
-        message: String(parsed.message || 'Gagal membaca file.'),
-      };
-    }
-    return {
-      ok: true,
-      message: 'File berhasil dibaca.',
-      data: {
-        name: String(parsed.name || ''),
-        content: String(parsed.content || ''),
-        sizeBytes: Number(parsed.sizeBytes || 0),
-        truncated: Boolean(parsed.truncated),
-      },
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      errorCode: 'READ_FAILED',
-      message: err instanceof Error ? err.message : 'Gagal membaca file.',
-    };
-  }
-}
-
-export function createDeviceFolderViaBridge(
-  parentRelPath: string,
-  name: string
-): SafOperationResult<{ relativePath: string; name: string }> {
-  const bridge = getBridge();
-  if (!bridge?.storageCreateDeviceFolderJson) {
-    return { ok: false, errorCode: 'UNSUPPORTED', message: 'Bridge Akses semua file tidak tersedia.' };
-  }
-  try {
-    const parsed = JSON.parse(bridge.storageCreateDeviceFolderJson(parentRelPath, name));
-    if (!parsed.ok) {
-      return { ok: false, errorCode: parsed.errorCode || 'WRITE_FAILED', message: String(parsed.message || 'Gagal membuat folder.') };
-    }
-    return {
-      ok: true,
-      message: `Folder "${parsed.name}" berhasil dibuat.`,
-      data: { relativePath: String(parsed.relativePath || ''), name: String(parsed.name || name) },
-    };
-  } catch (err) {
-    return { ok: false, errorCode: 'WRITE_FAILED', message: err instanceof Error ? err.message : 'Gagal membuat folder.' };
-  }
-}
-
-export function renameDeviceEntryViaBridge(
-  relativePath: string,
-  newName: string
-): SafOperationResult<{ relativePath: string; name: string }> {
-  const bridge = getBridge();
-  if (!bridge?.storageRenameDeviceEntryJson) {
-    return { ok: false, errorCode: 'UNSUPPORTED', message: 'Bridge Akses semua file tidak tersedia.' };
-  }
-  try {
-    const parsed = JSON.parse(bridge.storageRenameDeviceEntryJson(relativePath, newName));
-    if (!parsed.ok) {
-      return { ok: false, errorCode: parsed.errorCode || 'WRITE_FAILED', message: String(parsed.message || 'Gagal mengganti nama.') };
-    }
-    return {
-      ok: true,
-      message: `Berhasil diubah menjadi "${parsed.name}".`,
-      data: { relativePath: String(parsed.relativePath || ''), name: String(parsed.name || newName) },
-    };
-  } catch (err) {
-    return { ok: false, errorCode: 'WRITE_FAILED', message: err instanceof Error ? err.message : 'Gagal mengganti nama.' };
-  }
-}
-
-export function deleteDeviceEntryViaBridge(relativePath: string): SafOperationResult {
-  const bridge = getBridge();
-  if (!bridge?.storageDeleteDeviceEntryJson) {
-    return { ok: false, errorCode: 'UNSUPPORTED', message: 'Bridge Akses semua file tidak tersedia.' };
-  }
-  try {
-    const parsed = JSON.parse(bridge.storageDeleteDeviceEntryJson(relativePath));
-    if (!parsed.ok) {
-      return { ok: false, errorCode: parsed.errorCode || 'WRITE_FAILED', message: String(parsed.message || 'Gagal menghapus item.') };
-    }
-    return { ok: true, message: 'Item berhasil dihapus.' };
-  } catch (err) {
-    return { ok: false, errorCode: 'WRITE_FAILED', message: err instanceof Error ? err.message : 'Gagal menghapus item.' };
-  }
-}
-
-export function getDeviceStorageUsageViaBridge(): StorageUsageSummary | null {
-  const bridge = getBridge();
-  if (!bridge?.storageGetDeviceUsageJson) return null;
-  try {
-    const parsed = JSON.parse(bridge.storageGetDeviceUsageJson());
-    const totalBytes = Number(parsed.totalBytes || 0);
-    const availableBytes = Number(parsed.availableBytes || 0);
-    const usedBytes = Number(parsed.usedBytes || Math.max(0, totalBytes - availableBytes));
-    return {
-      totalBytes,
-      availableBytes,
-      usedBytes,
-      appFilesBytes: 0,
-      appCacheBytes: 0,
-      appConfigBytes: 0,
-      appTempBytes: 0,
-      checkedAtMs: Date.now(),
-    };
-  } catch {
-    return null;
-  }
-}
-
-

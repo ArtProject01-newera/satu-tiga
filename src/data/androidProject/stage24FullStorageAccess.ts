@@ -570,15 +570,14 @@ import java.io.File
 
 /**
  * Single source of truth for accessible storage locations on Android 10–15+.
- * - Supports optional user-enabled All Files Access (MANAGE_EXTERNAL_STORAGE) opened from Android Settings.
- * - Keeps SAF, MediaStore, and App Private Storage working seamlessly when All Files Access is off.
+ * Strictly Scoped Storage compliant: uses ONLY Android Storage Access Framework (SAF),
+ * MediaStore API, and App Private Storage. Never requests or uses MANAGE_EXTERNAL_STORAGE.
  */
 class StorageLocationsRepository(
     private val context: Context,
     private val safFileManager: SafFileManager,
     private val mediaStoreManager: MediaStoreManager,
     private val appPrivateStorageManager: AppPrivateStorageManager,
-    private val allFilesStorageManager: AllFilesStorageManager? = null,
 ) {
 
     private data class FolderSnapshot(
@@ -642,41 +641,30 @@ class StorageLocationsRepository(
         val internalSaf = findSafMatch { it.uri.endsWith("primary%3A") || it.uri.endsWith("primary:") }
         val androidMediaSaf = findSafMatch { it.uri.contains("Android%2Fmedia", true) || it.uri.contains("Android/media", true) }
 
-        val allFilesGranted = allFilesStorageManager?.hasAllFilesAccess() == true
-
         locations.put(
             JSONObject()
                 .put("id", "internal")
-                .put("label", "Internal Storage")
-                .put("backend", if (allFilesGranted) "all_files" else "saf")
-                .put("accessible", allFilesGranted || internalSaf?.accessible == true)
-                .put("requiresPermission", !allFilesGranted && internalSaf?.accessible != true)
+                .put("label", "Internal Storage (SAF)")
+                .put("backend", "saf")
+                .put("accessible", internalSaf?.accessible == true)
+                .put("requiresPermission", internalSaf?.accessible != true)
                 .put("relativePath", "")
                 .put("uri", internalSaf?.uri ?: "")
-                .put("statusNote", when {
-                    allFilesGranted -> "Akses semua file aktif"
-                    internalSaf?.accessible == true -> "Terhubung via SAF"
-                    else -> "Aktifkan Akses semua file di Pengaturan atau pilih via SAF"
-                })
+                .put("statusNote", if (internalSaf?.accessible == true) "Terhubung via SAF" else "Pilih folder melalui pemilih Android SAF")
         )
 
         locations.put(
             JSONObject()
                 .put("id", "downloads")
                 .put("label", "Downloads")
-                .put("backend", when {
-                    allFilesGranted -> "all_files"
-                    downloadsSaf?.accessible == true -> "saf"
-                    else -> "mediastore"
-                })
-                .put("accessible", allFilesGranted || downloadsSaf?.accessible == true || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                .put("backend", if (downloadsSaf?.accessible == true) "saf" else "mediastore")
+                .put("accessible", downloadsSaf?.accessible == true || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
                 .put("requiresPermission", false)
                 .put("relativePath", "Download")
                 .put("uri", downloadsSaf?.uri ?: "")
                 .put("statusNote", when {
-                    allFilesGranted -> "Akses semua file aktif"
                     downloadsSaf?.accessible == true -> "SAF permanen aktif"
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> "Tersedia via MediaStore Downloads"
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> "Tersedia via MediaStore Downloads / SAF"
                     else -> "Pilih folder Downloads via SAF"
                 })
         )
@@ -685,98 +673,70 @@ class StorageLocationsRepository(
             JSONObject()
                 .put("id", "documents")
                 .put("label", "Documents")
-                .put("backend", if (allFilesGranted) "all_files" else "saf")
-                .put("accessible", allFilesGranted || documentsSaf?.accessible == true)
-                .put("requiresPermission", !allFilesGranted && documentsSaf?.accessible != true)
+                .put("backend", "saf")
+                .put("accessible", documentsSaf?.accessible == true)
+                .put("requiresPermission", documentsSaf?.accessible != true)
                 .put("relativePath", "Documents")
                 .put("uri", documentsSaf?.uri ?: "")
-                .put("statusNote", when {
-                    allFilesGranted -> "Akses semua file aktif"
-                    documentsSaf?.accessible == true -> "Terhubung via SAF"
-                    else -> "Aktifkan Akses semua file atau pilih via SAF"
-                })
+                .put("statusNote", if (documentsSaf?.accessible == true) "Terhubung via SAF" else "Pilih folder Documents via SAF")
         )
 
         locations.put(
             JSONObject()
                 .put("id", "pictures")
                 .put("label", "Pictures")
-                .put("backend", if (allFilesGranted) "all_files" else "mediastore")
-                .put("accessible", allFilesGranted || mediaStoreManager.hasImagePermission())
-                .put("requiresPermission", !allFilesGranted && !mediaStoreManager.hasImagePermission())
+                .put("backend", "mediastore")
+                .put("accessible", mediaStoreManager.hasImagePermission())
+                .put("requiresPermission", !mediaStoreManager.hasImagePermission())
                 .put("relativePath", "Pictures")
-                .put("statusNote", when {
-                    allFilesGranted -> "Akses semua file aktif"
-                    mediaStoreManager.hasImagePermission() -> "Akses MediaStore aktif"
-                    else -> "Izin Baca Gambar diperlukan"
-                })
+                .put("statusNote", if (mediaStoreManager.hasImagePermission()) "Akses MediaStore aktif" else "Izin Baca Gambar diperlukan")
         )
 
         locations.put(
             JSONObject()
                 .put("id", "movies")
                 .put("label", "Movies / Videos")
-                .put("backend", if (allFilesGranted) "all_files" else "mediastore")
-                .put("accessible", allFilesGranted || mediaStoreManager.hasVideoPermission())
-                .put("requiresPermission", !allFilesGranted && !mediaStoreManager.hasVideoPermission())
+                .put("backend", "mediastore")
+                .put("accessible", mediaStoreManager.hasVideoPermission())
+                .put("requiresPermission", !mediaStoreManager.hasVideoPermission())
                 .put("relativePath", "Movies")
-                .put("statusNote", when {
-                    allFilesGranted -> "Akses semua file aktif"
-                    mediaStoreManager.hasVideoPermission() -> "Akses MediaStore aktif"
-                    else -> "Izin Baca Video diperlukan"
-                })
+                .put("statusNote", if (mediaStoreManager.hasVideoPermission()) "Akses MediaStore aktif" else "Izin Baca Video diperlukan")
         )
 
         locations.put(
             JSONObject()
                 .put("id", "music")
                 .put("label", "Music / Audio")
-                .put("backend", if (allFilesGranted) "all_files" else "mediastore")
-                .put("accessible", allFilesGranted || mediaStoreManager.hasAudioPermission())
-                .put("requiresPermission", !allFilesGranted && !mediaStoreManager.hasAudioPermission())
+                .put("backend", "mediastore")
+                .put("accessible", mediaStoreManager.hasAudioPermission())
+                .put("requiresPermission", !mediaStoreManager.hasAudioPermission())
                 .put("relativePath", "Music")
-                .put("statusNote", when {
-                    allFilesGranted -> "Akses semua file aktif"
-                    mediaStoreManager.hasAudioPermission() -> "Akses MediaStore aktif"
-                    else -> "Izin Baca Audio diperlukan"
-                })
+                .put("statusNote", if (mediaStoreManager.hasAudioPermission()) "Akses MediaStore aktif" else "Izin Baca Audio diperlukan")
         )
 
         locations.put(
             JSONObject()
                 .put("id", "dcim")
                 .put("label", "DCIM")
-                .put("backend", if (allFilesGranted) "all_files" else "mediastore")
-                .put("accessible", allFilesGranted || mediaStoreManager.hasImagePermission())
-                .put("requiresPermission", !allFilesGranted && !mediaStoreManager.hasImagePermission())
+                .put("backend", "mediastore")
+                .put("accessible", mediaStoreManager.hasImagePermission())
+                .put("requiresPermission", !mediaStoreManager.hasImagePermission())
                 .put("relativePath", "DCIM")
-                .put("statusNote", when {
-                    allFilesGranted -> "Akses semua file aktif"
-                    mediaStoreManager.hasImagePermission() -> "Foto kamera via MediaStore"
-                    else -> "Izin Baca Gambar diperlukan"
-                })
+                .put("statusNote", if (mediaStoreManager.hasImagePermission()) "Foto kamera via MediaStore" else "Izin Baca Gambar diperlukan")
         )
 
-        val androidMediaReadable = allFilesGranted || androidMediaSaf?.accessible == true || canReadAndroidMediaAppDir()
+        val androidMediaReadable = androidMediaSaf?.accessible == true || canReadAndroidMediaAppDir()
         if (androidMediaReadable) {
             locations.put(
                 JSONObject()
                     .put("id", "android_media")
                     .put("label", "Android/media")
-                    .put("backend", when {
-                        allFilesGranted -> "all_files"
-                        androidMediaSaf?.accessible == true -> "saf"
-                        else -> "app_private"
-                    })
+                    .put("backend", if (androidMediaSaf?.accessible == true) "saf" else "app_private")
                     .put("accessible", true)
                     .put("requiresPermission", false)
                     .put("relativePath", "Android/media")
                     .put("uri", androidMediaSaf?.uri ?: "")
-                    .put("statusNote", when {
-                        allFilesGranted -> "Akses semua file aktif"
-                        androidMediaSaf?.accessible == true -> "Diizinkan via SAF"
-                        else -> "Folder media milik NEXORA saja"
-                    })
+                    .put("statusNote", if (androidMediaSaf?.accessible == true) "Diizinkan via SAF" else "Folder media milik NEXORA saja")
             )
         }
 
@@ -807,22 +767,18 @@ class StorageLocationsRepository(
         }
 
         val restricted = JSONArray()
-            .put(JSONObject().put("path", "Android/data").put("reason", "Dibatasi oleh Android 11+ Scoped Storage tanpa izin khusus."))
-            .put(JSONObject().put("path", "Android/obb").put("reason", "Dibatasi oleh Android 11+ Scoped Storage tanpa izin khusus."))
-
-        val allFilesStatusJson = allFilesStorageManager?.getStatusJson()
-            ?: """{"supported":true,"granted":false,"apiLevel":\${Build.VERSION.SDK_INT},"rootPath":"","canOpenSettings":false,"message":"AllFilesStorageManager belum terhubung."}"""
+            .put(JSONObject().put("path", "Android/data").put("reason", "Dibatasi oleh kebijakan Android Scoped Storage."))
+            .put(JSONObject().put("path", "Android/obb").put("reason", "Dibatasi oleh kebijakan Android Scoped Storage."))
 
         return JSONObject()
             .put("ok", true)
             .put("sdkInt", Build.VERSION.SDK_INT)
-            .put("usesManageExternalStorage", true)
-            .put("allFilesAccess", JSONObject(allFilesStatusJson))
+            .put("usesManageExternalStorage", false)
             .put("checkedAtMs", checkedAt)
             .put("locations", locations)
             .put("userFolders", userFolders)
             .put("restrictedPaths", restricted)
-            .put("usage", JSONObject(allFilesStorageManager?.getUsageJson() ?: appPrivateStorageManager.getUsageJson()))
+            .put("usage", JSONObject(appPrivateStorageManager.getUsageJson()))
             .toString()
     }
 
@@ -852,15 +808,12 @@ class StorageLocationsRepository(
                     .put("errorReason", folder.errorReason ?: "")
             )
         }
-        val allFilesStatusJson = allFilesStorageManager?.getStatusJson()
-            ?: """{"supported":true,"granted":false,"apiLevel":\${Build.VERSION.SDK_INT},"rootPath":"","canOpenSettings":false,"message":"AllFilesStorageManager belum terhubung."}"""
 
         return JSONObject()
             .put("ok", true)
             .put("sdkInt", Build.VERSION.SDK_INT)
             .put("lastCheckedAtMs", checkedAt)
-            .put("usesManageExternalStorage", true)
-            .put("allFilesAccess", JSONObject(allFilesStatusJson))
+            .put("usesManageExternalStorage", false)
             .put("mediaStore", JSONObject(mediaStoreManager.getPermissionStatusJson()))
             .put("folders", foldersArr)
             .toString()
@@ -877,360 +830,6 @@ class StorageLocationsRepository(
     @Suppress("unused")
     private fun isEmulatedPrimaryMounted(): Boolean =
         Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED
-}
-`,
-  },
-  {
-    path: 'core/system/src/main/java/com/nexora/system/files/AllFilesStorageManager.kt',
-    module: ':core:system',
-    language: 'kotlin',
-    description:
-      'Manages user-enabled Android 11+ All Files Access (MANAGE_EXTERNAL_STORAGE) via Settings and safely lists/reads/manages device storage files with canonical path confinement.',
-    content: `package com.nexora.system.files
-
-import android.Manifest
-import android.app.Activity
-import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Build
-import android.os.Environment
-import android.os.StatFs
-import android.provider.Settings
-import android.webkit.MimeTypeMap
-import androidx.core.content.ContextCompat
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.File
-import java.util.Locale
-
-/**
- * Provides full device file browsing when the user explicitly enables
- * "Akses semua file" (MANAGE_EXTERNAL_STORAGE) in Android Settings.
- * All file paths are strictly confined via canonicalPath inside external storage root.
- */
-class AllFilesStorageManager(private val context: Context) {
-
-    fun hasAllFilesAccess(): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
-        } else {
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.READ_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-        }
-
-    fun getStorageRoot(): File = Environment.getExternalStorageDirectory()
-
-    fun getStatusJson(): String {
-        val granted = hasAllFilesAccess()
-        val rootPath = runCatching { getStorageRoot().absolutePath }.getOrDefault("")
-        val message = when {
-            granted -> "Akses semua file aktif. NEXORA dapat membaca seluruh file penyimpanan internal perangkat."
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
-                "Aktifkan 'Akses semua file' untuk NEXORA di Pengaturan Android agar seluruh folder HP dapat dilihat di File Manager."
-            else ->
-                "Berikan izin akses penyimpanan agar NEXORA dapat membaca file perangkat."
-        }
-        return JSONObject()
-            .put("supported", true)
-            .put("granted", granted)
-            .put("apiLevel", Build.VERSION.SDK_INT)
-            .put("rootPath", rootPath)
-            .put("canOpenSettings", Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
-            .put("message", message)
-            .toString()
-    }
-
-    fun openAllFilesAccessSettings(hostContext: Context = context): Boolean {
-        val packageUri = Uri.parse("package:\${hostContext.packageName}")
-        val candidates = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            listOf(
-                Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, packageUri),
-                Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri),
-            )
-        } else {
-            listOf(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
-        }
-        for (intent in candidates) {
-            if (hostContext !is Activity) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            val started = runCatching {
-                hostContext.startActivity(intent)
-                true
-            }.getOrDefault(false)
-            if (started) return true
-        }
-        return false
-    }
-
-    private fun resolveSafeChild(relativePath: String): File? = runCatching {
-        val root = getStorageRoot().canonicalFile
-        val normalized = relativePath
-            .replace('\\\\', '/')
-            .trim()
-            .trimStart('/')
-        if (normalized.contains('\\u0000')) return@runCatching null
-        if (normalized.isEmpty()) return@runCatching root
-        val candidate = File(root, normalized).canonicalFile
-        if (candidate.path == root.path || candidate.path.startsWith(root.path + File.separator)) {
-            candidate
-        } else {
-            null
-        }
-    }.getOrNull()
-
-    private fun toRelativePath(file: File): String {
-        val rootPath = getStorageRoot().canonicalPath
-        val targetPath = file.canonicalPath
-        return when {
-            targetPath == rootPath -> ""
-            targetPath.startsWith(rootPath + File.separator) ->
-                targetPath.removePrefix(rootPath + File.separator).replace(File.separatorChar, '/')
-            else -> ""
-        }
-    }
-
-    private fun sanitizeName(raw: String): String? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty() || trimmed == "." || trimmed == "..") return null
-        if (trimmed.contains('/') || trimmed.contains('\\\\') || trimmed.contains('\\u0000')) return null
-        return trimmed
-    }
-
-    fun listDirectoryJson(
-        relativePath: String = "",
-        query: String = "",
-        sortBy: String = "name",
-        ascending: Boolean = true,
-    ): String {
-        if (!hasAllFilesAccess()) {
-            return errorJson(
-                "PERMISSION_DENIED",
-                "Akses semua file belum diaktifkan. Aktifkan NEXORA di Pengaturan → Akses semua file."
-            )
-        }
-        val target = resolveSafeChild(relativePath)
-            ?: return errorJson("PERMISSION_DENIED", "Path penyimpanan tidak valid atau berada di luar ruang penyimpanan.")
-        if (!target.exists()) {
-            return errorJson("FOLDER_UNAVAILABLE", "Folder tidak ditemukan: $relativePath")
-        }
-        if (!target.isDirectory) {
-            return errorJson("FOLDER_UNAVAILABLE", "Path yang dipilih bukan folder: $relativePath")
-        }
-        val rawChildren = runCatching { target.listFiles() }.getOrNull()
-            ?: return errorJson(
-                "PERMISSION_DENIED",
-                "Sistem Android menolak pembacaan folder ini (misalnya Android/data atau Android/obb)."
-            )
-        val needle = query.trim().lowercase(Locale.ROOT)
-        val filtered = rawChildren.filter { file ->
-            needle.isEmpty() || file.name.lowercase(Locale.ROOT).contains(needle)
-        }
-        val sorted = when (sortBy.lowercase(Locale.ROOT)) {
-            "size" -> filtered.sortedWith(
-                compareByDescending<File> { it.isDirectory }.thenBy { if (ascending) it.length() else -it.length() }
-            )
-            "date", "modified" -> filtered.sortedWith(
-                compareByDescending<File> { it.isDirectory }.thenBy { if (ascending) it.lastModified() else -it.lastModified() }
-            )
-            else -> filtered.sortedWith(
-                compareByDescending<File> { it.isDirectory }.thenBy {
-                    val key = it.name.lowercase(Locale.ROOT)
-                    if (ascending) key else ""
-                }
-            ).let { list ->
-                if (!ascending && sortBy.equals("name", ignoreCase = true)) {
-                    val dirs = list.filter { it.isDirectory }.sortedByDescending { it.name.lowercase(Locale.ROOT) }
-                    val files = list.filter { !it.isDirectory }.sortedByDescending { it.name.lowercase(Locale.ROOT) }
-                    dirs + files
-                } else {
-                    list
-                }
-            }
-        }
-        val arr = JSONArray()
-        for (file in sorted) {
-            val rel = runCatching { toRelativePath(file) }.getOrDefault(file.name)
-            val ext = if (file.isDirectory) "" else file.extension.lowercase(Locale.ROOT)
-            val mime = if (file.isDirectory) {
-                "vnd.android.document/directory"
-            } else {
-                MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
-            }
-            arr.put(
-                JSONObject()
-                    .put("id", "device:$rel")
-                    .put("name", file.name)
-                    .put("relativePath", rel)
-                    .put("path", file.absolutePath)
-                    .put("isDirectory", file.isDirectory)
-                    .put("sizeBytes", if (file.isDirectory) 0L else file.length())
-                    .put("lastModified", file.lastModified())
-                    .put("extension", ext)
-                    .put("mimeType", mime)
-                    .put("source", "all_files")
-                    .put("isReadable", file.canRead())
-                    .put("isWritable", file.canWrite())
-            )
-        }
-        val curRel = runCatching { toRelativePath(target) }.getOrDefault("")
-        val parentRel = if (curRel.isEmpty()) "" else curRel.substringBeforeLast('/', "")
-        return JSONObject()
-            .put("ok", true)
-            .put("path", curRel)
-            .put("parentPath", parentRel)
-            .put("rootPath", getStorageRoot().absolutePath)
-            .put("totalCount", arr.length())
-            .put("entries", arr)
-            .toString()
-    }
-
-    fun readTextJson(relativePath: String, maxBytes: Int = 262144): String {
-        if (!hasAllFilesAccess()) {
-            return errorJson("PERMISSION_DENIED", "Akses semua file belum diaktifkan.")
-        }
-        val file = resolveSafeChild(relativePath)
-            ?: return errorJson("PERMISSION_DENIED", "Path file tidak valid.")
-        if (!file.exists() || !file.isFile) {
-            return errorJson("FILE_NOT_FOUND", "File tidak ditemukan: $relativePath")
-        }
-        return runCatching {
-            val bytes = file.inputStream().use { input ->
-                val cap = maxBytes.coerceIn(1024, 1024 * 1024)
-                val buf = ByteArray(cap)
-                var total = 0
-                while (total < cap) {
-                    val read = input.read(buf, total, cap - total)
-                    if (read <= 0) break
-                    total += read
-                }
-                buf.copyOf(total)
-            }
-            val truncated = file.length() > bytes.size
-            JSONObject()
-                .put("ok", true)
-                .put("name", file.name)
-                .put("relativePath", toRelativePath(file))
-                .put("sizeBytes", file.length())
-                .put("truncated", truncated)
-                .put("content", String(bytes, Charsets.UTF_8))
-                .toString()
-        }.getOrElse { err ->
-            errorJson("READ_FAILED", err.message ?: "Gagal membaca file.")
-        }
-    }
-
-    fun createFolderJson(parentRelPath: String, rawName: String): String {
-        if (!hasAllFilesAccess()) {
-            return errorJson("PERMISSION_DENIED", "Akses semua file belum diaktifkan.")
-        }
-        val name = sanitizeName(rawName)
-            ?: return errorJson("INVALID_NAME", "Nama folder tidak valid.")
-        val parent = resolveSafeChild(parentRelPath)
-            ?: return errorJson("PERMISSION_DENIED", "Folder tujuan tidak valid.")
-        if (!parent.exists() || !parent.isDirectory) {
-            return errorJson("FOLDER_UNAVAILABLE", "Folder tujuan tidak ditemukan.")
-        }
-        val target = File(parent, name)
-        if (target.exists()) {
-            return errorJson("ALREADY_EXISTS", "Folder '$name' sudah ada.")
-        }
-        return if (runCatching { target.mkdirs() }.getOrDefault(false)) {
-            JSONObject()
-                .put("ok", true)
-                .put("relativePath", toRelativePath(target))
-                .put("name", target.name)
-                .toString()
-        } else {
-            errorJson("WRITE_FAILED", "Gagal membuat folder '$name'.")
-        }
-    }
-
-    fun renameEntryJson(relativePath: String, newRawName: String): String {
-        if (!hasAllFilesAccess()) {
-            return errorJson("PERMISSION_DENIED", "Akses semua file belum diaktifkan.")
-        }
-        val newName = sanitizeName(newRawName)
-            ?: return errorJson("INVALID_NAME", "Nama baru tidak valid.")
-        val target = resolveSafeChild(relativePath)
-            ?: return errorJson("PERMISSION_DENIED", "Path tidak valid.")
-        val root = getStorageRoot().canonicalFile
-        if (target.canonicalPath == root.path) {
-            return errorJson("PERMISSION_DENIED", "Root penyimpanan tidak dapat diubah namanya.")
-        }
-        if (!target.exists()) {
-            return errorJson("FILE_NOT_FOUND", "File atau folder tidak ditemukan.")
-        }
-        val parent = target.parentFile
-            ?: return errorJson("WRITE_FAILED", "Folder induk tidak tersedia.")
-        val dest = File(parent, newName)
-        if (dest.exists()) {
-            return errorJson("ALREADY_EXISTS", "Nama '$newName' sudah digunakan.")
-        }
-        return if (runCatching { target.renameTo(dest) }.getOrDefault(false)) {
-            JSONObject()
-                .put("ok", true)
-                .put("relativePath", toRelativePath(dest))
-                .put("name", dest.name)
-                .toString()
-        } else {
-            errorJson("WRITE_FAILED", "Gagal mengganti nama ke '$newName'.")
-        }
-    }
-
-    fun deleteEntryJson(relativePath: String): String {
-        if (!hasAllFilesAccess()) {
-            return errorJson("PERMISSION_DENIED", "Akses semua file belum diaktifkan.")
-        }
-        val target = resolveSafeChild(relativePath)
-            ?: return errorJson("PERMISSION_DENIED", "Path tidak valid.")
-        val root = getStorageRoot().canonicalFile
-        if (target.canonicalPath == root.path) {
-            return errorJson("PERMISSION_DENIED", "Root penyimpanan tidak dapat dihapus.")
-        }
-        if (!target.exists()) {
-            return errorJson("FILE_NOT_FOUND", "File atau folder tidak ditemukan.")
-        }
-        val deleted = runCatching {
-            if (target.isDirectory) target.deleteRecursively() else target.delete()
-        }.getOrDefault(false)
-        return if (deleted) {
-            JSONObject().put("ok", true).toString()
-        } else {
-            errorJson("WRITE_FAILED", "Gagal menghapus item.")
-        }
-    }
-
-    fun getUsageJson(): String = runCatching {
-        val stat = StatFs(getStorageRoot().absolutePath)
-        val total = stat.totalBytes
-        val avail = stat.availableBytes
-        val used = (total - avail).coerceAtLeast(0L)
-        JSONObject()
-            .put("totalBytes", total)
-            .put("availableBytes", avail)
-            .put("usedBytes", used)
-            .toString()
-    }.getOrElse {
-        JSONObject()
-            .put("totalBytes", 0L)
-            .put("availableBytes", 0L)
-            .put("usedBytes", 0L)
-            .toString()
-    }
-
-    private fun errorJson(errorCode: String, message: String): String =
-        JSONObject()
-            .put("ok", false)
-            .put("errorCode", errorCode)
-            .put("message", message)
-            .put("entries", JSONArray())
-            .toString()
 }
 `,
   },

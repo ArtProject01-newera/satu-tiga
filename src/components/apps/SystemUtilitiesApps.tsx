@@ -696,7 +696,7 @@ export function ThisPcApp({
               <div className="space-y-1 text-slate-700 dark:text-amber-100/90 leading-relaxed">
                 <div className="font-semibold">Kebijakan Android Scoped Storage (Non-Root)</div>
                 <p className="text-[11px]">
-                  NEXORA menggunakan Android Storage Access Framework (SAF) resmi untuk ARMv7 dan ARM64 tanpa meminta <span className="font-mono">MANAGE_EXTERNAL_STORAGE</span>. Klik <strong>Kelola Izin Penyimpanan</strong> untuk memberikan akses permanen ke folder perangkat atau Downloads.
+                  NEXORA menggunakan Android Storage Access Framework (SAF) dan penyimpanan privat aplikasi untuk ARMv7 maupun ARM64. Klik <strong>Kelola Izin Penyimpanan</strong> untuk memberikan akses permanen ke folder perangkat atau Downloads.
                 </p>
               </div>
             </div>

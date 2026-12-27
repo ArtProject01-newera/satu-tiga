@@ -321,10 +321,7 @@ dependencies {
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
-    <!-- Optional All Files Access ("Akses semua file" di Pengaturan Android 11+); hanya diaktifkan secara manual oleh pengguna -->
-    <uses-permission
-        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
-        tools:ignore="ScopedStorage" />
+    <!-- Downloads, EXE, ZIP, APK, ISO, and ROM access uses Android Storage Access Framework (SAF) + app-private storage only. -->
 
     <!-- Package visibility Android 11+ (API 30+) resmi untuk mendeteksi semua aplikasi launcher tanpa QUERY_ALL_PACKAGES -->
     <queries>
@@ -980,17 +977,12 @@ class MainActivity : ComponentActivity() {
         com.nexora.system.files.AppPrivateStorageManager(applicationContext)
     }
 
-    private val allFilesStorageManager by lazy {
-        com.nexora.system.files.AllFilesStorageManager(applicationContext)
-    }
-
     private val storageLocationsRepo by lazy {
         com.nexora.system.files.StorageLocationsRepository(
             context = applicationContext,
             safFileManager = getSafFileManager(),
             mediaStoreManager = mediaStoreManager,
             appPrivateStorageManager = appPrivateStorageManager,
-            allFilesStorageManager = allFilesStorageManager,
         )
     }
 
@@ -1626,24 +1618,6 @@ class MainActivity : ComponentActivity() {
                     onStorageGetUsageJson = { appPrivateStorageManager.getUsageJson() },
                     onStorageGetDetailedPermissionsJson = { storageLocationsRepo.getDetailedPermissionsJson() },
                     onStorageDeleteMediaUriJson = { uri -> mediaStoreManager.deleteMediaUriJson(uri) },
-                    onStorageGetAllFilesStatusJson = { allFilesStorageManager.getStatusJson() },
-                    onStorageOpenAllFilesSettings = { allFilesStorageManager.openAllFilesAccessSettings(this@MainActivity) },
-                    onStorageListDeviceFilesJson = { relPath, query, sortBy, ascending ->
-                        allFilesStorageManager.listDirectoryJson(relPath, query, sortBy, ascending)
-                    },
-                    onStorageReadDeviceTextJson = { relPath ->
-                        allFilesStorageManager.readTextJson(relPath)
-                    },
-                    onStorageCreateDeviceFolderJson = { parentRelPath, name ->
-                        allFilesStorageManager.createFolderJson(parentRelPath, name)
-                    },
-                    onStorageRenameDeviceEntryJson = { relPath, newName ->
-                        allFilesStorageManager.renameEntryJson(relPath, newName)
-                    },
-                    onStorageDeleteDeviceEntryJson = { relPath ->
-                        allFilesStorageManager.deleteEntryJson(relPath)
-                    },
-                    onStorageGetDeviceUsageJson = { allFilesStorageManager.getUsageJson() },
                     onOtaGetAppInfoJson = { otaUpdateManager?.getAppInfoJson() ?: "{}" },
                     onOtaGetPrefsJson = {
                         otaUpdateManager?.getPrefsJson()
@@ -2102,9 +2076,6 @@ class MainActivity : ComponentActivity() {
             ?.toJsonString()
         if (!latestSnap.isNullOrBlank()) {
             dispatchRuntimeSnapshot(latestSnap)
-        }
-        runCatching {
-            dispatchSafEvent("nexora:all-files-event", allFilesStorageManager.getStatusJson())
         }
     }
 
