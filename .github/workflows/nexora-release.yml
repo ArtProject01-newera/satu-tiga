@@ -270,6 +270,14 @@ jobs:
           set -euo pipefail
           LOG_FILE="$GITHUB_WORKSPACE/release-artifacts/reports/gradle-clean.log" "$RUNNER_TEMP/gradle-retry.sh" clean --stacktrace
 
+      - name: Compile Kotlin (:core:system & :app)
+        id: compile_kotlin
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          LOG_FILE="$GITHUB_WORKSPACE/release-artifacts/reports/gradle-compile-kotlin.log" "$RUNNER_TEMP/gradle-retry.sh" :core:system:compileDebugKotlin :app:compileDebugKotlin --stacktrace
+
       - name: Run unit tests (testDebugUnitTest & :runtime:builtin:testReleaseUnitTest)
         id: unit_tests
         shell: bash
@@ -365,6 +373,7 @@ jobs:
             else
               echo "Installable on Android: NO (UNSIGNED — skipped; configure NEXORA_KEYSTORE_BASE64, NEXORA_KEYSTORE_PASSWORD, NEXORA_KEY_ALIAS, NEXORA_KEY_PASSWORD secrets before installing)"
             fi
+            echo "Compile Kotlin outcome: ${{ steps.compile_kotlin.outcome }}"
             echo "Unit tests outcome: ${{ steps.unit_tests.outcome }}"
             echo "Build outcome: ${{ steps.assemble_release.outcome }}"
             echo "Create GitHub Release requested: ${{ inputs.create_github_release || false }}"

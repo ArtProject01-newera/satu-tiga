@@ -369,6 +369,18 @@ dependencies {
 `,
   },
   {
+    path: 'core/system/src/main/AndroidManifest.xml',
+    module: ':core:system',
+    language: 'xml',
+    description: 'Manifest modul library :core:system yang mendeklarasikan izin ACCESS_NETWORK_STATE untuk ConnectivityManager di NexoraXGameManager.',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Required by NexoraXGameManager ConnectivityManager.getActiveNetwork / getNetworkCapabilities -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+</manifest>
+`,
+  },
+  {
     path: 'core/system/src/main/java/com/nexora/system/security/ChecksumVerifier.kt',
     module: ':core:system',
     language: 'kotlin',

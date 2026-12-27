@@ -353,12 +353,23 @@ fun SafFileExplorerPane(
     var sortAscending by remember { mutableStateOf(true) }
     var isLoading by remember { mutableStateOf(false) }
     var errorBanner by remember { mutableStateOf<String?>(null) }
+    var isStorageError by remember { mutableStateOf(false) }
 
     val currentFolder = breadcrumbs.lastOrNull()
+
+    fun formatInsufficientStorage(err: SafResult.InsufficientStorage): String {
+        val base = err.reason.ifBlank { "Ruang penyimpanan tidak mencukupi untuk operasi ini." }
+        return if (err.requiredBytes > 0L && err.availableBytes >= 0L) {
+            "Penyimpanan tidak mencukupi: $base (butuh \${err.requiredBytes} B, tersedia \${err.availableBytes} B). Kosongkan ruang atau pilih lokasi penyimpanan lain."
+        } else {
+            "Penyimpanan tidak mencukupi: $base Kosongkan ruang atau pilih lokasi penyimpanan lain."
+        }
+    }
 
     fun loadFolder(folderUri: Uri) {
         isLoading = true
         errorBanner = null
+        isStorageError = false
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 safFileManager.listDirectory(folderUri, sortField, sortAscending)
@@ -367,6 +378,10 @@ fun SafFileExplorerPane(
                 is SafResult.Success -> entries = result.value
                 is SafResult.PermissionDenied -> errorBanner = "Izin SAF ditolak: \${result.reason}"
                 is SafResult.NotFound -> errorBanner = "Folder tidak ditemukan: \${result.reason}"
+                is SafResult.InsufficientStorage -> {
+                    isStorageError = true
+                    errorBanner = formatInsufficientStorage(result)
+                }
                 is SafResult.IoError -> errorBanner = "Gagal membaca folder: \${result.reason}"
             }
             isLoading = false
@@ -381,6 +396,7 @@ fun SafFileExplorerPane(
         }
         isLoading = true
         errorBanner = null
+        isStorageError = false
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 if (recursiveSearch) {
@@ -398,6 +414,10 @@ fun SafFileExplorerPane(
                 is SafResult.Success -> entries = result.value
                 is SafResult.PermissionDenied -> errorBanner = "Izin SAF dicabut: \${result.reason}"
                 is SafResult.NotFound -> errorBanner = result.reason
+                is SafResult.InsufficientStorage -> {
+                    isStorageError = true
+                    errorBanner = formatInsufficientStorage(result)
+                }
                 is SafResult.IoError -> errorBanner = result.reason
             }
             isLoading = false
@@ -547,7 +567,7 @@ fun SafFileExplorerPane(
                     Icon(Icons.Rounded.Warning, contentDescription = null)
                     Text(message, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                     TextButton(onClick = { folderPicker.launch(null) }) {
-                        Text("Beri Izin Ulang")
+                        Text(if (isStorageError) "Pilih Lokasi Lain" else "Beri Izin Ulang")
                     }
                 }
             }
@@ -579,10 +599,27 @@ fun SafFileExplorerPane(
                                     val meta = withContext(Dispatchers.IO) {
                                         safFileManager.readMetadata(entry.uri)
                                     }
-                                    if (meta is SafResult.Success) {
-                                        selectedMetadata = meta.value
-                                    } else if (meta is SafResult.PermissionDenied) {
-                                        errorBanner = meta.reason
+                                    when (meta) {
+                                        is SafResult.Success -> {
+                                            isStorageError = false
+                                            selectedMetadata = meta.value
+                                        }
+                                        is SafResult.PermissionDenied -> {
+                                            isStorageError = false
+                                            errorBanner = "Izin SAF ditolak: \${meta.reason}"
+                                        }
+                                        is SafResult.NotFound -> {
+                                            isStorageError = false
+                                            errorBanner = "File tidak ditemukan: \${meta.reason}"
+                                        }
+                                        is SafResult.InsufficientStorage -> {
+                                            isStorageError = true
+                                            errorBanner = formatInsufficientStorage(meta)
+                                        }
+                                        is SafResult.IoError -> {
+                                            isStorageError = false
+                                            errorBanner = "Gagal membaca metadata: \${meta.reason}"
+                                        }
                                     }
                                 }
                             }

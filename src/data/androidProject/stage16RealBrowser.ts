@@ -628,7 +628,7 @@ class NexoraBrowserEngine(
         }
         runCatching {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
-                val metadata = if (useDesktop) {
+                val metadata: UserAgentMetadata = if (useDesktop) {
                     UserAgentMetadata.Builder()
                         .setMobile(false)
                         .setPlatform("Windows")
@@ -640,7 +640,9 @@ class NexoraBrowserEngine(
                         .setFullVersion(desktopChromeFullVersion)
                         .build()
                 } else {
-                    null
+                    // AndroidX WebKit 1.12.1 declares setUserAgentMetadata as @NonNull.
+                    // Pass an empty Builder().build() instance to reset desktop overrides without fabricating values.
+                    UserAgentMetadata.Builder().build()
                 }
                 WebSettingsCompat.setUserAgentMetadata(session.webView.settings, metadata)
             }

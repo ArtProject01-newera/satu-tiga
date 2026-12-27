@@ -8,6 +8,7 @@ export const stage21XGameEngineFiles: SourceFileEntry[] = [
     description: 'Native Android 10+ gaming manager untuk NEXORA X-GAME: deteksi game via PackageManager (CATEGORY_GAME, tanpa QUERY_ALL_PACKAGES), telemetri RAM/baterai/suhu/jaringan/GPU, kontrol volume/kecerahan jendela resmi, cek izin DND, dan pengukuran latensi HTTPS.',
     content: `package com.nexora.system.gaming
 
+import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.NotificationManager
@@ -128,22 +129,38 @@ class NexoraXGameManager(private val context: Context) {
         var downlinkKbps: Int? = null
         var uplinkKbps: Int? = null
 
-        runCatching {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val network = cm?.activeNetwork
-            val caps = if (cm != null && network != null) cm.getNetworkCapabilities(network) else null
-            if (caps != null) {
-                netOnline = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                netType = when {
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
-                    else -> "Online"
+        val hasNetworkStatePermission = context.checkSelfPermission(
+            Manifest.permission.ACCESS_NETWORK_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasNetworkStatePermission) {
+            netType = "Unavailable (ACCESS_NETWORK_STATE)"
+        } else {
+            try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val network = cm?.activeNetwork
+                val caps = if (cm != null && network != null) cm.getNetworkCapabilities(network) else null
+                if (caps != null) {
+                    netOnline = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    netType = when {
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+                        else -> "Online"
+                    }
+                    netMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    downlinkKbps = caps.linkDownstreamBandwidthKbps.takeIf { it > 0 }
+                    uplinkKbps = caps.linkUpstreamBandwidthKbps.takeIf { it > 0 }
                 }
-                netMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                downlinkKbps = caps.linkDownstreamBandwidthKbps.takeIf { it > 0 }
-                uplinkKbps = caps.linkUpstreamBandwidthKbps.takeIf { it > 0 }
+            } catch (sec: SecurityException) {
+                NexoraLogger.warn("XGameTelemetry", "ACCESS_NETWORK_STATE ditolak saat membaca status jaringan: \${sec.message}")
+                netOnline = false
+                netType = "Unavailable (ACCESS_NETWORK_STATE)"
+            } catch (ex: RuntimeException) {
+                NexoraLogger.warn("XGameTelemetry", "Gagal membaca status jaringan: \${ex.message}")
+                netOnline = false
+                netType = "Unavailable"
             }
         }
 

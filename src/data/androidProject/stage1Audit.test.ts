@@ -1982,6 +1982,59 @@ test('Stage 22: NEXORA KEYMAPPER native engine, Room DB, opt-in AccessibilitySer
     'app/build.gradle.kts must gate unsigned release warning to Release tasks'
   );
 
+  // Verify NexoraBrowserEngine passes non-null UserAgentMetadata to WebSettingsCompat.setUserAgentMetadata
+  const browserEngine = findSourceFileByPath('app/src/main/java/com/nexora/desktop/browser/NexoraBrowserEngine.kt')!;
+  assert.ok(
+    browserEngine.content.includes('val metadata: UserAgentMetadata = if (useDesktop)'),
+    'NexoraBrowserEngine must type UserAgentMetadata as non-null for AndroidX WebKit 1.12.1'
+  );
+  assert.ok(
+    browserEngine.content.includes('UserAgentMetadata.Builder().build()'),
+    'NexoraBrowserEngine must use non-null UserAgentMetadata.Builder().build() fallback when desktop mode is off'
+  );
+  assert.ok(
+    browserEngine.content.includes('WebSettingsCompat.setUserAgentMetadata(session.webView.settings, metadata)')
+  );
+
+  // Verify SafFileExplorerPane handles SafResult.InsufficientStorage exhaustively across all when blocks
+  const safPane = findSourceFileByPath('app/src/main/java/com/nexora/desktop/ui/SafFileExplorerPane.kt')!;
+  const storageBranches = safPane.content.match(/is SafResult\.InsufficientStorage ->/g) ?? [];
+  assert.ok(
+    storageBranches.length >= 3,
+    `SafFileExplorerPane must handle SafResult.InsufficientStorage in all 3 SafResult when blocks (found ${storageBranches.length})`
+  );
+  assert.ok(safPane.content.includes('is SafResult.PermissionDenied ->'));
+  assert.ok(safPane.content.includes('is SafResult.NotFound ->'));
+  assert.ok(safPane.content.includes('is SafResult.Success ->'));
+  assert.ok(safPane.content.includes('Pilih Lokasi Lain'));
+
+  // Verify :core:system owns ACCESS_NETWORK_STATE in its library manifest and NexoraXGameManager handles permissions cleanly
+  const sysManifest = findSourceFileByPath('core/system/src/main/AndroidManifest.xml');
+  assert.ok(sysManifest, 'core/system/src/main/AndroidManifest.xml must exist for :core:system lint');
+  assert.ok(
+    sysManifest!.content.includes('android.permission.ACCESS_NETWORK_STATE'),
+    ':core:system manifest must declare android.permission.ACCESS_NETWORK_STATE'
+  );
+  assert.ok(
+    manifest.content.includes('android.permission.ACCESS_NETWORK_STATE'),
+    ':app manifest must retain android.permission.ACCESS_NETWORK_STATE after merge'
+  );
+  const xgameMgr = findSourceFileByPath('core/system/src/main/java/com/nexora/system/gaming/NexoraXGameManager.kt')!;
+  assert.ok(
+    xgameMgr.content.includes('Manifest.permission.ACCESS_NETWORK_STATE'),
+    'NexoraXGameManager must check ACCESS_NETWORK_STATE before querying ConnectivityManager'
+  );
+  assert.ok(
+    xgameMgr.content.includes('catch (sec: SecurityException)'),
+    'NexoraXGameManager must catch SecurityException explicitly'
+  );
+  assert.ok(
+    !xgameMgr.content.includes('SuppressLint("MissingPermission")'),
+    'NexoraXGameManager must not suppress MissingPermission lint instead of fixing the permission'
+  );
+  assert.ok(xgameMgr.content.includes('cm?.activeNetwork'));
+  assert.ok(xgameMgr.content.includes('var netType = "Offline"'));
+
   const proguard = findSourceFileByPath('app/proguard-rules.pro')!;
   assert.ok(proguard.content.includes('com.nexora.desktop.keymapper.**'));
   assert.ok(proguard.content.includes('com.nexora.system.keymapper.**'));
