@@ -20,6 +20,7 @@ import {
 import {
   SAF_ANDROID_COMPATIBILITY_INFO,
   deriveOverallSafStatus,
+  type MediaPermissionStatus,
   type SafGrantedFolderRecord,
   type SafOnboardingState,
   type SafPermissionStatus,
@@ -98,9 +99,12 @@ export function SafFirstLaunchPermissionView({
             <h2 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
               IZIN AKSES PENYIMPANAN
             </h2>
-            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-md">
-              NEXORA membutuhkan izin akses folder agar dapat membaca, mengelola, menyalin,
-              memindahkan, dan menyimpan file Anda.
+            <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 font-medium leading-relaxed max-w-md">
+              NEXORA membutuhkan izin akses penyimpanan Android.
+            </p>
+            <p className="text-[11.5px] text-slate-500 dark:text-slate-400 leading-relaxed max-w-md">
+              Pilih folder melalui Android SAF atau berikan izin media agar dapat membaca,
+              menyalin, memindahkan, dan menyimpan file secara permanen sesuai Scoped Storage.
             </p>
           </div>
         </div>
@@ -151,6 +155,14 @@ export function SafFirstLaunchPermissionView({
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5 pt-1">
           <button
             type="button"
+            onClick={onGrantAccess}
+            className="h-10 px-5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-lg shadow-purple-700/25 transition-all cursor-pointer"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            Berikan Akses
+          </button>
+          <button
+            type="button"
             onClick={onPickFolder}
             className="h-10 px-5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-lg shadow-blue-700/25 transition-all cursor-pointer"
           >
@@ -159,18 +171,10 @@ export function SafFirstLaunchPermissionView({
           </button>
           <button
             type="button"
-            onClick={onGrantAccess}
-            className="h-10 px-5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-lg shadow-purple-700/25 transition-all cursor-pointer"
-          >
-            <Download className="w-4 h-4" />
-            Berikan Akses
-          </button>
-          <button
-            type="button"
             onClick={onSkip}
             className="h-10 px-4 rounded-xl border border-slate-300 dark:border-blue-400/30 hover:bg-slate-100 dark:hover:bg-blue-500/10 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
           >
-            Lewati
+            Nanti
           </button>
         </div>
 
@@ -198,6 +202,8 @@ export interface SafPermissionManagerPanelProps {
   records: SafGrantedFolderRecord[];
   onboarding: SafOnboardingState;
   isNativeAndroid: boolean;
+  mediaStatus?: MediaPermissionStatus | null;
+  onRequestMediaPermission?: () => void;
   onBack: () => void;
   onGrantAccess: () => void;
   onPickDownloads: () => void;
@@ -212,6 +218,8 @@ export function SafPermissionManagerPanel({
   records,
   onboarding,
   isNativeAndroid,
+  mediaStatus,
+  onRequestMediaPermission,
   onBack,
   onGrantAccess,
   onPickDownloads,
@@ -259,10 +267,10 @@ export function SafPermissionManagerPanel({
           </button>
           <div className="min-w-0">
             <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">
-              Storage Permission Manager
+              Storage Access Manager
             </h3>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              Kelola izin folder Android SAF, URI permanen, dan akses Downloads.
+              Status izin SAF, MediaStore, folder tersimpan, URI permanen, dan pembaruan akses.
             </p>
           </div>
         </div>
@@ -283,17 +291,32 @@ export function SafPermissionManagerPanel({
           <div className="min-w-0">
             <div className="text-sm font-bold">{meta.label}</div>
             <p className="text-xs opacity-90 mt-0.5 leading-relaxed">{meta.desc}</p>
+            <p className="text-[10.5px] opacity-80 mt-1 font-mono tabular-nums">
+              Last Checked:{' '}
+              {onboarding.lastCheckedAtMs > 0
+                ? new Date(onboarding.lastCheckedAtMs).toLocaleString('id-ID')
+                : 'Belum diperiksa'}
+            </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {overallStatus === 'not_granted' || overallStatus === 'revoked' || overallStatus === 'skipped' ? (
+          {overallStatus === 'revoked' ? (
+            <button
+              type="button"
+              onClick={onGrantAccess}
+              className="h-9 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-md cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Reauthorize
+            </button>
+          ) : overallStatus === 'not_granted' || overallStatus === 'skipped' ? (
             <button
               type="button"
               onClick={onGrantAccess}
               className="h-9 px-4 rounded-xl bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-md cursor-pointer"
             >
               <ShieldCheck className="w-3.5 h-3.5" />
-              Grant Access
+              Berikan Akses
             </button>
           ) : (
             <button
@@ -307,6 +330,49 @@ export function SafPermissionManagerPanel({
           )}
         </div>
       </div>
+
+      {/* MediaStore Granular Permission Status */}
+      <section className="rounded-2xl border border-slate-200 dark:border-blue-400/20 bg-white dark:bg-[#0c163a] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-1 min-w-0">
+          <div className="text-xs font-bold text-slate-900 dark:text-white">
+            Akses MediaStore API (Gambar, Video &amp; Audio)
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+            <span>
+              Images:{' '}
+              <strong className={mediaStatus?.imagesGranted ? 'text-emerald-500' : 'text-slate-500'}>
+                {mediaStatus?.imagesGranted ? 'Diizinkan' : 'Belum diizinkan'}
+              </strong>
+            </span>
+            <span>
+              Video:{' '}
+              <strong className={mediaStatus?.videoGranted ? 'text-emerald-500' : 'text-slate-500'}>
+                {mediaStatus?.videoGranted ? 'Diizinkan' : 'Belum diizinkan'}
+              </strong>
+            </span>
+            <span>
+              Audio:{' '}
+              <strong className={mediaStatus?.audioGranted ? 'text-emerald-500' : 'text-slate-500'}>
+                {mediaStatus?.audioGranted ? 'Diizinkan' : 'Belum diizinkan'}
+              </strong>
+            </span>
+          </div>
+          <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+            {isNativeAndroid
+              ? 'Android 13+ memakai READ_MEDIA_IMAGES / VIDEO / AUDIO; Android 10–12 memakai READ_EXTERNAL_STORAGE (read-only).'
+              : 'Mode Web Preview: pembacaan MediaStore aktif saat dijalankan sebagai APK Android native.'}
+          </p>
+        </div>
+        {isNativeAndroid && onRequestMediaPermission && (
+          <button
+            type="button"
+            onClick={onRequestMediaPermission}
+            className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Izinkan Media
+          </button>
+        )}
+      </section>
 
       {/* Dedicated Downloads Access Card */}
       <section className="rounded-2xl border border-slate-200 dark:border-blue-400/20 bg-white dark:bg-[#0c163a] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -395,7 +461,7 @@ export function SafPermissionManagerPanel({
                 className="h-7 px-2.5 rounded-lg border border-rose-400/40 text-rose-600 dark:text-rose-300 hover:bg-rose-500/12 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
               >
                 <RotateCcw className="w-3 h-3" />
-                Reset Semua
+                Reset Permission
               </button>
             )}
           </div>
@@ -530,7 +596,7 @@ export function SafPermissionManagerPanel({
                         onClick={rec.isDownloads ? onPickDownloads : onChangeFolder}
                         className="h-7 px-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-medium cursor-pointer"
                       >
-                        Grant Access
+                        Reauthorize
                       </button>
                     )}
                     <button

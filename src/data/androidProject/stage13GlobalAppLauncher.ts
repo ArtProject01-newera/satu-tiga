@@ -393,6 +393,18 @@ class NexoraWebViewBridge(
     private val onReleasePersistedSafUri: (String) -> Boolean = { false },
     private val onResetAllSafPermissions: () -> Boolean = { false },
     private val onCleanupStagedWindowsPackages: () -> Int = { 0 },
+    private val onStorageGetLocationsJson: () -> String = { """{"ok":false,"locations":[],"userFolders":[],"restrictedPaths":[]}""" },
+    private val onStorageQueryMediaStoreJson: (String, String, String, Boolean, Int) -> String = { _, _, _, _, _ -> """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"MediaStore belum terhubung.","entries":[]}""" },
+    private val onStorageQueryDownloadsJson: (String, String, Boolean) -> String = { _, _, _ -> """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"Downloads reader belum terhubung.","entries":[]}""" },
+    private val onStorageListAppPrivateJson: (String, String, String, String, Boolean) -> String = { _, _, _, _, _ -> """{"ok":false,"errorCode":"FOLDER_UNAVAILABLE","message":"App storage belum terhubung.","entries":[]}""" },
+    private val onStorageCreateAppPrivateFolderJson: (String, String, String) -> String = { _, _, _ -> """{"ok":false,"errorCode":"WRITE_FAILED","message":"App storage belum terhubung."}""" },
+    private val onStorageDeleteAppPrivateJson: (String, String) -> String = { _, _ -> """{"ok":false,"errorCode":"WRITE_FAILED","message":"App storage belum terhubung."}""" },
+    private val onStorageClearAppCacheJson: () -> String = { """{"ok":false,"freedBytes":0}""" },
+    private val onStorageRequestMediaPermission: () -> Boolean = { false },
+    private val onStorageGetMediaPermissionStatusJson: () -> String = { """{"imagesGranted":false,"videoGranted":false,"audioGranted":false}""" },
+    private val onStorageGetUsageJson: () -> String = { """{"totalBytes":0,"availableBytes":0,"usedBytes":0}""" },
+    private val onStorageGetDetailedPermissionsJson: () -> String = { """{"ok":false,"folders":[]}""" },
+    private val onStorageDeleteMediaUriJson: (String) -> String = { """{"ok":false,"errorCode":"PERMISSION_DENIED","message":"MediaStore belum terhubung."}""" },
     private val onOtaGetAppInfoJson: () -> String = { "{}" },
     private val onOtaGetPrefsJson: () -> String = { """{"autoCheckUpdates":true,"channel":"stable","lastCheckedAt":"","dismissedVersionCode":-1}""" },
     private val onOtaSavePrefsJson: (String) -> Boolean = { false },
@@ -646,6 +658,54 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun cleanupStagedWindowsPackages(): Int =
         onCleanupStagedWindowsPackages()
+
+    @JavascriptInterface
+    fun storageGetLocationsJson(): String =
+        onStorageGetLocationsJson()
+
+    @JavascriptInterface
+    fun storageQueryMediaStoreJson(category: String, query: String, sortBy: String, ascending: Boolean, limit: Int): String =
+        onStorageQueryMediaStoreJson(category, query, sortBy, ascending, limit)
+
+    @JavascriptInterface
+    fun storageQueryDownloadsJson(query: String, sortBy: String, ascending: Boolean): String =
+        onStorageQueryDownloadsJson(query, sortBy, ascending)
+
+    @JavascriptInterface
+    fun storageListAppPrivateJson(area: String, subPath: String, query: String, sortBy: String, ascending: Boolean): String =
+        onStorageListAppPrivateJson(area, subPath, query, sortBy, ascending)
+
+    @JavascriptInterface
+    fun storageCreateAppPrivateFolderJson(area: String, subPath: String, name: String): String =
+        onStorageCreateAppPrivateFolderJson(area, subPath, name)
+
+    @JavascriptInterface
+    fun storageDeleteAppPrivateJson(area: String, relPath: String): String =
+        onStorageDeleteAppPrivateJson(area, relPath)
+
+    @JavascriptInterface
+    fun storageClearAppCacheJson(): String =
+        onStorageClearAppCacheJson()
+
+    @JavascriptInterface
+    fun storageRequestMediaPermission(): Boolean =
+        onStorageRequestMediaPermission()
+
+    @JavascriptInterface
+    fun storageGetMediaPermissionStatusJson(): String =
+        onStorageGetMediaPermissionStatusJson()
+
+    @JavascriptInterface
+    fun storageGetUsageJson(): String =
+        onStorageGetUsageJson()
+
+    @JavascriptInterface
+    fun storageGetDetailedPermissionsJson(): String =
+        onStorageGetDetailedPermissionsJson()
+
+    @JavascriptInterface
+    fun storageDeleteMediaUriJson(uri: String): String =
+        onStorageDeleteMediaUriJson(uri)
 
     @JavascriptInterface
     fun launchAndroidAppMode(packageName: String): String =

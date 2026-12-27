@@ -3,20 +3,28 @@ import test from 'node:test';
 import {
   SAF_ANDROID_COMPATIBILITY_INFO,
   buildSafErrorGuidance,
+  clearAppPrivateCacheViaBridge,
   copySafDocumentViaBridge,
   createSafFolderViaBridge,
   deleteSafDocumentViaBridge,
   deriveOverallSafStatus,
+  filterAccessibleStorageLocations,
   getAllGrantedSafFolders,
+  getStorageLocationsReport,
+  getStorageUsageViaBridge,
   inferUniqueName,
   isLikelyDownloadsFolder,
+  listAppPrivateStorageViaBridge,
   moveSafDocumentViaBridge,
+  queryDownloadsViaBridge,
+  queryMediaStoreViaBridge,
   readSafDocumentTextViaBridge,
   renameSafDocumentViaBridge,
   sanitizeSafEntryName,
   shouldShowSafFirstLaunchScreen,
   type SafGrantedFolderRecord,
   type SafOnboardingState,
+  type StorageLocationItem,
 } from './safStorageManager.ts';
 
 function withMockWindow(bridge: Record<string, unknown>, fn: () => void) {
@@ -176,3 +184,168 @@ test('compatibility policy supports ARMv7 & ARM64 without MANAGE_EXTERNAL_STORAG
   assert.ok(guidance.title.includes('Izin'));
   assert.ok(guidance.actionLabel.length > 0);
 });
+
+test('all 8 specific storage error codes produce actionable non-generic guidance', () => {
+  const codes = [
+    'PERMISSION_DENIED',
+    'URI_EXPIRED',
+    'FOLDER_UNAVAILABLE',
+    'UNSUPPORTED_OPERATION',
+    'FILE_NOT_FOUND',
+    'READ_FAILED',
+    'WRITE_FAILED',
+    'STORAGE_FULL',
+  ] as const;
+
+  const titles = new Set<string>();
+  for (const code of codes) {
+    const info = buildSafErrorGuidance(code);
+    assert.ok(info.title.length > 4, `${code} must have a specific title`);
+    assert.ok(info.description.length > 10, `${code} must have a specific description`);
+    assert.ok(info.actionLabel.length > 2, `${code} must have an action label`);
+    titles.add(info.title);
+  }
+  assert.equal(titles.size, codes.length, 'Every error code must have a distinct user-facing title');
+});
+
+test('3-layer Storage Locations, MediaStore, Downloads, App Private Storage, and Usage work via bridge', () => {
+  const blockedMixed = [
+    {
+      id: 'downloads',
+      label: 'Downloads',
+      backend: 'mediastore',
+      accessible: true,
+      requiresPermission: false,
+      statusNote: 'OK',
+    },
+    {
+      id: 'android_data' as unknown as StorageLocationItem['id'],
+      label: 'Android/data',
+      backend: 'saf',
+      accessible: false,
+      requiresPermission: true,
+      statusNote: 'Blocked',
+    },
+    {
+      id: 'android_media',
+      label: 'Android/media',
+      backend: 'saf',
+      accessible: true,
+      requiresPermission: false,
+      statusNote: 'SAF',
+    },
+  ] as StorageLocationItem[];
+
+  const filtered = filterAccessibleStorageLocations(blockedMixed);
+  assert.equal(
+    filtered.some((loc) => String(loc.id).includes('android_data')),
+    false,
+    'Blocked Android/data must never be exposed as an accessible location'
+  );
+  assert.equal(filtered.length, 2);
+
+  withMockWindow(
+    {
+      storageGetLocationsJson: () =>
+        JSON.stringify({
+          ok: true,
+          sdkInt: 34,
+          checkedAtMs: 1700000000000,
+          locations: blockedMixed,
+          restrictedPaths: [{ path: 'Android/data', reason: 'Scoped Storage' }],
+          usage: {
+            totalBytes: 1000,
+            availableBytes: 400,
+            usedBytes: 600,
+            appFilesBytes: 50,
+            appCacheBytes: 20,
+            appConfigBytes: 5,
+            appTempBytes: 5,
+            checkedAtMs: 1700000000000,
+          },
+        }),
+      storageQueryMediaStoreJson: (cat: string) =>
+        JSON.stringify({
+          ok: true,
+          entries: [
+            {
+              uri: `content://media/external/${cat}/1`,
+              name: `${cat}.jpg`,
+              isDirectory: false,
+              sizeBytes: 1024,
+              mimeType: 'image/jpeg',
+              lastModifiedMs: 1700000000000,
+              source: 'mediastore',
+              canRead: true,
+              canWrite: false,
+            },
+          ],
+        }),
+      storageQueryDownloadsJson: () =>
+        JSON.stringify({
+          ok: true,
+          entries: [
+            {
+              uri: 'content://media/external/downloads/9',
+              name: 'archive.zip',
+              isDirectory: false,
+              sizeBytes: 2048,
+              mimeType: 'application/zip',
+              lastModifiedMs: 1700000000000,
+              source: 'mediastore',
+              canRead: true,
+              canWrite: false,
+            },
+          ],
+        }),
+      storageListAppPrivateJson: () =>
+        JSON.stringify({
+          ok: true,
+          entries: [
+            {
+              uri: 'nexora-private://files/config.json',
+              relativePath: 'config.json',
+              name: 'config.json',
+              isDirectory: false,
+              sizeBytes: 128,
+              mimeType: 'application/json',
+              lastModifiedMs: 1700000000000,
+              source: 'app_private',
+              canRead: true,
+              canWrite: true,
+            },
+          ],
+        }),
+      storageClearAppCacheJson: () => JSON.stringify({ ok: true, freedBytes: 4096, message: 'OK' }),
+      storageGetUsageJson: () =>
+        JSON.stringify({ totalBytes: 1000, availableBytes: 400, usedBytes: 600 }),
+    },
+    () => {
+      const report = getStorageLocationsReport([]);
+      assert.equal(report.source, 'android_native');
+      assert.equal(report.usesManageExternalStorage, false);
+      assert.equal(report.sdkInt, 34);
+      assert.equal(report.locations.some((l) => String(l.id).includes('android_data')), false);
+
+      const media = queryMediaStoreViaBridge('pictures');
+      assert.equal(media.ok, true);
+      assert.equal(media.data?.[0].name, 'pictures.jpg');
+
+      const downloads = queryDownloadsViaBridge();
+      assert.equal(downloads.ok, true);
+      assert.equal(downloads.data?.[0].name, 'archive.zip');
+
+      const privateList = listAppPrivateStorageViaBridge('files');
+      assert.equal(privateList.ok, true);
+      assert.equal(privateList.data?.[0].source, 'app_private');
+
+      const cleared = clearAppPrivateCacheViaBridge();
+      assert.equal(cleared.ok, true);
+      assert.equal(cleared.data?.freedBytes, 4096);
+
+      const usage = getStorageUsageViaBridge();
+      assert.equal(usage?.usedBytes, 600);
+    }
+  );
+});
+

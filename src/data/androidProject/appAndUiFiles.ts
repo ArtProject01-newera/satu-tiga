@@ -313,6 +313,13 @@ dependencies {
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Granular read-only media access for MediaStore API (Android 13+ / API 33+); strictly Scoped Storage compliant -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
 
     <!-- Package visibility Android 11+ (API 30+) resmi untuk mendeteksi semua aplikasi launcher tanpa QUERY_ALL_PACKAGES -->
     <queries>
@@ -960,6 +967,31 @@ class MainActivity : ComponentActivity() {
     private fun getSafFileManager(): com.nexora.system.files.SafFileManager =
         safeContainer()?.safFileManager ?: com.nexora.system.files.SafFileManager(this)
 
+    private val mediaStoreManager by lazy {
+        com.nexora.system.files.MediaStoreManager(applicationContext)
+    }
+
+    private val appPrivateStorageManager by lazy {
+        com.nexora.system.files.AppPrivateStorageManager(applicationContext)
+    }
+
+    private val storageLocationsRepo by lazy {
+        com.nexora.system.files.StorageLocationsRepository(
+            context = applicationContext,
+            safFileManager = getSafFileManager(),
+            mediaStoreManager = mediaStoreManager,
+            appPrivateStorageManager = appPrivateStorageManager,
+        )
+    }
+
+    private val mediaPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val statusObj = JSONObject(mediaStoreManager.getPermissionStatusJson())
+            .put("requestedResults", JSONObject(results.mapValues { it.value }))
+        dispatchSafEvent("nexora:storage-permission-event", statusObj.toString())
+    }
+
     private fun getWindowsStagingDir(): File =
         File(filesDir, "windows_staged").apply { if (!exists()) mkdirs() }
 
@@ -1549,6 +1581,35 @@ class MainActivity : ComponentActivity() {
                             getSafFileManager().cleanupStaleStagedFiles(getWindowsStagingDir())
                         }.getOrDefault(0)
                     },
+                    onStorageGetLocationsJson = { storageLocationsRepo.getLocationsJson() },
+                    onStorageQueryMediaStoreJson = { category, query, sortBy, ascending, limit ->
+                        mediaStoreManager.queryCategoryJson(category, query, sortBy, ascending, limit)
+                    },
+                    onStorageQueryDownloadsJson = { query, sortBy, ascending ->
+                        mediaStoreManager.queryDownloadsJson(query, sortBy, ascending)
+                    },
+                    onStorageListAppPrivateJson = { area, subPath, query, sortBy, ascending ->
+                        appPrivateStorageManager.listEntriesJson(area, subPath, query, sortBy, ascending)
+                    },
+                    onStorageCreateAppPrivateFolderJson = { area, subPath, name ->
+                        appPrivateStorageManager.createFolderJson(area, subPath, name)
+                    },
+                    onStorageDeleteAppPrivateJson = { area, relPath ->
+                        appPrivateStorageManager.deleteEntryJson(area, relPath)
+                    },
+                    onStorageClearAppCacheJson = { appPrivateStorageManager.clearCacheJson() },
+                    onStorageRequestMediaPermission = {
+                        runCatching {
+                            runOnUiThread {
+                                mediaPermissionLauncher.launch(mediaStoreManager.getRequiredMediaPermissions())
+                            }
+                            true
+                        }.getOrDefault(false)
+                    },
+                    onStorageGetMediaPermissionStatusJson = { mediaStoreManager.getPermissionStatusJson() },
+                    onStorageGetUsageJson = { appPrivateStorageManager.getUsageJson() },
+                    onStorageGetDetailedPermissionsJson = { storageLocationsRepo.getDetailedPermissionsJson() },
+                    onStorageDeleteMediaUriJson = { uri -> mediaStoreManager.deleteMediaUriJson(uri) },
                     onOtaGetAppInfoJson = { otaUpdateManager?.getAppInfoJson() ?: "{}" },
                     onOtaGetPrefsJson = {
                         otaUpdateManager?.getPrefsJson()

@@ -1817,6 +1817,21 @@ test('NEXORA Debug OTA Updater system wires native manager, FileProvider, bridge
   }
   assert.ok(!debugWorkflow.includes('assembleRelease'), 'NEXORA Debug OTA Build must NOT run assembleRelease');
   assert.ok(!debugWorkflow.includes('action-gh-release'), 'NEXORA Debug OTA Build must NOT create GitHub Releases');
+  assert.ok(!debugWorkflow.includes('continue-on-error'), 'NEXORA Debug OTA Build must NOT hide errors with continue-on-error');
+  const idxGen = debugWorkflow.indexOf('- name: Generate Android project & install dependencies');
+  const idxVerify = debugWorkflow.indexOf('- name: VERIFY GENERATED NATIVE SOURCE');
+  const idxWeb = debugWorkflow.indexOf('- name: Build NEXORA Desktop web assets');
+  const idxPolicy = debugWorkflow.indexOf('- name: Verify dual-ABI policy before Debug build');
+  const idxArm64 = debugWorkflow.indexOf('- name: Compile native C++20 — ARM64 (arm64-v8a)');
+  const idxArmv7 = debugWorkflow.indexOf('- name: Compile native C++20 — ARMv7 (armeabi-v7a)');
+  const idxDebug = debugWorkflow.indexOf('- name: Assemble Debug APKs (arm64-v8a & armeabi-v7a)');
+  const idxApkVerify = debugWorkflow.indexOf('- name: Verify Debug APKs (ABI, native libs,');
+  assert.ok(
+    idxGen > -1 && idxGen < idxVerify && idxVerify < idxWeb && idxWeb < idxPolicy && idxPolicy < idxArm64 && idxArm64 < idxArmv7 && idxArmv7 < idxDebug && idxDebug < idxApkVerify,
+    'nexora-debug-ota.yml must follow exact order: generate -> verify generated C++ -> web build -> policy -> ARM64 -> ARMv7 -> assembleDebug -> verify APKs'
+  );
+  assert.ok(debugWorkflow.includes('libnexora_native.so'));
+  assert.ok(debugWorkflow.includes('GITHUB_STEP_SUMMARY'));
 
   const synced = findSourceFileByPath('.github/workflows/nexora-debug-ota.yml');
   assert.ok(synced, 'buildAndCiFiles.ts must include .github/workflows/nexora-debug-ota.yml');
@@ -2169,7 +2184,92 @@ test('Stage 23: NEXORA Integrated PSP Emulator native bridge, config, save manag
     assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge must expose ${fn}`);
   }
 
+  const pspJni = findSourceFileByPath('core/native/src/main/cpp/nexora_psp_jni.cpp');
+  const gpuProbe = findSourceFileByPath('core/native/src/main/cpp/gpu_probe.cpp');
+  assert.ok(pspJni, 'Missing core/native/src/main/cpp/nexora_psp_jni.cpp');
+  assert.ok(gpuProbe, 'Missing core/native/src/main/cpp/gpu_probe.cpp');
+
+  for (const cppFile of [pspJni!, gpuProbe!]) {
+    assert.ok(
+      cppFile.content.includes("out.push_back('\\\\');\n                out.push_back('\"');"),
+      `${cppFile.path} must use unambiguous out.push_back() for escaped double quotes`
+    );
+    assert.ok(
+      cppFile.content.includes("out.push_back('\\\\');\n                out.push_back('\\\\');"),
+      `${cppFile.path} must use unambiguous out.push_back() for escaped backslashes`
+    );
+    for (const esc of ['\\b', '\\f', '\\n', '\\r', '\\t', '\\u%04x']) {
+      assert.ok(cppFile.content.includes(esc), `${cppFile.path} jsonEscape() must handle ${esc}`);
+    }
+    assert.ok(
+      cppFile.content.includes('out.push_back(static_cast<char>(c));'),
+      `${cppFile.path} must preserve UTF-8 bytes verbatim in jsonEscape()`
+    );
+  }
+  for (const src of ALL_ANDROID_SOURCE_FILES) {
+    if (!/\.(cpp|c|h|hpp)$/.test(src.path)) continue;
+    for (const forbidden of ['out += "\\"";', 'out += "\\\\"";', 'out += "\\\\\\"";', 'out += "\\\\";']) {
+      assert.ok(!src.content.includes(forbidden), `${src.path} must not contain unsafe ${forbidden}`);
+    }
+  }
+  assert.ok(pspJni!.content.includes('using AxisFn = jboolean'), 'AxisFn must return jboolean matching NativeApp.axis');
+  assert.ok(pspJni!.content.includes('#include <cctype>'), 'nexora_psp_jni.cpp must include <cctype> for std::tolower');
+
   const fs = await import('node:fs');
+  const os = await import('node:os');
+  const pathMod = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const tmpDir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'nexora-json-escape-'));
+  try {
+    // Materialize generated C/C++ sources to disk and validate the actual generated files.
+    for (const src of ALL_ANDROID_SOURCE_FILES) {
+      if (src.path.startsWith('core/native/src/main/cpp/')) {
+        const dest = pathMod.join(tmpDir, src.path);
+        fs.mkdirSync(pathMod.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, src.content, 'utf8');
+      }
+    }
+    const expectedCases = [
+      'simple ascii',
+      'quote: "hello"',
+      'backslash: C:\\path\\to\\game.iso',
+      'newline:\nline2\r\nline3\ttab',
+      'bs:\b ff:\f',
+      'ctrl:\x01\x02\x0b\x1f end',
+      '\x00nul',
+      'mixed: "foo\\bar"\n\t\r\b\f',
+      'unicode: café 日本語 🎮',
+    ];
+    const cppLiterals = expectedCases.map((s) => {
+      const buf = Buffer.from(s, 'utf8');
+      const hex = Array.from(buf).map((b) => `\\x${b.toString(16).padStart(2, '0')}`).join('');
+      return `std::string("${hex}", ${buf.length})`;
+    });
+    for (const cppFile of [pspJni!, gpuProbe!]) {
+      const generatedPath = pathMod.join(tmpDir, cppFile.path);
+      const diskContent = fs.readFileSync(generatedPath, 'utf8');
+      assert.equal(diskContent, cppFile.content, `Generated ${cppFile.path} on disk must match source-of-truth`);
+      const match = diskContent.match(/std::string jsonEscape\(const std::string& input\)\s*\{[\s\S]*?\n\}/);
+      assert.ok(match, `Could not extract jsonEscape() from generated ${cppFile.path}`);
+      const harness = pathMod.join(tmpDir, 'test_escape.cpp');
+      const binary = pathMod.join(tmpDir, 'test_escape');
+      fs.writeFileSync(
+        harness,
+        `#include <cstdio>\n#include <iostream>\n#include <string>\n#include <vector>\n${match![0]}\nint main() {\n  std::vector<std::string> cases = {\n    ${cppLiterals.join(',\n    ')}\n  };\n  for (const auto& c : cases) {\n    std::cout << "\\"" << jsonEscape(c) << "\\"\\n";\n  }\n  return 0;\n}\n`,
+        'utf8'
+      );
+      execFileSync('g++', ['-std=c++20', '-Wall', '-Wextra', '-Werror', harness, '-o', binary], { stdio: 'pipe' });
+      const rawOut = execFileSync(binary, { encoding: 'utf8' });
+      const outLines = rawOut.trimEnd().split('\n');
+      assert.equal(outLines.length, expectedCases.length, `${cppFile.path} case count mismatch`);
+      for (let i = 0; i < expectedCases.length; i++) {
+        assert.equal(JSON.parse(outLines[i]), expectedCases[i], `${cppFile.path} jsonEscape() case ${i} failed round-trip`);
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
   const pspWfPath = '.github/workflows/nexora-psp-build.yml';
   const diskWf = fs.readFileSync(pspWfPath, 'utf8');
   const embeddedWf = findSourceFileByPath(pspWfPath);
@@ -2178,6 +2278,14 @@ test('Stage 23: NEXORA Integrated PSP Emulator native bridge, config, save manag
   assert.ok(diskWf.includes('workflow-job-context: "nexora-psp-build"'));
   assert.ok(diskWf.includes('build_ppsspp_android.sh'));
   assert.ok(diskWf.includes('libppsspp_jni.so'));
+  assert.ok(diskWf.includes('libnexora_native.so'));
+  assert.ok(diskWf.includes('if-no-files-found: error'));
+  assert.ok(diskWf.includes('id: json_escape_tests'));
+  assert.ok(diskWf.includes('id: native_cmake_arm64'));
+  assert.ok(diskWf.includes('id: native_cmake_armv7'));
+  assert.ok(diskWf.includes('id: native_checks'));
+  assert.ok(diskWf.includes('GITHUB_STEP_SUMMARY'));
+  assert.ok(!diskWf.includes('continue-on-error'), 'nexora-psp-build.yml must never hide errors with continue-on-error');
 
   const hubUi = fs.readFileSync('src/components/apps/PlaystationHubApp.tsx', 'utf8');
   for (const token of [

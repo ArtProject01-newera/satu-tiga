@@ -142,20 +142,43 @@ namespace {
 std::string jsonEscape(const std::string& input) {
     std::string out;
     out.reserve(input.size() + 8);
-    for (char c : input) {
+    for (unsigned char c : input) {
         switch (c) {
-            case '\\\\': out += "\\\\\\\\"; break;
-            case '"': out += "\\\\\\""; break;
-            case '\\n': out += "\\\\n"; break;
-            case '\\r': out += "\\\\r"; break;
-            case '\\t': out += "\\\\t"; break;
+            case '"':
+                out.push_back('\\\\');
+                out.push_back('"');
+                break;
+            case '\\\\':
+                out.push_back('\\\\');
+                out.push_back('\\\\');
+                break;
+            case '\\b':
+                out.push_back('\\\\');
+                out.push_back('b');
+                break;
+            case '\\f':
+                out.push_back('\\\\');
+                out.push_back('f');
+                break;
+            case '\\n':
+                out.push_back('\\\\');
+                out.push_back('n');
+                break;
+            case '\\r':
+                out.push_back('\\\\');
+                out.push_back('r');
+                break;
+            case '\\t':
+                out.push_back('\\\\');
+                out.push_back('t');
+                break;
             default:
-                if (static_cast<unsigned char>(c) < 0x20) {
+                if (c < 0x20) {
                     char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\\\u%04x", static_cast<unsigned int>(c));
+                    std::snprintf(buf, sizeof(buf), "\\\\u%04x", c);
                     out += buf;
                 } else {
-                    out += c;
+                    out.push_back(static_cast<char>(c));
                 }
         }
     }

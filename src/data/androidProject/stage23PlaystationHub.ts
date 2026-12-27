@@ -18,6 +18,7 @@ export const stage23PlaystationHubFiles: SourceFileEntry[] = [
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -120,18 +121,41 @@ std::string jsonEscape(const std::string& input) {
     out.reserve(input.size() + 8);
     for (unsigned char c : input) {
         switch (c) {
-            case '\"': out += "\\\\\""; break;
-            case '\\\\': out += "\\\\\\\\"; break;
-            case '\\n': out += "\\\\n"; break;
-            case '\\r': out += "\\\\r"; break;
-            case '\\t': out += "\\\\t"; break;
+            case '"':
+                out.push_back('\\\\');
+                out.push_back('"');
+                break;
+            case '\\\\':
+                out.push_back('\\\\');
+                out.push_back('\\\\');
+                break;
+            case '\\b':
+                out.push_back('\\\\');
+                out.push_back('b');
+                break;
+            case '\\f':
+                out.push_back('\\\\');
+                out.push_back('f');
+                break;
+            case '\\n':
+                out.push_back('\\\\');
+                out.push_back('n');
+                break;
+            case '\\r':
+                out.push_back('\\\\');
+                out.push_back('r');
+                break;
+            case '\\t':
+                out.push_back('\\\\');
+                out.push_back('t');
+                break;
             default:
                 if (c < 0x20) {
                     char buf[8];
                     std::snprintf(buf, sizeof(buf), "\\\\u%04x", c);
                     out += buf;
                 } else {
-                    out += static_cast<char>(c);
+                    out.push_back(static_cast<char>(c));
                 }
         }
     }
@@ -177,7 +201,9 @@ GameValidationResult validateGameFileDescriptor(int fd, const std::string& nameO
     res.sizeBytes = static_cast<uint64_t>(st.st_size);
 
     std::string lower = nameOrHint;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
 
     uint8_t header[24] = {};
     if (!readAtOffset(fd, 0, header, sizeof(header))) {
@@ -683,7 +709,7 @@ Java_com_nexora_system_pshub_PspNativeCore_setControllerInput(
         }
     }
     if (g_syms.hasNativeAppAxis && g_syms.fnAxis != nullptr) {
-        using AxisFn = void(JNICALL*)(JNIEnv*, jclass, jint, jint, jfloat);
+        using AxisFn = jboolean(JNICALL*)(JNIEnv*, jclass, jint, jint, jfloat);
         auto fn = reinterpret_cast<AxisFn>(g_syms.fnAxis);
         fn(env, clazz, deviceId, 0, g_analogX.load());
         fn(env, clazz, deviceId, 1, g_analogY.load());

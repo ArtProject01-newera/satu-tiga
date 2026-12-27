@@ -70,6 +70,19 @@ export interface NexoraAndroidBridge {
   releasePersistedSafUri?: (uriString: string) => boolean;
   resetAllSafPermissions?: () => boolean;
   cleanupStagedWindowsPackages?: () => number;
+  // Full Android 3-layer storage access (SAF + MediaStore + App Private Storage)
+  storageGetLocationsJson?: () => string;
+  storageQueryMediaStoreJson?: (category: string, query: string, sortBy: string, ascending: boolean, limit: number) => string;
+  storageQueryDownloadsJson?: (query: string, sortBy: string, ascending: boolean) => string;
+  storageListAppPrivateJson?: (area: string, subPath: string, query: string, sortBy: string, ascending: boolean) => string;
+  storageCreateAppPrivateFolderJson?: (area: string, subPath: string, name: string) => string;
+  storageDeleteAppPrivateJson?: (area: string, relPath: string) => string;
+  storageClearAppCacheJson?: () => string;
+  storageRequestMediaPermission?: () => boolean;
+  storageGetMediaPermissionStatusJson?: () => string;
+  storageGetUsageJson?: () => string;
+  storageGetDetailedPermissionsJson?: () => string;
+  storageDeleteMediaUriJson?: (uri: string) => string;
   getInstalledAndroidAppsJson?: () => string;
   getAndroidStorageSummaryJson?: () => string;
   openAndroidAppSettings?: (packageName: string) => boolean;

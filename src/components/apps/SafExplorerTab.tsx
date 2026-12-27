@@ -4,6 +4,7 @@ import {
   ArrowUpDown,
   Box,
   Check,
+  CheckSquare,
   ChevronRight,
   ClipboardPaste,
   Copy,
@@ -17,6 +18,8 @@ import {
   FolderPlus,
   FolderUp,
   Home,
+  LayoutGrid,
+  List,
   MoreHorizontal,
   Package,
   Play,
@@ -26,6 +29,8 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Square,
+  Star,
   Terminal,
   Trash2,
   Upload,
@@ -40,30 +45,46 @@ import { computeSha256Hex, formatBytes } from '../../utils/cryptoAndApk';
 import { triggerSafeBlobDownload } from '../../utils/launcherExport';
 import {
   buildSafErrorGuidance,
+  clearAppPrivateCacheViaBridge,
   copySafDocumentViaBridge,
   createSafDocumentViaBridge,
   createSafFolderViaBridge,
+  deleteMediaUriViaBridge,
   deleteSafDocumentViaBridge,
   deriveOverallSafStatus,
   getAllGrantedSafFolders,
+  getMediaPermissionStatusViaBridge,
   getSafFullCapabilities,
+  getStorageLocationsReport,
   inferUniqueName,
+  isFavoritePath,
   isLikelyDownloadsFolder,
+  listAppPrivateStorageViaBridge,
+  loadFavoritePaths,
+  loadRecentFiles,
   loadSafOnboardingState,
   moveSafDocumentViaBridge,
   openSafDocumentExternalViaBridge,
   pickDownloadsFolderViaBridge,
+  queryDownloadsViaBridge,
+  queryMediaStoreViaBridge,
   readSafDocumentTextViaBridge,
+  recordRecentFile,
   renameSafDocumentViaBridge,
+  requestMediaPermissionViaBridge,
   resetAllSafPermissions,
   revokeSafPermission,
   sanitizeSafEntryName,
   saveSafOnboardingState,
   saveWebPersistedFolderRecord,
   shouldShowSafFirstLaunchScreen,
+  toggleFavoritePath,
+  type MediaPermissionStatus,
+  type RecentFileRecord,
   type SafClipboardItem,
   type SafGrantedFolderRecord,
   type SafOnboardingState,
+  type StorageMediaEntry,
 } from '../../utils/safStorageManager';
 import {
   defaultAlternativesForBlockCode,
@@ -86,6 +107,11 @@ import {
   SafFirstLaunchPermissionView,
   SafPermissionManagerPanel,
 } from './SafPermissionPanels';
+import {
+  StorageLocationsHomePanel,
+  StorageLocationsSidebar,
+  type ExplorerSidebarSection,
+} from './StorageLocationsSidebar';
 import { WindowsInstallerModal } from './WindowsInstallerModal';
 
 export interface LocalSafNode {
@@ -310,6 +336,18 @@ export function SafExplorerTab({
   } | null>(null);
   const [stagingNotice, setStagingNotice] = useState<string | null>(null);
   const [didAutoRestore, setDidAutoRestore] = useState(false);
+  const [sidebarSection, setSidebarSection] = useState<ExplorerSidebarSection>(
+    initialView === 'permissions' ? 'permissions' : 'home'
+  );
+  const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedSet, setSelectedSet] = useState<Set<string>>(() => new Set());
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+  const [favorites, setFavorites] = useState<string[]>(() => loadFavoritePaths());
+  const [recentFiles, setRecentFiles] = useState<RecentFileRecord[]>(() => loadRecentFiles());
+  const [mediaStatus, setMediaStatus] = useState<MediaPermissionStatus | null>(() =>
+    getMediaPermissionStatusViaBridge()
+  );
 
   const dirInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
@@ -323,8 +361,14 @@ export function SafExplorerTab({
     const nextOnboarding = loadSafOnboardingState();
     setGrantedRecords(nextRecords);
     setOnboarding(nextOnboarding);
+    setMediaStatus(getMediaPermissionStatusViaBridge());
     return { nextRecords, nextOnboarding };
   }, []);
+
+  const storageReport = useMemo(
+    () => getStorageLocationsReport(grantedRecords),
+    [grantedRecords]
+  );
 
   const showError = useCallback((errorCode?: string, rawReason?: string) => {
     setErrorBanner(buildSafErrorGuidance(errorCode, rawReason));
@@ -1245,6 +1289,17 @@ export function SafExplorerTab({
 
   const handleOpenFileNode = async (node: LocalSafNode) => {
     if (node.isDirectory) return;
+    setRecentFiles(
+      recordRecentFile({
+        id: node.uri || node.path,
+        name: node.name,
+        uri: node.uri,
+        path: node.path,
+        sizeBytes: node.sizeBytes,
+        mimeType: node.mimeType,
+        source: node.uri ? 'saf' : 'web',
+      })
+    );
     if (node.extension === 'apk' && node.file) {
       onInspectApkFile(node.file);
       return;
@@ -1464,6 +1519,240 @@ export function SafExplorerTab({
   const showFirstLaunch =
     view === 'explorer' && shouldShowSafFirstLaunchScreen(grantedRecords, onboarding, hasLoaded);
 
+  const applyMediaEntries = (label: string, entries: StorageMediaEntry[]) => {
+    const mapped: LocalSafNode[] = entries.map((entry) => ({
+      path: entry.uri || entry.relativePath || entry.name,
+      parentPath: '',
+      name: entry.name,
+      isDirectory: entry.isDirectory,
+      sizeBytes: entry.sizeBytes,
+      lastModifiedMs: entry.lastModifiedMs,
+      mimeType: entry.mimeType || 'application/octet-stream',
+      extension: entry.isDirectory ? '' : getFileExtension(entry.name),
+      uri: entry.uri,
+      canRead: entry.canRead,
+      canWrite: entry.canWrite,
+    }));
+    setRootLabel(label);
+    setActiveTreeUri(null);
+    setActiveTreeCanWrite(false);
+    setActiveTreePersisted(false);
+    setNativeCrumbs([]);
+    setNodes(mapped);
+    setCurrentPath('');
+    setSelectedPath(null);
+    setSelectedSet(new Set());
+    setTextPreview(null);
+    setPermissionState('granted');
+  };
+
+  const handleToggleFavorite = (key: string) => {
+    setFavorites(toggleFavoritePath(key));
+  };
+
+  const handleToggleSelectItem = (pathKey: string) => {
+    setSelectedSet((prev) => {
+      const next = new Set(prev);
+      if (next.has(pathKey)) next.delete(pathKey);
+      else next.add(pathKey);
+      return next;
+    });
+  };
+
+  const handleConfirmBatchDelete = () => {
+    if (selectedSet.size === 0) return;
+    const targets = nodes.filter((n) => selectedSet.has(n.path));
+    const succeededPaths = new Set<string>();
+    let firstError: { code?: string; message?: string } | null = null;
+
+    for (const target of targets) {
+      if (target.uri && fullSafCaps.canDelete) {
+        const res = target.uri.startsWith('content://media/')
+          ? deleteMediaUriViaBridge(target.uri)
+          : deleteSafDocumentViaBridge(target.uri);
+        if (!res.ok) {
+          firstError = firstError ?? { code: res.errorCode, message: res.message };
+          continue;
+        }
+      }
+      succeededPaths.add(target.path);
+    }
+
+    if (succeededPaths.size > 0) {
+      setNodes((prev) => prev.filter((n) => !succeededPaths.has(n.path)));
+    }
+
+    setSelectedSet(new Set());
+    setConfirmBatchDelete(false);
+    setMultiSelectMode(false);
+    if (firstError) {
+      showError(firstError.code, firstError.message);
+    } else {
+      setStatusNotice(`${succeededPaths.size} item berhasil dihapus.`);
+    }
+  };
+
+  const handleSelectSidebarSection = (section: ExplorerSidebarSection) => {
+    setErrorBanner(null);
+    setSidebarSection(section);
+    setMultiSelectMode(false);
+    setSelectedSet(new Set());
+    setConfirmBatchDelete(false);
+
+    if (section === 'permissions') {
+      refreshPermissionRecords();
+      setView('permissions');
+      return;
+    }
+
+    setView('explorer');
+
+    if (section === 'home') {
+      setRootLabel(null);
+      setActiveTreeUri(null);
+      setSelectedPath(null);
+      return;
+    }
+
+    if (section === 'recent') {
+      const mapped: LocalSafNode[] = recentFiles.map((r) => ({
+        path: r.path || r.id,
+        parentPath: '',
+        name: r.name,
+        isDirectory: false,
+        sizeBytes: r.sizeBytes,
+        lastModifiedMs: r.openedAtMs,
+        mimeType: r.mimeType,
+        extension: getFileExtension(r.name),
+        uri: r.uri,
+        canRead: true,
+        canWrite: false,
+      }));
+      setRootLabel('Recent');
+      setActiveTreeUri(null);
+      setActiveTreeCanWrite(false);
+      setNativeCrumbs([]);
+      setNodes(mapped);
+      setCurrentPath('');
+      setSelectedPath(null);
+      setStatusNotice(`${mapped.length} file terakhir dibuka.`);
+      return;
+    }
+
+    if (section === 'favorites') {
+      const favSet = new Set(favorites);
+      const fromRecent: LocalSafNode[] = recentFiles
+        .filter((r) => favSet.has(r.uri || r.path))
+        .map((r) => ({
+          path: r.path || r.id,
+          parentPath: '',
+          name: r.name,
+          isDirectory: false,
+          sizeBytes: r.sizeBytes,
+          lastModifiedMs: r.openedAtMs,
+          mimeType: r.mimeType,
+          extension: getFileExtension(r.name),
+          uri: r.uri,
+          canRead: true,
+          canWrite: false,
+        }));
+      const fromGranted: LocalSafNode[] = grantedRecords
+        .filter((g) => favSet.has(g.uri))
+        .map((g) => ({
+          path: g.uri,
+          parentPath: '',
+          name: g.name,
+          isDirectory: true,
+          sizeBytes: 0,
+          lastModifiedMs: g.grantedAtMs,
+          mimeType: 'vnd.android.document/directory',
+          extension: '',
+          uri: g.uri,
+          canRead: g.canRead,
+          canWrite: g.canWrite,
+        }));
+      setRootLabel('Favorites');
+      setActiveTreeUri(null);
+      setActiveTreeCanWrite(false);
+      setNativeCrumbs([]);
+      setNodes([...fromGranted, ...fromRecent]);
+      setCurrentPath('');
+      setSelectedPath(null);
+      setStatusNotice(`${fromGranted.length + fromRecent.length} item favorit.`);
+      return;
+    }
+
+    if (section === 'downloads') {
+      const dlRecord = grantedRecords.find((r) => r.isDownloads && r.accessible);
+      if (dlRecord) {
+        handleOpenFolderRecord(dlRecord);
+        return;
+      }
+      const res = queryDownloadsViaBridge('', 'date', false);
+      if (res.ok && res.data) {
+        applyMediaEntries('Downloads (MediaStore)', res.data);
+        setStatusNotice(`Menampilkan ${res.data.length} item dari MediaStore Downloads.`);
+        return;
+      }
+      void handleOpenFolder(true);
+      return;
+    }
+
+    if (section === 'internal') {
+      const rootRec = grantedRecords.find(
+        (r) => r.accessible && (r.uri.endsWith('primary%3A') || r.uri.endsWith('primary:'))
+      );
+      if (rootRec) {
+        handleOpenFolderRecord(rootRec);
+        return;
+      }
+      void handleOpenFolder(false);
+      return;
+    }
+
+    if (section === 'documents') {
+      const docRec = grantedRecords.find((r) => r.accessible && /documents/i.test(r.name));
+      if (docRec) {
+        handleOpenFolderRecord(docRec);
+        return;
+      }
+      void handleOpenFolder(false);
+      return;
+    }
+
+    if (section === 'pictures' || section === 'videos' || section === 'music') {
+      const res = queryMediaStoreViaBridge(section, '', 'date', false, 200);
+      if (res.ok && res.data) {
+        const label =
+          section === 'pictures' ? 'Pictures' : section === 'videos' ? 'Movies / Videos' : 'Music / Audio';
+        applyMediaEntries(label, res.data);
+        setStatusNotice(`Menampilkan ${res.data.length} file dari MediaStore.`);
+      } else {
+        showError(res.errorCode, res.reason || res.message);
+      }
+      return;
+    }
+
+    if (section === 'app_storage') {
+      const res = listAppPrivateStorageViaBridge('files', '', '', 'name', true);
+      if (res.ok && res.data) {
+        applyMediaEntries('App Storage (filesDir)', res.data);
+        setStatusNotice('Menampilkan ruang privat aplikasi NEXORA.');
+      } else {
+        showError(res.errorCode, res.reason || res.message);
+      }
+    }
+  };
+
+  const handleClearCache = () => {
+    const res = clearAppPrivateCacheViaBridge();
+    if (res.ok) {
+      setStatusNotice(`Cache dibersihkan (${formatBytes(res.data?.freedBytes ?? 0)} dibebaskan).`);
+    } else {
+      showError(res.errorCode, res.message);
+    }
+  };
+
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-slate-50 dark:bg-[#060d24] text-slate-900 dark:text-slate-100">
       {/* Hidden inputs for cross-browser / iframe-safe folder & file selection */}
@@ -1677,17 +1966,53 @@ export function SafExplorerTab({
         </div>
       )}
 
-      {/* Main Content Switch: Permission Manager | First-Launch Screen | File Explorer */}
+      {/* Body Layout: Desktop Sidebar + Main Area */}
+      <div className="flex-1 min-h-0 flex flex-col md:flex-row">
+      <StorageLocationsSidebar
+        activeSection={view === 'permissions' ? 'permissions' : sidebarSection}
+        usage={storageReport.usage}
+        favoritesCount={favorites.length}
+        recentCount={recentFiles.length}
+        overallStatusLabel={
+          overallStatus === 'granted'
+            ? 'SAF aktif (baca & tulis)'
+            : overallStatus === 'readonly'
+              ? 'SAF aktif (hanya baca)'
+              : overallStatus === 'revoked'
+                ? 'Perlu Reauthorize'
+                : 'Belum ada folder SAF'
+        }
+        hasRevoked={overallStatus === 'revoked'}
+        onSelectSection={handleSelectSidebarSection}
+      />
+
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+      {/* Main Content Switch: Permission Manager | First-Launch Screen | Locations Home | File Explorer */}
       {view === 'permissions' ? (
         <SafPermissionManagerPanel
           records={grantedRecords}
           onboarding={onboarding}
           isNativeAndroid={fullSafCaps.hasNativeBridge}
-          onBack={() => setView('explorer')}
+          mediaStatus={mediaStatus}
+          onRequestMediaPermission={() => {
+            const ok = requestMediaPermissionViaBridge();
+            setStatusNotice(
+              ok
+                ? 'Meminta izin MediaStore (Gambar, Video, Audio)...'
+                : 'Permintaan izin MediaStore tidak tersedia pada perangkat ini.'
+            );
+          }}
+          onBack={() => {
+            setView('explorer');
+            setSidebarSection(hasLoaded ? 'internal' : 'home');
+          }}
           onGrantAccess={() => void handleOpenFolder(true)}
           onPickDownloads={() => void handleOpenFolder(true)}
           onChangeFolder={() => void handleOpenFolder(false)}
-          onOpenFolderRecord={handleOpenFolderRecord}
+          onOpenFolderRecord={(rec) => {
+            setSidebarSection(rec.isDownloads ? 'downloads' : 'internal');
+            handleOpenFolderRecord(rec);
+          }}
           onRevokeOne={(uri) => {
             revokeSafPermission(uri);
             if (activeTreeUri === uri) {
@@ -1726,47 +2051,44 @@ export function SafExplorerTab({
           onOpenPermissionManager={() => setView('permissions')}
         />
       ) : !hasLoaded ? (
-        <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3.5">
-          <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-blue-600/20 to-purple-600/20 border border-indigo-400/25 text-sky-500 flex items-center justify-center">
-            <FolderOpen className="w-7 h-7" />
-          </div>
-          <div className="space-y-1 max-w-md">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Belum Ada Folder Terbuka
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              Pilih folder perangkat atau Downloads melalui Android Storage Access Framework
-              (<span className="font-mono">ACTION_OPEN_DOCUMENT_TREE</span>) untuk mengelola file,
-              membuat folder, menyalin, memindahkan, dan membuka dokumen dengan aman.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => void handleOpenFolder(false)}
-              className="h-9 px-4 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
-            >
-              <FolderUp className="w-4 h-4" />
-              Pilih Folder
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleOpenFolder(true)}
-              className="h-9 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
-            >
-              <Download className="w-4 h-4" />
-              Buka Downloads
-            </button>
-            <button
-              type="button"
-              onClick={() => setView('permissions')}
-              className="h-9 px-4 rounded-xl border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/10 text-xs font-medium text-slate-800 dark:text-slate-200 inline-flex items-center gap-2 cursor-pointer"
-            >
-              <ShieldCheck className="w-4 h-4" />
-              Kelola Izin
-            </button>
-          </div>
-        </div>
+        <StorageLocationsHomePanel
+          report={storageReport}
+          grantedFolders={grantedRecords}
+          recentFiles={recentFiles}
+          favorites={favorites}
+          isNativeAndroid={fullSafCaps.hasNativeBridge}
+          onOpenLocation={(locId) => {
+            if (
+              locId === 'internal' ||
+              locId === 'downloads' ||
+              locId === 'documents' ||
+              locId === 'pictures' ||
+              locId === 'movies' ||
+              locId === 'music' ||
+              locId === 'dcim' ||
+              locId === 'app_storage' ||
+              locId === 'recent' ||
+              locId === 'favorites'
+            ) {
+              const mapped: ExplorerSidebarSection =
+                locId === 'movies' ? 'videos' : locId === 'dcim' ? 'pictures' : locId;
+              handleSelectSidebarSection(mapped);
+            } else {
+              void handleOpenFolder(false);
+            }
+          }}
+          onOpenGrantedFolder={(folder) => {
+            setSidebarSection(folder.isDownloads ? 'downloads' : 'internal');
+            handleOpenFolderRecord(folder);
+          }}
+          onPickFolder={() => void handleOpenFolder(false)}
+          onPickDownloads={() => void handleOpenFolder(true)}
+          onClearAppCache={handleClearCache}
+          onOpenPermissions={() => {
+            refreshPermissionRecords();
+            setView('permissions');
+          }}
+        />
       ) : (
         <div className="flex-1 min-h-0 flex flex-col">
           {/* File Operations Toolbar */}
@@ -1836,16 +2158,118 @@ export function SafExplorerTab({
                 Tempel ({clipboard.mode === 'copy' ? 'Salin' : 'Pindah'}: {clipboard.name})
               </button>
             )}
-            <button
-              type="button"
-              onClick={handleRefreshCurrentFolder}
-              aria-label="Muat ulang folder"
-              className="ml-auto h-7 px-2 rounded-lg border border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Refresh
-            </button>
+            <div className="ml-auto flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setMultiSelectMode((prev) => !prev);
+                  setSelectedSet(new Set());
+                  setConfirmBatchDelete(false);
+                }}
+                aria-pressed={multiSelectMode}
+                className={`h-7 px-2 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer ${
+                  multiSelectMode
+                    ? 'border-indigo-500/60 bg-indigo-500/20 text-indigo-700 dark:text-sky-200'
+                    : 'border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12'
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+                Multi Select
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('list')}
+                aria-label="List View"
+                aria-pressed={viewMode === 'list'}
+                className={`h-7 w-7 rounded-lg border inline-flex items-center justify-center cursor-pointer ${
+                  viewMode === 'list'
+                    ? 'border-indigo-500/60 bg-indigo-500/20 text-indigo-700 dark:text-sky-200'
+                    : 'border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12'
+                }`}
+              >
+                <List className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('grid')}
+                aria-label="File Grid View"
+                aria-pressed={viewMode === 'grid'}
+                className={`h-7 w-7 rounded-lg border inline-flex items-center justify-center cursor-pointer ${
+                  viewMode === 'grid'
+                    ? 'border-indigo-500/60 bg-indigo-500/20 text-indigo-700 dark:text-sky-200'
+                    : 'border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleRefreshCurrentFolder}
+                aria-label="Muat ulang folder"
+                className="h-7 px-2 rounded-lg border border-slate-200 dark:border-blue-400/25 hover:bg-blue-500/12 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </div>
           </div>
+
+          {/* Multi-Select Batch Action Bar */}
+          {multiSelectMode && (
+            <div className="px-3.5 py-1.5 border-b border-indigo-400/25 bg-indigo-500/10 flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="font-semibold text-indigo-800 dark:text-sky-200">
+                {selectedSet.size} dipilih
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedSet(new Set(visibleEntries.map((e) => e.path)))}
+                className="px-2 py-0.5 rounded border border-indigo-400/40 hover:bg-indigo-500/15 cursor-pointer"
+              >
+                Pilih Semua
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedSet(new Set());
+                  setConfirmBatchDelete(false);
+                }}
+                className="px-2 py-0.5 rounded border border-slate-300 dark:border-blue-400/30 hover:bg-slate-200/50 dark:hover:bg-blue-500/15 cursor-pointer"
+              >
+                Batal Pilih
+              </button>
+              {selectedSet.size > 0 && !confirmBatchDelete && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmBatchDelete(true)}
+                  className="ml-auto h-6 px-2.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  Hapus Terpilih ({selectedSet.size})
+                </button>
+              )}
+              {confirmBatchDelete && (
+                <div className="ml-auto flex items-center gap-1.5">
+                  <span className="text-rose-700 dark:text-rose-300 font-medium">
+                    Hapus {selectedSet.size} item?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleConfirmBatchDelete}
+                    className="h-6 px-2 rounded bg-rose-600 hover:bg-rose-700 text-white font-medium cursor-pointer"
+                  >
+                    Ya
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmBatchDelete(false)}
+                    className="h-6 px-2 rounded border border-slate-300 dark:border-blue-400/30 cursor-pointer"
+                  >
+                    Tidak
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Inline Dialog for Create Folder / Create File / Rename / Delete */}
           {inlineDialog && (
@@ -2024,27 +2448,124 @@ export function SafExplorerTab({
                       : 'Folder ini kosong.'}
                   </div>
                 </div>
+              ) : viewMode === 'grid' ? (
+                <div className="p-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+                  {visibleEntries.map((entry) => {
+                    const isApk = !entry.isDirectory && entry.extension === 'apk';
+                    const isWinPkg = !entry.isDirectory && isWindowsExecutableFileName(entry.name);
+                    const isSelected = selectedPath === entry.path;
+                    const isChecked = selectedSet.has(entry.path);
+                    const favKey = entry.uri || entry.path;
+                    const isFav = isFavoritePath(favKey, favorites);
+                    return (
+                      <div
+                        key={entry.path}
+                        className={`relative p-2.5 rounded-xl border text-xs flex flex-col gap-2 transition-colors ${
+                          isSelected || isChecked
+                            ? 'border-indigo-500/60 bg-indigo-600/15'
+                            : 'border-slate-200 dark:border-blue-400/20 bg-white dark:bg-[#0c163a] hover:border-blue-400/45'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-1">
+                          {multiSelectMode ? (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleSelectItem(entry.path)}
+                              aria-label={`Pilih ${entry.name}`}
+                              className="text-indigo-500 cursor-pointer"
+                            >
+                              {isChecked ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                            </button>
+                          ) : (
+                            <span />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleToggleFavorite(favKey)}
+                            aria-label={isFav ? 'Hapus dari favorit' : 'Tambah ke favorit'}
+                            className={`cursor-pointer ${isFav ? 'text-amber-400' : 'text-slate-400 hover:text-amber-400'}`}
+                          >
+                            <Star className={`w-3.5 h-3.5 ${isFav ? 'fill-amber-400' : ''}`} />
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            multiSelectMode
+                              ? handleToggleSelectItem(entry.path)
+                              : void handleSelectEntry(entry)
+                          }
+                          onDoubleClick={() => {
+                            if (!entry.isDirectory && !multiSelectMode) void handleOpenFileNode(entry);
+                          }}
+                          className="flex flex-col items-center text-center gap-1.5 cursor-pointer"
+                        >
+                          {entry.isDirectory ? (
+                            <Folder className="w-8 h-8 text-sky-500" />
+                          ) : isApk ? (
+                            <Package className="w-8 h-8 text-emerald-500" />
+                          ) : isWinPkg ? (
+                            <Box className="w-8 h-8 text-indigo-400" />
+                          ) : (
+                            <FileCode2 className="w-8 h-8 text-slate-400" />
+                          )}
+                          <span className="font-medium text-[11.5px] text-slate-900 dark:text-slate-100 line-clamp-2 break-words w-full">
+                            {entry.name}
+                          </span>
+                          <span className="text-[10px] font-mono tabular-nums text-slate-500">
+                            {entry.isDirectory ? 'Folder' : formatBytes(entry.sizeBytes)}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               ) : (
                 visibleEntries.map((entry) => {
                   const isApk = !entry.isDirectory && entry.extension === 'apk';
                   const isWinPkg = !entry.isDirectory && isWindowsExecutableFileName(entry.name);
                   const isScript = entry.extension === 'bat' || entry.extension === 'cmd';
                   const isSelected = selectedPath === entry.path;
+                  const isChecked = selectedSet.has(entry.path);
+                  const favKey = entry.uri || entry.path;
+                  const isFav = isFavoritePath(favKey, favorites);
                   const cachedWin = winCache[entry.path];
                   return (
                     <div
                       key={entry.path}
-                      className={`relative px-3.5 py-2 flex items-center gap-3 text-xs transition-colors ${
-                        isSelected
+                      className={`relative px-3.5 py-2 flex items-center gap-2.5 text-xs transition-colors ${
+                        isSelected || isChecked
                           ? 'bg-indigo-600/15 dark:bg-indigo-500/20'
                           : 'hover:bg-slate-100 dark:hover:bg-[#0c163a]/70'
                       }`}
                     >
+                      {multiSelectMode && (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSelectItem(entry.path)}
+                          aria-label={`Pilih ${entry.name}`}
+                          className="text-indigo-500 shrink-0 cursor-pointer"
+                        >
+                          {isChecked ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => void handleSelectEntry(entry)}
+                        onClick={() => handleToggleFavorite(favKey)}
+                        aria-label={isFav ? 'Hapus dari favorit' : 'Tambah ke favorit'}
+                        className={`shrink-0 cursor-pointer ${isFav ? 'text-amber-400' : 'text-slate-400/60 hover:text-amber-400'}`}
+                      >
+                        <Star className={`w-3.5 h-3.5 ${isFav ? 'fill-amber-400' : ''}`} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          multiSelectMode
+                            ? handleToggleSelectItem(entry.path)
+                            : void handleSelectEntry(entry)
+                        }
                         onDoubleClick={() => {
-                          if (entry.isDirectory) return;
+                          if (entry.isDirectory || multiSelectMode) return;
                           void handleOpenFileNode(entry);
                         }}
                         className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
@@ -2317,6 +2838,8 @@ export function SafExplorerTab({
           </div>
         </div>
       )}
+      </div>
+      </div>
 
       <WindowsInstallerModal
         inspection={winInspection}

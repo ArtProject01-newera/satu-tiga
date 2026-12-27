@@ -26,6 +26,7 @@ import { stage20OtaAutoUpdateFiles } from './stage20OtaAutoUpdate';
 import { stage21XGameEngineFiles } from './stage21XGameEngine';
 import { stage22KeymapperEngineFiles } from './stage22KeymapperEngine';
 import { stage23PlaystationHubFiles } from './stage23PlaystationHub';
+import { stage24FullStorageAccessFiles } from './stage24FullStorageAccess';
 
 export const ALL_ANDROID_SOURCE_FILES: SourceFileEntry[] = Array.from(
   [
@@ -56,6 +57,7 @@ export const ALL_ANDROID_SOURCE_FILES: SourceFileEntry[] = Array.from(
     ...stage21XGameEngineFiles,
     ...stage22KeymapperEngineFiles,
     ...stage23PlaystationHubFiles,
+    ...stage24FullStorageAccessFiles,
   ]
     .reduce((map, entry) => map.set(entry.path, entry), new Map<string, SourceFileEntry>())
     .values()

@@ -99,6 +99,8 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # Note: Benign "SDK XML version 4" notices may appear from older cmdline-tools metadata schemas;
+      # actual native C++20 compilation uses pinned NDK 27.2.12479018 (r27c) and CMake 3.22.1 below.
       - name: Set up Android SDK, NDK r27c, and CMake 3.22.1
         uses: android-actions/setup-android@v4
         with:
@@ -107,6 +109,79 @@ jobs:
       - name: Add Android build-tools to PATH
         shell: bash
         run: echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Verify nexora_psp_jni.cpp source & run C++20 JSON escaping unit tests
+        id: json_escape_tests
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD 2>/dev/null || echo "${{ github.sha }}")"
+          echo "Verifying commit SHA: $COMMIT_SHA"
+          echo "=== core/native/src/main/cpp/nexora_psp_jni.cpp (lines 110-165) ==="
+          nl -ba core/native/src/main/cpp/nexora_psp_jni.cpp | sed -n '110,165p'
+          if grep -rnF -e 'out += "\"";' -e 'out += "\\"";' -e 'out += "\\\"";' -e 'out += "\\";' core/native/src/main/cpp/; then
+            echo "ERROR: Found unsafe out += quote/backslash escaping in C++ source!" >&2
+            exit 1
+          fi
+          grep -qF "out.push_back('\\\\');" core/native/src/main/cpp/nexora_psp_jni.cpp
+          grep -qF 'out.push_back('\''"'\'');' core/native/src/main/cpp/nexora_psp_jni.cpp
+          python3 - <<'PY' | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/json-escape-tests.log"
+          import json, os, re, subprocess, tempfile
+
+          targets = [
+              "core/native/src/main/cpp/nexora_psp_jni.cpp",
+              "core/native/src/main/cpp/gpu_probe.cpp",
+          ]
+          expected = [
+              "simple ascii",
+              'quote: "hello"',
+              r"backslash: C:\path\to\game.iso",
+              "newline:\nline2\r\nline3\ttab",
+              "bs:\b ff:\f",
+              "ctrl:\x01\x02\x0b\x1f end",
+              "\x00nul",
+              "mixed: \"foo\\bar\"\n\t\r\b\f",
+              "unicode: café 日本語 🎮",
+          ]
+          cpp_literals = []
+          for s in expected:
+              b = s.encode("utf-8")
+              hex_esc = "".join(f"\\x{byte:02x}" for byte in b)
+              cpp_literals.append(f'std::string("{hex_esc}", {len(b)})')
+
+          with tempfile.TemporaryDirectory() as tmp:
+              for src in targets:
+                  with open(src, "r", encoding="utf-8") as f:
+                      content = f.read()
+                  m = re.search(r"std::string jsonEscape\(const std::string& input\)\s*\{[\s\S]*?\n\}", content)
+                  if not m:
+                      raise SystemExit(f"ERROR: jsonEscape() not found in {src}")
+                  harness = os.path.join(tmp, "test_json_escape.cpp")
+                  binary = os.path.join(tmp, "test_json_escape")
+                  with open(harness, "w", encoding="utf-8") as f:
+                      f.write(
+                          "#include <cstdio>\n#include <iostream>\n#include <string>\n#include <vector>\n"
+                          + m.group(0)
+                          + "\nint main() {\n  std::vector<std::string> cases = {\n    "
+                          + ",\n    ".join(cpp_literals)
+                          + "\n  };\n  for (const auto& c : cases) {\n"
+                          + '    std::cout << "\\"" << jsonEscape(c) << "\\"\\n";\n  }\n  return 0;\n}\n'
+                      )
+                  subprocess.run(
+                      ["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", harness, "-o", binary],
+                      check=True,
+                  )
+                  proc = subprocess.run([binary], check=True, capture_output=True, text=True, encoding="utf-8")
+                  lines = proc.stdout.splitlines()
+                  if len(lines) != len(expected):
+                      raise SystemExit(f"ERROR: {src} returned {len(lines)} lines, expected {len(expected)}")
+                  for idx, (raw, exp) in enumerate(zip(lines, expected)):
+                      parsed = json.loads(raw)
+                      if parsed != exp:
+                          raise SystemExit(f"ERROR: {src} case {idx} mismatch: got {parsed!r}, expected {exp!r}")
+                  print(f"PASS: {src} jsonEscape() ({len(expected)}/{len(expected)} cases including quotes, backslash, newline, tab, control chars, UTF-8)")
+          PY
 
       - name: Cache official PPSSPP source & submodules
         uses: actions/cache@v4
@@ -137,7 +212,68 @@ jobs:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
           workflow-job-context: "nexora-psp-build"
 
-      - name: Verify policy, compile Kotlin, and run unit tests
+      - name: Independent native C++20 CMake/Ninja build — ARM64 (arm64-v8a)
+        id: native_cmake_arm64
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          NINJA_BIN="$(command -v ninja)"
+          NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+          READELF="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          BUILD_DIR="$RUNNER_TEMP/nexora-native-cmake/arm64-v8a"
+          rm -rf "$BUILD_DIR"
+          "$CMAKE_BIN" -S core/native/src/main/cpp -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Debug \
+            2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/cmake-configure-arm64-v8a.log"
+          "$CMAKE_BIN" --build "$BUILD_DIR" --parallel "$(nproc)" \
+            2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/cmake-build-arm64-v8a.log"
+          SO_PATH="$BUILD_DIR/libnexora_native.so"
+          test -s "$SO_PATH"
+          HDR="$("$READELF" -h "$SO_PATH")"
+          grep -q "ELF64" <<< "$HDR"
+          grep -qE "Machine:[[:space:]]+AArch64$" <<< "$HDR"
+          sha256sum "$SO_PATH" | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/libnexora_native-arm64-v8a.sha256"
+          echo "PASS: Independent CMake/Ninja ARM64 (arm64-v8a) build succeeded."
+
+      - name: Independent native C++20 CMake/Ninja build — ARMv7 (armeabi-v7a)
+        id: native_cmake_armv7
+        shell: bash
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          NINJA_BIN="$(command -v ninja)"
+          NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+          READELF="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          BUILD_DIR="$RUNNER_TEMP/nexora-native-cmake/armeabi-v7a"
+          rm -rf "$BUILD_DIR"
+          "$CMAKE_BIN" -S core/native/src/main/cpp -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Debug \
+            2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/cmake-configure-armeabi-v7a.log"
+          "$CMAKE_BIN" --build "$BUILD_DIR" --parallel "$(nproc)" \
+            2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/cmake-build-armeabi-v7a.log"
+          SO_PATH="$BUILD_DIR/libnexora_native.so"
+          test -s "$SO_PATH"
+          HDR="$("$READELF" -h "$SO_PATH")"
+          grep -q "ELF32" <<< "$HDR"
+          grep -qE "Machine:[[:space:]]+ARM$" <<< "$HDR"
+          sha256sum "$SO_PATH" | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/libnexora_native-armeabi-v7a.sha256"
+          echo "PASS: Independent CMake/Ninja ARMv7 (armeabi-v7a) build succeeded."
+
+      - name: Verify policy, Gradle native C++20 ABI builds (arm64-v8a & armeabi-v7a), Kotlin, and unit tests
+        id: native_checks
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
@@ -148,8 +284,19 @@ jobs:
             GRADLE_CMD="./gradlew"
           fi
           $GRADLE_CMD verifyAllowedAbiPolicy verifyNoEmptySourceFiles :core:native:externalNativeBuildDebug :core:system:compileDebugKotlin :app:compileDebugKotlin testDebugUnitTest --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/gradle-checks.log"
+          for ABI in arm64-v8a armeabi-v7a; do
+            SO_COUNT=$(find core/native/build -path "*/obj/${ABI}/libnexora_native.so" -type f -size +0c | wc -l)
+            if [ "$SO_COUNT" -lt 1 ]; then
+              SO_COUNT=$(find core/native/build -path "*/${ABI}/libnexora_native.so" -type f -size +0c | wc -l)
+            fi
+            if [ "$SO_COUNT" -lt 1 ]; then
+              echo "ERROR: libnexora_native.so hilang atau kosong untuk ABI ${ABI}!" >&2
+              exit 1
+            fi
+            echo "PASS: libnexora_native.so terverifikasi (non-empty) untuk ABI ${ABI}."
+          done
 
-      - name: Assemble & verify Debug APKs with embedded libppsspp_jni.so
+      - name: Assemble & verify Debug APKs with embedded libnexora_native.so and libppsspp_jni.so
         id: build_debug
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
@@ -162,8 +309,12 @@ jobs:
           $GRADLE_CMD :app:assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/gradle-debug.log"
           DEBUG_ARM64="app/build/outputs/apk/debug/app-arm64-v8a-debug.apk"
           DEBUG_ARM32="app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk"
+          test -s "$DEBUG_ARM64"
+          test -s "$DEBUG_ARM32"
           cp "$DEBUG_ARM64" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARM64-debug.apk"
           cp "$DEBUG_ARM32" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit-debug.apk"
+          unzip -Z1 "$DEBUG_ARM64" "lib/arm64-v8a/libnexora_native.so" | grep -q "libnexora_native.so"
+          unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libnexora_native.so" | grep -q "libnexora_native.so"
           unzip -Z1 "$DEBUG_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
           unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
           unzip -Z1 "$DEBUG_ARM64" "assets/ppsspp/LICENSE.TXT" | grep -q "LICENSE.TXT"
@@ -226,8 +377,12 @@ jobs:
           $GRADLE_CMD :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/gradle-release.log"
           REL_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
           REL_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"
+          test -s "$REL_ARM64"
+          test -s "$REL_ARM32"
           cp "$REL_ARM64" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARM64.apk"
           cp "$REL_ARM32" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit.apk"
+          unzip -Z1 "$REL_ARM64" "lib/arm64-v8a/libnexora_native.so" | grep -q "libnexora_native.so"
+          unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libnexora_native.so" | grep -q "libnexora_native.so"
           unzip -Z1 "$REL_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
           unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
           unzip -Z1 "$REL_ARM64" "assets/ppsspp/LICENSE.TXT" | grep -q "LICENSE.TXT"
@@ -249,27 +404,68 @@ jobs:
           {
             echo "NEXORA Integrated PSP Emulator Build Report"
             echo "==========================================="
+            echo "Commit SHA: ${{ github.sha }}"
             echo "Project layout: ${{ steps.project.outputs.layout || 'unknown' }}"
             echo "Upstream repo: https://github.com/hrydgard/ppsspp"
             echo "Pinned ref: ${{ inputs.ppsspp_ref || 'v1.18.1' }}"
             echo "License: GPL-2.0-or-later"
+            echo "JSON escaping tests: ${{ steps.json_escape_tests.outcome }}"
             echo "PPSSPP native build outcome: ${{ steps.build_ppsspp.outcome }}"
+            echo "ARM64 native CMake/Ninja build: ${{ steps.native_cmake_arm64.outcome }}"
+            echo "ARMv7 native CMake/Ninja build: ${{ steps.native_cmake_armv7.outcome }}"
+            echo "Gradle native C++20 ABI checks: ${{ steps.native_checks.outcome }}"
             echo "Debug APK outcome: ${{ steps.build_debug.outcome }}"
             echo "Release APK outcome: ${{ steps.build_release.outcome }}"
             echo "Signed release: ${{ steps.keystore.outputs.signed || 'unknown' }}"
             echo ""
+            echo "APK Outputs:"
             ls -lh "$GITHUB_WORKSPACE/psp-artifacts/apks/" 2>/dev/null || echo "No APKs generated"
+            echo ""
+            echo "APK SHA-256:"
+            if ls "$GITHUB_WORKSPACE/psp-artifacts/apks/"*.apk >/dev/null 2>&1; then
+              (cd "$GITHUB_WORKSPACE/psp-artifacts/apks" && sha256sum *.apk > "$GITHUB_WORKSPACE/psp-artifacts/reports/SHA256SUMS.txt")
+              cat "$GITHUB_WORKSPACE/psp-artifacts/reports/SHA256SUMS.txt"
+            else
+              echo "No APKs generated"
+            fi
           } > "$GITHUB_WORKSPACE/psp-artifacts/reports/psp-build-status.txt"
-          if ls "$GITHUB_WORKSPACE/psp-artifacts/apks/"*.apk >/dev/null 2>&1; then
-            (cd "$GITHUB_WORKSPACE/psp-artifacts/apks" && sha256sum *.apk > "$GITHUB_WORKSPACE/psp-artifacts/reports/SHA256SUMS.txt")
-          fi
           cat "$GITHUB_WORKSPACE/psp-artifacts/reports/psp-build-status.txt"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### NEXORA PSP Build Report"
+              echo '```text'
+              cat "$GITHUB_WORKSPACE/psp-artifacts/reports/psp-build-status.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-      - name: Upload NEXORA PSP APKs & reports (includes GPL-2.0-or-later manifest)
+      - name: Upload NEXORA PSP Debug APKs (ARM64 & ARMv7)
+        if: steps.build_debug.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-PSP-Debug-APKs
+          path: |
+            psp-artifacts/apks/NEXORA-PSP-ARM64-debug.apk
+            psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload NEXORA PSP signed Release APKs (ARM64 & ARMv7)
+        if: steps.build_release.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: NEXORA-PSP-Release-APKs
+          path: |
+            psp-artifacts/apks/NEXORA-PSP-ARM64.apk
+            psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload NEXORA PSP build logs, reports, and SHA-256 checksums
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: NEXORA-PSP-Integrated-Builds
-          path: psp-artifacts/
+          name: NEXORA-PSP-Build-Reports
+          path: psp-artifacts/reports/
           if-no-files-found: warn
           retention-days: 30

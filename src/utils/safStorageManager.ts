@@ -37,16 +37,25 @@ export interface SafOnboardingState {
   downloadsFolderUri: string | null;
 }
 
+export type SafErrorCode =
+  | 'PERMISSION_DENIED'
+  | 'URI_EXPIRED'
+  | 'FOLDER_UNAVAILABLE'
+  | 'UNSUPPORTED_OPERATION'
+  | 'FILE_NOT_FOUND'
+  | 'READ_FAILED'
+  | 'WRITE_FAILED'
+  | 'STORAGE_FULL'
+  | 'NOT_FOUND'
+  | 'ALREADY_EXISTS'
+  | 'UNSUPPORTED'
+  | 'INSUFFICIENT_STORAGE'
+  | 'INVALID_NAME'
+  | 'IO_ERROR';
+
 export interface SafOperationResult<T = void> {
   ok: boolean;
-  errorCode?:
-    | 'PERMISSION_DENIED'
-    | 'NOT_FOUND'
-    | 'ALREADY_EXISTS'
-    | 'UNSUPPORTED'
-    | 'INSUFFICIENT_STORAGE'
-    | 'INVALID_NAME'
-    | 'IO_ERROR';
+  errorCode?: SafErrorCode;
   message: string;
   reason?: string;
   data?: T;
@@ -81,6 +90,8 @@ export interface SafBridgeFullCapabilities {
 
 export const SAF_ONBOARDING_STORAGE_KEY = 'nexora.saf.onboarding.v1';
 export const SAF_WEB_FOLDERS_STORAGE_KEY = 'nexora.saf.webFolders.v1';
+export const STORAGE_RECENT_FILES_KEY = 'nexora.storage.recent.v1';
+export const STORAGE_FAVORITES_KEY = 'nexora.storage.favorites.v1';
 
 const DEFAULT_ONBOARDING: SafOnboardingState = {
   completed: false,
@@ -730,6 +741,31 @@ export function buildSafErrorGuidance(errorCode?: string, rawReason?: string): {
           'Android Scoped Storage membatasi pembacaan langsung tanpa izin resmi. Pilih folder melalui pemilih folder Android (SAF) agar izin tersimpan permanen.',
         actionLabel: 'Berikan Akses Folder',
       };
+    case 'URI_EXPIRED':
+      return {
+        title: 'Izin Folder Kedaluwarsa / Dicabut',
+        description:
+          rawReason ||
+          'URI persisten sebelumnya tidak lagi berlaku atau dicabut dari pengaturan Android. Klik Reauthorize untuk memberikan izin ulang.',
+        actionLabel: 'Reauthorize',
+      };
+    case 'FOLDER_UNAVAILABLE':
+      return {
+        title: 'Folder Tidak Tersedia',
+        description:
+          rawReason ||
+          'Folder mungkin berada di kartu SD yang dilepas, telah dipindahkan, atau diblokir oleh kebijakan Android.',
+        actionLabel: 'Pilih Folder Lain',
+      };
+    case 'UNSUPPORTED_OPERATION':
+    case 'UNSUPPORTED':
+      return {
+        title: 'Operasi Tidak Didukung Provider',
+        description:
+          rawReason ||
+          'Penyedia penyimpanan (provider) ini tidak mendukung operasi tersebut (mis. pindah antar-provider atau edit langsung di MediaStore).',
+        actionLabel: 'Gunakan Salin',
+      };
     case 'NOT_FOUND':
     case 'FILE_NOT_FOUND':
       return {
@@ -739,12 +775,29 @@ export function buildSafErrorGuidance(errorCode?: string, rawReason?: string): {
           'Item mungkin telah dipindahkan, diganti namanya, atau dihapus di luar aplikasi NEXORA.',
         actionLabel: 'Muat Ulang',
       };
+    case 'READ_FAILED':
+      return {
+        title: 'Gagal Membaca File',
+        description:
+          rawReason ||
+          'ContentResolver gagal membaca stream berkas. Pastikan file tidak sedang dikunci aplikasi lain atau rusak.',
+        actionLabel: 'Coba Lagi',
+      };
+    case 'WRITE_FAILED':
+      return {
+        title: 'Gagal Menulis atau Menyimpan File',
+        description:
+          rawReason ||
+          'Folder mungkin hanya memiliki izin baca (read-only) atau provider menolak penulisan berkas.',
+        actionLabel: 'Pilih Folder Tulis',
+      };
+    case 'STORAGE_FULL':
     case 'INSUFFICIENT_STORAGE':
       return {
-        title: 'Penyimpanan Tidak Mencukupi',
+        title: 'Penyimpanan Penuh',
         description:
-          rawReason || 'Kosongkan sebagian ruang penyimpanan perangkat lalu coba kembali.',
-        actionLabel: 'Pilih Lokasi Lain',
+          rawReason || 'Ruang penyimpanan perangkat tidak mencukupi. Bersihkan cache atau kosongkan file lalu coba lagi.',
+        actionLabel: 'Bersihkan Cache',
       };
     case 'ALREADY_EXISTS':
       return {
@@ -762,10 +815,10 @@ export function buildSafErrorGuidance(errorCode?: string, rawReason?: string): {
       };
     default:
       return {
-        title: 'Operasi Folder Gagal',
+        title: 'Operasi Penyimpanan Gagal',
         description:
           rawReason ||
-          'Terjadi gangguan saat memproses folder melalui Storage Access Framework. Coba segarkan atau pilih ulang folder.',
+          'Terjadi gangguan saat memproses file melalui Storage Access Framework. Coba segarkan atau pilih ulang folder.',
         actionLabel: 'Pilih Ulang Folder',
       };
   }
@@ -777,7 +830,525 @@ export const SAF_ANDROID_COMPATIBILITY_INFO = {
   targetSdkVersion: 35,
   usesManageExternalStorage: false,
   note:
-    'Izin penyimpanan dikelola sepenuhnya oleh Android Storage Access Framework (SAF) dan tidak bergantung pada arsitektur CPU (ARMv7 maupun ARM64 berjalan identik).',
+    'Izin penyimpanan dikelola sepenuhnya oleh Android Storage Access Framework (SAF), MediaStore API, dan App Private Storage — berjalan identik di ARMv7 (armeabi-v7a) maupun ARM64 (arm64-v8a).',
   specialAccessNote:
-    'Folder terproteksi seperti Android/data dan Android/obb dibatasi oleh OS Android 11+ untuk alasan keamanan privasi aplikasi lain. NEXORA tidak meminta MANAGE_EXTERNAL_STORAGE sebagai solusi utama.',
+    'Folder terproteksi seperti Android/data dan Android/obb dibatasi oleh OS Android 11+ untuk privasi aplikasi lain. NEXORA tidak meminta MANAGE_EXTERNAL_STORAGE secara otomatis dan hanya menampilkan lokasi yang benar-benar dapat diakses.',
 } as const;
+
+export type StorageBackendKind = 'saf' | 'mediastore' | 'app_private';
+
+export interface StorageLocationItem {
+  id:
+    | 'internal'
+    | 'downloads'
+    | 'documents'
+    | 'pictures'
+    | 'movies'
+    | 'music'
+    | 'dcim'
+    | 'android_media'
+    | 'app_storage';
+  label: string;
+  backend: StorageBackendKind;
+  accessible: boolean;
+  requiresPermission: boolean;
+  uri?: string;
+  statusNote: string;
+}
+
+export interface RestrictedStoragePath {
+  path: string;
+  reason: string;
+}
+
+export interface StorageUsageSummary {
+  totalBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  appFilesBytes: number;
+  appCacheBytes: number;
+  appConfigBytes: number;
+  appTempBytes: number;
+  checkedAtMs: number;
+}
+
+export interface MediaPermissionStatus {
+  sdkInt: number | null;
+  imagesGranted: boolean;
+  videoGranted: boolean;
+  audioGranted: boolean;
+  downloadsViaMediaStoreSupported: boolean;
+  checkedAtMs: number;
+}
+
+export interface StorageMediaEntry {
+  uri: string;
+  relativePath?: string;
+  name: string;
+  isDirectory: boolean;
+  sizeBytes: number;
+  mimeType: string;
+  lastModifiedMs: number;
+  category?: string;
+  source: StorageBackendKind;
+  canRead: boolean;
+  canWrite: boolean;
+}
+
+export interface StorageLocationsReport {
+  source: 'android_native' | 'web_preview';
+  sdkInt: number | null;
+  usesManageExternalStorage: false;
+  checkedAtMs: number;
+  locations: StorageLocationItem[];
+  restrictedPaths: RestrictedStoragePath[];
+  usage: StorageUsageSummary | null;
+}
+
+export interface RecentFileRecord {
+  id: string;
+  name: string;
+  uri?: string;
+  path: string;
+  sizeBytes: number;
+  mimeType: string;
+  source: StorageBackendKind | 'web';
+  openedAtMs: number;
+}
+
+export function filterAccessibleStorageLocations(
+  locations: StorageLocationItem[]
+): StorageLocationItem[] {
+  return locations.filter((loc) => {
+    const lowerId = loc.id.toLowerCase();
+    if (lowerId.includes('android_data') || lowerId.includes('android_obb')) return false;
+    return loc.accessible || loc.backend === 'saf' || loc.backend === 'mediastore';
+  });
+}
+
+export function getStorageLocationsReport(
+  grantedFolders: SafGrantedFolderRecord[]
+): StorageLocationsReport {
+  const bridge = getBridge();
+  if (typeof bridge?.storageGetLocationsJson === 'function') {
+    try {
+      const parsed = JSON.parse(bridge.storageGetLocationsJson()) as {
+        ok?: boolean;
+        sdkInt?: number;
+        checkedAtMs?: number;
+        locations?: StorageLocationItem[];
+        restrictedPaths?: RestrictedStoragePath[];
+        usage?: StorageUsageSummary;
+      };
+      if (Array.isArray(parsed.locations)) {
+        return {
+          source: 'android_native',
+          sdkInt: typeof parsed.sdkInt === 'number' ? parsed.sdkInt : null,
+          usesManageExternalStorage: false,
+          checkedAtMs: typeof parsed.checkedAtMs === 'number' ? parsed.checkedAtMs : Date.now(),
+          locations: filterAccessibleStorageLocations(parsed.locations),
+          restrictedPaths: Array.isArray(parsed.restrictedPaths)
+            ? parsed.restrictedPaths
+            : [
+                {
+                  path: 'Android/data',
+                  reason: 'Dibatasi oleh Android 11+ Scoped Storage tanpa izin khusus.',
+                },
+                {
+                  path: 'Android/obb',
+                  reason: 'Dibatasi oleh Android 11+ Scoped Storage tanpa izin khusus.',
+                },
+              ],
+          usage: parsed.usage ?? null,
+        };
+      }
+    } catch {
+      // fall through to safe fallback
+    }
+  }
+
+  const downloadsGranted = grantedFolders.find((f) => f.isDownloads && f.accessible);
+  const documentsGranted = grantedFolders.find(
+    (f) => f.accessible && /documents/i.test(f.name)
+  );
+  const internalGranted = grantedFolders.find(
+    (f) => f.accessible && (f.uri.endsWith('primary%3A') || f.uri.endsWith('primary:'))
+  );
+
+  return {
+    source: bridge ? 'android_native' : 'web_preview',
+    sdkInt: null,
+    usesManageExternalStorage: false,
+    checkedAtMs: Date.now(),
+    locations: filterAccessibleStorageLocations([
+      {
+        id: 'internal',
+        label: 'Internal Storage',
+        backend: 'saf',
+        accessible: Boolean(internalGranted),
+        requiresPermission: !internalGranted,
+        uri: internalGranted?.uri,
+        statusNote: internalGranted
+          ? 'Terhubung via SAF'
+          : 'Pilih folder root melalui pemilih folder',
+      },
+      {
+        id: 'downloads',
+        label: 'Downloads',
+        backend: 'saf',
+        accessible: Boolean(downloadsGranted),
+        requiresPermission: !downloadsGranted,
+        uri: downloadsGranted?.uri,
+        statusNote: downloadsGranted
+          ? 'Izin SAF permanen aktif'
+          : 'Pilih folder Downloads melalui SAF',
+      },
+      {
+        id: 'documents',
+        label: 'Documents',
+        backend: 'saf',
+        accessible: Boolean(documentsGranted),
+        requiresPermission: !documentsGranted,
+        uri: documentsGranted?.uri,
+        statusNote: documentsGranted
+          ? 'Terhubung via SAF'
+          : 'Pilih folder Documents melalui SAF',
+      },
+      {
+        id: 'pictures',
+        label: 'Pictures',
+        backend: 'mediastore',
+        accessible: false,
+        requiresPermission: true,
+        statusNote: bridge ? 'Perlu izin Baca Gambar' : 'Tersedia di APK Android (MediaStore)',
+      },
+      {
+        id: 'movies',
+        label: 'Movies / Videos',
+        backend: 'mediastore',
+        accessible: false,
+        requiresPermission: true,
+        statusNote: bridge ? 'Perlu izin Baca Video' : 'Tersedia di APK Android (MediaStore)',
+      },
+      {
+        id: 'music',
+        label: 'Music / Audio',
+        backend: 'mediastore',
+        accessible: false,
+        requiresPermission: true,
+        statusNote: bridge ? 'Perlu izin Baca Audio' : 'Tersedia di APK Android (MediaStore)',
+      },
+      {
+        id: 'dcim',
+        label: 'DCIM',
+        backend: 'mediastore',
+        accessible: false,
+        requiresPermission: true,
+        statusNote: bridge ? 'Perlu izin Baca Gambar' : 'Tersedia di APK Android (MediaStore)',
+      },
+      {
+        id: 'app_storage',
+        label: 'App Storage',
+        backend: 'app_private',
+        accessible: true,
+        requiresPermission: false,
+        statusNote: bridge
+          ? 'Ruang privat filesDir, cacheDir, config & tmp'
+          : 'Penyimpanan lokal browser (preferensi & cache UI)',
+      },
+    ]),
+    restrictedPaths: [
+      {
+        path: 'Android/data',
+        reason: 'Dibatasi oleh Android 11+ Scoped Storage. NEXORA tidak meminta MANAGE_EXTERNAL_STORAGE.',
+      },
+      {
+        path: 'Android/obb',
+        reason: 'Dibatasi oleh Android 11+ Scoped Storage. NEXORA tidak meminta MANAGE_EXTERNAL_STORAGE.',
+      },
+    ],
+    usage: getStorageUsageViaBridge(),
+  };
+}
+
+export function getMediaPermissionStatusViaBridge(): MediaPermissionStatus | null {
+  const bridge = getBridge();
+  if (typeof bridge?.storageGetMediaPermissionStatusJson !== 'function') return null;
+  try {
+    const parsed = JSON.parse(bridge.storageGetMediaPermissionStatusJson()) as Partial<MediaPermissionStatus>;
+    return {
+      sdkInt: typeof parsed.sdkInt === 'number' ? parsed.sdkInt : null,
+      imagesGranted: Boolean(parsed.imagesGranted),
+      videoGranted: Boolean(parsed.videoGranted),
+      audioGranted: Boolean(parsed.audioGranted),
+      downloadsViaMediaStoreSupported: Boolean(parsed.downloadsViaMediaStoreSupported),
+      checkedAtMs: typeof parsed.checkedAtMs === 'number' ? parsed.checkedAtMs : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function requestMediaPermissionViaBridge(): boolean {
+  const bridge = getBridge();
+  if (typeof bridge?.storageRequestMediaPermission !== 'function') return false;
+  try {
+    return Boolean(bridge.storageRequestMediaPermission());
+  } catch {
+    return false;
+  }
+}
+
+export function queryMediaStoreViaBridge(
+  category: 'images' | 'pictures' | 'videos' | 'movies' | 'music' | 'audio' | 'dcim' | 'downloads' | 'recent',
+  query = '',
+  sortBy: 'name' | 'size' | 'date' | 'type' = 'date',
+  ascending = false,
+  limit = 200
+): SafOperationResult<StorageMediaEntry[]> {
+  const bridge = getBridge();
+  if (typeof bridge?.storageQueryMediaStoreJson !== 'function') {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_OPERATION',
+      message: 'MediaStore hanya tersedia pada aplikasi Android native.',
+      reason: 'Di mode web preview, gunakan Pilih Folder atau Buka Downloads.',
+    };
+  }
+  try {
+    const parsed = JSON.parse(
+      bridge.storageQueryMediaStoreJson(category, query, sortBy, ascending, limit)
+    ) as { ok?: boolean; errorCode?: SafErrorCode; message?: string; entries?: StorageMediaEntry[] };
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        errorCode: parsed.errorCode ?? 'READ_FAILED',
+        message: parsed.message ?? 'Gagal membaca daftar MediaStore.',
+        reason: parsed.message,
+      };
+    }
+    return {
+      ok: true,
+      message: 'Berhasil memuat file MediaStore.',
+      data: Array.isArray(parsed.entries) ? parsed.entries : [],
+    };
+  } catch {
+    return {
+      ok: false,
+      errorCode: 'READ_FAILED',
+      message: 'Respon MediaStore tidak valid.',
+    };
+  }
+}
+
+export function queryDownloadsViaBridge(
+  query = '',
+  sortBy: 'name' | 'size' | 'date' | 'type' = 'date',
+  ascending = false
+): SafOperationResult<StorageMediaEntry[]> {
+  const bridge = getBridge();
+  if (typeof bridge?.storageQueryDownloadsJson === 'function') {
+    try {
+      const parsed = JSON.parse(
+        bridge.storageQueryDownloadsJson(query, sortBy, ascending)
+      ) as { ok?: boolean; errorCode?: SafErrorCode; message?: string; entries?: StorageMediaEntry[] };
+      if (!parsed.ok) {
+        return {
+          ok: false,
+          errorCode: parsed.errorCode ?? 'READ_FAILED',
+          message: parsed.message ?? 'Gagal membaca folder Downloads.',
+          reason: parsed.message,
+        };
+      }
+      return {
+        ok: true,
+        message: 'Berhasil memuat Downloads.',
+        data: Array.isArray(parsed.entries) ? parsed.entries : [],
+      };
+    } catch {
+      return {
+        ok: false,
+        errorCode: 'READ_FAILED',
+        message: 'Respon Downloads tidak valid.',
+      };
+    }
+  }
+  return queryMediaStoreViaBridge('downloads', query, sortBy, ascending);
+}
+
+export function deleteMediaUriViaBridge(uri: string): SafOperationResult {
+  const bridge = getBridge();
+  if (typeof bridge?.storageDeleteMediaUriJson !== 'function') {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_OPERATION',
+      message: 'Hapus langsung MediaStore hanya tersedia di Android native.',
+    };
+  }
+  try {
+    const parsed = JSON.parse(bridge.storageDeleteMediaUriJson(uri)) as {
+      ok?: boolean;
+      errorCode?: SafErrorCode;
+      message?: string;
+    };
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        errorCode: parsed.errorCode ?? 'WRITE_FAILED',
+        message: parsed.message ?? 'Gagal menghapus file.',
+        reason: parsed.message,
+      };
+    }
+    return { ok: true, message: parsed.message ?? 'File berhasil dihapus.' };
+  } catch {
+    return { ok: false, errorCode: 'WRITE_FAILED', message: 'Gagal memproses penghapusan media.' };
+  }
+}
+
+export function listAppPrivateStorageViaBridge(
+  area: 'files' | 'cache' | 'config' | 'tmp',
+  subPath = '',
+  query = '',
+  sortBy: 'name' | 'size' | 'date' | 'type' = 'name',
+  ascending = true
+): SafOperationResult<StorageMediaEntry[]> {
+  const bridge = getBridge();
+  if (typeof bridge?.storageListAppPrivateJson !== 'function') {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_OPERATION',
+      message: 'App Private Storage native hanya tersedia pada APK Android.',
+    };
+  }
+  try {
+    const parsed = JSON.parse(
+      bridge.storageListAppPrivateJson(area, subPath, query, sortBy, ascending)
+    ) as { ok?: boolean; errorCode?: SafErrorCode; message?: string; entries?: StorageMediaEntry[] };
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        errorCode: parsed.errorCode ?? 'FOLDER_UNAVAILABLE',
+        message: parsed.message ?? 'Gagal membaca App Private Storage.',
+        reason: parsed.message,
+      };
+    }
+    return {
+      ok: true,
+      message: 'Berhasil memuat penyimpanan internal aplikasi.',
+      data: Array.isArray(parsed.entries) ? parsed.entries : [],
+    };
+  } catch {
+    return { ok: false, errorCode: 'READ_FAILED', message: 'Respon App Storage tidak valid.' };
+  }
+}
+
+export function clearAppPrivateCacheViaBridge(): SafOperationResult<{ freedBytes: number }> {
+  const bridge = getBridge();
+  if (typeof bridge?.storageClearAppCacheJson !== 'function') {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_OPERATION',
+      message: 'Pembersihan cache native hanya tersedia pada APK Android.',
+    };
+  }
+  try {
+    const parsed = JSON.parse(bridge.storageClearAppCacheJson()) as {
+      ok?: boolean;
+      freedBytes?: number;
+      message?: string;
+    };
+    if (!parsed.ok) {
+      return { ok: false, errorCode: 'WRITE_FAILED', message: parsed.message ?? 'Gagal membersihkan cache.' };
+    }
+    return {
+      ok: true,
+      message: parsed.message ?? 'Cache berhasil dibersihkan.',
+      data: { freedBytes: typeof parsed.freedBytes === 'number' ? parsed.freedBytes : 0 },
+    };
+  } catch {
+    return { ok: false, errorCode: 'WRITE_FAILED', message: 'Gagal membersihkan cache.' };
+  }
+}
+
+export function getStorageUsageViaBridge(): StorageUsageSummary | null {
+  const bridge = getBridge();
+  if (typeof bridge?.storageGetUsageJson !== 'function') return null;
+  try {
+    const parsed = JSON.parse(bridge.storageGetUsageJson()) as Partial<StorageUsageSummary>;
+    if (typeof parsed.totalBytes !== 'number' || typeof parsed.availableBytes !== 'number') {
+      return null;
+    }
+    return {
+      totalBytes: parsed.totalBytes,
+      availableBytes: parsed.availableBytes,
+      usedBytes:
+        typeof parsed.usedBytes === 'number'
+          ? parsed.usedBytes
+          : Math.max(0, parsed.totalBytes - parsed.availableBytes),
+      appFilesBytes: typeof parsed.appFilesBytes === 'number' ? parsed.appFilesBytes : 0,
+      appCacheBytes: typeof parsed.appCacheBytes === 'number' ? parsed.appCacheBytes : 0,
+      appConfigBytes: typeof parsed.appConfigBytes === 'number' ? parsed.appConfigBytes : 0,
+      appTempBytes: typeof parsed.appTempBytes === 'number' ? parsed.appTempBytes : 0,
+      checkedAtMs: typeof parsed.checkedAtMs === 'number' ? parsed.checkedAtMs : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function loadRecentFiles(): RecentFileRecord[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_RECENT_FILES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 40) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordRecentFile(entry: Omit<RecentFileRecord, 'openedAtMs'>): RecentFileRecord[] {
+  const existing = loadRecentFiles().filter((item) => item.id !== entry.id);
+  const next: RecentFileRecord[] = [{ ...entry, openedAtMs: Date.now() }, ...existing].slice(0, 40);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(STORAGE_RECENT_FILES_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+  }
+  return next;
+}
+
+export function loadFavoritePaths(): string[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_FAVORITES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function toggleFavoritePath(pathOrUri: string): string[] {
+  const current = loadFavoritePaths();
+  const exists = current.includes(pathOrUri);
+  const next = exists ? current.filter((p) => p !== pathOrUri) : [pathOrUri, ...current].slice(0, 80);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(STORAGE_FAVORITES_KEY, JSON.stringify(next));
+    } catch {
+      // ignore quota errors
+    }
+  }
+  return next;
+}
+
+export function isFavoritePath(pathOrUri: string, favorites?: string[]): boolean {
+  const list = favorites ?? loadFavoritePaths();
+  return list.includes(pathOrUri);
+}
+
