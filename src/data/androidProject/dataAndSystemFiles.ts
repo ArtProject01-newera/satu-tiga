@@ -2372,13 +2372,13 @@ object CompatibilityEvaluator {
             ),
             DeviceCompatibilityCheck(
                 id = "abi",
-                label = "Arsitektur CPU (ARM64 Runtime / ARMv7 App)",
-                status = if (hasArm64) CheckStatus.PASS else CheckStatus.FAIL,
+                label = "Arsitektur CPU (Dual-Arch ARM64 / ARMv7)",
+                status = if (hasArm64 || hasArm32) CheckStatus.PASS else CheckStatus.FAIL,
                 detail = when {
                     hasArm64 -> "Mendukung arm64-v8a 64-bit penuh (\${supportedAbis.joinToString()})"
-                    supportedAbis.contains("arm64-v8a") && !osHas64 -> "INCOMPATIBLE: OS Android 32-bit (SUPPORTED_64_BIT_ABIS tidak memuat arm64-v8a); Android 10+ tidak otomatis mendukung ARM64"
-                    supportedAbis.contains("arm64-v8a") && !appProcessIs64Bit -> "INCOMPATIBLE: Proses aplikasi 32-bit (Process.is64Bit()=false); pasang APK varian arm64-v8a"
-                    hasArm32 -> "INCOMPATIBLE untuk ARM64: Hanya armeabi-v7a (shell NEXORA berjalan native, namun Wine/Box64 memerlukan arm64-v8a 64-bit)"
+                    supportedAbis.contains("arm64-v8a") && !osHas64 && hasArm32 -> "OS Android 32-bit pada CPU ARM64; otomatis dialihkan ke runtime ARMv7 (armeabi-v7a, Wine Win32 + Box86)"
+                    supportedAbis.contains("arm64-v8a") && !appProcessIs64Bit && hasArm32 -> "Proses aplikasi 32-bit (Process.is64Bit()=false); menggunakan runtime ARMv7 (armeabi-v7a) yang aman"
+                    hasArm32 -> "Mendukung ARMv7 32-bit (armeabi-v7a): gunakan runtime Wine 32-bit + Box86 (ELF32 EM_ARM=40)"
                     else -> "INCOMPATIBLE: ABI arm64-v8a maupun armeabi-v7a tidak ditemukan"
                 }
             ),

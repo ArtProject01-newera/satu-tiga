@@ -41,6 +41,7 @@ import {
 import {
   buildSetupComponentRows,
   categorizeSetupError,
+  estimateLowMemoryInstallPlan,
   evaluateArchitectureBreakdown,
   formatDownloadSpeed,
   getSetupStagesForAbi,
@@ -580,6 +581,17 @@ export function InitialSetupScreen({
         `Backend host: ${autoGpu.selectedBackend}`
       );
 
+      // Storage pre-check before downloading any runtime archive (prevents OOM / partial writes on low-RAM ARMv7).
+      if (mode !== 'update' && !memoryPlan.hasEnoughStorage) {
+        const msg = `Ruang penyimpanan kosong kurang dari minimum ${formatBytes(memoryPlan.minRequiredStorageBytes)} untuk instalasi ${activeAbi}.`;
+        const categorized = categorizeSetupError(msg, activeAbi);
+        setErrorInfo(categorized);
+        appendLog('ERROR', msg);
+        setStage(1, 'failed', 'Ruang penyimpanan tidak mencukupi.');
+        commitMemory({ status: 'FAILED', setupCompleted: false, lastError: categorized });
+        return;
+      }
+
       // Step 2: Check Updates & Repair always refresh the ABI-specific manifest from GitHub Releases.
       const manifest = await fetchAndApplyManifest(mode === 'update' || mode === 'repair');
       const manifestLabel = isArmv7 ? 'runtime-armv7.json' : 'runtime-arm64.json';
@@ -715,6 +727,19 @@ export function InitialSetupScreen({
   const activeAbi = archBreakdown.activeAbi;
   const isArmv7 = activeAbi === 'armeabi-v7a';
   const archShortLabel = isArmv7 ? 'ARMv7 32-bit' : 'ARM64 64-bit';
+  const memoryPlan = useMemo(
+    () =>
+      estimateLowMemoryInstallPlan({
+        targetAbi: activeAbi,
+        totalRamBytes: deviceReport?.totalRamBytes ?? (preflight?.memoryGb ? preflight.memoryGb * 1024 * 1024 * 1024 : null),
+        availableStorageBytes:
+          deviceReport?.availableStorageBytes ??
+          (preflight?.storage.supported
+            ? Math.max(0, preflight.storage.quotaBytes - preflight.storage.usageBytes)
+            : null),
+      }),
+    [activeAbi, deviceReport?.totalRamBytes, deviceReport?.availableStorageBytes, preflight?.memoryGb, preflight?.storage]
+  );
 
   const selectedGraphicsLabel =
     snapshot?.selectedGraphics || deviceReport?.selectedGraphics || autoGpu.selectedBackend;
@@ -1138,6 +1163,77 @@ export function InitialSetupScreen({
                             )}
                           </div>
                         </div>
+                      </div>
+                    </section>
+
+                    {/* Dual Architecture & Automatic Runtime Selection */}
+                    <section className="nexora-setup-panel rounded-2xl p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Cpu className="w-4 h-4 text-sky-300 shrink-0" />
+                          <h2 className="text-[13px] font-bold tracking-wide text-white">
+                            Automatic Runtime Selection &amp; Compatibility
+                          </h2>
+                        </div>
+                        <span className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-0.5 text-[10.5px] font-mono font-semibold text-sky-100">
+                          AUTO → {activeAbi}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div
+                          className={`rounded-xl border p-3 space-y-1 ${
+                            !isArmv7
+                              ? 'border-emerald-400/45 bg-emerald-500/12'
+                              : 'border-white/10 bg-white/[0.03]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-white">ARM64 Installation</span>
+                            <span
+                              className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md border ${
+                                archBreakdown.supportsArm64Runtime
+                                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                                  : 'border-slate-500/40 bg-slate-500/15 text-slate-300'
+                              }`}
+                            >
+                              {!isArmv7 ? 'SELECTED' : archBreakdown.supportsArm64Runtime ? 'COMPATIBLE' : 'NOT ACTIVE'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-300/85">
+                            ABI <code className="font-mono">arm64-v8a</code> · Wine ARM64 + Box64 · ELF64 AArch64 · Manifest <code className="font-mono">runtime-arm64.json</code>
+                          </div>
+                        </div>
+                        <div
+                          className={`rounded-xl border p-3 space-y-1 ${
+                            isArmv7
+                              ? 'border-emerald-400/45 bg-emerald-500/12'
+                              : 'border-white/10 bg-white/[0.03]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-white">ARMv7 Installation</span>
+                            <span
+                              className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md border ${
+                                isArmv7
+                                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                                  : archBreakdown.supportsArmv7Runtime
+                                    ? 'border-sky-400/40 bg-sky-500/15 text-sky-200'
+                                    : 'border-slate-500/40 bg-slate-500/15 text-slate-300'
+                              }`}
+                            >
+                              {isArmv7 ? 'SELECTED' : archBreakdown.supportsArmv7Runtime ? 'SUPPORTED' : 'NOT PRESENT'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-300/85">
+                            ABI <code className="font-mono">armeabi-v7a</code> · Wine 32-bit (Win32) + Box86 · ELF32 ARM · Manifest <code className="font-mono">runtime-armv7.json</code>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-1.5 border-t border-indigo-300/15 text-sky-100/85">
+                        <span>{memoryPlan.summary}</span>
+                        <span className="font-mono text-[10.5px] text-sky-200">
+                          Min Storage: {formatBytes(memoryPlan.minRequiredStorageBytes)} · Buffer: {formatBytes(memoryPlan.ioBufferBytes)}
+                        </span>
                       </div>
                     </section>
 
@@ -1586,7 +1682,7 @@ export function InitialSetupScreen({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {(isArmv7
                         ? [
-                            ['Wine 32-bit Runtime', 'LGPL-2.1-or-later · Target ELF32 ARM (EM_ARM=40), menunggu build Bionic ARMv7'],
+                            ['Wine 32-bit Runtime', 'LGPL-2.1-or-later · Prefix Win32 (WINEARCH=win32) · ELF32 ARM (EM_ARM=40)'],
                             ['Box86 Runtime (Opsional)', 'MIT License · Hanya jika translasi x86 32-bit diperlukan; Box64 diblokir'],
                             ['System Vulkan / GLES', 'Driver bawaan perangkat ARMv7 (Turnip dinonaktifkan)'],
                             ['Validasi ELF', 'ELF32 ARM EABI (EM_ARM=40) — tidak pernah memaksakan ELF64'],

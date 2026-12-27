@@ -68,7 +68,7 @@ test('mapNativeStateToFirstLaunchStatus refuses fake INSTALLED with zero verifie
 test('categorizeSetupError maps concrete failure modes to clear solutions', () => {
   assert.equal(categorizeSetupError('Verifikasi SHA-256 gagal').code, 'SHA256_MISMATCH');
   assert.equal(categorizeSetupError('Insufficient storage space').code, 'INSUFFICIENT_STORAGE');
-  assert.equal(categorizeSetupError('ABI armeabi-v7a tidak didukung').code, 'UNSUPPORTED_ARCHITECTURE');
+  assert.equal(categorizeSetupError('ABI mips tidak didukung').code, 'UNSUPPORTED_ARCHITECTURE');
   assert.equal(categorizeSetupError('HTTP 503 download timeout').code, 'DOWNLOAD_FAILED');
   assert.equal(categorizeSetupError('Komponen inti belum tersedia').code, 'MISSING_DEPENDENCIES');
 });
@@ -99,7 +99,11 @@ test('missing ARM64 runtime artifacts never misclassify as UNSUPPORTED_ARCHITECT
   assert.notEqual(err.code, 'UNSUPPORTED_ARCHITECTURE');
   assert.equal(categorizeSetupError('DOWNLOAD_FAILED: HTTP 503').code, 'DOWNLOAD_FAILED');
   assert.equal(categorizeSetupError('INSTALLATION_FAILED: rollback selesai').code, 'INSTALLATION_FAILED');
-  assert.equal(categorizeSetupError('Perangkat hanya 32-bit armeabi-v7a').code, 'UNSUPPORTED_ARCHITECTURE');
+  assert.notEqual(categorizeSetupError('Perangkat hanya 32-bit armeabi-v7a', 'armeabi-v7a').code, 'UNSUPPORTED_ARCHITECTURE');
+  assert.equal(categorizeSetupError('ELF32_LIBRARY_MISSING: libwine.so hilang', 'armeabi-v7a').code, 'ELF32_LIBRARY_MISSING');
+  assert.equal(categorizeSetupError('ABI_MISMATCH: wrong ELF class for armeabi-v7a', 'armeabi-v7a').code, 'ABI_MISMATCH');
+  assert.equal(categorizeSetupError('WINE_INITIALIZATION_FAILED: prefix win32 gagal', 'armeabi-v7a').code, 'WINE_INITIALIZATION_FAILED');
+  assert.equal(categorizeSetupError('RUNTIME_NOT_FOUND: runtime-armv7.json', 'armeabi-v7a').code, 'RUNTIME_NOT_FOUND');
 });
 
 test('extraction failures after passing SHA-256 never misclassify as SHA256_MISMATCH or RUNTIME_MISSING', () => {
@@ -179,7 +183,10 @@ test('evaluateArchitectureBreakdown distinguishes Android 10 ARM64, 32-bit-only,
       cpuCores: 4,
     },
   });
-  assert.equal(arm32Only.deviceStatus, 'DEVICE_UNSUPPORTED');
+  assert.equal(arm32Only.deviceStatus, 'DEVICE_SUPPORTED');
+  assert.equal(arm32Only.activeAbi, 'armeabi-v7a');
+  assert.equal(arm32Only.supportsArmv7Runtime, true);
+  assert.equal(arm32Only.supportsArm64Runtime, false);
 
   const mixed32Process = evaluateArchitectureBreakdown({
     deviceReport: {
@@ -290,8 +297,10 @@ test('evaluateArchitectureBreakdown never assumes Android 10 implies ARM64 and b
     },
   });
   assert.equal(arm64CpuWith32BitOs.hasArm64Abi, false);
-  assert.equal(arm64CpuWith32BitOs.deviceStatus, 'DEVICE_UNSUPPORTED');
-  assert.match(arm64CpuWith32BitOs.reason, /INCOMPATIBLE/i);
+  assert.equal(arm64CpuWith32BitOs.supportsArm64Runtime, false);
+  assert.equal(arm64CpuWith32BitOs.supportsArmv7Runtime, true);
+  assert.equal(arm64CpuWith32BitOs.deviceStatus, 'DEVICE_SUPPORTED');
+  assert.equal(arm64CpuWith32BitOs.activeAbi, 'armeabi-v7a');
 });
 
 test('ARMv7 setup stages, components, error guidance, and JNI compiled ABI never request ARM64 or Box64', async () => {
@@ -331,7 +340,7 @@ test('ARMv7 setup stages, components, error guidance, and JNI compiled ABI never
   );
   assert.equal(armv7MissingErr.code, 'RUNTIME_MISSING');
   assert.match(armv7MissingErr.solution, /ELF32 EM_ARM=40/);
-  assert.match(armv7MissingErr.solution, /Box64 dan Wine ARM64 tidak digunakan/i);
+  assert.match(armv7MissingErr.solution, /Wine 32-bit/i);
 
   const armv7Jni = evaluateArchitectureBreakdown({
     deviceReport: {
@@ -364,3 +373,32 @@ test('ARMv7 setup stages, components, error guidance, and JNI compiled ABI never
   assert.equal(armv7Jni.appProcessIs64Bit, false);
 });
 
+
+test('estimateLowMemoryInstallPlan enables staged extraction on ARMv7 and validates storage', async () => {
+  const { estimateLowMemoryInstallPlan } = await import('./firstLaunchSetup.ts');
+
+  const armv7Low = estimateLowMemoryInstallPlan({
+    targetAbi: 'armeabi-v7a',
+    totalRamBytes: 2 * 1024 * 1024 * 1024,
+    availableStorageBytes: 1.5 * 1024 * 1024 * 1024,
+  });
+  assert.equal(armv7Low.lowMemoryMode, true);
+  assert.equal(armv7Low.stagedExtraction, true);
+  assert.equal(armv7Low.maxConcurrentDownloads, 1);
+  assert.equal(armv7Low.hasEnoughStorage, true);
+
+  const armv7TightStorage = estimateLowMemoryInstallPlan({
+    targetAbi: 'armeabi-v7a',
+    totalRamBytes: 2 * 1024 * 1024 * 1024,
+    availableStorageBytes: 300 * 1024 * 1024,
+  });
+  assert.equal(armv7TightStorage.hasEnoughStorage, false);
+
+  const arm64High = estimateLowMemoryInstallPlan({
+    targetAbi: 'arm64-v8a',
+    totalRamBytes: 8 * 1024 * 1024 * 1024,
+    availableStorageBytes: 8 * 1024 * 1024 * 1024,
+  });
+  assert.equal(arm64High.lowMemoryMode, false);
+  assert.equal(arm64High.hasEnoughStorage, true);
+});

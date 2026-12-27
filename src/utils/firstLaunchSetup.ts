@@ -23,6 +23,11 @@ export type FirstLaunchStatus =
 export type SetupErrorCode =
   | 'DEVICE_UNSUPPORTED'
   | 'RUNTIME_MISSING'
+  | 'RUNTIME_NOT_FOUND'
+  | 'ELF32_LIBRARY_MISSING'
+  | 'ABI_MISMATCH'
+  | 'WINE_INITIALIZATION_FAILED'
+  | 'ARMV7_NOT_SUPPORTED'
   | 'DOWNLOAD_FAILED'
   | 'CHECKSUM_FAILED'
   | 'INSTALLATION_FAILED'
@@ -46,6 +51,9 @@ export interface ArchitectureDetectionBreakdown {
   osIs64Bit: boolean | null;
   appProcessIs64Bit: boolean | null;
   hasArm64Abi: boolean;
+  hasArmv7Abi: boolean;
+  supportsArm64Runtime: boolean;
+  supportsArmv7Runtime: boolean;
   activeAbi: 'arm64-v8a' | 'armeabi-v7a';
   nativeRuntimeArch: 'arm64-v8a' | 'armeabi-v7a' | 'unsupported';
   elfRequirement: string;
@@ -120,7 +128,7 @@ export function getSetupStagesForAbi(abi: 'arm64-v8a' | 'armeabi-v7a'): SetupSta
     return [
       { id: 1, label: 'Device Detection', status: 'pending', detail: 'Memeriksa CPU, OS, proses (32-bit/64-bit), ABI, GPU, Vulkan & OpenGL ES' },
       { id: 2, label: 'Download Wine Runtime', status: 'pending', detail: 'Menunggu artefak Wine 32-bit (armeabi-v7a) resmi' },
-      { id: 3, label: 'Download Box Runtime', status: 'pending', detail: 'Menunggu artefak Box86 32-bit (opsional — hanya jika perlu x86)' },
+      { id: 3, label: 'Download Box86 Runtime', status: 'pending', detail: 'Menunggu artefak Box86 32-bit (opsional — untuk Windows x86 32-bit)' },
       { id: 4, label: 'Setup Graphics Backend', status: 'pending', detail: 'Vulkan sistem / OpenGL ES 3.0+ (ARMv7)' },
       { id: 5, label: 'Configure Environment', status: 'pending', detail: 'Menyiapkan prefix Win32 terisolasi & variabel lingkungan ARMv7' },
       { id: 6, label: 'Verify Components', status: 'pending', detail: 'Validasi integritas SHA-256 & ELF32 ARM (EM_ARM=40)' },
@@ -278,29 +286,6 @@ export function evaluateArchitectureBreakdown(params: {
     if (hasArm64Abi && report.primaryAbi && report.primaryAbi.toLowerCase() !== 'arm64-v8a') {
       warnings.push(`Primary ABI ${report.primaryAbi}, namun arm64-v8a tetap didukung.`);
     }
-    if (cpuIs64Bit && osIs64Bit === false) {
-      warnings.push('Android OS berjalan dalam mode 32-bit meskipun CPU mendukung 64-bit; runtime ARM64 tidak kompatibel (INCOMPATIBLE).');
-    }
-    if (hasArm64Abi && appProcessIs64Bit === false) {
-      warnings.push('Proses aplikasi berjalan 32-bit (Process.is64Bit() = false); bangun/pasang APK arm64-v8a.');
-    }
-    // Never trust DEVICE_SUPPORTED blindly if API < 29, ARM64 ABI is absent, or OS is 32-bit.
-    const supported =
-      apiOk &&
-      hasArm64Abi &&
-      osIs64Bit !== false &&
-      report.deviceStatus !== 'DEVICE_UNSUPPORTED';
-
-    let reason = 'Android 10+ dan ABI arm64-v8a didukung (konfirmasi native JNI).';
-    if (!apiOk) {
-      reason = `Android API ${report.sdkInt} berada di bawah minimum API 29 (Android 10).`;
-    } else if (osIs64Bit === false) {
-      reason = `INCOMPATIBLE: OS Android berjalan 32-bit (SUPPORTED_64_BIT_ABIS kosong). Android 10+ tidak otomatis mendukung ARM64.`;
-    } else if (!hasArm64Abi) {
-      reason = `INCOMPATIBLE: Perangkat hanya melaporkan ABI [${authoritativeAbis.join(', ') || 'unknown'}] tanpa arm64-v8a.`;
-    } else if (report.deviceStatus === 'DEVICE_UNSUPPORTED') {
-      reason = 'Perangkat dilaporkan tidak kompatibel oleh pemeriksaan native Android.';
-    }
     const hasArm32InSupported =
       authLower.includes('armeabi-v7a') || authLower.includes('armeabi');
     const compiledAbiLower = (report.nativeCompiledAbi || '').trim().toLowerCase();
@@ -309,20 +294,59 @@ export function evaluateArchitectureBreakdown(params: {
       compiledAbiLower === 'armeabi' ||
       report.nativePointerSizeBytes === 4;
     const isProcessArm32 = appProcessIs64Bit === false || isCompiledArm32;
+    const supportsArm64Runtime =
+      apiOk && hasArm64Abi && osIs64Bit !== false && !isProcessArm32;
+    const supportsArmv7Runtime = apiOk && hasArm32InSupported;
+
+    if (cpuIs64Bit && osIs64Bit === false && hasArm32InSupported) {
+      warnings.push('Android OS berjalan 32-bit pada CPU 64-bit; dialihkan otomatis ke runtime ARMv7 (armeabi-v7a, Win32).');
+    } else if (cpuIs64Bit && osIs64Bit === false) {
+      warnings.push('Android OS berjalan dalam mode 32-bit meskipun CPU mendukung 64-bit; runtime ARM64 tidak kompatibel.');
+    }
+    if (hasArm64Abi && appProcessIs64Bit === false) {
+      warnings.push('Proses aplikasi berjalan 32-bit (Process.is64Bit() = false); memilih runtime ARMv7 (armeabi-v7a) agar aman tanpa memuat library ARM64.');
+    }
+    // Dual-architecture support: accept Android 10+ (API 29+) devices supporting ARM64 OR ARMv7 (armeabi-v7a).
+    const nativeAllowsArch = supportsArm64Runtime || supportsArmv7Runtime;
+    const supported =
+      apiOk &&
+      nativeAllowsArch &&
+      (report.deviceStatus !== 'DEVICE_UNSUPPORTED' || supportsArmv7Runtime);
+
     const nativeRuntimeArch: 'arm64-v8a' | 'armeabi-v7a' | 'unsupported' =
       report.nativeRuntimeArch === 'armeabi-v7a' || report.nativeRuntimeArch === 'arm64-v8a' || report.nativeRuntimeArch === 'unsupported'
-        ? report.nativeRuntimeArch
-        : hasArm64Abi && osIs64Bit !== false && !isProcessArm32
+        ? report.nativeRuntimeArch === 'unsupported' && supportsArmv7Runtime
+          ? 'armeabi-v7a'
+          : report.nativeRuntimeArch
+        : supportsArm64Runtime
           ? 'arm64-v8a'
-          : hasArm32InSupported
+          : supportsArmv7Runtime
             ? 'armeabi-v7a'
             : 'unsupported';
     const activeAbi: 'arm64-v8a' | 'armeabi-v7a' =
-      nativeRuntimeArch === 'armeabi-v7a' || (!hasArm64Abi && hasArm32InSupported) || isProcessArm32
-        ? 'armeabi-v7a'
-        : 'arm64-v8a';
+      supportsArm64Runtime && nativeRuntimeArch !== 'armeabi-v7a'
+        ? 'arm64-v8a'
+        : supportsArmv7Runtime || isProcessArm32 || !hasArm64Abi
+          ? 'armeabi-v7a'
+          : 'arm64-v8a';
     const elfRequirement =
       activeAbi === 'armeabi-v7a' ? 'ELF32 ARM (EM_ARM=40)' : 'ELF64 AArch64 (EM_AARCH64=183)';
+
+    let reason = 'Android 10+ dan ABI arm64-v8a didukung (konfirmasi native JNI).';
+    if (!apiOk) {
+      reason = `Android API ${report.sdkInt} berada di bawah minimum API 29 (Android 10).`;
+    } else if (supportsArm64Runtime) {
+      reason = supportsArmv7Runtime
+        ? 'Dual-arch siap: ARM64-v8a (64-bit) dipilih otomatis; ARMv7 (armeabi-v7a) juga tersedia.'
+        : 'Android 10+ dan ABI arm64-v8a didukung (konfirmasi native JNI).';
+    } else if (supportsArmv7Runtime) {
+      reason =
+        hasArm64Abi && isProcessArm32
+          ? 'Proses aplikasi 32-bit terdeteksi; otomatis memilih runtime ARMv7 (armeabi-v7a, Wine Win32 + Box86).'
+          : 'Perangkat ARMv7 32-bit (armeabi-v7a) didukung. Memilih runtime Wine 32-bit + Box86 (ELF32 EM_ARM=40, tanpa ARM64).';
+    } else {
+      reason = `INCOMPATIBLE: Perangkat hanya melaporkan ABI [${authoritativeAbis.join(', ') || 'unknown'}] tanpa arm64-v8a maupun armeabi-v7a.`;
+    }
 
     return {
       source: 'android_native_jni',
@@ -337,6 +361,9 @@ export function evaluateArchitectureBreakdown(params: {
       osIs64Bit,
       appProcessIs64Bit,
       hasArm64Abi,
+      hasArmv7Abi: hasArm32InSupported,
+      supportsArm64Runtime,
+      supportsArmv7Runtime,
       activeAbi,
       nativeRuntimeArch,
       elfRequirement,
@@ -358,21 +385,24 @@ export function evaluateArchitectureBreakdown(params: {
   const androidBelow10 = Boolean(
     hint?.isAndroid && (hint.androidVersion ?? 0) > 0 && (hint.androidVersion ?? 0) < 10
   );
-  // Never assume Android 10+ automatically supports ARM64 without native Build.SUPPORTED_ABIS confirmation.
-  const browserCanClaimSupported = Boolean(hint?.isAndroid && !androidBelow10 && isArm64Hint);
+  // Never assume unknown Android 10+ ABI; accept explicit ARM64 or ARMv7 hints pending native JNI confirmation.
+  const browserCanClaimSupported = Boolean(hint?.isAndroid && !androidBelow10 && (isArm64Hint || isArm32Hint));
   return {
     source: 'browser_hint',
     sdkInt: hint?.isAndroid && hint.androidVersion ? hint.androidVersion : null,
     primaryAbi: abi,
     supportedAbis: abi !== 'unknown' ? [abi] : [],
-    supported64BitAbis: [],
-    supported32BitAbis: [],
+    supported64BitAbis: isArm64Hint ? ['arm64-v8a'] : [],
+    supported32BitAbis: isArm32Hint ? ['armeabi-v7a'] : [],
     legacyCpuAbi: '',
     legacyCpuAbi2: '',
     cpuIs64Bit: isArm64Hint ? true : isArm32Hint ? false : null,
     osIs64Bit: null,
     appProcessIs64Bit: null,
     hasArm64Abi: isArm64Hint,
+    hasArmv7Abi: isArm32Hint,
+    supportsArm64Runtime: Boolean(hint?.isAndroid && !androidBelow10 && isArm64Hint),
+    supportsArmv7Runtime: Boolean(hint?.isAndroid && !androidBelow10 && isArm32Hint),
     activeAbi,
     nativeRuntimeArch: isArm64Hint ? 'arm64-v8a' : isArm32Hint ? 'armeabi-v7a' : 'unsupported',
     elfRequirement:
@@ -506,6 +536,56 @@ export function categorizeSetupError(
       solution: 'Kosongkan minimal 2 GB ruang penyimpanan internal lalu coba instalasi kembali.',
     };
   }
+  // Explicit ABI / ELF32 / Wine / Runtime-not-found diagnostics before general fallbacks.
+  if (
+    lower.includes('elf32_library_missing') ||
+    lower.includes('elf32') && (lower.includes('missing') || lower.includes('hilang') || lower.includes('tidak ditemukan'))
+  ) {
+    return {
+      code: 'ELF32_LIBRARY_MISSING',
+      title: 'Library ELF32 ARMv7 belum lengkap',
+      message: rawMessage,
+      solution: 'Pastikan APK dan runtime ARMv7 (armeabi-v7a) memuat library ELF32 EM_ARM=40 yang valid. Jalankan workflow build-armv7.yml dan hindari mengunduh paket ARM64.',
+    };
+  }
+  if (
+    lower.includes('abi_mismatch') ||
+    lower.includes('abi mismatch') ||
+    lower.includes('kontaminasi abi') ||
+    lower.includes('wrong elf class')
+  ) {
+    return {
+      code: 'ABI_MISMATCH',
+      title: 'Arsitektur runtime tidak cocok dengan perangkat',
+      message: rawMessage,
+      solution: isArmv7
+        ? 'Perangkat berjalan dalam mode ARMv7 (armeabi-v7a). Gunakan paket runtime-armv7.json (ELF32 EM_ARM=40) — jangan memuat paket arm64-v8a.'
+        : 'Perangkat berjalan dalam mode ARM64 (arm64-v8a). Gunakan paket runtime-arm64.json (ELF64 EM_AARCH64=183).',
+    };
+  }
+  if (
+    lower.includes('wine_initialization_failed') ||
+    (lower.includes('wine') && (lower.includes('init') || lower.includes('inisialisasi')) && (lower.includes('fail') || lower.includes('gagal')))
+  ) {
+    return {
+      code: 'WINE_INITIALIZATION_FAILED',
+      title: isArmv7 ? 'Inisialisasi Wine Win32 gagal' : 'Inisialisasi Wine gagal',
+      message: rawMessage,
+      solution: isArmv7
+        ? 'Periksa apakah prefix Wine Win32 (WINEARCH=win32), ruang penyimpanan, dan library ELF32 ARMv7 sudah terpasang lalu jalankan Repair.'
+        : 'Periksa integritas komponen Wine ARM64 dan konfigurasi prefix lalu jalankan Repair.',
+    };
+  }
+  if (lower.includes('runtime_not_found') || (lower.includes('runtime') && lower.includes('not found'))) {
+    return {
+      code: 'RUNTIME_NOT_FOUND',
+      title: isArmv7 ? 'Runtime ARMv7 tidak ditemukan' : 'Runtime ARM64 tidak ditemukan',
+      message: rawMessage,
+      solution: isArmv7
+        ? 'Perangkat ARMv7 didukung, namun paket runtime-armv7.json (Wine 32-bit + Box86 opsional) belum ditemukan di rilis atau penyimpanan lokal.'
+        : 'Paket runtime-arm64.json (Wine ARM64 + Box64) belum ditemukan di rilis atau penyimpanan lokal.',
+    };
+  }
   // Check missing runtime artifacts BEFORE architecture keywords so strings like
   // "wine-arm64 belum dibundel" or "wine-arm32 belum tersedia" are never misclassified as UNSUPPORTED_ARCHITECTURE.
   if (
@@ -528,32 +608,33 @@ export function categorizeSetupError(
         : 'Runtime belum tersedia di perangkat',
       message: rawMessage,
       solution: isArmv7
-        ? 'Perangkat terdeteksi sebagai armeabi-v7a (32-bit). Artefak runtime ARMv7 (Wine 32-bit / Box86, ELF32 EM_ARM=40) dengan URL HTTPS & SHA-256 resmi belum tersedia atau belum terpasang. Box64 dan Wine ARM64 tidak digunakan.'
-        : 'Perangkat Anda mungkin mendukung ARM64 (DEVICE_SUPPORTED), namun artefak runtime (Wine/Box64/Mesa) dengan URL HTTPS & SHA-256 resmi belum tersedia atau belum terpasang.',
+        ? 'Perangkat ARMv7 (armeabi-v7a) didukung. Unduh artefak runtime ARMv7 (Wine 32-bit + Box86 opsional, ELF32 EM_ARM=40) dengan URL HTTPS & SHA-256 resmi saat tersedia di rilis CI.'
+        : 'Perangkat Anda mendukung ARM64 (DEVICE_SUPPORTED), namun artefak runtime (Wine/Box64/Mesa) dengan URL HTTPS & SHA-256 resmi belum tersedia atau belum terpasang.',
+    };
+  }
+  if (
+    lower.includes('armv7_not_supported')
+  ) {
+    return {
+      code: 'ARMV7_NOT_SUPPORTED',
+      title: 'Komponen ARMv7 belum siap pada rilis ini',
+      message: rawMessage,
+      solution: 'Gunakan rilis yang menyertakan artefak armeabi-v7a (build-armv7.yml) dengan Wine 32-bit dan Box86 terverifikasi ELF32.',
     };
   }
   if (
     lower.includes('device_unsupported') ||
     lower.includes('unsupported_architecture') ||
-    lower.includes('armeabi-v7a') ||
-    lower.includes('armeabi') ||
-    lower.includes('tidak mendukung arm64') ||
-    lower.includes('tanpa arm64') ||
-    lower.includes('hanya 32-bit') ||
-    lower.includes('32-bit only') ||
     lower.includes('di bawah api 29') ||
+    lower.includes('mips') ||
     (lower.includes('x86') && !lower.includes('box64') && !lower.includes('box86')) ||
-    (lower.includes('abi') && (lower.includes('tidak didukung') || lower.includes('unsupported')))
+    (lower.includes('abi') && (lower.includes('tidak didukung') || lower.includes('unsupported')) && !lower.includes('armeabi-v7a'))
   ) {
     return {
       code: 'UNSUPPORTED_ARCHITECTURE',
-      title: isArmv7
-        ? 'Runtime Windows 32-bit belum didukung pada perangkat ini'
-        : 'Arsitektur perangkat tidak didukung',
+      title: 'Arsitektur perangkat tidak didukung',
       message: rawMessage,
-      solution: isArmv7
-        ? 'Perangkat ini berjalan pada mode 32-bit (armeabi-v7a). Aplikasi desktop shell NEXORA tetap berjalan native, namun runtime Wine 32-bit + Box86 (ELF32 EM_ARM=40) belum tersedia/teruji. Box64 & Wine ARM64 tidak pernah digunakan pada ARMv7.'
-        : 'NEXORA Windows Engine memerlukan perangkat Android 10+ (API 29) dengan dukungan CPU arm64-v8a.',
+      solution: 'NEXORA mendukung Android 10+ (API 29+) pada arsitektur ARM64-v8a (64-bit) maupun ARMv7 armeabi-v7a (32-bit) bila dependensi runtime tersedia.',
     };
   }
   if (lower.includes('vulkan') || lower.includes('opengl') || lower.includes('gpu') || lower.includes('grafis')) {
@@ -758,4 +839,41 @@ export function buildSetupComponentRows(params: {
       note: `Backend terpilih otomatis: ${params.selectedGraphicsLabel}`,
     },
   ];
+}
+
+export interface MemoryOptimizationPlan {
+  lowMemoryMode: boolean;
+  stagedExtraction: boolean;
+  maxConcurrentDownloads: number;
+  ioBufferBytes: number;
+  minRequiredStorageBytes: number;
+  hasEnoughStorage: boolean;
+  summary: string;
+}
+
+export function estimateLowMemoryInstallPlan(params: {
+  targetAbi: 'arm64-v8a' | 'armeabi-v7a';
+  totalRamBytes?: number | null;
+  availableStorageBytes?: number | null;
+}): MemoryOptimizationPlan {
+  const isArmv7 = params.targetAbi === 'armeabi-v7a';
+  const ramBytes = params.totalRamBytes ?? 0;
+  const storageBytes = params.availableStorageBytes ?? 0;
+  const lowRamThreshold = 3.2 * 1024 * 1024 * 1024;
+  const lowMemoryMode = isArmv7 || (ramBytes > 0 && ramBytes <= lowRamThreshold);
+  const minRequiredStorageBytes = isArmv7
+    ? 900 * 1024 * 1024 // ~900 MB for Win32 runtime + staging
+    : 1500 * 1024 * 1024; // ~1.5 GB for ARM64 runtime + staging
+  const hasEnoughStorage = storageBytes <= 0 || storageBytes >= minRequiredStorageBytes;
+  return {
+    lowMemoryMode,
+    stagedExtraction: lowMemoryMode,
+    maxConcurrentDownloads: 1,
+    ioBufferBytes: lowMemoryMode ? 32 * 1024 : 64 * 1024,
+    minRequiredStorageBytes,
+    hasEnoughStorage,
+    summary: lowMemoryMode
+      ? 'Mode hemat RAM aktif: unduhan & ekstraksi bertahap 1 komponen (buffer 32 KB) untuk mencegah OutOfMemoryError.'
+      : 'Mode standar: unduhan terverifikasi SHA-256 dengan buffer streaming 64 KB.',
+  };
 }
