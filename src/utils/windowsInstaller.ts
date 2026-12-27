@@ -38,10 +38,15 @@ export type WindowsBlockCode =
   | 'NONE'
   | 'MSIEXEC_UNAVAILABLE'
   | 'MISSING_RUNTIME'
+  | 'WINE_RUNTIME_MISSING'
+  | 'WINE_EXECUTION_FAILED'
   | 'WEB_PREVIEW'
   | 'ARCH_UNSUPPORTED'
+  | 'UNSUPPORTED_PE_ARCHITECTURE'
   | 'FILE_ACCESS_DENIED'
+  | 'FILE_COPY_FAILED'
   | 'FILE_NOT_FOUND'
+  | 'INVALID_EXE'
   | 'INSUFFICIENT_STORAGE'
   | 'PATH_UNSAFE'
   | 'INVALID_FORMAT'
@@ -232,6 +237,18 @@ export interface NativeSafFolderResult {
   entries: NativeSafFolderEntry[];
 }
 
+export interface NativePackageInspectionSummary {
+  kind?: string;
+  installerFamily?: string;
+  guestArch?: string;
+  peFormat?: string | null;
+  machineHex?: string | null;
+  isInstaller?: boolean;
+  isExecutable?: boolean;
+  blockCode?: string;
+  reasons?: string[];
+}
+
 export interface SafStagingResult {
   ok: boolean;
   status: 'ready' | 'error' | 'cancelled' | 'unsupported';
@@ -244,6 +261,7 @@ export interface SafStagingResult {
   sha256?: string | null;
   reusedExisting?: boolean;
   persisted?: boolean;
+  inspection?: NativePackageInspectionSummary | null;
   reasons: string[];
   alternatives: string[];
 }
@@ -421,6 +439,7 @@ export function stageWindowsPackageViaBridge(uriOrPath: string): SafStagingResul
       persisted?: boolean;
       reasons?: string[];
       alternatives?: string[];
+      inspection?: NativePackageInspectionSummary | null;
     };
     const reasons = Array.isArray(parsed.reasons)
       ? parsed.reasons.filter((r): r is string => typeof r === 'string')
@@ -440,6 +459,8 @@ export function stageWindowsPackageViaBridge(uriOrPath: string): SafStagingResul
         sha256: parsed.sha256 ?? null,
         reusedExisting: Boolean(parsed.reusedExisting),
         persisted: Boolean(parsed.persisted),
+        inspection:
+          parsed.inspection && typeof parsed.inspection === 'object' ? parsed.inspection : null,
         reasons,
         alternatives,
       };
@@ -485,12 +506,22 @@ function mapRawBlockCode(rawCode: string | undefined, reasons: string[]): Window
       return 'MSIEXEC_UNAVAILABLE';
     case 'MISSING_RUNTIME':
       return 'MISSING_RUNTIME';
+    case 'WINE_RUNTIME_MISSING':
+      return 'WINE_RUNTIME_MISSING';
+    case 'WINE_EXECUTION_FAILED':
+      return 'WINE_EXECUTION_FAILED';
     case 'ARCH_UNSUPPORTED':
       return 'ARCH_UNSUPPORTED';
+    case 'UNSUPPORTED_PE_ARCHITECTURE':
+      return 'UNSUPPORTED_PE_ARCHITECTURE';
     case 'FILE_ACCESS_DENIED':
       return 'FILE_ACCESS_DENIED';
+    case 'FILE_COPY_FAILED':
+      return 'FILE_COPY_FAILED';
     case 'FILE_NOT_FOUND':
       return 'FILE_NOT_FOUND';
+    case 'INVALID_EXE':
+      return 'INVALID_EXE';
     case 'INSUFFICIENT_STORAGE':
       return 'INSUFFICIENT_STORAGE';
     case 'PATH_UNSAFE':
@@ -512,15 +543,24 @@ function mapRawBlockCode(rawCode: string | undefined, reasons: string[]): Window
       ) {
         return 'INSUFFICIENT_STORAGE';
       }
-      if (joined.includes('tidak ditemukan') || joined.includes('not found')) return 'FILE_NOT_FOUND';
       if (
-        joined.includes('izin') ||
-        joined.includes('permission') ||
-        joined.includes('akses file ditolak') ||
-        joined.includes('tidak dapat dibaca') ||
-        joined.includes('securityexception')
+        joined.includes('copy_failed') ||
+        joined.includes('gagal menyalin') ||
+        joined.includes('integritas salinan') ||
+        joined.includes('verifikasi ukuran salinan')
       ) {
-        return 'FILE_ACCESS_DENIED';
+        return 'FILE_COPY_FAILED';
+      }
+      // Check architecture and runtime errors BEFORE "not found" so messages like
+      // "Wine binary not found" or "x86_64 not supported" are never misreported as FILE_NOT_FOUND.
+      if (
+        joined.includes('bad exe format') ||
+        joined.includes('wrong elf class') ||
+        joined.includes('not a valid win32') ||
+        joined.includes('arsitektur pe') ||
+        joined.includes('unsupported pe')
+      ) {
+        return 'UNSUPPORTED_PE_ARCHITECTURE';
       }
       if (joined.includes('32-bit') || joined.includes('arsitektur') || joined.includes('wow64')) {
         return 'ARCH_UNSUPPORTED';
@@ -531,8 +571,25 @@ function mapRawBlockCode(rawCode: string | undefined, reasons: string[]): Window
         joined.includes('box86') ||
         joined.includes('komponen')
       ) {
-        return 'MISSING_RUNTIME';
+        return 'WINE_RUNTIME_MISSING';
       }
+      if (
+        joined.includes('bukan executable windows pe') ||
+        joined.includes('header mz/pe') ||
+        joined.includes('0 byte')
+      ) {
+        return 'INVALID_EXE';
+      }
+      if (
+        joined.includes('izin') ||
+        joined.includes('permission') ||
+        joined.includes('akses file ditolak') ||
+        joined.includes('tidak dapat dibaca') ||
+        joined.includes('securityexception')
+      ) {
+        return 'FILE_ACCESS_DENIED';
+      }
+      if (joined.includes('tidak ditemukan') || joined.includes('not found')) return 'FILE_NOT_FOUND';
       return 'RUNTIME_ERROR';
     }
   }
@@ -542,8 +599,12 @@ export function defaultMessageForBlockCode(code: WindowsBlockCode): string {
   switch (code) {
     case 'FILE_ACCESS_DENIED':
       return 'Akses file ditolak.';
+    case 'FILE_COPY_FAILED':
+      return 'Gagal menyalin file ke direktori internal.';
     case 'FILE_NOT_FOUND':
       return 'File tidak ditemukan.';
+    case 'INVALID_EXE':
+      return 'File EXE tidak valid atau kosong.';
     case 'INSUFFICIENT_STORAGE':
       return 'Penyimpanan tidak cukup.';
     case 'PATH_UNSAFE':
@@ -557,9 +618,13 @@ export function defaultMessageForBlockCode(code: WindowsBlockCode): string {
     case 'MSIEXEC_UNAVAILABLE':
       return 'Fitur msiexec belum tersedia pada runtime Wine.';
     case 'MISSING_RUNTIME':
+    case 'WINE_RUNTIME_MISSING':
       return 'Runtime Wine / Box64 belum siap.';
+    case 'WINE_EXECUTION_FAILED':
+      return 'Proses Wine gagal dijalankan.';
     case 'ARCH_UNSUPPORTED':
-      return 'Arsitektur file tidak kompatibel dengan perangkat/runtime saat ini.';
+    case 'UNSUPPORTED_PE_ARCHITECTURE':
+      return 'Arsitektur PE file tidak kompatibel dengan perangkat/runtime saat ini.';
     default:
       return 'Instalasi belum dapat dijalankan.';
   }
@@ -572,10 +637,29 @@ export function defaultAlternativesForBlockCode(code: WindowsBlockCode): string[
         'Tekan tombol Pilih File untuk memilih file melalui Android SAF (ACTION_OPEN_DOCUMENT).',
         'Tekan tombol Buka Folder untuk memilih folder Downloads dan menyimpan izin akses.',
       ];
+    case 'FILE_COPY_FAILED':
+      return [
+        'Pastikan file tidak sedang diunduh atau terkunci oleh aplikasi lain.',
+        'Periksa sisa penyimpanan internal lalu tekan Pilih File untuk menyalin ulang.',
+      ];
     case 'FILE_NOT_FOUND':
       return [
         'Pastikan file belum dihapus atau dipindahkan.',
         'Tekan tombol Pilih File untuk memilih kembali lokasi terbaru file.',
+      ];
+    case 'INVALID_EXE':
+      return [
+        'Pastikan file .exe selesai diunduh, berukuran lebih dari 0 byte, dan berheader MZ/PE valid.',
+      ];
+    case 'UNSUPPORTED_PE_ARCHITECTURE':
+    case 'ARCH_UNSUPPORTED':
+      return [
+        'Pada perangkat ARMv7 (32-bit), gunakan installer PE32 x86 32-bit.',
+        'Pada perangkat ARM64 (64-bit), gunakan installer PE32+ x86_64 atau ARM64.',
+      ];
+    case 'WINE_EXECUTION_FAILED':
+      return [
+        'Buka Detail Log untuk memeriksa pesan keluar Wine/Box64/Box86 dan pastikan dependensi DLL tersedia.',
       ];
     case 'INSUFFICIENT_STORAGE':
       return [
@@ -1062,10 +1146,24 @@ export function inspectWindowsPackageBytes(
                 ? 'InstallShield Package'
                 : `Windows ${pe.formatLabel} · ${pe.subsystemLabel}`;
       description = isInstaller
-        ? `Paket installer Windows (${pe.architectureLabel}) yang terdeteksi sebagai ${detected.label}. Membutuhkan Wine/Box64 aktif untuk instalasi nyata.`
-        : `Aplikasi Windows portable (${pe.architectureLabel}, ${pe.subsystemLabel}) yang dapat dijalankan langsung melalui Wine container tanpa wizard instalasi.`;
+        ? detected.family === 'NSIS'
+          ? `Installer NSIS (${pe.formatLabel} ${pe.architectureLabel}) terdeteksi. Kompatibilitas tidak otomatis dijamin dan bergantung pada dukungan Wine/translator untuk arsitektur PE ini.`
+          : `Paket installer Windows (${pe.formatLabel} ${pe.architectureLabel}) yang terdeteksi sebagai ${detected.label}. Membutuhkan Wine/translator aktif untuk instalasi nyata.`
+        : `Aplikasi Windows portable (${pe.formatLabel} ${pe.architectureLabel}, ${pe.subsystemLabel}) yang dapat dijalankan langsung melalui Wine container tanpa wizard instalasi.`;
 
-      if (pe.architecture === 'X86') {
+      if (pe.architecture === 'ARM32') {
+        isExecutable = false;
+        blockCode = 'UNSUPPORTED_PE_ARCHITECTURE';
+        blockers.push('EXE PE32 ARM32 (Thumb-2) belum didukung oleh runtime Wine/Box86 Android saat ini.');
+        alternatives.push('Gunakan varian x86_64 (ARM64) atau x86 32-bit (ARMv7) dari aplikasi tersebut.');
+      } else if (runtime.hostAbi === 'armeabi-v7a' && (pe.architecture === 'X86_64' || pe.architecture === 'ARM64')) {
+        isExecutable = false;
+        blockCode = 'UNSUPPORTED_PE_ARCHITECTURE';
+        blockers.push(
+          `Perangkat ARMv7 (32-bit) tidak mendukung EXE ${pe.architectureLabel}. Gunakan varian PE32 x86 (32-bit) atau jalankan di perangkat arm64-v8a.`
+        );
+        alternatives.push('Pilih installer x86 32-bit (PE32) atau gunakan perangkat Android ARM64.');
+      } else if (pe.architecture === 'X86') {
         const hasArmv7Box86 = Boolean(runtime.wine32Ready && runtime.box86Ready);
         if (!hasArmv7Box86) {
           isExecutable = false;
@@ -1339,7 +1437,9 @@ export function executeWindowsPackageViaBridge(
   const startedAtMs = Date.now();
   const baseLogs: string[] = [
     `[${new Date(startedAtMs).toLocaleTimeString('id-ID')}] Format terdeteksi: ${inspection.kindLabel} (${inspection.installerFamilyLabel})`,
-    `[${new Date(startedAtMs).toLocaleTimeString('id-ID')}] Arsitektur: ${inspection.architectureLabel}`,
+    `[${new Date(startedAtMs).toLocaleTimeString('id-ID')}] Arsitektur PE: ${inspection.architectureLabel} | Ukuran: ${inspection.sizeBytes} byte`,
+    `[${new Date(startedAtMs).toLocaleTimeString('id-ID')}] Sumber: ${inspection.sourceUri || inspection.filePath}`,
+    `[${new Date(startedAtMs).toLocaleTimeString('id-ID')}] Path Staging: ${inspection.stagedPath || '(belum disalin)'}`,
   ];
 
   if (!hasSafeWindowsPackagePath(inspection.filePath)) {
@@ -1545,15 +1645,25 @@ export function executeWindowsPackageViaBridge(
     }
 
     if (parsed.status === 'failed') {
+      const failedCode = parsed.blockCode ? mapRawBlockCode(parsed.blockCode, reasons) : 'WINE_EXECUTION_FAILED';
+      const failedPhase =
+        failedCode === 'UNSUPPORTED_PE_ARCHITECTURE'
+          ? 'Arsitektur PE Tidak Didukung'
+          : failedCode === 'WINE_RUNTIME_MISSING'
+            ? 'Runtime Wine / Translator Belum Siap'
+            : failedCode === 'FILE_NOT_FOUND'
+              ? 'File tidak ditemukan.'
+              : 'Proses Wine Gagal';
       return {
         installId,
         status: 'failed',
-        phaseLabel: 'Instalasi Gagal',
-        message: parsed.message || reasons[0] || 'Proses Wine berhenti dengan kode keluar error.',
+        blockCode: failedCode,
+        phaseLabel: failedPhase,
+        message: parsed.message || reasons[0] || defaultMessageForBlockCode(failedCode),
         exitCode: typeof parsed.exitCode === 'number' ? parsed.exitCode : -1,
         logs,
         errorReasons: reasons.length > 0 ? reasons : ['Proses keluar dengan error.'],
-        alternatives: alts.length > 0 ? alts : ['Periksa log Wine/Box64 di bawah untuk detail.'],
+        alternatives: alts.length > 0 ? alts : defaultAlternativesForBlockCode(failedCode),
         startedAtMs,
         finishedAtMs: Date.now(),
       };
@@ -1566,13 +1676,21 @@ export function executeWindowsPackageViaBridge(
         case 'MSIEXEC_UNAVAILABLE':
           return 'Fitur msiexec Belum Tersedia';
         case 'MISSING_RUNTIME':
+        case 'WINE_RUNTIME_MISSING':
           return 'Runtime Wine / Translator Belum Siap';
+        case 'WINE_EXECUTION_FAILED':
+          return 'Proses Wine Gagal';
         case 'ARCH_UNSUPPORTED':
-          return 'Arsitektur Tidak Didukung';
+        case 'UNSUPPORTED_PE_ARCHITECTURE':
+          return 'Arsitektur PE Tidak Didukung';
         case 'FILE_ACCESS_DENIED':
           return 'Akses file ditolak.';
+        case 'FILE_COPY_FAILED':
+          return 'Gagal menyalin file ke direktori internal.';
         case 'FILE_NOT_FOUND':
           return 'File tidak ditemukan.';
+        case 'INVALID_EXE':
+          return 'File EXE Tidak Valid';
         case 'INSUFFICIENT_STORAGE':
           return 'Penyimpanan tidak cukup.';
         case 'PATH_UNSAFE':
@@ -1710,13 +1828,13 @@ export function revalidateWindowsInstallAttempt(
     };
   }
   if (!Number.isFinite(inspection.sizeBytes) || inspection.sizeBytes <= 0) {
-    logs.push(`[RETRY] INVALID_FILE: Ukuran file ${inspection.sizeBytes} byte (kosong/tidak terbaca).`);
+    logs.push(`[RETRY] INVALID_EXE: Ukuran file ${inspection.sizeBytes} byte (kosong/tidak terbaca).`);
     return {
       ok: false,
       needsRepick: true,
       clearStaleStagedPath: true,
-      blockCode: 'FILE_NOT_FOUND',
-      userMessage: 'File tidak dapat dibaca atau berukuran kosong. Pilih ulang file melalui tombol Pilih File.',
+      blockCode: 'INVALID_EXE',
+      userMessage: 'File tidak dapat dibaca atau berukuran kosong (0 byte). Pilih ulang file melalui tombol Pilih File.',
       logs,
       runtimeReady,
       runtimeStatusLabel,

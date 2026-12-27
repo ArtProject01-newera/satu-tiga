@@ -806,6 +806,7 @@ enum class GraphicsBackendChoice {
 enum class WindowsGuestArch {
     X86_64,
     X86_32,
+    ARM32,
     ARM64,
 }
 
@@ -1069,6 +1070,14 @@ class RuntimeCompatibilityManager {
                     explanation = "EXE Windows x86_64 (64-bit) tidak dapat dijalankan di host ARMv7 32-bit. Gunakan perangkat arm64-v8a dengan Box64 + Wine ARM64 atau varian aplikasi x86 32-bit.",
                     supportedOnArmv7 = false,
                 )
+                WindowsGuestArch.ARM32 -> ArchitectureSeparationPlan(
+                    androidHostAbi = "armeabi-v7a",
+                    windowsGuestArch = guestArch,
+                    translationLayer = TranslationLayerRequirement.WOW64_OR_BOX86_UNSUPPORTED,
+                    supportedOnArm64OnlyBuild = false,
+                    explanation = "EXE Windows ARM32 (Thumb-2) belum didukung oleh runtime Wine32 + Box86 ARMv7 saat ini. Gunakan varian x86 32-bit.",
+                    supportedOnArmv7 = false,
+                )
                 WindowsGuestArch.ARM64 -> ArchitectureSeparationPlan(
                     androidHostAbi = "armeabi-v7a",
                     windowsGuestArch = guestArch,
@@ -1103,6 +1112,13 @@ class RuntimeCompatibilityManager {
                 translationLayer = TranslationLayerRequirement.WOW64_OR_BOX86_UNSUPPORTED,
                 supportedOnArm64OnlyBuild = false,
                 explanation = "EXE Windows x86 32-bit membutuhkan WoW64/Box86 yang belum dibundel pada build ARM64-only. Alternatif: gunakan versi 64-bit (x86_64) atau ARM64 dari aplikasi Windows tersebut.",
+            )
+            WindowsGuestArch.ARM32 -> ArchitectureSeparationPlan(
+                androidHostAbi = "arm64-v8a",
+                windowsGuestArch = guestArch,
+                translationLayer = TranslationLayerRequirement.WOW64_OR_BOX86_UNSUPPORTED,
+                supportedOnArm64OnlyBuild = false,
+                explanation = "EXE Windows ARM32 (Thumb-2) belum didukung oleh runtime Wine ARM64 saat ini.",
             )
             WindowsGuestArch.ARM64 -> ArchitectureSeparationPlan(
                 androidHostAbi = "arm64-v8a",
@@ -3901,6 +3917,7 @@ sealed interface WindowsInstallOutcome {
         val logs: List<String>,
         val reasons: List<String>,
         val alternatives: List<String>,
+        val blockCode: String = "WINE_EXECUTION_FAILED",
     ) : WindowsInstallOutcome
 
     data class Blocked(
@@ -4325,7 +4342,7 @@ class WindowsExeLauncher(
                 isInstaller = false,
                 isExecutable = false,
                 reasons = listOf("Lokasi bukan file reguler (kemungkinan folder): \${file.absolutePath}"),
-                blockCode = "INVALID_FORMAT",
+                blockCode = "INVALID_EXE",
             )
         }
         if (!file.canRead()) {
@@ -4350,8 +4367,8 @@ class WindowsExeLauncher(
                 guestArch = null,
                 isInstaller = false,
                 isExecutable = false,
-                reasons = listOf("File kosong (0 byte) atau belum selesai diunduh."),
-                blockCode = "CORRUPT_HEADER",
+                reasons = listOf("File kosong (0 byte) atau belum selesai disalin/diunduh."),
+                blockCode = "INVALID_EXE",
             )
         }
         val bytes = try {
@@ -4502,8 +4519,9 @@ class WindowsExeLauncher(
                 }
             }
             "exe" -> {
-                val arch = inspectPeGuestArchBytes(bytes)
-                if (arch == null) {
+                val peHeader = inspectPeHeaderBytes(bytes)
+                val arch = peHeader?.guestArch
+                if (peHeader == null || arch == null) {
                     WindowsPackageInfo(
                         fileName = fileName,
                         filePath = filePath,
@@ -4512,8 +4530,11 @@ class WindowsExeLauncher(
                         guestArch = null,
                         isInstaller = false,
                         isExecutable = false,
-                        reasons = listOf("File bukan executable Windows PE (MZ/PE) yang valid."),
-                        blockCode = "CORRUPT_HEADER",
+                        reasons = listOf(
+                            if (peHeader != null) "Arsitektur PE (\${peHeader.machineHex}) belum didukung."
+                            else "File bukan executable Windows PE (MZ/PE) yang valid."
+                        ),
+                        blockCode = if (peHeader != null) "UNSUPPORTED_PE_ARCHITECTURE" else "INVALID_EXE",
                         extensionMismatchNote = mismatchNote,
                     )
                 } else if (isPeDllBytes(bytes)) {
@@ -4532,10 +4553,15 @@ class WindowsExeLauncher(
                 } else {
                     val family = detectExeInstallerFamily(fileName, bytes)
                     val isInstaller = family != "PORTABLE"
-                    val unsupportedArch = if (arch == WindowsGuestArch.X86_32) {
-                        listOf("EXE x86 32-bit membutuhkan Box86 + Wine 32-bit (ARMv7) atau WoW64.")
-                    } else {
-                        emptyList()
+                    val unsupportedReasons = when (arch) {
+                        WindowsGuestArch.X86_32 -> listOf("EXE PE32 x86 32-bit membutuhkan Box86 + Wine 32-bit (ARMv7) atau WoW64.")
+                        WindowsGuestArch.ARM32 -> listOf("EXE PE32 ARM32 (Thumb-2) belum didukung oleh runtime Wine Android saat ini.")
+                        else -> emptyList()
+                    }
+                    val block = when (arch) {
+                        WindowsGuestArch.X86_32 -> "ARCH_UNSUPPORTED"
+                        WindowsGuestArch.ARM32 -> "UNSUPPORTED_PE_ARCHITECTURE"
+                        else -> "NONE"
                     }
                     WindowsPackageInfo(
                         fileName = fileName,
@@ -4544,9 +4570,9 @@ class WindowsExeLauncher(
                         installerFamily = family,
                         guestArch = arch,
                         isInstaller = isInstaller,
-                        isExecutable = arch != WindowsGuestArch.X86_32,
-                        reasons = unsupportedArch,
-                        blockCode = if (arch == WindowsGuestArch.X86_32) "ARCH_UNSUPPORTED" else "NONE",
+                        isExecutable = arch != WindowsGuestArch.X86_32 && arch != WindowsGuestArch.ARM32,
+                        reasons = unsupportedReasons,
+                        blockCode = block,
                         extensionMismatchNote = mismatchNote,
                     )
                 }
@@ -4585,16 +4611,60 @@ class WindowsExeLauncher(
         }
     }
 
-    fun inspectPeGuestArch(file: File): WindowsGuestArch? {
-        if (!file.exists() || !file.isFile || file.length() < 64L) return null
-        val bytes = file.inputStream().use { input ->
-            val buf = ByteArray(minOf(file.length().toInt(), 4096))
-            val read = input.read(buf)
-            if (read <= 0) return null
-            buf.copyOf(read)
-        }
-        return inspectPeGuestArchBytes(bytes)
+    data class PeHeaderInfo(
+        val guestArch: WindowsGuestArch?,
+        val machineHex: String,
+        val formatLabel: String,
+        val is64Bit: Boolean,
+    )
+
+    fun inspectPeHeader(file: File): PeHeaderInfo? {
+        if (!file.exists() || !file.isFile || !file.canRead() || file.length() < 64L) return null
+        val bytes = runCatching {
+            file.inputStream().use { input ->
+                val buf = ByteArray(minOf(file.length(), 4096L).toInt())
+                val read = input.read(buf)
+                if (read <= 0) return null
+                buf.copyOf(read)
+            }
+        }.getOrNull() ?: return null
+        return inspectPeHeaderBytes(bytes)
     }
+
+    fun inspectPeHeaderBytes(bytes: ByteArray): PeHeaderInfo? {
+        if (bytes.size < 64) return null
+        if (bytes[0] != 'M'.code.toByte() || bytes[1] != 'Z'.code.toByte()) return null
+        val peOffset = readUInt32LE(bytes, 0x3C)
+        if (peOffset < 0 || peOffset + 24 > bytes.size) return null
+        if (
+            bytes[peOffset] != 'P'.code.toByte() ||
+            bytes[peOffset + 1] != 'E'.code.toByte() ||
+            bytes[peOffset + 2] != 0.toByte() ||
+            bytes[peOffset + 3] != 0.toByte()
+        ) {
+            return null
+        }
+        val machine = readUInt16LE(bytes, peOffset + 4)
+        val machineHex = "0x" + machine.toString(16).uppercase(Locale.US).padStart(4, '0')
+        val optOffset = peOffset + 24
+        val optMagic = if (optOffset + 2 <= bytes.size) readUInt16LE(bytes, optOffset) else 0
+        val formatLabel = when (optMagic) {
+            0x020B -> "PE32+"
+            0x010B -> "PE32"
+            else -> "PE"
+        }
+        val is64Bit = optMagic == 0x020B || machine == 0x8664 || machine == 0xAA64
+        val arch = when (machine) {
+            0x8664 -> WindowsGuestArch.X86_64
+            0x014C -> WindowsGuestArch.X86_32
+            0x01C0, 0x01C4 -> WindowsGuestArch.ARM32
+            0xAA64 -> WindowsGuestArch.ARM64
+            else -> null
+        }
+        return PeHeaderInfo(guestArch = arch, machineHex = machineHex, formatLabel = formatLabel, is64Bit = is64Bit)
+    }
+
+    fun inspectPeGuestArch(file: File): WindowsGuestArch? = inspectPeHeader(file)?.guestArch
 
     fun inspectPeGuestArchBytes(bytes: ByteArray): WindowsGuestArch? {
         if (bytes.size < 64) return null
@@ -4613,6 +4683,7 @@ class WindowsExeLauncher(
         return when (machine) {
             0x8664 -> WindowsGuestArch.X86_64
             0x014C -> WindowsGuestArch.X86_32
+            0x01C0, 0x01C4 -> WindowsGuestArch.ARM32
             0xAA64 -> WindowsGuestArch.ARM64
             else -> null
         }
@@ -4730,6 +4801,11 @@ class WindowsExeLauncher(
             WindowsGuestArch.X86_32 -> return ExeLaunchResult.Blocked(
                 guestArch = guestArch,
                 reasons = listOf("EXE x86 32-bit belum didukung tanpa WoW64/Box86."),
+                alternatives = listOf("Gunakan build x86_64 atau ARM64 dari aplikasi tersebut."),
+            )
+            WindowsGuestArch.ARM32 -> return ExeLaunchResult.Blocked(
+                guestArch = guestArch,
+                reasons = listOf("EXE PE32 ARM32 (Thumb-2) belum didukung oleh runtime Wine Android."),
                 alternatives = listOf("Gunakan build x86_64 atau ARM64 dari aplikasi tersebut."),
             )
         }
@@ -4857,6 +4933,34 @@ class WindowsExeLauncher(
         cancelledIds.clear()
     }
 
+    private fun ensureWinePrefixDosDevices(prefixDir: File): Boolean {
+        val dosDevices = File(prefixDir, "dosdevices")
+        return runCatching {
+            if (!dosDevices.exists()) dosDevices.mkdirs()
+            val zLink = File(dosDevices, "z:")
+            if (!zLink.exists()) {
+                runCatching {
+                    java.nio.file.Files.createSymbolicLink(
+                        zLink.toPath(),
+                        java.nio.file.Paths.get("/"),
+                    )
+                }
+            }
+            val driveC = File(prefixDir, "drive_c")
+            if (!driveC.exists()) driveC.mkdirs()
+            val cLink = File(dosDevices, "c:")
+            if (!cLink.exists()) {
+                runCatching {
+                    java.nio.file.Files.createSymbolicLink(
+                        cLink.toPath(),
+                        java.nio.file.Paths.get("../drive_c"),
+                    )
+                }
+            }
+            dosDevices.exists() && zLink.exists()
+        }.getOrDefault(false)
+    }
+
     fun installOrRunPackage(
         packageFile: File,
         profile: DeviceRuntimeProfile,
@@ -4873,13 +4977,67 @@ class WindowsExeLauncher(
             logs.add(safe)
             onLogLine?.invoke(safe)
         }
-        val info = inspectPackage(packageFile)
-        appendLog("Paket terdeteksi: \${info.kind.name} (\${info.installerFamily}), arsitektur=\${info.guestArch?.name ?: "UNKNOWN"}")
+        val targetFile = runCatching { packageFile.canonicalFile }.getOrElse { packageFile }
+        appendLog("[DIAG] Path staging: \${targetFile.absolutePath}")
+        appendLog("[DIAG] Exists=\${targetFile.exists()} Readable=\${targetFile.canRead()} Size=\${targetFile.length()} byte")
+        if (!targetFile.exists()) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                guestArch = null,
+                logs = logs,
+                reasons = listOf("File tidak ditemukan di path staging: \${targetFile.absolutePath}"),
+                alternatives = listOf("Tekan tombol Pilih File untuk menyalin ulang file melalui Android SAF."),
+                blockCode = "FILE_NOT_FOUND",
+            )
+        }
+        if (!targetFile.isFile) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                guestArch = null,
+                logs = logs,
+                reasons = listOf("Path staging bukan file reguler: \${targetFile.absolutePath}"),
+                alternatives = listOf("Pilih file .exe, .msi, .bat, atau .cmd yang valid."),
+                blockCode = "INVALID_EXE",
+            )
+        }
+        if (!targetFile.canRead()) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                guestArch = null,
+                logs = logs,
+                reasons = listOf("Akses file ditolak pada path staging: \${targetFile.absolutePath}"),
+                alternatives = listOf("Tekan tombol Pilih File untuk menyalin ulang file melalui Android SAF."),
+                blockCode = "FILE_ACCESS_DENIED",
+            )
+        }
+        if (targetFile.length() <= 0L) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = WindowsPackageKind.UNSUPPORTED,
+                guestArch = null,
+                logs = logs,
+                reasons = listOf("File hasil staging kosong (0 byte): \${targetFile.absolutePath}"),
+                alternatives = listOf("Pastikan proses penyalinan selesai lalu pilih ulang file."),
+                blockCode = "INVALID_EXE",
+            )
+        }
+
+        val info = inspectPackage(targetFile)
+        val peHeader = inspectPeHeader(targetFile)
+        appendLog(
+            "[DIAG] Paket: \${info.kind.name} (\${info.installerFamily}), PE=\${peHeader?.formatLabel ?: "-"} (\${peHeader?.machineHex ?: "-"}), arch=\${info.guestArch?.name ?: "UNKNOWN"}, hostAbi=\${profile.primaryAbi}"
+        )
         if (!info.msiTemplate.isNullOrBlank()) {
-            logs.add("MSI PID_TEMPLATE: \${info.msiTemplate}")
+            appendLog("MSI PID_TEMPLATE: \${info.msiTemplate}")
         }
         if (!info.extensionMismatchNote.isNullOrBlank()) {
-            logs.add("CATATAN: \${info.extensionMismatchNote}")
+            appendLog("CATATAN: \${info.extensionMismatchNote}")
+        }
+        if (info.installerFamily == "NSIS") {
+            appendLog("[NSIS] Installer NSIS terdeteksi — kompatibilitas bergantung pada runtime Wine dan arsitektur PE (\${info.guestArch?.name ?: "UNKNOWN"}).")
         }
 
         val isArmv7Host = profile.primaryAbi == "armeabi-v7a"
@@ -4895,6 +5053,12 @@ class WindowsExeLauncher(
             info.kind == WindowsPackageKind.DLL_LIBRARY ||
             (!info.isExecutable && !allowX86OnArmv7)
         ) {
+            val mappedBlock = when (info.blockCode) {
+                "ARCH_UNSUPPORTED" -> "UNSUPPORTED_PE_ARCHITECTURE"
+                "CORRUPT_HEADER" -> "INVALID_EXE"
+                "NONE" -> "INVALID_EXE"
+                else -> info.blockCode
+            }
             return WindowsInstallOutcome.Blocked(
                 installId = installId,
                 kind = info.kind,
@@ -4902,7 +5066,7 @@ class WindowsExeLauncher(
                 logs = logs,
                 reasons = info.reasons.ifEmpty { listOf("Berkas tidak didukung untuk dieksekusi.") },
                 alternatives = listOf("Pilih file .exe (x86_64/ARM64/x86 ARMv7), .msi, .bat, atau .cmd yang valid."),
-                blockCode = info.blockCode.takeIf { it != "NONE" } ?: "INVALID_FORMAT",
+                blockCode = mappedBlock,
             )
         }
 
@@ -4915,7 +5079,7 @@ class WindowsExeLauncher(
                 logs = logs,
                 reasons = decision.reasons,
                 alternatives = decision.alternatives,
-                blockCode = "MISSING_RUNTIME",
+                blockCode = "WINE_RUNTIME_MISSING",
             )
         }
 
@@ -4927,9 +5091,9 @@ class WindowsExeLauncher(
                 kind = info.kind,
                 guestArch = info.guestArch,
                 logs = logs,
-                reasons = listOf("Perangkat ARMv7 32-bit hanya dapat menjalankan paket x86 (32-bit). Paket ini terdeteksi sebagai \$archLabel."),
+                reasons = listOf("Arsitektur PE \$archLabel tidak didukung pada perangkat ARMv7 32-bit. ARMv7 hanya dapat menjalankan EXE PE32 x86 (32-bit)."),
                 alternatives = listOf("Gunakan varian installer x86 (32-bit) atau jalankan pada perangkat arm64-v8a."),
-                blockCode = "ARCH_UNSUPPORTED",
+                blockCode = "UNSUPPORTED_PE_ARCHITECTURE",
             )
         }
 
@@ -4939,9 +5103,21 @@ class WindowsExeLauncher(
                 kind = info.kind,
                 guestArch = info.guestArch,
                 logs = logs,
-                reasons = listOf("Paket x86 (32-bit) membutuhkan WoW64 atau Box86 + Wine 32-bit (ARMv7) yang belum tersedia pada runtime arm64-v8a saat ini."),
-                alternatives = listOf("Gunakan varian 64-bit (x64/x86_64) atau ARM64 dari installer tersebut."),
-                blockCode = "ARCH_UNSUPPORTED",
+                reasons = listOf("Arsitektur PE32 x86 (32-bit) membutuhkan WoW64 atau Box86 + Wine 32-bit (ARMv7) yang belum tersedia pada runtime arm64-v8a saat ini."),
+                alternatives = listOf("Gunakan varian 64-bit (PE32+ x86_64) atau ARM64 dari installer tersebut."),
+                blockCode = "UNSUPPORTED_PE_ARCHITECTURE",
+            )
+        }
+
+        if (info.guestArch == WindowsGuestArch.ARM32) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = info.kind,
+                guestArch = info.guestArch,
+                logs = logs,
+                reasons = listOf("Arsitektur PE32 ARM32 (Thumb-2) belum didukung oleh runtime Wine Android saat ini."),
+                alternatives = listOf("Gunakan varian x86_64 (ARM64) atau x86 32-bit (ARMv7) dari aplikasi tersebut."),
+                blockCode = "UNSUPPORTED_PE_ARCHITECTURE",
             )
         }
 
@@ -4954,6 +5130,7 @@ class WindowsExeLauncher(
             wineBin = File(repository.componentDir("wine-arm32"), "bin/wine")
             translatorBin = File(repository.componentDir("box86-dynarec"), "bin/box86")
             activePrefixDir = File(prefixRoot, "prefix-win32")
+            appendLog("[DIAG] Runtime stack=box86-wine32-armv7 wine=\${wineBin.exists()} box86=\${translatorBin.exists()}")
             if (!wineBin.exists() || !wineBin.canExecute()) {
                 return WindowsInstallOutcome.Blocked(
                     installId = installId,
@@ -4962,7 +5139,7 @@ class WindowsExeLauncher(
                     logs = logs,
                     reasons = listOf("Binary Wine 32-bit (wine-arm32/bin/wine) belum tersedia atau tidak executable pada perangkat ARMv7."),
                     alternatives = listOf("Pasang paket wine-arm32 (ELF32 EM_ARM) terverifikasi di Runtime Manager."),
-                    blockCode = "MISSING_RUNTIME",
+                    blockCode = "WINE_RUNTIME_MISSING",
                 )
             }
             if (!translatorBin.exists() || !translatorBin.canExecute()) {
@@ -4973,7 +5150,7 @@ class WindowsExeLauncher(
                     logs = logs,
                     reasons = listOf("Binary Box86 (box86-dynarec/bin/box86) diperlukan untuk paket x86 32-bit di ARMv7 namun belum tersedia."),
                     alternatives = listOf("Pasang paket box86-dynarec (ELF32 EM_ARM) terverifikasi di Runtime Manager."),
-                    blockCode = "MISSING_RUNTIME",
+                    blockCode = "WINE_RUNTIME_MISSING",
                 )
             }
         } else {
@@ -4988,12 +5165,13 @@ class WindowsExeLauncher(
                     logs = logs,
                     reasons = health.failures,
                     alternatives = listOf("Pasang dan verifikasi seluruh komponen inti (Wine, Box64, Mesa/Vulkan) terlebih dahulu."),
-                    blockCode = "MISSING_RUNTIME",
+                    blockCode = "WINE_RUNTIME_MISSING",
                 )
             }
             wineBin = File(repository.componentDir("wine-arm64"), "bin/wine")
             translatorBin = File(repository.componentDir("box64-dynarec"), "bin/box64")
             activePrefixDir = prefixRoot
+            appendLog("[DIAG] Runtime stack=box64-wine64-arm64 wine=\${wineBin.exists()} box64=\${translatorBin.exists()}")
             if (!wineBin.exists() || !wineBin.canExecute()) {
                 return WindowsInstallOutcome.Blocked(
                     installId = installId,
@@ -5002,7 +5180,7 @@ class WindowsExeLauncher(
                     logs = logs,
                     reasons = listOf("Binary Wine (bin/wine) tidak ditemukan atau tidak executable."),
                     alternatives = listOf("Jalankan Repair Runtime di Settings → Runtime & Components."),
-                    blockCode = "MISSING_RUNTIME",
+                    blockCode = "WINE_RUNTIME_MISSING",
                 )
             }
             val needsBox64 = info.guestArch != WindowsGuestArch.ARM64
@@ -5014,7 +5192,7 @@ class WindowsExeLauncher(
                     logs = logs,
                     reasons = listOf("Binary Box64 (bin/box64) diperlukan namun belum tersedia."),
                     alternatives = listOf("Jalankan Repair Runtime atau gunakan build ARM64."),
-                    blockCode = "MISSING_RUNTIME",
+                    blockCode = "WINE_RUNTIME_MISSING",
                 )
             }
         }
@@ -5022,7 +5200,7 @@ class WindowsExeLauncher(
         // Honest MSI check: verify real msiexec exists before trying to invoke it.
         if (info.kind == WindowsPackageKind.MSI_INSTALLER) {
             val msiProbe = probeMsiexec(isArmv7Stack = useArmv7Stack, guestArch = info.guestArch)
-            logs.add("Pemeriksaan msiexec: available=\${msiProbe.available}, mode=\${msiProbe.mode}, path=\${msiProbe.resolvedPath ?: "-"}")
+            appendLog("Pemeriksaan msiexec: available=\${msiProbe.available}, mode=\${msiProbe.mode}, path=\${msiProbe.resolvedPath ?: "-"}")
             if (!msiProbe.available) {
                 return WindowsInstallOutcome.Blocked(
                     installId = installId,
@@ -5041,19 +5219,19 @@ class WindowsExeLauncher(
             }
         }
 
-        val command = buildPackageCommand(info, wineBin, translatorBin, packageFile)
+        val command = buildPackageCommand(info, wineBin, translatorBin, targetFile)
             ?: return WindowsInstallOutcome.Blocked(
                 installId = installId,
                 kind = info.kind,
                 guestArch = info.guestArch,
                 logs = logs,
-                reasons = listOf("Perintah runtime tidak dapat dibentuk untuk arsitektur/format ini."),
+                reasons = listOf("Perintah runtime tidak dapat dibentuk untuk arsitektur/format ini (\${info.guestArch?.name ?: "UNKNOWN"})."),
                 alternatives = listOf("Gunakan paket Windows x86_64, ARM64, atau x86 (pada ARMv7 Box86) yang valid."),
-                blockCode = "ARCH_UNSUPPORTED",
+                blockCode = "UNSUPPORTED_PE_ARCHITECTURE",
             )
 
         // Verify internal storage headroom before invoking Wine/Box64 to avoid partial crashes.
-        val minRequiredBytes = (packageFile.length() / 4L).coerceAtLeast(16L * 1024L * 1024L)
+        val minRequiredBytes = (targetFile.length() / 4L).coerceAtLeast(16L * 1024L * 1024L)
         val freeBytes = (activePrefixDir.parentFile ?: repository.runtimeRootDir()).usableSpace
         if (freeBytes in 1L until minRequiredBytes) {
             return WindowsInstallOutcome.Blocked(
@@ -5071,9 +5249,24 @@ class WindowsExeLauncher(
         cancelledIds[installId] = cancelFlag
 
         runCatching { if (!activePrefixDir.exists()) activePrefixDir.mkdirs() }
-        val workingDir = (packageFile.parentFile ?: repository.runtimeRootDir()).also { dir ->
+        val dosOk = ensureWinePrefixDosDevices(activePrefixDir)
+        appendLog("[DIAG] WINEPREFIX=\${activePrefixDir.absolutePath} dosdevicesReady=\$dosOk")
+
+        val workingDir = (targetFile.parentFile ?: repository.runtimeRootDir()).also { dir ->
             runCatching { if (!dir.exists()) dir.mkdirs() }
         }
+        if (!workingDir.exists() || !workingDir.isDirectory || !workingDir.canRead()) {
+            return WindowsInstallOutcome.Blocked(
+                installId = installId,
+                kind = info.kind,
+                guestArch = info.guestArch,
+                logs = logs,
+                reasons = listOf("Working directory tidak dapat diakses: \${workingDir.absolutePath}"),
+                alternatives = listOf("Pilih ulang file melalui tombol Pilih File agar disalin ulang ke direktori staging."),
+                blockCode = "FILE_ACCESS_DENIED",
+            )
+        }
+
         val tmpDir = File(repository.runtimeRootDir(), "tmp").also { dir ->
             runCatching { if (!dir.exists()) dir.mkdirs() }
         }
@@ -5190,31 +5383,52 @@ class WindowsExeLauncher(
                     kind = info.kind,
                     guestArch = info.guestArch,
                     exitCode = 0,
-                    installPath = packageFile.absolutePath,
+                    installPath = targetFile.absolutePath,
                     containerId = "default",
                     logs = logs,
                     message = "Proses Wine selesai dengan exit code 0.",
                 )
             } else {
+                val joinedLogs = logs.joinToString(" ").lowercase(Locale.US)
+                val classifiedCode = when {
+                    joinedLogs.contains("bad exe format") ||
+                        joinedLogs.contains("not a valid win32") ||
+                        joinedLogs.contains("wrong elf class") ||
+                        joinedLogs.contains("exec format error") -> "UNSUPPORTED_PE_ARCHITECTURE"
+                    joinedLogs.contains("cannot find") ||
+                        joinedLogs.contains("file not found") ->
+                        if (!targetFile.exists()) "FILE_NOT_FOUND" else "WINE_EXECUTION_FAILED"
+                    else -> "WINE_EXECUTION_FAILED"
+                }
+                val detailReason = if (classifiedCode == "UNSUPPORTED_PE_ARCHITECTURE") {
+                    "Wine menolak format/arsitektur binary (exit code \$exitCode)."
+                } else if (classifiedCode == "FILE_NOT_FOUND") {
+                    "File installer tidak ditemukan saat Wine berjalan: \${targetFile.absolutePath}"
+                } else {
+                    "Proses Wine berhenti dengan exit code \${exitCode} untuk \${targetFile.name}."
+                }
                 WindowsInstallOutcome.Failed(
                     installId = installId,
                     kind = info.kind,
                     exitCode = exitCode,
                     logs = logs,
-                    reasons = listOf("Proses Wine berhenti dengan exit code \${exitCode}."),
-                    alternatives = listOf("Periksa baris log Wine/Box64 dan dependensi DLL di Runtime Manager."),
+                    reasons = listOf(detailReason),
+                    alternatives = listOf("Periksa baris log Wine/Box64/Box86 dan dependensi DLL di Runtime Manager."),
+                    blockCode = classifiedCode,
                 )
             }
         }.getOrElse { err ->
             activeProcesses.remove(installId)
             cancelledIds.remove(installId)
+            val errMsg = err.message.orEmpty()
+            appendLog("[ERROR] \${err.javaClass.simpleName}: \$errMsg")
             when {
                 err is SecurityException -> WindowsInstallOutcome.Blocked(
                     installId = installId,
                     kind = info.kind,
                     guestArch = info.guestArch,
                     logs = logs,
-                    reasons = listOf("Akses file ditolak saat menjalankan proses: \${err.message ?: "SecurityException"}"),
+                    reasons = listOf("Akses file ditolak saat menjalankan proses: \${errMsg.ifBlank { "SecurityException" }}"),
                     alternatives = listOf("Pilih ulang file melalui tombol Pilih File (Android SAF)."),
                     blockCode = "FILE_ACCESS_DENIED",
                 )
@@ -5223,12 +5437,47 @@ class WindowsExeLauncher(
                     kind = info.kind,
                     guestArch = info.guestArch,
                     logs = logs,
-                    reasons = listOf("File tidak ditemukan saat menjalankan proses: \${err.message ?: "FileNotFoundException"}"),
+                    reasons = listOf("File tidak ditemukan saat menjalankan proses: \${targetFile.absolutePath} (\${errMsg.ifBlank { "FileNotFoundException" }})"),
                     alternatives = listOf("Pastikan file masih tersedia lalu tekan Pilih File atau Coba Lagi."),
                     blockCode = "FILE_NOT_FOUND",
                 )
-                err.message?.contains("ENOSPC", ignoreCase = true) == true ||
-                    err.message?.contains("No space left", ignoreCase = true) == true -> WindowsInstallOutcome.Blocked(
+                errMsg.contains("error=2", ignoreCase = true) ||
+                    errMsg.contains("No such file or directory", ignoreCase = true) -> {
+                    val missingBinary = !wineBin.exists() || (!translatorBin.exists() && info.guestArch != WindowsGuestArch.ARM64)
+                    if (!targetFile.exists()) {
+                        WindowsInstallOutcome.Blocked(
+                            installId = installId,
+                            kind = info.kind,
+                            guestArch = info.guestArch,
+                            logs = logs,
+                            reasons = listOf("File installer tidak ditemukan di path staging: \${targetFile.absolutePath}"),
+                            alternatives = listOf("Pilih ulang file melalui tombol Pilih File."),
+                            blockCode = "FILE_NOT_FOUND",
+                        )
+                    } else if (missingBinary) {
+                        WindowsInstallOutcome.Blocked(
+                            installId = installId,
+                            kind = info.kind,
+                            guestArch = info.guestArch,
+                            logs = logs,
+                            reasons = listOf("Binary Wine/translator tidak ditemukan saat eksekusi: \$errMsg"),
+                            alternatives = listOf("Perbaiki atau pasang ulang runtime melalui Runtime Manager."),
+                            blockCode = "WINE_RUNTIME_MISSING",
+                        )
+                    } else {
+                        WindowsInstallOutcome.Failed(
+                            installId = installId,
+                            kind = info.kind,
+                            exitCode = -1,
+                            logs = logs,
+                            reasons = listOf("Loader dinamis / dependensi runtime tidak ditemukan saat menjalankan Wine: \$errMsg"),
+                            alternatives = listOf("Periksa kompatibilitas Bionic libc/linker runtime pada perangkat."),
+                            blockCode = "WINE_EXECUTION_FAILED",
+                        )
+                    }
+                }
+                errMsg.contains("ENOSPC", ignoreCase = true) ||
+                    errMsg.contains("No space left", ignoreCase = true) -> WindowsInstallOutcome.Blocked(
                     installId = installId,
                     kind = info.kind,
                     guestArch = info.guestArch,
@@ -5242,8 +5491,9 @@ class WindowsExeLauncher(
                     kind = info.kind,
                     exitCode = -1,
                     logs = logs,
-                    reasons = listOf("Gagal menjalankan proses Wine/Box64: \${err.message ?: "kesalahan tidak diketahui"}"),
+                    reasons = listOf("Gagal menjalankan proses Wine/Box64: \${errMsg.ifBlank { "kesalahan tidak diketahui" }}"),
                     alternatives = listOf("Periksa izin eksekusi Android (W^X/seccomp) dan log Runtime Manager."),
+                    blockCode = "WINE_EXECUTION_FAILED",
                 )
             }
         }

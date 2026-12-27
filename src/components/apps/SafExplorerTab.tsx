@@ -400,17 +400,22 @@ export function SafExplorerTab({
       );
       const nativeInfo = payload.inspection;
       const mappedArch =
-        nativeInfo?.guestArch === 'X86_64' ||
-        nativeInfo?.guestArch === 'X86' ||
-        nativeInfo?.guestArch === 'ARM64'
-          ? nativeInfo.guestArch
-          : base.architecture;
+        nativeInfo?.guestArch === 'X86_64'
+          ? 'X86_64'
+          : nativeInfo?.guestArch === 'X86_32' || nativeInfo?.guestArch === 'X86'
+            ? 'X86'
+            : nativeInfo?.guestArch === 'ARM32'
+              ? 'ARM32'
+              : nativeInfo?.guestArch === 'ARM64'
+                ? 'ARM64'
+                : base.architecture;
       const isNativeReady =
         nativeInfo?.isExecutable === true &&
         (!nativeInfo.blockCode || nativeInfo.blockCode === 'NONE') &&
         rt.environment === 'android_native' &&
-        rt.wineReady;
+        (mappedArch === 'X86' ? Boolean(rt.wine32Ready && rt.box86Ready) : rt.wineReady);
       const nativeReasons = Array.isArray(nativeInfo?.reasons) ? nativeInfo.reasons : [];
+      const nativeFamily = nativeInfo?.installerFamily;
       return {
         ...base,
         fileName: payload.fileName,
@@ -421,20 +426,51 @@ export function SafExplorerTab({
         architecture: mappedArch,
         architectureLabel:
           mappedArch === 'X86_64'
-            ? 'x86_64 (64-bit)'
+            ? 'PE32+ x86_64 (64-bit)'
             : mappedArch === 'X86'
-              ? 'x86 (32-bit)'
-              : mappedArch === 'ARM64'
-                ? 'ARM64 (Native)'
-                : base.architectureLabel,
+              ? 'PE32 x86 (32-bit)'
+              : mappedArch === 'ARM32'
+                ? 'PE32 ARM32 (Thumb-2)'
+                : mappedArch === 'ARM64'
+                  ? 'ARM64 (Native)'
+                  : base.architectureLabel,
+        installerFamily:
+          nativeFamily === 'NSIS' ||
+          nativeFamily === 'INNO_SETUP' ||
+          nativeFamily === 'WIX' ||
+          nativeFamily === 'INSTALLSHIELD' ||
+          nativeFamily === 'PORTABLE'
+            ? nativeFamily
+            : base.installerFamily,
+        installerFamilyLabel:
+          nativeFamily === 'NSIS'
+            ? 'NSIS Installer'
+            : nativeFamily === 'INNO_SETUP'
+              ? 'Inno Setup'
+              : nativeFamily === 'WIX'
+                ? 'WiX Bundle'
+                : nativeFamily === 'INSTALLSHIELD'
+                  ? 'InstallShield'
+                  : base.installerFamilyLabel,
         isInstaller: nativeInfo?.isInstaller ?? base.isInstaller,
         isExecutable: nativeInfo?.isExecutable ?? base.isExecutable,
         compatibilityVerdict: isNativeReady
           ? 'READY'
           : nativeInfo?.blockCode === 'MSIEXEC_UNAVAILABLE'
             ? 'MSIEXEC_UNAVAILABLE'
-            : base.compatibilityVerdict,
-        compatibilityLabel: isNativeReady ? 'Siap dijalankan melalui Wine/Box64' : base.compatibilityLabel,
+            : nativeInfo?.blockCode === 'UNSUPPORTED_PE_ARCHITECTURE' ||
+                nativeInfo?.blockCode === 'ARCH_UNSUPPORTED' ||
+                nativeInfo?.blockCode === 'INVALID_EXE'
+              ? 'UNSUPPORTED'
+              : base.compatibilityVerdict,
+        compatibilityLabel: isNativeReady
+          ? mappedArch === 'X86'
+            ? 'Siap dijalankan melalui Box86 + Wine32'
+            : 'Siap dijalankan melalui Wine/Box64'
+          : nativeInfo?.blockCode === 'UNSUPPORTED_PE_ARCHITECTURE' ||
+              nativeInfo?.blockCode === 'ARCH_UNSUPPORTED'
+            ? 'Arsitektur PE Tidak Didukung'
+            : base.compatibilityLabel,
         blockCode: (nativeInfo?.blockCode as WindowsBlockCode | undefined) ?? base.blockCode,
         blockers: nativeReasons.length > 0 ? nativeReasons : base.blockers,
       };
@@ -534,6 +570,7 @@ export function SafExplorerTab({
           sourceUri: staged.sourceUri || uri,
           stagedPath: staged.stagedPath,
           sizeBytes: staged.sizeBytes ?? 0,
+          inspection: staged.inspection ?? null,
         });
         setWinCache((prev) => ({ ...prev, [uri]: info }));
         setWinModalMode(mode ?? (info.isInstaller ? 'install' : 'run'));

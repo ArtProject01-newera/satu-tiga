@@ -2568,15 +2568,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stageWindowsPackageInternal(rawUriOrPath: String, emitEvents: Boolean): String {
+        NexoraLogger.info("WindowsInstaller", "stageWindowsPackageInternal source=\$rawUriOrPath")
         val resolved = resolveSafeWindowsPackageFile(rawUriOrPath, emitProgress = emitEvents)
         val file = resolved.file
         if (file == null) {
             val friendlyMsg = when (resolved.blockCode) {
                 "FILE_ACCESS_DENIED" -> "Akses file ditolak."
+                "FILE_COPY_FAILED" -> "Gagal menyalin file ke direktori internal."
                 "FILE_NOT_FOUND" -> "File tidak ditemukan."
+                "INVALID_EXE" -> "File executable tidak valid."
                 "INSUFFICIENT_STORAGE" -> "Penyimpanan tidak cukup."
                 else -> resolved.reasons.firstOrNull() ?: "File tidak dapat dibuka."
             }
+            NexoraLogger.warn("WindowsInstaller", "stage failed blockCode=\${resolved.blockCode} source=\$rawUriOrPath reason=\${resolved.reasons.firstOrNull()}")
             return JSONObject()
                 .put("ok", false)
                 .put("status", "error")
@@ -2587,13 +2591,44 @@ class MainActivity : ComponentActivity() {
                 .put("sourceUri", rawUriOrPath)
                 .toString()
         }
+        val canonicalFile = runCatching { file.canonicalFile }.getOrElse { file }
+        if (!canonicalFile.exists() || !canonicalFile.isFile || !canonicalFile.canRead() || canonicalFile.length() <= 0L) {
+            val code = when {
+                !canonicalFile.exists() -> "FILE_NOT_FOUND"
+                !canonicalFile.canRead() -> "FILE_ACCESS_DENIED"
+                else -> "INVALID_EXE"
+            }
+            val msg = when (code) {
+                "FILE_NOT_FOUND" -> "File tidak ditemukan setelah staging: \${canonicalFile.absolutePath}"
+                "FILE_ACCESS_DENIED" -> "Akses file ditolak pada hasil staging: \${canonicalFile.absolutePath}"
+                else -> "File hasil staging kosong (0 byte) atau bukan file reguler: \${canonicalFile.absolutePath}"
+            }
+            NexoraLogger.error("WindowsInstaller", msg)
+            return JSONObject()
+                .put("ok", false)
+                .put("status", "error")
+                .put("blockCode", code)
+                .put("message", msg)
+                .put("reasons", JSONArray(listOf(msg)))
+                .put("alternatives", JSONArray(listOf("Tekan tombol Pilih File untuk menyalin ulang file melalui Android SAF.")))
+                .put("sourceUri", rawUriOrPath)
+                .put("stagedPath", canonicalFile.absolutePath)
+                .toString()
+        }
         val appContainer = safeContainer()
         val infoObj = if (appContainer != null) {
-            val info = appContainer.windowsExeLauncher.inspectPackage(file)
+            val info = appContainer.windowsExeLauncher.inspectPackage(canonicalFile)
+            val peDetail = appContainer.windowsExeLauncher.inspectPeHeader(canonicalFile)
+            NexoraLogger.info(
+                "WindowsInstaller",
+                "staged OK path=\${canonicalFile.absolutePath} size=\${canonicalFile.length()} kind=\${info.kind.name} family=\${info.installerFamily} arch=\${info.guestArch?.name ?: "UNKNOWN"} peFormat=\${peDetail?.formatLabel ?: "-"}"
+            )
             JSONObject()
                 .put("kind", info.kind.name)
                 .put("installerFamily", info.installerFamily)
                 .put("guestArch", info.guestArch?.name ?: "UNKNOWN")
+                .put("peFormat", peDetail?.formatLabel ?: JSONObject.NULL)
+                .put("machineHex", peDetail?.machineHex ?: JSONObject.NULL)
                 .put("isInstaller", info.isInstaller)
                 .put("isExecutable", info.isExecutable)
                 .put("blockCode", info.blockCode)
@@ -2606,9 +2641,9 @@ class MainActivity : ComponentActivity() {
             .put("status", "ready")
             .put("message", "File siap dibuka.")
             .put("sourceUri", rawUriOrPath)
-            .put("fileName", resolved.displayName ?: file.name)
-            .put("stagedPath", file.absolutePath)
-            .put("sizeBytes", file.length())
+            .put("fileName", resolved.displayName ?: canonicalFile.name)
+            .put("stagedPath", canonicalFile.absolutePath)
+            .put("sizeBytes", canonicalFile.length())
             .put("sha256", resolved.sha256 ?: JSONObject.NULL)
             .put("reusedExisting", resolved.reusedExisting)
             .put("persisted", resolved.persistedPermission)
@@ -3209,17 +3244,28 @@ class MainActivity : ComponentActivity() {
                         "Tekan Coba Lagi setelah ruang penyimpanan mencukupi.",
                     ),
                 )
-                is com.nexora.system.files.SafResult.IoError -> ResolvedWindowsPackage(
-                    file = null,
-                    blockCode = if (staged.reason.startsWith("CANCELLED:")) "CANCELLED" else "FILE_NOT_FOUND",
-                    reasons = listOf(staged.reason),
-                    alternatives = listOf("Tekan tombol Pilih File lalu Coba Lagi."),
-                )
+                is com.nexora.system.files.SafResult.IoError -> {
+                    val isCancelled = staged.reason.startsWith("CANCELLED:")
+                    ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = if (isCancelled) "CANCELLED" else "FILE_COPY_FAILED",
+                        reasons = listOf(staged.reason),
+                        alternatives = listOf(
+                            if (isCancelled) "Tekan Pilih File jika ingin memulai ulang penyalinan."
+                            else "Pastikan file masih utuh dan ruang penyimpanan cukup, lalu tekan Pilih File atau Coba Lagi."
+                        ),
+                    )
+                }
             }
         }
 
-        // 2. Already-staged internal NEXORA path (no hardcoded external storage access, zero duplication).
-        val direct = File(cleaned)
+        // 2. Already-staged internal NEXORA path (also handles file:// URIs pointing inside app-private dir).
+        val normalizedDirectPath = if (cleaned.startsWith("file://", ignoreCase = true)) {
+            runCatching { Uri.parse(cleaned).path }.getOrNull() ?: cleaned.removePrefix("file://").removePrefix("FILE://")
+        } else {
+            cleaned
+        }
+        val direct = File(normalizedDirectPath)
         if (direct.isAbsolute) {
             val canonical = runCatching { direct.canonicalFile }.getOrNull()
             if (canonical != null && isAllowedAppPrivatePath(canonical.path)) {
@@ -3227,14 +3273,14 @@ class MainActivity : ComponentActivity() {
                     return ResolvedWindowsPackage(
                         file = null,
                         blockCode = "FILE_NOT_FOUND",
-                        reasons = listOf("File tidak ditemukan di direktori internal NEXORA."),
+                        reasons = listOf("File tidak ditemukan di direktori internal NEXORA: \${canonical.absolutePath}"),
                         alternatives = listOf("Tekan tombol Pilih File untuk menyalin ulang file melalui SAF."),
                     )
                 }
                 if (!canonical.isFile) {
                     return ResolvedWindowsPackage(
                         file = null,
-                        blockCode = "INVALID_FORMAT",
+                        blockCode = "INVALID_EXE",
                         reasons = listOf("Lokasi yang dipilih adalah folder, bukan file executable."),
                         alternatives = listOf("Pilih file .exe, .msi, .bat, atau .cmd."),
                     )
@@ -3243,8 +3289,16 @@ class MainActivity : ComponentActivity() {
                     return ResolvedWindowsPackage(
                         file = null,
                         blockCode = "FILE_ACCESS_DENIED",
-                        reasons = listOf("Akses file ditolak pada salinan internal NEXORA."),
+                        reasons = listOf("Akses file ditolak pada salinan internal NEXORA: \${canonical.absolutePath}"),
                         alternatives = listOf("Tekan tombol Pilih File untuk menyalin ulang file melalui SAF."),
+                    )
+                }
+                if (canonical.length() <= 0L) {
+                    return ResolvedWindowsPackage(
+                        file = null,
+                        blockCode = "INVALID_EXE",
+                        reasons = listOf("File hasil salinan internal berukuran 0 byte (kosong/belum selesai disalin): \${canonical.absolutePath}"),
+                        alternatives = listOf("Tekan tombol Pilih File untuk menyalin ulang file melalui Android SAF."),
                     )
                 }
                 val (readyFile, formatErr) = validateStagedPackageFile(canonical, stagingDir, cancelFlag)
@@ -3315,12 +3369,16 @@ class MainActivity : ComponentActivity() {
                 .put("alternatives", JSONArray(resolved.alternatives))
                 .toString()
         val info = appContainer.windowsExeLauncher.inspectPackage(pkgFile)
+        val peDetail = appContainer.windowsExeLauncher.inspectPeHeader(pkgFile)
         return obj
             .put("fileName", info.fileName)
             .put("filePath", info.filePath)
+            .put("sizeBytes", pkgFile.length())
             .put("kind", info.kind.name)
             .put("installerFamily", info.installerFamily)
             .put("guestArch", info.guestArch?.name ?: "UNKNOWN")
+            .put("peFormat", peDetail?.formatLabel ?: JSONObject.NULL)
+            .put("machineHex", peDetail?.machineHex ?: JSONObject.NULL)
             .put("isInstaller", info.isInstaller)
             .put("isExecutable", info.isExecutable)
             .put("blockCode", info.blockCode)
@@ -3408,21 +3466,23 @@ class MainActivity : ComponentActivity() {
                 }
 
                 activeStagingCancels.remove(safeInstallId)
+                val canonicalPkg = runCatching { pkgFile.canonicalFile }.getOrElse { pkgFile }
                 dispatchWindowsInstallEvent(
                     JSONObject()
                         .put("installId", safeInstallId)
                         .put("status", "installing")
                         .put("phaseLabel", "Memeriksa Wine / Box64...")
                         .put("message", "File siap dibuka. Menjalankan melalui Wine Engine...")
-                        .put("stagedPath", pkgFile.absolutePath)
-                        .put("sizeBytes", pkgFile.length())
+                        .put("sourceUri", rawPath)
+                        .put("stagedPath", canonicalPkg.absolutePath)
+                        .put("sizeBytes", canonicalPkg.length())
                         .put("sha256", resolved.sha256 ?: JSONObject.NULL)
                         .put("percent", 100)
-                        .put("logLine", "[SAF] File terverifikasi di penyimpanan internal (\${pkgFile.length()} byte).")
+                        .put("logLine", "[SAF] Sumber: \$rawPath | Staging: \${canonicalPkg.absolutePath} (\${canonicalPkg.length()} byte).")
                 )
 
                 val outcome = appContainer.windowsExeLauncher.installOrRunPackage(
-                    packageFile = pkgFile,
+                    packageFile = canonicalPkg,
                     profile = buildDeviceRuntimeProfile(),
                     installId = safeInstallId,
                     mode = safeMode,
@@ -3468,6 +3528,7 @@ class MainActivity : ComponentActivity() {
                         JSONObject()
                             .put("installId", safeInstallId)
                             .put("status", "failed")
+                            .put("blockCode", outcome.blockCode)
                             .put("exitCode", outcome.exitCode)
                             .put("logs", JSONArray(outcome.logs))
                             .put("reasons", JSONArray(outcome.reasons))
@@ -3540,6 +3601,7 @@ class MainActivity : ComponentActivity() {
                 .toString()
             is WindowsInstallOutcome.Failed -> obj
                 .put("status", "failed")
+                .put("blockCode", res.blockCode)
                 .put("exitCode", res.exitCode)
                 .put("logs", JSONArray(res.logs))
                 .put("reasons", JSONArray(res.reasons))

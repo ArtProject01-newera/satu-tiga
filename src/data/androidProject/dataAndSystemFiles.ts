@@ -1518,7 +1518,7 @@ class SafFileManager(private val context: Context) {
         }
 
         // Reuse existing identical staged file to avoid unnecessary duplication.
-        if (destFile.exists() && destFile.isFile && destFile.length() > 0L && metaFile.exists()) {
+        if (destFile.exists() && destFile.isFile && destFile.canRead() && destFile.length() > 0L && metaFile.exists()) {
             val saved = runCatching { JSONObject(metaFile.readText(Charsets.UTF_8)) }.getOrNull()
             val savedUri = saved?.optString("uri").orEmpty()
             val savedSize = saved?.optLong("sizeBytes", -1L) ?: -1L
@@ -1604,23 +1604,29 @@ class SafFileManager(private val context: Context) {
 
             if (totalCopied <= 0L) {
                 runCatching { partFile.delete() }
-                return SafResult.IoError("File kosong (0 byte) atau gagal dibaca sepenuhnya.")
+                return SafResult.IoError("COPY_FAILED: File kosong (0 byte) atau gagal dibaca sepenuhnya dari ContentResolver.")
             }
 
             if (metadata.sizeBytes > 0L && totalCopied != metadata.sizeBytes) {
                 runCatching { partFile.delete() }
-                return SafResult.IoError("Integritas salinan tidak cocok (terbaca \$totalCopied dari \${metadata.sizeBytes} byte).")
+                return SafResult.IoError("COPY_FAILED: Integritas salinan tidak cocok (terbaca \$totalCopied dari \${metadata.sizeBytes} byte).")
             }
 
             if (destFile.exists()) {
                 runCatching { destFile.delete() }
             }
             if (!partFile.renameTo(destFile)) {
-                partFile.copyTo(destFile, overwrite = true)
+                runCatching { partFile.copyTo(destFile, overwrite = true) }
                 runCatching { partFile.delete() }
             }
-            if (!destFile.exists() || destFile.length() != totalCopied) {
-                return SafResult.IoError("Verifikasi ukuran salinan gagal di direktori internal (\${destFile.length()} dari \$totalCopied byte).")
+            if (!destFile.exists() || !destFile.isFile) {
+                return SafResult.IoError("COPY_FAILED: File hasil salinan tidak ditemukan setelah dipindahkan ke direktori staging: \${destFile.absolutePath}")
+            }
+            if (!destFile.canRead()) {
+                return SafResult.PermissionDenied("Akses file ditolak: salinan internal tidak dapat dibaca: \${destFile.absolutePath}")
+            }
+            if (destFile.length() <= 0L || destFile.length() != totalCopied) {
+                return SafResult.IoError("COPY_FAILED: Verifikasi ukuran salinan gagal di direktori internal (\${destFile.length()} dari \$totalCopied byte).")
             }
 
             val sha256 = digest.digest().joinToString("") { b -> "%02x".format(b) }
@@ -1669,12 +1675,12 @@ class SafFileManager(private val context: Context) {
                 )
             } else {
                 NexoraLogger.error("SafFileManager", "IOException saat menyalin file SAF", io)
-                SafResult.IoError("Gagal membaca atau menyalin file: \${msg.ifBlank { "kesalahan I/O" }}")
+                SafResult.IoError("COPY_FAILED: Gagal membaca atau menyalin file: \${msg.ifBlank { "kesalahan I/O" }}")
             }
         } catch (ex: Exception) {
             runCatching { partFile.delete() }
             NexoraLogger.error("SafFileManager", "Kesalahan tidak terduga saat staging SAF", ex)
-            SafResult.IoError(ex.message ?: "Gagal menyalin file ke direktori internal.")
+            SafResult.IoError("COPY_FAILED: \${ex.message ?: "Gagal menyalin file ke direktori internal."}")
         }
     }
 

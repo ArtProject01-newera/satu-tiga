@@ -1,4 +1,4 @@
-export type PeArchitecture = 'ARM64' | 'X86' | 'X86_64' | 'UNKNOWN';
+export type PeArchitecture = 'ARM64' | 'ARM32' | 'X86' | 'X86_64' | 'UNKNOWN';
 
 export type PeSubsystem = 'WINDOWS_GUI' | 'WINDOWS_CUI' | 'NATIVE' | 'UNKNOWN';
 
@@ -133,6 +133,16 @@ export function buildExecutionPlanForArch(
         reason:
           'PE x64 membutuhkan translasi CPU x86_64 ke ARM64. Box64 tidak diasumsikan langsung kompatibel dengan Wine Android.',
       };
+    case 'ARM32':
+      return {
+        verdict: 'UNSUPPORTED',
+        verdictLabel: 'Unsupported',
+        supported: false,
+        requiredBackend: 'Wine Windows ARM32 (tidak tersedia)',
+        translationAdapter: 'Tidak tersedia untuk PE ARM32/Thumb-2',
+        reason:
+          'Unsupported: executable PE32 ARM32 (Thumb-2) belum didukung oleh runtime Wine/Box86 Android saat ini.',
+      };
     case 'X86':
       return {
         verdict: 'UNSUPPORTED',
@@ -209,6 +219,9 @@ export function inspectPeBytes(bytes: Uint8Array, fileName: string): PeInspectio
   } else if (machine === 0x014c) {
     architecture = 'X86';
     architectureLabel = 'x86 (32-bit)';
+  } else if (machine === 0x01c0 || machine === 0x01c4) {
+    architecture = 'ARM32';
+    architectureLabel = 'ARM32 (ARMv7 Thumb-2)';
   }
 
   let formatLabel: PeInspectionResult['formatLabel'] = 'Unknown';

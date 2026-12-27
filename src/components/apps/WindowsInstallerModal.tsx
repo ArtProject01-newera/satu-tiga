@@ -443,7 +443,9 @@ export function WindowsInstallerModal({
 
   const isFileAccessIssue =
     session?.blockCode === 'FILE_ACCESS_DENIED' ||
+    session?.blockCode === 'FILE_COPY_FAILED' ||
     session?.blockCode === 'FILE_NOT_FOUND' ||
+    session?.blockCode === 'INVALID_EXE' ||
     session?.blockCode === 'INSUFFICIENT_STORAGE';
 
   const progressColor =
@@ -733,7 +735,16 @@ export function WindowsInstallerModal({
             </button>
 
             {showLogs && (
-              <div className="mt-2 rounded-[6px] bg-[#141519] border border-white/10 p-2.5 max-h-40 overflow-y-auto nexora-scrollbar space-y-1 font-mono text-[10.5px] text-white/75">
+              <div className="mt-2 rounded-[6px] bg-[#141519] border border-white/10 p-2.5 max-h-48 overflow-y-auto nexora-scrollbar space-y-1 font-mono text-[10.5px] text-white/75">
+                <div className="text-white/55 break-all">
+                  Sumber: {inspection.sourceUri || inspection.filePath}
+                </div>
+                <div className="text-white/55 break-all">
+                  Staging: {inspection.stagedPath || '(menunggu staging SAF)'}
+                </div>
+                <div className="text-white/55">
+                  Ukuran: {formatBytes(inspection.sizeBytes)} · Arsitektur: {inspection.architectureLabel}
+                </div>
                 {inspection.commandPreview.length > 0 && (
                   <div className="text-[#7cc4fa] break-all">
                     $ {inspection.commandPreview.join(' ')}

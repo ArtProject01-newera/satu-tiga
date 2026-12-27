@@ -908,3 +908,102 @@ test('Scenario 7 & 8: Retry after failure/cancel clears invalid staged traversal
     (globalThis as { window?: unknown }).window = prevWin;
   }
 });
+
+test('EXE Critical Fix: PE ARM32 detection & ARMv7 rejects x86_64 with UNSUPPORTED_PE_ARCHITECTURE', () => {
+  const arm32Pe = buildSyntheticPeBytesForTest(0x01c4, 0x010b, 2, false);
+  const arm32Info = inspectWindowsPackageBytes('arm32_tool.exe', arm32Pe.length, arm32Pe, '/dl/arm32_tool.exe', makeReadyRuntime());
+  assert.equal(arm32Info.architecture, 'ARM32');
+  assert.equal(arm32Info.blockCode, 'UNSUPPORTED_PE_ARCHITECTURE');
+  assert.equal(arm32Info.compatibilityVerdict, 'UNSUPPORTED');
+
+  const x64Pe = buildSyntheticPeBytesForTest(0x8664, 0x020b, 2, false);
+  const armv7Runtime = {
+    ...makeReadyRuntime(),
+    hostAbi: 'armeabi-v7a',
+    wineReady: false,
+    box64Ready: false,
+    wine32Ready: true,
+    box86Ready: true,
+  };
+  const x64OnArmv7 = inspectWindowsPackageBytes(
+    'My Very Long Installer Name With Spaces (v2.0).exe',
+    x64Pe.length,
+    x64Pe,
+    '/dl/My Very Long Installer Name With Spaces (v2.0).exe',
+    armv7Runtime
+  );
+  assert.equal(x64OnArmv7.architecture, 'X86_64');
+  assert.equal(x64OnArmv7.blockCode, 'UNSUPPORTED_PE_ARCHITECTURE');
+  assert.equal(x64OnArmv7.compatibilityVerdict, 'UNSUPPORTED');
+
+  const x86Pe = buildSyntheticPeBytesForTest(0x014c, 0x010b, 2, false);
+  const x86OnArmv7 = inspectWindowsPackageBytes('legacy_app_32.exe', x86Pe.length, x86Pe, '/dl/legacy_app_32.exe', armv7Runtime);
+  assert.equal(x86OnArmv7.architecture, 'X86');
+  assert.equal(x86OnArmv7.compatibilityVerdict, 'READY');
+});
+
+test('EXE Critical Fix: NSIS installer honesty and distinct error codes (FILE_COPY_FAILED, WINE_RUNTIME_MISSING, WINE_EXECUTION_FAILED, INVALID_EXE)', () => {
+  const nsisBytes = makePeWithMarker(0x8664, 0x020b, 'NullsoftInst');
+  const nsisInfo = inspectWindowsPackageBytes('Setup With Spaces.exe', nsisBytes.length, nsisBytes, '/dl/Setup With Spaces.exe', makeReadyRuntime());
+  assert.equal(nsisInfo.installerFamily, 'NSIS');
+  assert.equal(nsisInfo.isInstaller, true);
+  assert.match(nsisInfo.description, /tidak otomatis/i);
+
+  const emptyRetry = revalidateWindowsInstallAttempt(makeInspection({ fileName: 'empty.exe', sizeBytes: 0 }));
+  assert.equal(emptyRetry.ok, false);
+  assert.equal(emptyRetry.blockCode, 'INVALID_EXE');
+
+  const prevWin = (globalThis as { window?: unknown }).window;
+  try {
+    // 1. COPY_FAILED must map to FILE_COPY_FAILED (never FILE_NOT_FOUND)
+    (globalThis as { window?: unknown }).window = {
+      NexoraAndroidBridge: {
+        stageWindowsPackageJson: () => JSON.stringify({
+          ok: false,
+          status: 'error',
+          reasons: ['COPY_FAILED: Integritas salinan tidak cocok'],
+        }),
+      },
+    };
+    const copyErr = stageWindowsPackageViaBridge('content://com.android.providers.downloads.documents/document/88');
+    assert.equal(copyErr.ok, false);
+    assert.equal(copyErr.blockCode, 'FILE_COPY_FAILED');
+
+    // 2. "Wine binary not found" must map to WINE_RUNTIME_MISSING (never FILE_NOT_FOUND)
+    (globalThis as { window?: unknown }).window = {
+      NexoraAndroidBridge: {
+        installWindowsPackageJson: () => JSON.stringify({
+          status: 'blocked',
+          reasons: ['Binary Wine (bin/wine) not found'],
+        }),
+      },
+    };
+    const rtErr = executeWindowsPackageViaBridge(nsisInfo, 'install', 'wininst-rt');
+    assert.equal(rtErr.status, 'blocked');
+    assert.equal(rtErr.blockCode, 'WINE_RUNTIME_MISSING');
+
+    // 3. Failed exit code with Wine execution error maps to WINE_EXECUTION_FAILED and logs source/staging/size
+    (globalThis as { window?: unknown }).window = {
+      NexoraAndroidBridge: {
+        installWindowsPackageJson: () => JSON.stringify({
+          status: 'failed',
+          blockCode: 'WINE_EXECUTION_FAILED',
+          exitCode: 53,
+          reasons: ['Proses Wine berhenti dengan exit code 53.'],
+          logs: ['[DIAG] Path staging: /data/user/0/com.nexora.desktop/files/windows_staged/setup.exe'],
+        }),
+      },
+    };
+    const execErr = executeWindowsPackageViaBridge(
+      { ...nsisInfo, stagedPath: '/data/user/0/com.nexora.desktop/files/windows_staged/setup.exe' },
+      'install',
+      'wininst-exec'
+    );
+    assert.equal(execErr.status, 'failed');
+    assert.equal(execErr.blockCode, 'WINE_EXECUTION_FAILED');
+    assert.ok(execErr.logs.some((l) => l.includes('Path Staging:')));
+    assert.ok(execErr.logs.some((l) => l.includes('Ukuran:')));
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWin;
+  }
+});
