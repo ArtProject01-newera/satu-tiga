@@ -1693,6 +1693,11 @@ class MainActivity : ComponentActivity() {
                     onKeymapperSetOverlayLocked = { locked -> KeymapperOverlayService.setLocked(this@MainActivity, locked) },
                     onPshubGetPpssppStatusJson = { ppssppManager?.getStatusJson() ?: """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE","coreMode":"integrated","technicalError":"PpssppIntegrationManager belum diinisialisasi."}""" },
                     onPshubRetryCoreInitJson = { ppssppManager?.retryCoreInitializationJson() ?: """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE","coreMode":"integrated","errorCode":"jni_failed","technicalError":"PpssppIntegrationManager belum diinisialisasi."}""" },
+                    onPshubScanFilesJson = { ppssppManager?.scanPpssppFilesJson() ?: """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE","coreMode":"integrated","errorCode":"library_missing","technicalError":"PpssppIntegrationManager belum diinisialisasi."}""" },
+                    onPshubVerifyJniJson = { ppssppManager?.verifyJniLibraryJson() ?: """{"ok":false,"nativeLibLoaded":false,"error":"PpssppIntegrationManager belum diinisialisasi."}""" },
+                    onPshubVerifyAssetsJson = { ppssppManager?.verifyAssetsJson() ?: """{"ok":false,"apkAssetsPresent":false,"extracted":false,"files":[],"error":"PpssppIntegrationManager belum diinisialisasi."}""" },
+                    onPshubRepairAssetsJson = { ppssppManager?.repairMissingAssetsJson() ?: """{"ok":false,"repaired":false,"apkAssetsPresent":false,"extracted":false,"files":[],"error":"PpssppIntegrationManager belum diinisialisasi."}""" },
+                    onPshubRestartCoreJson = { ppssppManager?.restartCoreJson() ?: """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE","coreMode":"integrated","errorCode":"core_init_failed","technicalError":"PpssppIntegrationManager belum diinisialisasi."}""" },
                     onPshubLaunchGameUriJson = { uri, titleOrPkg ->
                         val settingsJson = psHubStore?.getSettingsJson()
                         ppssppManager?.launchGameUri(

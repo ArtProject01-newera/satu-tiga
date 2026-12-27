@@ -448,6 +448,11 @@ class NexoraWebViewBridge(
     private val onKeymapperSetOverlayLocked: (Boolean) -> Boolean = { false },
     private val onPshubGetPpssppStatusJson: () -> String = { """{"installed":false}""" },
     private val onPshubRetryCoreInitJson: () -> String = { """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE"}""" },
+    private val onPshubScanFilesJson: () -> String = { """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE"}""" },
+    private val onPshubVerifyJniJson: () -> String = { """{"ok":false,"nativeLibLoaded":false,"error":"Bridge belum diinisialisasi."}""" },
+    private val onPshubVerifyAssetsJson: () -> String = { """{"ok":false,"apkAssetsPresent":false,"extracted":false,"files":[]}""" },
+    private val onPshubRepairAssetsJson: () -> String = { """{"ok":false,"repaired":false,"apkAssetsPresent":false,"extracted":false,"files":[]}""" },
+    private val onPshubRestartCoreJson: () -> String = { """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE"}""" },
     private val onPshubLaunchGameUriJson: (String, String?) -> String = { _, _ -> """{"ok":false,"reason":"unavailable"}""" },
     private val onPshubOpenOfficialInstall: (Boolean) -> Boolean = { false },
     private val onPshubOpenPpssppSettings: () -> Boolean = { false },
@@ -1110,6 +1115,26 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun pshubRetryCoreInitJson(): String =
         onPshubRetryCoreInitJson()
+
+    @JavascriptInterface
+    fun pshubScanFilesJson(): String =
+        onPshubScanFilesJson()
+
+    @JavascriptInterface
+    fun pshubVerifyJniJson(): String =
+        onPshubVerifyJniJson()
+
+    @JavascriptInterface
+    fun pshubVerifyAssetsJson(): String =
+        onPshubVerifyAssetsJson()
+
+    @JavascriptInterface
+    fun pshubRepairAssetsJson(): String =
+        onPshubRepairAssetsJson()
+
+    @JavascriptInterface
+    fun pshubRestartCoreJson(): String =
+        onPshubRestartCoreJson()
 
     @JavascriptInterface
     fun pshubLaunchGameUriJson(uri: String, preferredPackage: String): String =

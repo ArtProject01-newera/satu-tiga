@@ -47,6 +47,52 @@ export interface PspCoreInitStep {
   detail: string;
 }
 
+export interface PspAssetFileReport {
+  name: string;
+  inApk: boolean;
+  extracted: boolean;
+  readable: boolean;
+  sizeBytes: number;
+  status: 'ok' | 'warning' | 'error';
+  note: string;
+}
+
+export interface PspJniVerifyResult {
+  ok: boolean;
+  nativeLibLoaded: boolean;
+  nativeBridgeLoaded: boolean;
+  nativeBindingPresent: boolean;
+  jniOnLoadFound: boolean;
+  jniNativeAppSymbols: number;
+  loadedAbi: string | null;
+  deviceAbi: string | null;
+  loadedLibPath: string | null;
+  error: string | null;
+  checkedAtMs: number;
+}
+
+export interface PspAssetsVerifyResult {
+  ok: boolean;
+  apkAssetsPresent: boolean;
+  extracted: boolean;
+  extractPath: string | null;
+  extractedFileCount: number;
+  manifestVersion: string | null;
+  missingFiles: string[];
+  repaired: boolean;
+  error: string | null;
+  files: PspAssetFileReport[];
+  checkedAtMs: number;
+}
+
+export interface PspDiagnosticLogEntry {
+  id: string;
+  timestampMs: number;
+  level: 'ok' | 'warning' | 'error' | 'info';
+  source: string;
+  message: string;
+}
+
 export interface PpssppStatus {
   installed: boolean;
   coreAvailable: boolean;
@@ -67,6 +113,14 @@ export interface PpssppStatus {
   assetsExtracted: boolean;
   assetsExtractPath: string | null;
   missingAssets: string[];
+  assetFiles?: PspAssetFileReport[];
+  storageWritable?: boolean;
+  freeStorageMb?: number | null;
+  vulkanFallbackActive?: boolean;
+  jniOnLoadFound?: boolean;
+  jniNativeAppSymbols?: number;
+  loadedLibPath?: string | null;
+  is64BitProcess?: boolean;
   coreInitialized: boolean;
   rendererReady: boolean;
   audioBackend: string;
@@ -178,6 +232,13 @@ const DISC_ID_PATTERN =
 export const PPSSPP_UPSTREAM_REPO = 'https://github.com/hrydgard/ppsspp';
 export const PPSSPP_PINNED_VERSION = 'v1.18.1';
 export const PPSSPP_LICENSE = 'GPL-2.0-or-later';
+export const REQUIRED_PPSSPP_ASSETS = [
+  'LICENSE.TXT',
+  'ppge_atlas.zim',
+  'ui_atlas.zim',
+  'compat.ini',
+  'nexora_ppsspp_manifest.json',
+] as const;
 
 export const DEFAULT_PPSSPP_SETTINGS: PpssppSettingsConfig = {
   preset: 'balanced',
@@ -586,6 +647,25 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
     assetsExtracted: false,
     assetsExtractPath: null,
     missingAssets: [],
+    assetFiles: REQUIRED_PPSSPP_ASSETS.map((name) => ({
+      name,
+      inApk: false,
+      extracted: false,
+      readable: false,
+      sizeBytes: 0,
+      status: 'error',
+      note:
+        name === 'ui_atlas.zim'
+          ? 'Belum tersedia (PPSSPP v1.18.1 resmi memakai ui_atlas.zim, bukan ui_atlas.zip).'
+          : 'Belum tersedia pada mode ini. Jalankan APK dari workflow nexora-psp-build.yml.',
+    })),
+    storageWritable: false,
+    freeStorageMb: null,
+    vulkanFallbackActive: false,
+    jniOnLoadFound: false,
+    jniNativeAppSymbols: 0,
+    loadedLibPath: null,
+    is64BitProcess: false,
     coreInitialized: false,
     rendererReady: false,
     audioBackend: 'Auto',
@@ -647,6 +727,27 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
 
     const missingAssets = Array.isArray(obj.missingAssets)
       ? obj.missingAssets.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [];
+
+    const assetFiles: PspAssetFileReport[] = Array.isArray(obj.assetFiles)
+      ? obj.assetFiles
+          .filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null)
+          .map((x) => {
+            const name = typeof x.name === 'string' ? x.name : 'unknown';
+            const inApk = x.inApk === true;
+            const extracted = x.extracted === true;
+            const readable = x.readable === true;
+            const sizeBytes = typeof x.sizeBytes === 'number' && Number.isFinite(x.sizeBytes) ? x.sizeBytes : 0;
+            const rawSt = x.status;
+            const status: PspAssetFileReport['status'] =
+              rawSt === 'ok' && inApk && readable && sizeBytes > 0
+                ? 'ok'
+                : rawSt === 'warning' || (inApk && !readable) || (!inApk && readable)
+                  ? 'warning'
+                  : 'error';
+            const note = typeof x.note === 'string' ? x.note : '';
+            return { name, inApk, extracted, readable, sizeBytes, status, note };
+          })
       : [];
 
     const initSteps: PspCoreInitStep[] = Array.isArray(obj.initSteps)
@@ -715,6 +816,23 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
           ? obj.assetsExtractPath
           : null,
       missingAssets,
+      assetFiles: assetFiles.length > 0 ? assetFiles : fallback.assetFiles,
+      storageWritable: obj.storageWritable === true,
+      freeStorageMb:
+        typeof obj.freeStorageMb === 'number' && Number.isFinite(obj.freeStorageMb)
+          ? obj.freeStorageMb
+          : null,
+      vulkanFallbackActive: obj.vulkanFallbackActive === true || (obj.vulkanSupported === false && obj.gles3Supported === true),
+      jniOnLoadFound: obj.jniOnLoadFound === true,
+      jniNativeAppSymbols:
+        typeof obj.jniNativeAppSymbols === 'number' && Number.isFinite(obj.jniNativeAppSymbols)
+          ? obj.jniNativeAppSymbols
+          : 0,
+      loadedLibPath:
+        typeof obj.loadedLibPath === 'string' && obj.loadedLibPath.trim()
+          ? obj.loadedLibPath
+          : null,
+      is64BitProcess: obj.is64BitProcess === true,
       coreInitialized: coreInitialized && nativeLibLoaded,
       rendererReady,
       audioBackend: typeof obj.audioBackend === 'string' ? obj.audioBackend : 'Auto',
@@ -749,6 +867,171 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
     };
   } catch {
     return fallback;
+  }
+}
+
+export function parsePspJniVerifyJson(rawJson: string): PspJniVerifyResult {
+  const now = Date.now();
+  const fallback: PspJniVerifyResult = {
+    ok: false,
+    nativeLibLoaded: false,
+    nativeBridgeLoaded: false,
+    nativeBindingPresent: false,
+    jniOnLoadFound: false,
+    jniNativeAppSymbols: 0,
+    loadedAbi: null,
+    deviceAbi: null,
+    loadedLibPath: null,
+    error: 'Gagal membaca hasil verifikasi JNI.',
+    checkedAtMs: now,
+  };
+  try {
+    const obj = JSON.parse(rawJson) as Record<string, unknown>;
+    const nativeLibLoaded = obj.nativeLibLoaded === true;
+    const nativeBridgeLoaded = obj.nativeBridgeLoaded === true;
+    const nativeBindingPresent = obj.nativeBindingPresent === true;
+    const jniOnLoadFound = obj.jniOnLoadFound === true;
+    const jniNativeAppSymbols =
+      typeof obj.jniNativeAppSymbols === 'number' && Number.isFinite(obj.jniNativeAppSymbols)
+        ? obj.jniNativeAppSymbols
+        : 0;
+    const ok =
+      obj.ok === true &&
+      nativeLibLoaded &&
+      nativeBridgeLoaded &&
+      nativeBindingPresent &&
+      (jniOnLoadFound || jniNativeAppSymbols > 0);
+    return {
+      ok,
+      nativeLibLoaded,
+      nativeBridgeLoaded,
+      nativeBindingPresent,
+      jniOnLoadFound,
+      jniNativeAppSymbols,
+      loadedAbi: typeof obj.loadedAbi === 'string' && obj.loadedAbi.trim() ? obj.loadedAbi : null,
+      deviceAbi: typeof obj.deviceAbi === 'string' && obj.deviceAbi.trim() ? obj.deviceAbi : null,
+      loadedLibPath:
+        typeof obj.loadedLibPath === 'string' && obj.loadedLibPath.trim()
+          ? obj.loadedLibPath
+          : null,
+      error: ok
+        ? null
+        : typeof obj.error === 'string' && obj.error.trim()
+          ? obj.error
+          : 'libppsspp_jni.so atau simbol JNI_OnLoad / NativeApp_* tidak ditemukan.',
+      checkedAtMs:
+        typeof obj.checkedAtMs === 'number' && Number.isFinite(obj.checkedAtMs)
+          ? obj.checkedAtMs
+          : now,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function parsePspAssetsVerifyJson(rawJson: string): PspAssetsVerifyResult {
+  const now = Date.now();
+  const fallback: PspAssetsVerifyResult = {
+    ok: false,
+    apkAssetsPresent: false,
+    extracted: false,
+    extractPath: null,
+    extractedFileCount: 0,
+    manifestVersion: null,
+    missingFiles: [...REQUIRED_PPSSPP_ASSETS],
+    repaired: false,
+    error: 'Gagal membaca hasil verifikasi assets PPSSPP.',
+    files: REQUIRED_PPSSPP_ASSETS.map((name) => ({
+      name,
+      inApk: false,
+      extracted: false,
+      readable: false,
+      sizeBytes: 0,
+      status: 'error',
+      note: 'Belum diverifikasi.',
+    })),
+    checkedAtMs: now,
+  };
+  try {
+    const obj = JSON.parse(rawJson) as Record<string, unknown>;
+    const apkAssetsPresent = obj.apkAssetsPresent === true;
+    const extracted = obj.extracted === true;
+    const missingFiles = Array.isArray(obj.missingFiles)
+      ? obj.missingFiles.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [];
+    const files: PspAssetFileReport[] = Array.isArray(obj.files)
+      ? obj.files
+          .filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null)
+          .map((x) => {
+            const name = typeof x.name === 'string' ? x.name : 'unknown';
+            const inApk = x.inApk === true;
+            const isExt = x.extracted === true;
+            const readable = x.readable === true;
+            const sizeBytes = typeof x.sizeBytes === 'number' && Number.isFinite(x.sizeBytes) ? x.sizeBytes : 0;
+            const rawSt = x.status;
+            const status: PspAssetFileReport['status'] =
+              rawSt === 'ok' && inApk && readable && sizeBytes > 0
+                ? 'ok'
+                : rawSt === 'warning' || (inApk && !readable) || (!inApk && readable)
+                  ? 'warning'
+                  : 'error';
+            const note = typeof x.note === 'string' ? x.note : '';
+            return { name, inApk, extracted: isExt, readable, sizeBytes, status, note };
+          })
+      : [];
+    const ok = obj.ok === true && apkAssetsPresent && extracted && missingFiles.length === 0;
+    return {
+      ok,
+      apkAssetsPresent,
+      extracted,
+      extractPath:
+        typeof obj.extractPath === 'string' && obj.extractPath.trim() ? obj.extractPath : null,
+      extractedFileCount:
+        typeof obj.extractedFileCount === 'number' && Number.isFinite(obj.extractedFileCount)
+          ? obj.extractedFileCount
+          : 0,
+      manifestVersion:
+        typeof obj.manifestVersion === 'string' && obj.manifestVersion.trim()
+          ? obj.manifestVersion
+          : null,
+      missingFiles,
+      repaired: obj.repaired === true && ok,
+      error: ok
+        ? null
+        : typeof obj.error === 'string' && obj.error.trim()
+          ? obj.error
+          : missingFiles.length > 0
+            ? `File assets PPSSPP hilang: ${missingFiles.join(', ')}`
+            : 'Assets PPSSPP belum tersedia atau gagal diekstrak.',
+      files: files.length > 0 ? files : fallback.files,
+      checkedAtMs:
+        typeof obj.checkedAtMs === 'number' && Number.isFinite(obj.checkedAtMs)
+          ? obj.checkedAtMs
+          : now,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function getPspCoreRemediationHint(errorCode: PspCoreErrorCode): string {
+  switch (errorCode) {
+    case 'library_missing':
+      return 'APK saat ini belum memuat libppsspp_jni.so. Bangun dan pasang APK dari workflow GitHub Actions "nexora-psp-build.yml" (bukan nexora-debug-ota.yml atau nexora-android-build.yml).';
+    case 'abi_mismatch':
+      return 'Arsitektur CPU perangkat tidak cocok dengan library native di APK. Pasang NEXORA-PSP-ARM64.apk untuk perangkat 64-bit atau NEXORA-PSP-ARMv7-32bit.apk untuk perangkat 32-bit.';
+    case 'jni_failed':
+      return 'Simbol JNI_OnLoad / NativeApp_* atau class org.ppsspp.ppsspp.NativeApp gagal diverifikasi. Periksa log build CMake/NDK dan pastikan libppsspp_jni.so tidak corrupt.';
+    case 'assets_missing':
+      return 'Assets resmi PPSSPP (LICENSE.TXT, ppge_atlas.zim, ui_atlas.zim, compat.ini, nexora_ppsspp_manifest.json) tidak lengkap di APK. Bangun ulang via "nexora-psp-build.yml".';
+    case 'assets_extract_failed':
+      return 'Assets ada di APK tetapi gagal diekstrak ke penyimpanan internal. Periksa ruang penyimpanan kosong lalu tekan "Repair Missing Files".';
+    case 'renderer_unavailable':
+      return 'Driver Vulkan maupun OpenGL ES 3.0 tidak terdeteksi di perangkat ini.';
+    case 'core_init_failed':
+      return 'Core PPSSPP gagal diinisialisasi. Tekan "Restart PSP Core" atau periksa Detailed Error Logs.';
+    default:
+      return 'Seluruh komponen inti siap digunakan.';
   }
 }
 

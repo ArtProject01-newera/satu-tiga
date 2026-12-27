@@ -339,6 +339,7 @@ export function PsHubSettingsPanel({
   onApplyPreset,
   onOpenOfficialInstall,
   onOpenPpssppApp,
+  onOpenDiagnostics,
   onNotify,
 }: {
   ppssppStatus: PpssppStatus;
@@ -350,6 +351,7 @@ export function PsHubSettingsPanel({
   onApplyPreset: (preset: PpssppPresetId) => void;
   onOpenOfficialInstall: (preferPlayStore: boolean) => void;
   onOpenPpssppApp: () => void;
+  onOpenDiagnostics?: () => void;
   onNotify?: (title: string, msg: string) => void;
 }) {
   const [section, setSection] = useState<'emulator' | 'graphics' | 'audio'>('emulator');
@@ -401,6 +403,15 @@ export function PsHubSettingsPanel({
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            {onOpenDiagnostics && (
+              <button
+                type="button"
+                onClick={onOpenDiagnostics}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/45 bg-sky-500/20 hover:bg-sky-500/30 px-3 py-2 text-xs font-semibold text-sky-100"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" /> System Diagnostics
+              </button>
+            )}
             {onRetryCoreInit && (
               <button
                 type="button"

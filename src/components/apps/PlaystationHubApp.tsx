@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   BatteryCharging,
   ChevronLeft,
   ChevronRight,
@@ -36,6 +37,8 @@ import {
   loadPpssppSettings,
   loadPsControllerProfile,
   loadPsHubLibrary,
+  parsePspAssetsVerifyJson,
+  parsePspJniVerifyJson,
   parsePspSaveOverviewJson,
   parsePpssppStatusJson,
   parsePsHubScanEventJson,
@@ -50,7 +53,9 @@ import {
   type PsControllerProfile,
   type PsHubScanSummary,
   type PsInputMode,
+  type PspDiagnosticLogEntry,
   type PspGameEntry,
+  type PspJniVerifyResult,
   type PspGameFormat,
   type PspSaveOverview,
 } from '../../utils/psHubEngine';
@@ -61,6 +66,7 @@ import {
   PsHubScannerPanel,
   PsHubSettingsPanel,
 } from './pshub/PsHubPanels';
+import { PsHubDiagnosticsPanel } from './pshub/PsHubDiagnosticsPanel';
 
 type HubNavTab =
   | 'home'
@@ -70,6 +76,7 @@ type HubNavTab =
   | 'scanner'
   | 'saves'
   | 'controller'
+  | 'diagnostics'
   | 'settings';
 type LibraryFilter = 'all' | 'recent' | 'favorites' | 'installed' | 'psp';
 type LibrarySort = 'title' | 'recent' | 'playtime' | 'size';
@@ -90,6 +97,7 @@ const LEFT_RAIL_ITEMS: Array<{ id: HubNavTab; label: string; icon: typeof Disc3 
   { id: 'scanner', label: 'Game Scanner', icon: FolderOpen },
   { id: 'saves', label: 'Save Manager', icon: Save },
   { id: 'controller', label: 'Controller', icon: Gamepad2 },
+  { id: 'diagnostics', label: 'System Diagnostics', icon: Activity },
   { id: 'settings', label: 'Settings', icon: Settings2 },
 ];
 
@@ -146,6 +154,29 @@ export function PlaystationHubApp({
   );
 
   const [retryingCore, setRetryingCore] = useState(false);
+  const [diagBusyAction, setDiagBusyAction] = useState<
+    'scan' | 'repair' | 'verify_jni' | 'verify_assets' | 'restart' | null
+  >(null);
+  const [repairProgress, setRepairProgress] = useState(0);
+  const [repairStageLabel, setRepairStageLabel] = useState<string | null>(null);
+  const [lastJniVerify, setLastJniVerify] = useState<PspJniVerifyResult | null>(null);
+  const [diagLogs, setDiagLogs] = useState<PspDiagnosticLogEntry[]>([]);
+
+  const appendDiagLog = useCallback(
+    (level: PspDiagnosticLogEntry['level'], source: string, message: string) => {
+      setDiagLogs((prev) => [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestampMs: Date.now(),
+          level,
+          source,
+          message,
+        },
+        ...prev,
+      ].slice(0, 80));
+    },
+    []
+  );
 
   // Check real PPSSPP status & listen for Android SAF scan events
   const refreshPpssppStatus = useCallback(() => {
@@ -187,6 +218,221 @@ export function PlaystationHubApp({
       window.setTimeout(() => setRetryingCore(false), 300);
     }
   }, [notify, refreshPpssppStatus]);
+
+  const isNativeBridgeAvailable = Boolean(
+    typeof window !== 'undefined' &&
+      window.NexoraAndroidBridge &&
+      typeof window.NexoraAndroidBridge.pshubGetPpssppStatusJson === 'function'
+  );
+
+  const handleScanPpssppFiles = useCallback(() => {
+    setDiagBusyAction('scan');
+    setRepairProgress(25);
+    setRepairStageLabel('Memindai libppsspp_jni.so & assets/ppsspp/...');
+    try {
+      const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+      if (bridge && typeof bridge.pshubScanFilesJson === 'function') {
+        const next = parsePpssppStatusJson(bridge.pshubScanFilesJson());
+        setPpssppStatus(next);
+        setRepairProgress(100);
+        setRepairStageLabel(next.coreAvailable ? 'Scan selesai — CORE READY' : 'Scan selesai — komponen hilang terdeteksi');
+        appendDiagLog(
+          next.coreAvailable ? 'ok' : 'error',
+          'Scan',
+          next.coreAvailable
+            ? `Semua file & library siap (${next.loadedAbi ?? next.deviceAbi ?? 'ARM'}).`
+            : next.technicalError ?? `Status: ${next.errorCode ?? 'library_missing'}`
+        );
+      } else {
+        refreshPpssppStatus();
+        setRepairProgress(100);
+        setRepairStageLabel('Web Preview — bridge JNI Android tidak aktif');
+        appendDiagLog(
+          'warning',
+          'Scan',
+          'Mode Web Preview tidak memiliki akses ke libppsspp_jni.so maupun APK assets/ppsspp/. Uji pada APK hasil workflow nexora-psp-build.yml.'
+        );
+      }
+    } catch {
+      setRepairProgress(100);
+      setRepairStageLabel('Scan gagal');
+      appendDiagLog('error', 'Scan', 'Gagal memindai file PPSSPP melalui bridge native.');
+    } finally {
+      window.setTimeout(() => setDiagBusyAction(null), 250);
+    }
+  }, [appendDiagLog, refreshPpssppStatus]);
+
+  const handleVerifyJniLibrary = useCallback(() => {
+    setDiagBusyAction('verify_jni');
+    setRepairProgress(35);
+    setRepairStageLabel('Memverifikasi libppsspp_jni.so & simbol JNI_OnLoad...');
+    try {
+      const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+      if (bridge && typeof bridge.pshubVerifyJniJson === 'function') {
+        const result = parsePspJniVerifyJson(bridge.pshubVerifyJniJson());
+        setLastJniVerify(result);
+        setRepairProgress(100);
+        setRepairStageLabel(result.ok ? 'JNI Library OK' : 'JNI Library ERROR');
+        appendDiagLog(
+          result.ok ? 'ok' : 'error',
+          'VerifyJNI',
+          result.ok
+            ? `libppsspp_jni.so OK (${result.loadedAbi ?? result.deviceAbi}), JNI_OnLoad=${result.jniOnLoadFound}, symbols=${result.jniNativeAppSymbols}`
+            : result.error ?? 'Verifikasi JNI gagal.'
+        );
+        refreshPpssppStatus();
+      } else {
+        setRepairProgress(100);
+        setRepairStageLabel('Web Preview — JNI tidak tersedia');
+        appendDiagLog(
+          'error',
+          'VerifyJNI',
+          'libppsspp_jni.so tidak dapat diverifikasi di browser preview. Pasang APK dari nexora-psp-build.yml.'
+        );
+      }
+    } catch {
+      setRepairProgress(100);
+      setRepairStageLabel('Verifikasi JNI gagal');
+      appendDiagLog('error', 'VerifyJNI', 'Terjadi kesalahan saat memanggil pshubVerifyJniJson.');
+    } finally {
+      window.setTimeout(() => setDiagBusyAction(null), 250);
+    }
+  }, [appendDiagLog, refreshPpssppStatus]);
+
+  const handleVerifyAssets = useCallback(() => {
+    setDiagBusyAction('verify_assets');
+    setRepairProgress(40);
+    setRepairStageLabel('Memverifikasi LICENSE.TXT, ppge_atlas.zim, ui_atlas.zim, compat.ini...');
+    try {
+      const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+      if (bridge && typeof bridge.pshubVerifyAssetsJson === 'function') {
+        const result = parsePspAssetsVerifyJson(bridge.pshubVerifyAssetsJson());
+        setPpssppStatus((prev) => ({
+          ...prev,
+          runtimeAssetsPresent: result.apkAssetsPresent,
+          assetsExtracted: result.extracted,
+          assetsExtractPath: result.extractPath,
+          missingAssets: result.missingFiles,
+          assetFiles: result.files,
+        }));
+        setRepairProgress(100);
+        setRepairStageLabel(result.ok ? 'Assets PPSSPP OK' : 'Assets tidak lengkap');
+        appendDiagLog(
+          result.ok ? 'ok' : 'error',
+          'VerifyAssets',
+          result.ok
+            ? `${result.extractedFileCount} file assets resmi terverifikasi (${result.manifestVersion ?? 'v1.18.1'}).`
+            : result.error ?? `File hilang: ${result.missingFiles.join(', ')}`
+        );
+      } else {
+        setRepairProgress(100);
+        setRepairStageLabel('Web Preview — assets/ppsspp/ tidak terpasang');
+        appendDiagLog(
+          'warning',
+          'VerifyAssets',
+          'Assets resmi (LICENSE.TXT, ppge_atlas.zim, ui_atlas.zim, compat.ini, nexora_ppsspp_manifest.json) hanya dikemas dalam APK nexora-psp-build.yml.'
+        );
+      }
+    } catch {
+      setRepairProgress(100);
+      setRepairStageLabel('Verifikasi assets gagal');
+      appendDiagLog('error', 'VerifyAssets', 'Gagal memverifikasi assets PPSSPP.');
+    } finally {
+      window.setTimeout(() => setDiagBusyAction(null), 250);
+    }
+  }, [appendDiagLog]);
+
+  const handleRepairMissingFiles = useCallback(() => {
+    setDiagBusyAction('repair');
+    setRepairProgress(20);
+    setRepairStageLabel('Mengekstrak ulang assets resmi dari APK...');
+    try {
+      const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+      if (bridge && typeof bridge.pshubRepairAssetsJson === 'function') {
+        const result = parsePspAssetsVerifyJson(bridge.pshubRepairAssetsJson());
+        setRepairProgress(75);
+        setRepairStageLabel('Memeriksa ulang integritas file...');
+        setPpssppStatus((prev) => ({
+          ...prev,
+          runtimeAssetsPresent: result.apkAssetsPresent,
+          assetsExtracted: result.extracted,
+          assetsExtractPath: result.extractPath,
+          missingAssets: result.missingFiles,
+          assetFiles: result.files,
+        }));
+        if (result.ok) {
+          appendDiagLog(
+            'ok',
+            'Repair',
+            `Perbaikan selesai: ${result.extractedFileCount} file diekstrak ulang dari APK resmi.`
+          );
+          notify('Repair Selesai', 'Assets PPSSPP berhasil diekstrak ulang dari APK.');
+        } else {
+          appendDiagLog(
+            'error',
+            'Repair',
+            result.error ?? 'Perbaikan gagal karena file tidak tersedia di APK ini (tidak mengunduh dari sumber tidak resmi).'
+          );
+          notify('Repair Gagal', result.error ?? 'Assets resmi tidak tersedia di APK.');
+        }
+        setRepairProgress(100);
+        setRepairStageLabel(result.ok ? 'Repair berhasil' : 'Repair gagal — butuh APK PSP build');
+        refreshPpssppStatus();
+      } else {
+        setRepairProgress(100);
+        setRepairStageLabel('Repair tidak tersedia di Web Preview');
+        appendDiagLog(
+          'warning',
+          'Repair',
+          'Tidak dapat mengekstrak ulang assets dari APK pada mode Web Preview. Tidak ada unduhan dari sumber tidak resmi.'
+        );
+        notify('Repair Missing Files', 'Jalankan pada APK hasil workflow nexora-psp-build.yml.');
+      }
+    } catch {
+      setRepairProgress(100);
+      setRepairStageLabel('Repair gagal');
+      appendDiagLog('error', 'Repair', 'Kesalahan saat memperbaiki file assets PPSSPP.');
+    } finally {
+      window.setTimeout(() => setDiagBusyAction(null), 300);
+    }
+  }, [appendDiagLog, notify, refreshPpssppStatus]);
+
+  const handleRestartPspCore = useCallback(() => {
+    setDiagBusyAction('restart');
+    setRepairProgress(30);
+    setRepairStageLabel('Menghentikan sesi & memulai ulang core PPSSPP...');
+    try {
+      const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+      if (bridge && typeof bridge.pshubRestartCoreJson === 'function') {
+        const next = parsePpssppStatusJson(bridge.pshubRestartCoreJson());
+        setPpssppStatus(next);
+        setRepairProgress(100);
+        setRepairStageLabel(next.coreAvailable ? 'Core Restart OK' : 'Core Restart gagal — komponen belum siap');
+        appendDiagLog(
+          next.coreAvailable ? 'ok' : 'error',
+          'RestartCore',
+          next.coreAvailable
+            ? `PPSSPP Core dimulai ulang (${next.loadedAbi ?? next.deviceAbi}).`
+            : next.technicalError ?? `Error: ${next.errorCode ?? 'core_init_failed'}`
+        );
+      } else {
+        handleRetryCoreInit();
+        setRepairProgress(100);
+        setRepairStageLabel('Web Preview — core tidak dapat dimulai ulang');
+        appendDiagLog(
+          'warning',
+          'RestartCore',
+          'Restart PSP Core membutuhkan runtime Android native (nexora-psp-build.yml).'
+        );
+      }
+    } catch {
+      setRepairProgress(100);
+      setRepairStageLabel('Restart gagal');
+      appendDiagLog('error', 'RestartCore', 'Gagal memulai ulang core PPSSPP.');
+    } finally {
+      window.setTimeout(() => setDiagBusyAction(null), 300);
+    }
+  }, [appendDiagLog, handleRetryCoreInit]);
 
   const refreshSaveOverview = useCallback(() => {
     const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
@@ -1142,6 +1388,26 @@ export function PlaystationHubApp({
             />
           )}
 
+          {tab === 'diagnostics' && (
+            <PsHubDiagnosticsPanel
+              ppssppStatus={ppssppStatus}
+              activeBackend={settings.renderingBackend}
+              isNativeBridgeAvailable={isNativeBridgeAvailable}
+              busyAction={diagBusyAction}
+              repairProgress={repairProgress}
+              repairStageLabel={repairStageLabel}
+              lastJniVerify={lastJniVerify}
+              logs={diagLogs}
+              onScanFiles={handleScanPpssppFiles}
+              onRepairMissingFiles={handleRepairMissingFiles}
+              onVerifyJniLibrary={handleVerifyJniLibrary}
+              onVerifyAssets={handleVerifyAssets}
+              onRestartCore={handleRestartPspCore}
+              onClearLogs={() => setDiagLogs([])}
+              onNotify={notify}
+            />
+          )}
+
           {tab === 'settings' && (
             <PsHubSettingsPanel
               ppssppStatus={ppssppStatus}
@@ -1153,6 +1419,7 @@ export function PlaystationHubApp({
               onApplyPreset={handleApplyPreset}
               onOpenOfficialInstall={handleOpenOfficialInstall}
               onOpenPpssppApp={() => window.NexoraAndroidBridge?.pshubOpenPpssppSettings?.()}
+              onOpenDiagnostics={() => setTab('diagnostics')}
               onNotify={notify}
             />
           )}

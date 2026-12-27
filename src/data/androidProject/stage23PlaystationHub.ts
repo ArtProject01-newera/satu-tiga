@@ -99,6 +99,8 @@ std::string g_lastError;
 std::string g_errorCode;
 std::string g_loadedLibPath;
 std::string g_nativeLibDir;
+std::string g_apkSourceDir;
+bool g_vulkanFallbackActive = false;
 std::string g_loadedGameUri;
 std::string g_loadedGameFormat;
 std::string g_dataDir;
@@ -289,9 +291,9 @@ bool hasReadableAssetsDir(const std::string& dir) {
     if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
     if (access(dir.c_str(), R_OK | X_OK) != 0) return false;
     const std::string base = (dir.back() == '/') ? dir : (dir + "/");
-    return hasReadableFile(base + "LICENSE.TXT") ||
-           hasReadableFile(base + "ppge_atlas.zim") ||
-           hasReadableFile(base + "ui_atlas.zim") ||
+    return hasReadableFile(base + "LICENSE.TXT") &&
+           hasReadableFile(base + "ppge_atlas.zim") &&
+           hasReadableFile(base + "ui_atlas.zim") &&
            hasReadableFile(base + "compat.ini");
 }
 
@@ -305,6 +307,7 @@ bool loadPpssppLibraryLocked() {
     if (!handle) {
         const char* err = dlerror();
         firstErr = err ? std::string(err) : "not found in default linker namespace";
+        std::string combinedErr = "dlopen failed: " + firstErr;
         if (!g_nativeLibDir.empty()) {
             std::string fullPath = g_nativeLibDir;
             if (fullPath.back() != '/') fullPath.push_back('/');
@@ -315,10 +318,23 @@ bool loadPpssppLibraryLocked() {
             if (!handle) {
                 const char* err2 = dlerror();
                 std::string secondErr = err2 ? std::string(err2) : "not found at nativeLibraryDir";
-                g_lastError = "dlopen failed: " + firstErr + " | fallback(" + fullPath + "): " + secondErr;
+                combinedErr += " | fallback(" + fullPath + "): " + secondErr;
             }
-        } else {
-            g_lastError = "dlopen failed: " + firstErr;
+        }
+        // Fallback for Android 10-15 useLegacyPackaging=false (uncompressed page-aligned inside base.apk)
+        if (!handle && !g_apkSourceDir.empty() && std::string(kCompiledAbi) != "unknown") {
+            std::string apkLibPath = g_apkSourceDir + "!/lib/" + kCompiledAbi + "/libppsspp_jni.so";
+            attemptedPath = apkLibPath;
+            dlerror();
+            handle = dlopen(apkLibPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!handle) {
+                const char* err3 = dlerror();
+                std::string thirdErr = err3 ? std::string(err3) : "not found inside APK zip";
+                combinedErr += " | apkFallback(" + apkLibPath + "): " + thirdErr;
+            }
+        }
+        if (!handle) {
+            g_lastError = combinedErr;
         }
     }
 
@@ -424,6 +440,7 @@ std::string buildDiagnosticsJsonLocked() {
         << "\\"rendererReady\\":" << (rendererAvailable ? "true" : "false") << ","
         << "\\"audioReady\\":" << (audioAvailable ? "true" : "false") << ","
         << "\\"activeBackend\\":\\"" << jsonEscape(g_activeBackend) << "\\","
+        << "\\"vulkanFallbackActive\\":" << (g_vulkanFallbackActive ? "true" : "false") << ","
         << "\\"activeAudioBackend\\":\\"" << jsonEscape(g_activeAudioBackend) << "\\","
         << "\\"surfaceAttached\\":" << (g_window != nullptr ? "true" : "false") << ","
         << "\\"surfaceWidth\\":" << g_surfaceWidth.load() << ","
@@ -445,6 +462,16 @@ Java_com_nexora_system_pshub_PspNativeCore_setNativeLibDir(
 ) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_nativeLibDir = jstringToUtf8(env, nativeLibDir);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_nexora_system_pshub_PspNativeCore_setApkSourceDir(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jstring apkSourceDir
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_apkSourceDir = jstringToUtf8(env, apkSourceDir);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -537,9 +564,12 @@ Java_com_nexora_system_pshub_PspNativeCore_initializeEmulator(
     const bool hasGles3 = probeDlopenAvailable("libGLESv3.so");
     if (preferVulkan == JNI_TRUE && hasVulkan) {
         g_activeBackend = "Vulkan";
+        g_vulkanFallbackActive = false;
     } else if (hasGles3) {
         g_activeBackend = "OpenGL ES 3.0";
+        g_vulkanFallbackActive = (preferVulkan == JNI_TRUE);
     } else {
+        g_vulkanFallbackActive = false;
         g_errorCode = "renderer_unavailable";
         g_lastError = "Tidak ada backend renderer yang tersedia (libvulkan.so dan libGLESv3.so gagal dimuat).";
         g_state = CoreLifecycleState::LibraryLoaded;
@@ -979,6 +1009,9 @@ object PspNativeCore {
     external fun setNativeLibDir(nativeLibDir: String)
 
     @JvmStatic
+    external fun setApkSourceDir(apkSourceDir: String)
+
+    @JvmStatic
     external fun retryLoadLibraryJson(nativeLibDir: String): String
 
     @JvmStatic
@@ -1223,6 +1256,16 @@ object PspAssetsManager {
         "compat.ini",
     )
 
+    data class AssetFileReport(
+        val name: String,
+        val inApk: Boolean,
+        val extracted: Boolean,
+        val readable: Boolean,
+        val sizeBytes: Long,
+        val status: String, // "ok" | "warning" | "error"
+        val note: String,
+    )
+
     data class AssetsStatus(
         val apkAssetsPresent: Boolean,
         val extracted: Boolean,
@@ -1231,6 +1274,7 @@ object PspAssetsManager {
         val extractedFileCount: Int,
         val manifestVersion: String?,
         val error: String?,
+        val files: List<AssetFileReport> = emptyList(),
     )
 
     fun getExtractDir(context: Context): File {
@@ -1249,6 +1293,36 @@ object PspAssetsManager {
         }.getOrNull()
     }
 
+    private fun isSafeChildName(name: String): Boolean {
+        return name.isNotBlank() &&
+            name != "." &&
+            name != ".." &&
+            !name.contains('/') &&
+            !name.contains('\\\\') &&
+            !name.contains('\\u0000')
+    }
+
+    private fun ensureConfinedChild(rootDir: File, childName: String): File {
+        if (!isSafeChildName(childName)) {
+            throw IOException("Nama file aset tidak aman ditolak: $childName")
+        }
+        val rootCanonical = rootDir.canonicalFile
+        val candidate = File(rootDir, childName).canonicalFile
+        val prefix = rootCanonical.path.trimEnd(File.separatorChar) + File.separatorChar
+        if (!candidate.path.startsWith(prefix)) {
+            throw IOException("Path traversal aset ditolak: $childName")
+        }
+        return candidate
+    }
+
+    private fun assetExistsAndNonEmptyInApk(assets: AssetManager, assetPath: String): Boolean {
+        return runCatching {
+            assets.open(assetPath).use { stream ->
+                stream.read() >= 0
+            }
+        }.getOrDefault(false)
+    }
+
     private fun findMissingInApk(assets: AssetManager): Pair<Boolean, List<String>> {
         val topLevel = runCatching { assets.list(APK_ASSETS_ROOT)?.toSet().orEmpty() }
             .getOrDefault(emptySet())
@@ -1257,11 +1331,7 @@ object PspAssetsManager {
         }
         val missing = REQUIRED_ASSET_FILES.filter { required ->
             if (required !in topLevel) return@filter true
-            runCatching {
-                assets.open("$APK_ASSETS_ROOT/$required").use { stream ->
-                    stream.read() < 0
-                }
-            }.getOrDefault(true)
+            !assetExistsAndNonEmptyInApk(assets, "$APK_ASSETS_ROOT/$required")
         }
         return true to missing
     }
@@ -1273,32 +1343,112 @@ object PspAssetsManager {
             .count()
     }
 
-    private fun copyAssetTree(assets: AssetManager, assetPath: String, target: File): Int {
+    private fun copyAssetTree(assets: AssetManager, assetPath: String, target: File, rootDir: File): Int {
         val children = assets.list(assetPath)
         if (children.isNullOrEmpty()) {
+            val rootCanonical = rootDir.canonicalPath.trimEnd(File.separatorChar) + File.separatorChar
+            val targetCanonical = target.canonicalPath
+            if (targetCanonical != rootDir.canonicalPath && !targetCanonical.startsWith(rootCanonical)) {
+                throw IOException("Target ekstraksi berada di luar direktori aset: $targetCanonical")
+            }
             target.parentFile?.mkdirs()
             val tmp = File(target.parentFile, "\${target.name}.tmp")
-            assets.open(assetPath).use { input ->
-                FileOutputStream(tmp).use { output ->
-                    input.copyTo(output, bufferSize = 32 * 1024)
-                    output.fd.sync()
+            return try {
+                assets.open(assetPath).use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                        output.fd.sync()
+                    }
                 }
-            }
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+                target.setReadable(true, true)
+                if (target.exists() && target.length() > 0L) 1 else 0
+            } catch (_: java.io.FileNotFoundException) {
                 tmp.delete()
+                // Empty asset directory on Android AssetManager yields null/empty list().
+                0
             }
-            target.setReadable(true, true)
-            return if (target.exists() && target.length() > 0L) 1 else 0
         }
         if (!target.exists() && !target.mkdirs()) {
             throw IOException("Tidak dapat membuat direktori aset: \${target.absolutePath}")
         }
         var copied = 0
         for (child in children) {
-            copied += copyAssetTree(assets, "$assetPath/$child", File(target, child))
+            if (!isSafeChildName(child)) continue
+            val nextTarget = ensureConfinedChild(target, child)
+            copied += copyAssetTree(assets, "$assetPath/$child", nextTarget, rootDir)
         }
         return copied
+    }
+
+    fun inspectAssetFiles(context: Context): List<AssetFileReport> {
+        val assets = context.assets
+        val topLevel = runCatching { assets.list(APK_ASSETS_ROOT)?.toSet().orEmpty() }
+            .getOrDefault(emptySet())
+        val targetDir = getExtractDir(context)
+        return REQUIRED_ASSET_FILES.map { fileName ->
+            val inApk = fileName in topLevel && assetExistsAndNonEmptyInApk(assets, "$APK_ASSETS_ROOT/$fileName")
+            val diskFile = runCatching { ensureConfinedChild(targetDir, fileName) }.getOrNull()
+            val existsOnDisk = diskFile != null && diskFile.isFile
+            val readable = existsOnDisk && diskFile!!.canRead() && diskFile.length() > 0L
+            val sizeBytes = if (existsOnDisk) diskFile!!.length() else 0L
+            val status = when {
+                readable && inApk -> "ok"
+                readable && !inApk -> "warning"
+                inApk && !readable -> "warning"
+                else -> "error"
+            }
+            val note = when {
+                readable && inApk -> "Tersedia di APK & terekstrak (\${sizeBytes} B)."
+                inApk && !existsOnDisk -> "Ada di APK, belum diekstrak. Tekan Repair Missing Files."
+                inApk && !readable -> "File ada tapi kosong/tidak terbaca. Tekan Repair Missing Files."
+                !inApk && readable -> "Terekstrak lokal, namun tidak ada di assets/ppsspp/ APK ini."
+                fileName == "ui_atlas.zim" -> "Hilang (catatan: PPSSPP v1.18.1 resmi memakai ui_atlas.zim, bukan ui_atlas.zip)."
+                else -> "Hilang dari APK assets/ppsspp/. Build ulang dengan workflow nexora-psp-build.yml."
+            }
+            AssetFileReport(
+                name = fileName,
+                inApk = inApk,
+                extracted = existsOnDisk,
+                readable = readable,
+                sizeBytes = sizeBytes,
+                status = status,
+                note = note,
+            )
+        }
+    }
+
+    fun buildVerifyAssetsJson(context: Context, attemptRepair: Boolean = false): String {
+        val status = inspectAndExtract(context, forceReextract = attemptRepair)
+        val arr = org.json.JSONArray()
+        status.files.forEach { f ->
+            arr.put(
+                JSONObject()
+                    .put("name", f.name)
+                    .put("inApk", f.inApk)
+                    .put("extracted", f.extracted)
+                    .put("readable", f.readable)
+                    .put("sizeBytes", f.sizeBytes)
+                    .put("status", f.status)
+                    .put("note", f.note)
+            )
+        }
+        return JSONObject()
+            .put("ok", status.apkAssetsPresent && status.extracted && status.missingFiles.isEmpty())
+            .put("apkAssetsPresent", status.apkAssetsPresent)
+            .put("extracted", status.extracted)
+            .put("extractPath", status.extractPath ?: JSONObject.NULL)
+            .put("extractedFileCount", status.extractedFileCount)
+            .put("manifestVersion", status.manifestVersion ?: JSONObject.NULL)
+            .put("missingFiles", org.json.JSONArray(status.missingFiles))
+            .put("repaired", attemptRepair && status.extracted && status.missingFiles.isEmpty())
+            .put("error", status.error ?: JSONObject.NULL)
+            .put("files", arr)
+            .put("checkedAtMs", System.currentTimeMillis())
+            .toString()
     }
 
     fun inspectAndExtract(context: Context, forceReextract: Boolean = false): AssetsStatus {
@@ -1312,7 +1462,8 @@ object PspAssetsManager {
                 missingFiles = missingInApk,
                 extractedFileCount = 0,
                 manifestVersion = null,
-                error = "Direktori assets/ppsspp/ belum dikemas ke dalam APK.",
+                error = "Direktori assets/ppsspp/ belum dikemas ke dalam APK. Jalankan workflow GitHub Actions 'nexora-psp-build.yml'.",
+                files = inspectAssetFiles(context),
             )
         }
         if (missingInApk.isNotEmpty()) {
@@ -1324,6 +1475,7 @@ object PspAssetsManager {
                 extractedFileCount = 0,
                 manifestVersion = readApkManifestVersion(assets),
                 error = "Assets PPSSPP di APK tidak lengkap (hilang: \${missingInApk.joinToString(", ")}).",
+                files = inspectAssetFiles(context),
             )
         }
 
@@ -1348,12 +1500,13 @@ object PspAssetsManager {
                 extractedFileCount = countReadableFiles(targetDir),
                 manifestVersion = manifestVer,
                 error = null,
+                files = inspectAssetFiles(context),
             )
         }
 
         return try {
             if (!targetDir.exists()) targetDir.mkdirs()
-            val copiedCount = copyAssetTree(assets, APK_ASSETS_ROOT, targetDir)
+            val copiedCount = copyAssetTree(assets, APK_ASSETS_ROOT, targetDir, targetDir)
             val missingAfter = REQUIRED_ASSET_FILES.filter { req ->
                 val f = File(targetDir, req)
                 !f.isFile || !f.canRead() || f.length() <= 0L
@@ -1367,6 +1520,7 @@ object PspAssetsManager {
                     extractedFileCount = copiedCount,
                     manifestVersion = manifestVer,
                     error = "Ekstraksi assets PPSSPP tidak lengkap atau izin baca gagal: \${missingAfter.joinToString(", ")}",
+                    files = inspectAssetFiles(context),
                 )
             } else {
                 marker.writeText(manifestVer)
@@ -1379,6 +1533,7 @@ object PspAssetsManager {
                     extractedFileCount = copiedCount,
                     manifestVersion = manifestVer,
                     error = null,
+                    files = inspectAssetFiles(context),
                 )
             }
         } catch (err: Exception) {
@@ -1390,6 +1545,7 @@ object PspAssetsManager {
                 extractedFileCount = 0,
                 manifestVersion = manifestVer,
                 error = "Gagal mengekstrak assets PPSSPP: \${err.message ?: err.javaClass.simpleName}",
+                files = inspectAssetFiles(context),
             )
         }
     }
@@ -1621,9 +1777,13 @@ object PspNativeBridge {
         val abiMatched = loaded && loadedAbi != null && loadedAbi == processAbi && processAbi in ALLOWED_ABIS
 
         // Tahap 3: Load JNI Bridge (libnexora_native.so) & verifikasi simbol/kelas NativeApp
+        val apkSourceDir = context.applicationInfo?.sourceDir
         val bridgeLoaded = PspNativeCore.ensureBridgeLoaded(forceRetry = forceRetry)
         if (bridgeLoaded && !nativeLibDir.isNullOrBlank()) {
             runCatching { PspNativeCore.setNativeLibDir(nativeLibDir) }
+        }
+        if (bridgeLoaded && !apkSourceDir.isNullOrBlank()) {
+            runCatching { PspNativeCore.setApkSourceDir(apkSourceDir) }
         }
         val diagObj = if (bridgeLoaded) {
             runCatching {
@@ -1833,6 +1993,23 @@ object PspNativeBridge {
         val status = probeStatus(context, forceRetry = forceRetry)
         val abiArr = JSONArray().apply { status.supportedAbis.forEach { put(it) } }
         val missingAssetsArr = JSONArray().apply { status.missingAssets.forEach { put(it) } }
+        val assetFilesArr = JSONArray().apply {
+            PspAssetsManager.inspectAssetFiles(context).forEach { f ->
+                put(
+                    JSONObject()
+                        .put("name", f.name)
+                        .put("inApk", f.inApk)
+                        .put("extracted", f.extracted)
+                        .put("readable", f.readable)
+                        .put("sizeBytes", f.sizeBytes)
+                        .put("status", f.status)
+                        .put("note", f.note)
+                )
+            }
+        }
+        val storageDir = getPspRootDir(context)
+        val storageWritable = storageDir.isDirectory && storageDir.canRead() && storageDir.canWrite()
+        val freeStorageMb = runCatching { storageDir.usableSpace / (1024L * 1024L) }.getOrDefault(0L)
         val stepsArr = JSONArray().apply {
             status.initSteps.forEach { step ->
                 put(
@@ -1873,6 +2050,9 @@ object PspNativeBridge {
             .put("assetsExtracted", status.assetsExtracted)
             .put("assetsExtractPath", status.assetsExtractPath ?: JSONObject.NULL)
             .put("missingAssets", missingAssetsArr)
+            .put("assetFiles", assetFilesArr)
+            .put("storageWritable", storageWritable)
+            .put("freeStorageMb", freeStorageMb)
             .put("coreInitialized", status.coreInitialized)
             .put("rendererReady", status.rendererReady)
             .put("audioBackend", status.audioBackend)
@@ -1912,8 +2092,12 @@ object PspNativeBridge {
         if (!ensureCoreLoaded(nativeLibDir = nativeLibDir) || !PspNativeCore.ensureBridgeLoaded()) {
             return false
         }
+        val apkSourceDir = context.applicationInfo?.sourceDir
         if (!nativeLibDir.isNullOrBlank()) {
             runCatching { PspNativeCore.setNativeLibDir(nativeLibDir) }
+        }
+        if (!apkSourceDir.isNullOrBlank()) {
+            runCatching { PspNativeCore.setApkSourceDir(apkSourceDir) }
         }
         val assets = PspAssetsManager.inspectAndExtract(context, forceReextract = false)
         if (!assets.extracted || assets.extractPath.isNullOrBlank()) {
@@ -1940,6 +2124,53 @@ object PspNativeBridge {
     fun pauseEmulation() { if (PspNativeCore.ensureBridgeLoaded()) PspNativeCore.pauseEmulation() }
     fun resumeEmulation() { if (PspNativeCore.ensureBridgeLoaded()) PspNativeCore.resumeEmulation() }
     fun stopEmulation() { if (PspNativeCore.ensureBridgeLoaded()) PspNativeCore.stopEmulation() }
+    fun verifyJniLibraryJson(context: Context): String {
+        val nativeLibDir = context.applicationInfo?.nativeLibraryDir
+        val apkSourceDir = context.applicationInfo?.sourceDir
+        val libLoaded = ensureCoreLoaded(forceRetry = true, nativeLibDir = nativeLibDir)
+        val bridgeLoaded = PspNativeCore.ensureBridgeLoaded(forceRetry = true)
+        if (bridgeLoaded && !nativeLibDir.isNullOrBlank()) {
+            runCatching { PspNativeCore.setNativeLibDir(nativeLibDir) }
+        }
+        if (bridgeLoaded && !apkSourceDir.isNullOrBlank()) {
+            runCatching { PspNativeCore.setApkSourceDir(apkSourceDir) }
+        }
+        val diag = if (bridgeLoaded) {
+            runCatching {
+                JSONObject(PspNativeCore.retryLoadLibraryJson(nativeLibDir.orEmpty()))
+            }.getOrNull()
+        } else null
+        val bindingPresent = hasClass(PPSSPP_NATIVE_APP_CLASS)
+        val jniOnLoadFound = diag?.optBoolean("jniOnLoadFound", false) ?: false
+        val nativeAppSymbols = diag?.optInt("jniNativeAppSymbols", 0) ?: 0
+        val ok = libLoaded && bridgeLoaded && bindingPresent && (jniOnLoadFound || nativeAppSymbols > 0)
+        return JSONObject()
+            .put("ok", ok)
+            .put("nativeLibLoaded", libLoaded)
+            .put("nativeBridgeLoaded", bridgeLoaded)
+            .put("nativeBindingPresent", bindingPresent)
+            .put("jniOnLoadFound", jniOnLoadFound)
+            .put("jniNativeAppSymbols", nativeAppSymbols)
+            .put("loadedAbi", loadedAbi ?: JSONObject.NULL)
+            .put("deviceAbi", detectProcessAbi())
+            .put("loadedLibPath", diag?.optString("loadedLibPath").orEmpty().ifBlank { nativeLibDir ?: "" })
+            .put("error", if (ok) JSONObject.NULL else (loadError ?: diag?.optString("lastError")?.takeIf { it.isNotBlank() } ?: PspNativeCore.getBridgeLoadError() ?: "libppsspp_jni.so atau simbol JNI tidak tersedia."))
+            .put("checkedAtMs", System.currentTimeMillis())
+            .toString()
+    }
+
+    fun scanPpssppFilesJson(context: Context): String = getStatusJson(context, forceRetry = false)
+
+    fun verifyAssetsJson(context: Context): String = PspAssetsManager.buildVerifyAssetsJson(context, attemptRepair = false)
+
+    fun repairMissingAssetsJson(context: Context): String = PspAssetsManager.buildVerifyAssetsJson(context, attemptRepair = true)
+
+    fun restartCoreJson(context: Context): String {
+        runCatching { stopEmulation() }
+        retryCoreInitialization(context)
+        return getStatusJson(context, forceRetry = false)
+    }
+
     fun saveState(slot: Int): Boolean = PspNativeCore.ensureBridgeLoaded() && PspNativeCore.saveState(slot)
     fun loadState(slot: Int): Boolean = PspNativeCore.ensureBridgeLoaded() && PspNativeCore.loadState(slot)
 }
@@ -2464,6 +2695,16 @@ class PpssppIntegrationManager(private val context: Context) {
         PspNativeBridge.retryCoreInitialization(context)
         return PspNativeBridge.getStatusJson(context, forceRetry = false)
     }
+
+    fun scanPpssppFilesJson(): String = PspNativeBridge.scanPpssppFilesJson(context)
+
+    fun verifyJniLibraryJson(): String = PspNativeBridge.verifyJniLibraryJson(context)
+
+    fun verifyAssetsJson(): String = PspNativeBridge.verifyAssetsJson(context)
+
+    fun repairMissingAssetsJson(): String = PspNativeBridge.repairMissingAssetsJson(context)
+
+    fun restartCoreJson(): String = PspNativeBridge.restartCoreJson(context)
 
     /**
      * Meluncurkan game PSP milik pengguna di dalam proses NEXORA (PspEmulatorActivity).
@@ -3493,6 +3734,7 @@ build_abi() {
     -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_SHARED_LINKER_FLAGS_INIT="\$LD_ALIGN_FLAG" \
+    -DCMAKE_SHARED_LINKER_FLAGS="\$LD_ALIGN_FLAG" \
     -DUSING_QT_UI=OFF \
     -DBUILD_TESTING=OFF \
     -DVULKAN=ON \

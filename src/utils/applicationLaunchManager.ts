@@ -188,6 +188,11 @@ export interface NexoraAndroidBridge {
   // NEXORA PLAYSTATION HUB (Official PPSSPP integration + SAF ISO/CSO scanner + local store)
   pshubGetPpssppStatusJson?: () => string;
   pshubRetryCoreInitJson?: () => string;
+  pshubScanFilesJson?: () => string;
+  pshubVerifyJniJson?: () => string;
+  pshubVerifyAssetsJson?: () => string;
+  pshubRepairAssetsJson?: () => string;
+  pshubRestartCoreJson?: () => string;
   pshubLaunchGameUriJson?: (uri: string, preferredPackage: string) => string;
   pshubOpenOfficialInstall?: (preferPlayStore: boolean) => boolean;
   pshubOpenPpssppSettings?: () => boolean;

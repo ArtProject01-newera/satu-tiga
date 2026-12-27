@@ -1,9 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_CONTROLLER_PROFILE,
+  DEFAULT_PPSSPP_SETTINGS,
+  getPspCoreRemediationHint,
+  loadPpssppSettings,
+  loadPsControllerProfile,
+  parsePspAssetsVerifyJson,
+  parsePspJniVerifyJson,
   parsePpssppStatusJson,
+  REQUIRED_PPSSPP_ASSETS,
+  savePpssppSettings,
+  savePsControllerProfile,
   validatePspGameBytes,
 } from './psHubEngine';
+import { stage23PlaystationHubFiles } from '../data/androidProject/stage23PlaystationHub';
 
 test('validatePspGameBytes accepts valid ISO9660 PSP GAME descriptor', () => {
   const header = new Uint8Array(24);
@@ -184,4 +195,157 @@ test('parsePpssppStatusJson distinguishes CORE READY and CORE NOT AVAILABLE accu
   assert.equal(broken.gles3Supported, false);
   assert.equal(broken.abiMatched, false);
   assert.equal(broken.errorCode, 'library_missing');
+});
+
+test('parsePspJniVerifyJson strictly validates JNI_OnLoad and NativeApp symbols', () => {
+  const ok = parsePspJniVerifyJson(
+    JSON.stringify({
+      ok: true,
+      nativeLibLoaded: true,
+      nativeBridgeLoaded: true,
+      nativeBindingPresent: true,
+      jniOnLoadFound: true,
+      jniNativeAppSymbols: 15,
+      loadedAbi: 'arm64-v8a',
+      deviceAbi: 'arm64-v8a',
+      loadedLibPath: '/data/app/base.apk!/lib/arm64-v8a/libppsspp_jni.so',
+    })
+  );
+  assert.equal(ok.ok, true);
+  assert.equal(ok.jniOnLoadFound, true);
+  assert.equal(ok.jniNativeAppSymbols, 15);
+  assert.equal(ok.error, null);
+
+  // Must NOT fake ok when JNI_OnLoad and symbols are both absent
+  const lying = parsePspJniVerifyJson(
+    JSON.stringify({
+      ok: true,
+      nativeLibLoaded: true,
+      nativeBridgeLoaded: true,
+      nativeBindingPresent: true,
+      jniOnLoadFound: false,
+      jniNativeAppSymbols: 0,
+    })
+  );
+  assert.equal(lying.ok, false);
+  assert.ok(lying.error && lying.error.length > 0);
+});
+
+test('parsePspAssetsVerifyJson validates per-file status and repair results honestly', () => {
+  const missing = parsePspAssetsVerifyJson(
+    JSON.stringify({
+      ok: true,
+      apkAssetsPresent: false,
+      extracted: false,
+      missingFiles: ['ui_atlas.zim', 'compat.ini'],
+      files: [
+        { name: 'LICENSE.TXT', inApk: true, extracted: true, readable: true, sizeBytes: 18000, status: 'ok', note: 'OK' },
+        { name: 'ui_atlas.zim', inApk: false, extracted: false, readable: false, sizeBytes: 0, status: 'error', note: 'Missing' },
+      ],
+    })
+  );
+  assert.equal(missing.ok, false);
+  assert.deepEqual(missing.missingFiles, ['ui_atlas.zim', 'compat.ini']);
+  assert.equal(missing.files[0].status, 'ok');
+  assert.equal(missing.files[1].status, 'error');
+
+  const ok = parsePspAssetsVerifyJson(
+    JSON.stringify({
+      ok: true,
+      apkAssetsPresent: true,
+      extracted: true,
+      extractedFileCount: 5,
+      manifestVersion: 'v1.18.1',
+      missingFiles: [],
+      repaired: true,
+      files: REQUIRED_PPSSPP_ASSETS.map((name) => ({
+        name,
+        inApk: true,
+        extracted: true,
+        readable: true,
+        sizeBytes: 4096,
+        status: 'ok',
+        note: 'OK',
+      })),
+    })
+  );
+  assert.equal(ok.ok, true);
+  assert.equal(ok.repaired, true);
+  assert.equal(ok.files.length, REQUIRED_PPSSPP_ASSETS.length);
+});
+
+test('Vulkan fallback & remediation hints point to nexora-psp-build.yml accurately', () => {
+  const glesFallback = parsePpssppStatusJson(
+    JSON.stringify({
+      installed: true,
+      coreAvailable: true,
+      coreState: 'CORE READY',
+      loadedAbi: 'arm64-v8a',
+      deviceAbi: 'arm64-v8a',
+      abiMatched: true,
+      nativeLibLoaded: true,
+      nativeBridgeLoaded: true,
+      jniFunctionsReady: true,
+      nativeBindingPresent: true,
+      runtimeAssetsPresent: true,
+      assetsExtracted: true,
+      coreInitialized: true,
+      rendererReady: true,
+      vulkanSupported: false,
+      gles3Supported: true,
+      audioBackend: 'OpenSL ES',
+    })
+  );
+  assert.equal(glesFallback.coreAvailable, true);
+  assert.equal(glesFallback.vulkanSupported, false);
+  assert.equal(glesFallback.gles3Supported, true);
+  assert.equal(glesFallback.vulkanFallbackActive, true);
+  assert.match(getPspCoreRemediationHint('library_missing'), /nexora-psp-build\.yml/);
+  assert.match(getPspCoreRemediationHint('assets_missing'), /ui_atlas\.zim/);
+});
+
+test('settings and controller profile persist across reloads via native bridge', () => {
+  let savedSettings = JSON.stringify(DEFAULT_PPSSPP_SETTINGS);
+  let savedCtrl = JSON.stringify(DEFAULT_CONTROLLER_PROFILE);
+  const mockBridge = {
+    pshubGetSettingsJson: () => savedSettings,
+    pshubSaveSettingsJson: (raw: string) => {
+      savedSettings = raw;
+      return true;
+    },
+    pshubGetControllerProfileJson: () => savedCtrl,
+    pshubSaveControllerProfileJson: (raw: string) => {
+      savedCtrl = raw;
+      return true;
+    },
+  };
+
+  savePpssppSettings({ ...DEFAULT_PPSSPP_SETTINGS, renderingBackend: 'OpenGL', saveStateSlot: 3 }, mockBridge as never);
+  const reloadedSettings = loadPpssppSettings(mockBridge as never);
+  assert.equal(reloadedSettings.renderingBackend, 'OpenGL');
+  assert.equal(reloadedSettings.saveStateSlot, 3);
+
+  savePsControllerProfile({ ...DEFAULT_CONTROLLER_PROFILE, profileName: 'Bluetooth Pad', deadzonePct: 18 }, mockBridge as never);
+  const reloadedCtrl = loadPsControllerProfile(mockBridge as never);
+  assert.equal(reloadedCtrl.profileName, 'Bluetooth Pad');
+  assert.equal(reloadedCtrl.deadzonePct, 18);
+});
+
+test('native PPSSPP sources enforce all-required assets, APK dlopen fallback, and canonical confinement', () => {
+  const jni = stage23PlaystationHubFiles.find((f) => f.path === 'core/native/src/main/cpp/nexora_psp_jni.cpp')!;
+  assert.ok(jni.content.includes('hasReadableFile(base + "LICENSE.TXT") &&'));
+  assert.ok(jni.content.includes('hasReadableFile(base + "ppge_atlas.zim") &&'));
+  assert.ok(jni.content.includes('hasReadableFile(base + "ui_atlas.zim") &&'));
+  assert.ok(jni.content.includes('hasReadableFile(base + "compat.ini")'));
+  assert.ok(jni.content.includes('setApkSourceDir'));
+  assert.ok(jni.content.includes('!/lib/'));
+
+  const assetsMgr = stage23PlaystationHubFiles.find((f) => f.path === 'core/system/src/main/java/com/nexora/system/pshub/PspAssetsManager.kt')!;
+  assert.ok(assetsMgr.content.includes('ensureConfinedChild'));
+  assert.ok(assetsMgr.content.includes('buildVerifyAssetsJson'));
+
+  const bridge = stage23PlaystationHubFiles.find((f) => f.path === 'core/system/src/main/java/com/nexora/system/pshub/PspNativeBridge.kt')!;
+  assert.ok(bridge.content.includes('fun verifyJniLibraryJson('));
+  assert.ok(bridge.content.includes('fun repairMissingAssetsJson('));
+  assert.ok(bridge.content.includes('fun restartCoreJson('));
 });
