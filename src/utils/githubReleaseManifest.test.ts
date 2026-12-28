@@ -397,4 +397,163 @@ test('ARMv7 manifest validation rejects ARM64 URLs, Box64, and wine-arm64, while
   assert.equal(rejectedArmv7OnArm64.ok, false);
 });
 
+test('fetchGitHubReleaseManifest resolves ARMv7 runtime-armv7.json and falls back to manifest-armv7.json while skipping drafts and rejecting ARM64 assets', async () => {
+  const apiUrl = 'https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=20';
+  const armv7Url =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.2.0-armv7/runtime-armv7.json';
+  const legacyArmv7Url =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.1.9-armv7/manifest-armv7.json';
 
+  const cleanArmv7Manifest = {
+    schemaVersion: 2,
+    architecture: 'armeabi-v7a',
+    repository: 'ArtProject01-newera/satu-tiga',
+    releaseTag: 'v0.2.0-armv7',
+    publishedAt: '2026-12-28T00:00:00Z',
+    components: [
+      {
+        id: 'wine-arm32',
+        name: 'Wine 32-bit Runtime',
+        version: 'wine-9.22-arm32',
+        architecture: 'armeabi-v7a',
+        target: 'android-bionic-api29-arm32',
+        license: 'LGPL-2.1-or-later',
+        fileName: 'wine-9.22-android-armv7.tar.xz',
+        fileSizeBytes: 64_000_000,
+        downloadUrl:
+          'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.2.0-armv7/wine-9.22-android-armv7.tar.xz',
+        sha256: VALID_SHA,
+      },
+      {
+        id: 'box86-dynarec',
+        name: 'Box86 Runtime',
+        version: 'v0.3.8',
+        architecture: 'armeabi-v7a',
+        target: 'android-bionic-api29-arm32',
+        license: 'MIT',
+        fileName: 'box86-v0.3.8-android-armv7.tar.xz',
+        fileSizeBytes: 5_200_000,
+        downloadUrl:
+          'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.2.0-armv7/box86-v0.3.8-android-armv7.tar.xz',
+        sha256: VALID_SHA,
+      },
+      {
+        id: 'mesa-fallback-armv7',
+        name: 'Mesa ARMv7 Fallback',
+        version: '24.3.0',
+        architecture: 'armeabi-v7a',
+        target: 'android-bionic-api29-arm32',
+        license: 'MIT',
+        fileName: 'mesa-turnip-24.3.0-android-armv7.tar.xz',
+        fileSizeBytes: 11_000_000,
+        downloadUrl:
+          'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v0.2.0-armv7/mesa-turnip-24.3.0-android-armv7.tar.xz',
+        sha256: VALID_SHA,
+      },
+    ],
+  };
+
+  // Prefers non-draft runtime-armv7.json over draft release
+  const preferredRes = await fetchGitHubReleaseManifest(
+    apiUrl,
+    async (input) => {
+      const url = String(input);
+      if (url.includes('api.github.com')) {
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: 'v0.3.0-draft',
+              draft: true,
+              assets: [{ name: 'runtime-armv7.json', browser_download_url: 'https://github.com/x/y/draft.json' }],
+            },
+            {
+              tag_name: 'v0.2.1-arm64-only',
+              draft: false,
+              assets: [
+                { name: 'runtime-arm64.json', browser_download_url: 'https://github.com/x/y/runtime-arm64.json' },
+                { name: 'manifest.json', browser_download_url: 'https://github.com/x/y/manifest.json' },
+              ],
+            },
+            {
+              tag_name: 'v0.2.0-armv7',
+              draft: false,
+              assets: [{ name: 'runtime-armv7.json', browser_download_url: armv7Url }],
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify(cleanArmv7Manifest), { status: 200 });
+    },
+    'armeabi-v7a'
+  );
+  assert.equal(preferredRes.ok, true);
+  assert.equal(preferredRes.manifest?.sourceUrl, armv7Url);
+  assert.equal(preferredRes.manifest?.components.length, 3);
+
+  // Falls back to manifest-armv7.json when runtime-armv7.json is absent
+  const fallbackRes = await fetchGitHubReleaseManifest(
+    apiUrl,
+    async (input) => {
+      const url = String(input);
+      if (url.includes('api.github.com')) {
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: 'v0.1.9-armv7',
+              draft: false,
+              assets: [{ name: 'manifest-armv7.json', browser_download_url: legacyArmv7Url }],
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ ...cleanArmv7Manifest, releaseTag: 'v0.1.9-armv7' }), {
+        status: 200,
+      });
+    },
+    'armeabi-v7a'
+  );
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.manifest?.sourceUrl, legacyArmv7Url);
+
+  // Rejects manifest-armv7.json on arm64-v8a
+  const crossAbiArm64 = await fetchGitHubReleaseManifest(
+    legacyArmv7Url,
+    async () => new Response(JSON.stringify(cleanArmv7Manifest), { status: 200 }),
+    'arm64-v8a'
+  );
+  assert.equal(crossAbiArm64.ok, false);
+
+  // Reports scanned tags & assets on NOT_FOUND
+  const missingArmv7 = await fetchGitHubReleaseManifest(
+    apiUrl,
+    async () =>
+      new Response(
+        JSON.stringify([
+          { tag_name: 'v0.9.0-arm64', draft: false, assets: [{ name: 'runtime-arm64.json' }] },
+          { tag_name: 'v0.9.1-draft', draft: true, assets: [{ name: 'runtime-armv7.json' }] },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      ),
+    'armeabi-v7a'
+  );
+  assert.equal(missingArmv7.ok, false);
+  assert.equal(missingArmv7.errorCode, 'NOT_FOUND');
+  assert.match(missingArmv7.errorMessage ?? '', /v0\.9\.0-arm64/);
+  assert.ok(missingArmv7.diagnostics?.some((d) => d.includes('v0.9.1-draft') && d.includes('draft')));
+
+  // Distinguishes HTTP 403 GitHub API rate limiting from private repo access denial
+  const rateLimited = await fetchGitHubReleaseManifest(
+    apiUrl,
+    async () =>
+      new Response('API rate limit exceeded', {
+        status: 403,
+        headers: { 'x-ratelimit-remaining': '0' },
+      }),
+    'armeabi-v7a'
+  );
+  assert.equal(rateLimited.ok, false);
+  assert.equal(rateLimited.httpStatus, 403);
+  assert.match(rateLimited.errorMessage ?? '', /rate limit/i);
+});

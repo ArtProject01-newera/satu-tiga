@@ -2338,12 +2338,12 @@ class RuntimePackageManager(
 
     /**
      * Resolves the ABI-specific manifest file:
-     * - armeabi-v7a -> strictly "runtime-armv7.json" (NEVER falls back to ARM64 manifest.json)
+     * - armeabi-v7a -> strictly "runtime-armv7.json" / "manifest-armv7.json" (NEVER falls back to ARM64 manifest.json)
      * - arm64-v8a   -> prefers "runtime-arm64.json" with legacy "manifest.json" fallback
      */
     fun preferredManifestAssetNames(targetAbi: String): List<String> =
         if (targetAbi.equals("armeabi-v7a", ignoreCase = true)) {
-            listOf("runtime-armv7.json")
+            listOf("runtime-armv7.json", "manifest-armv7.json")
         } else {
             listOf("runtime-arm64.json", "manifest.json")
         }
@@ -2355,8 +2355,10 @@ class RuntimePackageManager(
         val candidateNames = preferredManifestAssetNames(targetAbi)
         val primaryName = candidateNames.first()
         val url = validateOfficialHttpsUrl(manifestOrReleasesUrl).getOrThrow()
-        if (url.path.endsWith("/runtime-armv7.json", ignoreCase = true) && !targetAbi.equals("armeabi-v7a", ignoreCase = true)) {
-            throw SecurityException("Manifest ARMv7 (runtime-armv7.json) ditolak untuk runtime \$targetAbi.")
+        if ((url.path.endsWith("/runtime-armv7.json", ignoreCase = true) || url.path.endsWith("/manifest-armv7.json", ignoreCase = true)) &&
+            !targetAbi.equals("armeabi-v7a", ignoreCase = true)
+        ) {
+            throw SecurityException("Manifest ARMv7 ditolak untuk runtime \$targetAbi.")
         }
         if ((url.path.endsWith("/runtime-arm64.json", ignoreCase = true) || url.path.endsWith("/manifest.json", ignoreCase = true)) &&
             targetAbi.equals("armeabi-v7a", ignoreCase = true)
@@ -2375,6 +2377,10 @@ class RuntimePackageManager(
         }
         val body = try {
             if (conn.responseCode == 401 || conn.responseCode == 403) {
+                val remaining = conn.getHeaderField("X-RateLimit-Remaining")
+                if (conn.responseCode == 403 && remaining == "0") {
+                    throw IllegalStateException("Batas permintaan GitHub API tercapai (HTTP 403, rate limit 0). Tunggu beberapa menit lalu coba Retry.")
+                }
                 throw IllegalStateException("Akses ditolak (HTTP \${conn.responseCode}): repositori mungkin masih Private.")
             }
             if (conn.responseCode == 404) {
@@ -2391,28 +2397,42 @@ class RuntimePackageManager(
         val releaseObj = if (trimmed.startsWith("[")) {
             val list = org.json.JSONArray(trimmed)
             var matched: org.json.JSONObject? = null
+            var skippedDrafts = 0
+            val scannedTags = mutableListOf<String>()
             for (i in 0 until list.length()) {
                 val candidate = list.optJSONObject(i) ?: continue
-                if (candidate.optBoolean("draft", false)) continue
-                val assets = candidate.optJSONArray("assets") ?: continue
+                val tag = candidate.optString("tag_name", "(tanpa-tag)")
+                if (candidate.optBoolean("draft", false)) {
+                    skippedDrafts += 1
+                    if (scannedTags.size < 5) scannedTags.add("\$tag[draft]")
+                    continue
+                }
+                val assets = candidate.optJSONArray("assets")
                 var hasManifest = false
-                for (j in 0 until assets.length()) {
-                    val asset = assets.optJSONObject(j) ?: continue
-                    val assetName = asset.optString("name")
-                    if (candidateNames.any { assetName.equals(it, ignoreCase = true) } &&
-                        asset.optString("browser_download_url").isNotBlank()
-                    ) {
-                        hasManifest = true
-                        break
+                if (assets != null) {
+                    for (j in 0 until assets.length()) {
+                        val asset = assets.optJSONObject(j) ?: continue
+                        val assetName = asset.optString("name")
+                        if (candidateNames.any { assetName.equals(it, ignoreCase = true) } &&
+                            asset.optString("browser_download_url").isNotBlank()
+                        ) {
+                            hasManifest = true
+                            break
+                        }
                     }
                 }
                 if (hasManifest) {
                     matched = candidate
                     break
                 }
+                if (scannedTags.size < 5) {
+                    val count = assets?.length() ?: 0
+                    scannedTags.add("\$tag[\${count} asset]")
+                }
             }
+            val summary = if (scannedTags.isNotEmpty()) " Rilis teratas: \${scannedTags.joinToString(", ")}." else ""
             matched ?: throw IllegalStateException(
-                "Tidak ada rilis GitHub (non-draft) yang menyertakan asset \$primaryName untuk ABI \$targetAbi."
+                "Tidak ada rilis GitHub (non-draft) yang menyertakan asset \${candidateNames.joinToString(" / ")} untuk ABI \$targetAbi (draft dilewati: \$skippedDrafts).\$summary"
             )
         } else {
             val json = org.json.JSONObject(trimmed)

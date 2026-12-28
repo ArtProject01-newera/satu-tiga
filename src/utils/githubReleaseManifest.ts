@@ -367,7 +367,7 @@ export function parseAndValidateReleaseManifest(
 }
 
 function getPreferredManifestAssetNames(targetAbi?: 'arm64-v8a' | 'armeabi-v7a'): string[] {
-  if (targetAbi === 'armeabi-v7a') return ['runtime-armv7.json'];
+  if (targetAbi === 'armeabi-v7a') return ['runtime-armv7.json', 'manifest-armv7.json'];
   if (targetAbi === 'arm64-v8a') return ['runtime-arm64.json', RUNTIME_MANIFEST_CONFIG.manifestAssetName];
   return [RUNTIME_MANIFEST_CONFIG.manifestAssetName];
 }
@@ -429,7 +429,7 @@ export async function fetchGitHubReleaseManifest(
   const targetPathLower = urlCheck.url.pathname.toLowerCase();
   const expectedAssetLabel =
     targetAbi === 'armeabi-v7a'
-      ? 'runtime-armv7.json'
+      ? 'runtime-armv7.json / manifest-armv7.json'
       : targetAbi === 'arm64-v8a'
         ? 'runtime-arm64.json / manifest.json'
         : 'manifest.json';
@@ -438,7 +438,7 @@ export async function fetchGitHubReleaseManifest(
     targetAbi === 'armeabi-v7a' &&
     (targetPathLower.endsWith('/runtime-arm64.json') || targetPathLower.endsWith('/manifest.json'))
   ) {
-    const msg = `URL manifest "${targetUrl}" ditolak untuk perangkat armeabi-v7a: hanya runtime-armv7.json yang diizinkan (tanpa fallback ARM64).`;
+    const msg = `URL manifest "${targetUrl}" ditolak untuk perangkat armeabi-v7a: hanya runtime-armv7.json / manifest-armv7.json yang diizinkan (tanpa fallback ARM64).`;
     diagnostics.push(msg);
     return {
       ok: false,
@@ -450,7 +450,10 @@ export async function fetchGitHubReleaseManifest(
       errorMessage: msg,
     };
   }
-  if (targetAbi === 'arm64-v8a' && targetPathLower.endsWith('/runtime-armv7.json')) {
+  if (
+    targetAbi === 'arm64-v8a' &&
+    (targetPathLower.endsWith('/runtime-armv7.json') || targetPathLower.endsWith('/manifest-armv7.json'))
+  ) {
     const msg = `URL manifest "${targetUrl}" ditolak untuk perangkat arm64-v8a: gunakan runtime-arm64.json.`;
     diagnostics.push(msg);
     return {
@@ -578,6 +581,16 @@ export async function fetchGitHubReleaseManifest(
     diagnostics.push(`HTTP ${res.status} (Content-Type: ${contentType})`);
 
     if (res.status === 401 || res.status === 403) {
+      const rateRemaining = res.headers.get('x-ratelimit-remaining');
+      const isRateLimited = res.status === 403 && rateRemaining === '0';
+      const detail = isRateLimited
+        ? 'Batas permintaan GitHub API (rate limit) tercapai. Tunggu beberapa menit atau coba lagi.'
+        : `Repositori ${RUNTIME_MANIFEST_CONFIG.repository} kemungkinan masih Private atau akses ditolak.`;
+      diagnostics.push(
+        isRateLimited
+          ? `Rate limit GitHub API tercapai (x-ratelimit-remaining=0)`
+          : `HTTP ${res.status} — kemungkinan repositori Private atau token tidak memiliki izin`
+      );
       return {
         ok: false,
         manifest: null,
@@ -586,7 +599,7 @@ export async function fetchGitHubReleaseManifest(
         validationStatus: 'UNAVAILABLE',
         diagnostics,
         errorCode: 'REPO_PRIVATE',
-        errorMessage: `Akses ditolak (HTTP ${res.status}). Repositori ${RUNTIME_MANIFEST_CONFIG.repository} kemungkinan masih Private atau batas permintaan GitHub tercapai.`,
+        errorMessage: `Akses ditolak (HTTP ${res.status}). ${detail}`,
       };
     }
     if (res.status === 404) {
@@ -635,11 +648,14 @@ export async function fetchGitHubReleaseManifest(
     if (Array.isArray(parsedTop.data)) {
       let skippedDrafts = 0;
       let skippedWithoutManifest = 0;
+      const scannedSummaries: string[] = [];
       for (const entry of parsedTop.data) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
         const releaseObj = entry as Record<string, unknown>;
+        const tag = typeof releaseObj.tag_name === 'string' ? releaseObj.tag_name : '(tanpa-tag)';
         if (releaseObj.draft === true) {
           skippedDrafts += 1;
+          if (scannedSummaries.length < 5) scannedSummaries.push(`${tag}[draft]`);
           continue;
         }
         const found = findManifestAssetInRelease(releaseObj, targetAbi);
@@ -647,10 +663,23 @@ export async function fetchGitHubReleaseManifest(
           return await fetchAndValidateAsset(found.assetUrl, found.tagName);
         }
         skippedWithoutManifest += 1;
+        const assetNames = Array.isArray(releaseObj.assets)
+          ? releaseObj.assets
+              .map((a) => (a && typeof a === 'object' && typeof (a as Record<string, unknown>).name === 'string' ? String((a as Record<string, unknown>).name) : ''))
+              .filter(Boolean)
+              .slice(0, 4)
+          : [];
+        if (scannedSummaries.length < 5) {
+          scannedSummaries.push(`${tag}[assets:${assetNames.length > 0 ? assetNames.join(',') : 'kosong'}]`);
+        }
       }
       diagnostics.push(
         `Dipindai ${parsedTop.data.length} rilis (draft dilewati: ${skippedDrafts}, tanpa ${expectedAssetLabel}: ${skippedWithoutManifest}).`
       );
+      if (scannedSummaries.length > 0) {
+        diagnostics.push(`Ringkasan rilis teratas: ${scannedSummaries.join(' | ')}`);
+      }
+      const scannedHint = scannedSummaries.length > 0 ? ` Rilis teratas: ${scannedSummaries.join(', ')}.` : '';
       return {
         ok: false,
         manifest: null,
@@ -660,7 +689,7 @@ export async function fetchGitHubReleaseManifest(
         diagnostics,
         errorCode: 'NOT_FOUND',
         errorMessage:
-          `Tidak ditemukan rilis GitHub terpublikasi (non-draft) yang menyertakan asset ${expectedAssetLabel}.`,
+          `Tidak ditemukan rilis GitHub terpublikasi (non-draft) yang menyertakan asset ${expectedAssetLabel}.${scannedHint}`,
       };
     }
 

@@ -1187,9 +1187,29 @@ jobs:
           with open("manifest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
               f.write("\n")
-          print(f"PASS: manifest.json ARM64 selesai dengan {len(components)} komponen terverifikasi.")
+          runtime_arm64_manifest = {
+              **manifest,
+              "architecture": "arm64-v8a",
+              "bitness": 64,
+              "manifestFile": "runtime-arm64.json",
+              "minSdk": 29,
+              "compatibilityRequirements": {
+                  "minAndroidApi": 29,
+                  "requiredAbi": "arm64-v8a",
+                  "processBitness": "64-bit",
+                  "elfClass": "ELF64",
+                  "elfMachine": "EM_AARCH64",
+                  "elfMachineId": 183,
+                  "pageAlignmentBytes": 16384,
+                  "requiresBox64": True,
+              },
+          }
+          with open("runtime-arm64.json", "w", encoding="utf-8") as f:
+              json.dump(runtime_arm64_manifest, f, indent=2)
+              f.write("\n")
+          print(f"PASS: manifest.json & runtime-arm64.json ARM64 selesai dengan {len(components)} komponen terverifikasi.")
           PY
-          cat manifest.json
+          cat runtime-arm64.json
 
       - name: Upload ARM64 runtime bundle artifact
         uses: actions/upload-artifact@v6
@@ -1198,11 +1218,12 @@ jobs:
           path: |
             release-assets-arm64/*.tar.xz
             release-assets-arm64/manifest.json
+            release-assets-arm64/runtime-arm64.json
             release-assets-arm64/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload ARM64 archives & manifest.json to GitHub Releases
+      - name: Upload ARM64 archives, manifest.json & runtime-arm64.json to GitHub Releases
         if: github.event_name == 'push' || inputs.publish_release == true
         uses: softprops/action-gh-release@v3
         with:
@@ -1214,6 +1235,7 @@ jobs:
           files: |
             release-assets-arm64/*.tar.xz
             release-assets-arm64/manifest.json
+            release-assets-arm64/runtime-arm64.json
             release-assets-arm64/SHA256SUMS.txt
 
   # ===========================================================================
@@ -2089,9 +2111,24 @@ jobs:
       - build-mesa-turnip-armv7
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
 
     steps:
+      - name: Resolve ARMv7 release tag
+        id: tag_armv7
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag || '' }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [ -z "$TAG" ]; then
+            echo "ERROR: Tag rilis ARMv7 tidak ditemukan. Isi input release_tag atau dorong tag v*."
+            exit 1
+          fi
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
+
       - name: Download Box86 ARMv7 artifact
         uses: actions/download-artifact@v6
         with:
@@ -2110,15 +2147,15 @@ jobs:
           name: runtime-turnip-armv7
           path: release-assets-armv7
 
-      - name: Validate completeness, anti-contamination, SHA-256 & build manifest-armv7.json
+      - name: Validate completeness, anti-contamination, SHA-256 & build runtime-armv7.json
         shell: bash
         env:
           REPO_SLUG: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          RELEASE_TAG: ${{ steps.tag_armv7.outputs.value }}
         run: |
           set -euo pipefail
           cd release-assets-armv7
-          rm -f SHA256SUMS.txt manifest-armv7.json
+          rm -f SHA256SUMS.txt manifest-armv7.json runtime-armv7.json
           shopt -s nullglob
           ARCHIVES=( *.tar.xz )
           if [ "${#ARCHIVES[@]}" -ne 3 ]; then
@@ -2134,6 +2171,11 @@ jobs:
           tag = os.environ["RELEASE_TAG"]
           base_url = f"https://github.com/{repo}/releases/download/{urllib.parse.quote(tag, safe='')}"
           expected_ids = {"box86-dynarec", "wine-arm32", "mesa-turnip-armv7"}
+          dep_map = {
+              "wine-arm32": [],
+              "box86-dynarec": ["wine-arm32"],
+              "mesa-turnip-armv7": [],
+          }
           found_ids = set()
           components = []
           for meta_path in sorted(glob.glob("*.meta.json")):
@@ -2161,31 +2203,53 @@ jobs:
                   "id": cid,
                   "name": meta["name"],
                   "version": meta["version"],
-                  "architecture": meta["architecture"],
-                  "androidAbi": abi,
+                  "architecture": "armeabi-v7a",
+                  "androidAbi": "armeabi-v7a",
+                  "minAndroidApi": 29,
                   "target": meta.get("target"),
                   "license": meta.get("license"),
                   "fileName": fname,
                   "fileSizeBytes": os.path.getsize(fname),
                   "downloadUrl": f"{base_url}/{urllib.parse.quote(fname, safe='')}",
                   "sha256": actual_sha,
+                  "dependencies": dep_map.get(cid, meta.get("dependencies", [])),
+                  "verificationStatus": "VERIFIED",
               })
           missing = expected_ids - found_ids
           if missing:
               raise SystemExit(f"ERROR: Komponen ARMv7 wajib belum lengkap: {sorted(missing)}")
-          with open("manifest-armv7.json", "w", encoding="utf-8") as f:
-              json.dump({
-                  "schemaVersion": 2,
-                  "repository": repo,
-                  "releaseTag": tag,
-                  "targetAbi": "armeabi-v7a",
-                  "publishedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                  "components": components,
-              }, f, indent=2)
+          manifest = {
+              "schemaVersion": 2,
+              "runtimeName": "NEXORA Windows Runtime (ARMv7 32-bit)",
+              "architecture": "armeabi-v7a",
+              "bitness": 32,
+              "manifestFile": "runtime-armv7.json",
+              "minSdk": 29,
+              "repository": repo,
+              "releaseTag": tag,
+              "targetAbi": "armeabi-v7a",
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "compatibilityRequirements": {
+                  "minAndroidApi": 29,
+                  "requiredAbi": "armeabi-v7a",
+                  "processBitness": "32-bit",
+                  "elfClass": "ELF32",
+                  "elfMachine": "EM_ARM",
+                  "elfMachineId": 40,
+                  "pageAlignmentBytes": 4096,
+                  "requiresBox64": False,
+              },
+              "components": components,
+          }
+          with open("runtime-armv7.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
               f.write("\n")
-          print(f"PASS: manifest-armv7.json selesai dengan {len(components)} komponen terverifikasi.")
+          with open("manifest-armv7.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          print(f"PASS: runtime-armv7.json & manifest-armv7.json selesai dengan {len(components)} komponen terverifikasi.")
           PY
-          cat manifest-armv7.json
+          cat runtime-armv7.json
 
       - name: Upload ARMv7 runtime bundle artifact
         uses: actions/upload-artifact@v6
@@ -2193,10 +2257,26 @@ jobs:
           name: runtime-armv7-bundle
           path: |
             release-assets-armv7/*.tar.xz
+            release-assets-armv7/runtime-armv7.json
             release-assets-armv7/manifest-armv7.json
             release-assets-armv7/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload ARMv7 archives & runtime-armv7.json to GitHub Releases
+        if: github.event_name == 'push' || inputs.publish_release == true
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.tag_armv7.outputs.value }}
+          name: "NEXORA Runtime ${{ steps.tag_armv7.outputs.value }}"
+          prerelease: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets-armv7/*.tar.xz
+            release-assets-armv7/runtime-armv7.json
+            release-assets-armv7/manifest-armv7.json
+            release-assets-armv7/SHA256SUMS.txt
 
   # 10. RINGKASAN STATUS BUILD (JUJUR, TANPA MENYEMBUNYIKAN KEGAGALAN)
   runtime-build-summary:

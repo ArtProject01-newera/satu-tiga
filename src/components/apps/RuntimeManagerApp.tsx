@@ -25,7 +25,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { SettingsSectionId } from '../../data/types';
-import { formatBytes } from '../../utils/cryptoAndApk';
+import { formatBytes, isValidSha256Hex } from '../../utils/cryptoAndApk';
 import { probeBrowserGpu } from '../../utils/gpuProbe';
 import {
   BUILT_IN_ENGINE_COMPONENTS,
@@ -195,7 +195,6 @@ function mapNativeState(raw: string): RuntimeInstallState {
 export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeManagerAppProps) {
   const gpu = useMemo(() => probeBrowserGpu(), []);
   const autoGpu = useMemo(() => selectAutoGraphicsBackend(gpu), [gpu]);
-  const readiness = useMemo(() => evaluateBuiltInCatalogReadiness(), []);
 
   const [activeTab, setActiveTab] = useState<RuntimeCenterTab>('center');
   const [assistantOpen, setAssistantOpen] = useState(true);
@@ -234,6 +233,10 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
   const activeEngineComponents = useMemo(
     () => toBuiltInEngineComponents(dynamicManifest),
     [dynamicManifest]
+  );
+  const readiness = useMemo(
+    () => evaluateBuiltInCatalogReadiness(activeEngineComponents),
+    [activeEngineComponents]
   );
 
   useEffect(() => {
@@ -813,6 +816,78 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
     }
     return Array.from(new Set(items));
   }, [nativeSnapshot, deviceReport, persisted.state, isArmv7Mode]);
+
+  const missingRuntimeItems = useMemo(() => {
+    const verifiedSet = new Set(nativeSnapshot?.verifiedComponentIds ?? persisted.componentsInstalled);
+    const ids = new Set<string>();
+    if (nativeSnapshot?.missingRequired && nativeSnapshot.missingRequired.length > 0) {
+      for (const id of nativeSnapshot.missingRequired) ids.add(id);
+    } else {
+      for (const id of readiness.missingRequiredIds) ids.add(id);
+    }
+    if (isArmv7Mode) {
+      for (const comp of activeEngineComponents) {
+        if (
+          (comp.id === 'wine-arm32' || comp.id === 'box86-dynarec' || comp.id === 'mesa-fallback-armv7') &&
+          !verifiedSet.has(comp.id)
+        ) {
+          ids.add(comp.id);
+        }
+      }
+    }
+    return Array.from(ids).map((id) => {
+      const comp =
+        activeEngineComponents.find((c) => c.id === id) ??
+        BUILT_IN_ENGINE_COMPONENTS.find((c) => c.id === id);
+      const manifestMatch = manifestStatus?.manifest?.components.find((c) => c.id === id);
+      const candidateUrl = manifestMatch?.downloadUrl ?? comp?.releaseArtifactUrl ?? '';
+      const hasValidUrl = /^https:\/\//i.test(candidateUrl);
+      const candidateSha = (manifestMatch?.sha256 ?? comp?.verifiedSha256 ?? '').trim();
+      const hasValidShaHex = isValidSha256Hex(candidateSha);
+      const nativeCompState = nativeSnapshot?.componentStates?.[id];
+      const shaStatus: 'VERIFIED' | 'INVALID' | 'PENDING' =
+        manifestMatch?.verificationStatus === 'INVALID' ||
+        (candidateSha.length > 0 && !hasValidShaHex) ||
+        nativeCompState?.status === 'CHECKSUM_FAILED' ||
+        nativeCompState?.validationStatus === 'CHECKSUM_FAILED'
+          ? 'INVALID'
+          : hasValidShaHex &&
+              (manifestMatch?.verificationStatus === 'VERIFIED' ||
+                nativeSnapshot?.verifiedComponentIds.includes(id))
+            ? 'VERIFIED'
+            : 'PENDING';
+      const fileSizeBytes =
+        manifestMatch?.fileSizeBytes && manifestMatch.fileSizeBytes > 0
+          ? manifestMatch.fileSizeBytes
+          : comp?.fileSizeBytes && comp.fileSizeBytes > 0
+            ? comp.fileSizeBytes
+            : null;
+      return {
+        id,
+        name: manifestMatch?.name ?? comp?.name ?? id,
+        version: manifestMatch?.version ?? comp?.version ?? null,
+        hasValidUrl,
+        shaStatus,
+        shaPreview: hasValidShaHex ? `${candidateSha.slice(0, 12)}…` : null,
+        fileSizeBytes,
+        nativePhase: nativeCompState?.status ?? null,
+      };
+    });
+  }, [
+    activeEngineComponents,
+    isArmv7Mode,
+    manifestStatus?.manifest,
+    nativeSnapshot,
+    persisted.componentsInstalled,
+    readiness.missingRequiredIds,
+  ]);
+
+  const missingFailureReason =
+    componentActionError ||
+    manifestStatus?.errorMessage ||
+    persisted.lastError ||
+    readiness.reason ||
+    `Manifest ${dynamicManifest.manifestFile} untuk ABI ${activeRuntimeArch.activeAbi} belum memiliki artefak biner resmi yang terverifikasi.`;
 
   const detectedAbisLabel =
     deviceReport?.supportedAbis?.length
@@ -1543,11 +1618,159 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
                   </div>
                 </div>
                 {manifestStatus && !manifestStatus.ok && (
-                  <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-400/30 text-[11px] text-rose-800 dark:text-rose-200">
-                    {manifestStatus.errorMessage}
+                  <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-400/30 text-[11px] text-rose-800 dark:text-rose-200 space-y-1.5">
+                    <div>{manifestStatus.errorMessage}</div>
+                    {manifestStatus.diagnostics && manifestStatus.diagnostics.length > 0 && (
+                      <details className="pt-1 border-t border-rose-400/25">
+                        <summary className="cursor-pointer font-medium text-[10.5px] opacity-90 select-none">
+                          Lihat detail diagnostik ({manifestStatus.diagnostics.length})
+                        </summary>
+                        <ul className="mt-1 space-y-0.5 font-mono text-[10px] opacity-85 break-all">
+                          {manifestStatus.diagnostics.map((line, idx) => (
+                            <li key={`${idx}-${line}`}>{line}</li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
                   </div>
                 )}
               </section>
+
+              {(persisted.state === 'RUNTIME_MISSING' || missingRuntimeItems.length > 0) && (
+                <section className="artdesk-card rounded-2xl p-4 space-y-3 text-xs border border-amber-400/40">
+                  <div className="flex flex-wrap items-start justify-between gap-2.5">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <span className="w-7 h-7 rounded-lg bg-amber-500/18 border border-amber-400/35 flex items-center justify-center shrink-0 mt-0.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-500 dark:text-amber-300" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-[13.5px] font-semibold tracking-tight text-slate-900 dark:text-white">
+                            Status Runtime: Missing
+                          </h3>
+                          <span className="px-2 py-0.5 rounded-md border border-amber-400/45 bg-amber-500/15 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-200">
+                            Missing
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono">
+                          ABI: {activeRuntimeArch.activeAbi} · Manifest: {dynamicManifest.manifestFile}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void runBootstrap('install')}
+                        className="artdesk-btn-primary h-8.5 px-3 rounded-lg text-white text-[11px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-55 cursor-pointer"
+                      >
+                        {busy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        Download Runtime
+                      </button>
+                      <button
+                        type="button"
+                        disabled={manifestRefreshing || busy}
+                        onClick={() => {
+                          setComponentActionError(null);
+                          void handleRefreshManifest();
+                        }}
+                        className="h-8.5 px-3 rounded-lg border border-slate-300 dark:border-indigo-300/30 bg-white/70 dark:bg-white/5 hover:bg-slate-200/70 dark:hover:bg-white/10 text-slate-800 dark:text-slate-100 text-[11px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${manifestRefreshing ? 'animate-spin' : ''}`} />
+                        Retry
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Missing Components List */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {missingRuntimeItems.map((item) => (
+                      <div
+                        key={item.id}
+                        className="artdesk-subcard rounded-xl p-2.5 space-y-1.5 min-w-0"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[11.5px] font-semibold text-slate-900 dark:text-white truncate">
+                              {item.name}
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                              {item.id}
+                              {item.version ? ` · ${item.version}` : ''}
+                            </div>
+                          </div>
+                          <span className="px-1.5 py-0.5 rounded border border-amber-400/40 bg-amber-500/12 font-mono text-[9.5px] font-semibold text-amber-800 dark:text-amber-200 shrink-0">
+                            Missing
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono">
+                          <span
+                            className={
+                              item.hasValidUrl
+                                ? 'text-emerald-700 dark:text-emerald-300'
+                                : 'text-amber-700 dark:text-amber-300'
+                            }
+                          >
+                            URL: {item.hasValidUrl ? 'HTTPS resmi' : 'Belum dirilis'}
+                          </span>
+                          <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                            {item.fileSizeBytes ? formatBytes(item.fileSizeBytes) : 'Ukuran —'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-1 text-[10px] font-mono">
+                          <span
+                            className={
+                              item.shaStatus === 'VERIFIED'
+                                ? 'text-emerald-700 dark:text-emerald-300'
+                                : item.shaStatus === 'INVALID'
+                                  ? 'text-rose-700 dark:text-rose-300'
+                                  : 'text-slate-600 dark:text-slate-400'
+                            }
+                          >
+                            SHA-256:{' '}
+                            {item.shaStatus === 'VERIFIED'
+                              ? 'Terverifikasi'
+                              : item.shaStatus === 'INVALID'
+                                ? 'Checksum tidak valid'
+                                : 'Menunggu rilis CI'}
+                          </span>
+                          {item.shaPreview && (
+                            <span className="text-slate-400 truncate">{item.shaPreview}</span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Download Progress Bar */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10.5px] font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+                      <span>Progres Unduhan &amp; Verifikasi</span>
+                      <span>
+                        {progressPercent}%
+                        {nativeSnapshot && nativeSnapshot.totalBytes > 0
+                          ? ` (${formatBytes(nativeSnapshot.downloadedBytes)} / ${formatBytes(nativeSnapshot.totalBytes)})`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-slate-200 dark:bg-white/10 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${progressBarClass}`}
+                        style={{ width: `${Math.min(100, Math.max(0, progressPercent))}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Detailed Failure Reason */}
+                  <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-400/30 text-[11px] text-rose-800 dark:text-rose-200 leading-relaxed">
+                    <span className="font-semibold">Alasan kegagalan:</span> {missingFailureReason}
+                  </div>
+                </section>
+              )}
 
               {/* Automatic Compatibility Detection (8 Responsive Cards) */}
               <section className="artdesk-card rounded-2xl p-4 sm:p-4.5 space-y-3 text-xs">
