@@ -798,7 +798,7 @@ export function probeWindowsRuntimeAvailability(): WindowsRuntimeAvailability {
   const box64State = componentStates['box64-dynarec'];
   const wine32State = componentStates['wine-arm32'];
   const box86State = componentStates['box86-dynarec'];
-  const mesaState = componentStates['mesa-turnip'];
+  const mesaState = componentStates['mesa-turnip'] ?? componentStates['mesa-turnip-adreno'];
   const detectedAbis = Array.isArray(snapshot.detectedAbis) ? snapshot.detectedAbis : [];
   const hostAbi = detectedAbis.includes('arm64-v8a')
     ? 'arm64-v8a'

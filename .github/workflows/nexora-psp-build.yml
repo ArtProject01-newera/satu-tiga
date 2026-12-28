@@ -196,6 +196,7 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
           PPSSPP_WORK_DIR: /tmp/nexora-ppsspp-src
           PPSSPP_REPORT_DIR: ${{ github.workspace }}/psp-artifacts/reports
+          REQUIRE_ARM64: "1"
         run: |
           set -euo pipefail
           PPSSPP_REF="${{ inputs.ppsspp_ref || 'v1.18.1' }}"
@@ -317,6 +318,8 @@ jobs:
         id: build_debug
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           set -euo pipefail
           GRADLE_CMD="gradle"
@@ -396,6 +399,7 @@ jobs:
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
         env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
           NEXORA_KEYSTORE_PASSWORD: ${{ secrets.NEXORA_KEYSTORE_PASSWORD }}
           NEXORA_KEY_ALIAS: ${{ secrets.NEXORA_KEY_ALIAS }}
           NEXORA_KEY_PASSWORD: ${{ secrets.NEXORA_KEY_PASSWORD }}
@@ -460,7 +464,7 @@ jobs:
             echo "Debug APK outcome: ${{ steps.build_debug.outcome }}"
             echo "Release APK outcome: ${{ steps.build_release.outcome }}"
             echo "Signed release: ${{ steps.keystore.outputs.signed || 'unknown' }}"
-            echo "Note: Only nexora-psp-build.yml bundles libppsspp_jni.so and official PPSSPP assets. Standard nexora-debug-ota.yml / nexora-android-build.yml APKs do not include PPSSPP."
+            echo "Note: PPSSPP v1.18.1 native core (libppsspp_jni.so + assets/ppsspp/) is now integrated in nexora-psp-build.yml, nexora-debug-ota.yml, and nexora-android-build.yml (ARM64 mandatory)."
             echo ""
             echo "APK Outputs:"
             ls -lh "$GITHUB_WORKSPACE/psp-artifacts/apks/" 2>/dev/null || echo "No APKs generated"

@@ -708,7 +708,9 @@ export function InitialSetupScreen({
       isArmv7 ? c.id === 'box86-dynarec' : c.id === 'box64-dynarec'
     );
     const mesa = res.manifest.components.find((c) =>
-      isArmv7 ? c.id === 'mesa-fallback-armv7' : c.id === 'mesa-turnip-adreno'
+      isArmv7
+        ? c.id === 'mesa-fallback-armv7'
+        : c.id === 'mesa-turnip-adreno' || c.id === 'mesa-turnip'
     );
     const dxvk = isArmv7 ? undefined : res.manifest.components.find((c) => c.id === 'dxvk-vulkan');
     if (wine) {

@@ -41,6 +41,8 @@ export interface DynamicRuntimeComponent {
   category: BuiltInEngineComponent['category'];
   role: EngineComponentRole;
   architecture: DynamicRuntimeAbi;
+  /** Optional package payload ABI when different from host runtime ABI (e.g. DXVK PE DLL bundle). */
+  packageAbi?: string;
   windowsTargetArch: BuiltInEngineComponent['windowsTargetArch'];
   version: string | null;
   downloadUrl: string | null;
@@ -283,6 +285,7 @@ const ARM64_EMBEDDED_MANIFEST: DynamicRuntimeManifest = {
       category: 'Compatibility Library',
       role: 'd3d_dxvk',
       architecture: 'arm64-v8a',
+      packageAbi: 'x64+x32-pe-dll',
       windowsTargetArch: 'all_d3d',
       version: null,
       downloadUrl: null,
@@ -824,6 +827,9 @@ export function parseAndFilterDynamicManifest(
       category: c.category ?? 'Native Dependency',
       role,
       architecture: expectedAbi,
+      ...(typeof c.packageAbi === 'string' && c.packageAbi.trim()
+        ? { packageAbi: c.packageAbi.trim() }
+        : {}),
       windowsTargetArch: c.windowsTargetArch ?? (expectedAbi === 'armeabi-v7a' ? 'x86' : 'x86_64'),
       version: typeof c.version === 'string' && c.version.trim() ? c.version.trim() : null,
       downloadUrl: typeof c.downloadUrl === 'string' && c.downloadUrl.trim() ? c.downloadUrl.trim() : null,
@@ -1150,21 +1156,33 @@ export interface DependencyTreeComponentState {
   validationStatus?: string;
 }
 
+export type DependencyTreeDisplayBadge =
+  | 'INSTALLED'
+  | 'SYSTEM'
+  | 'CI PENDING'
+  | 'OPTIONAL · NOT INSTALLED'
+  | 'NOT AVAILABLE'
+  | 'NOT INSTALLED'
+  | 'FAILED';
+
 export interface DependencyTreeNode {
   id: string;
   name: string;
   architecture: DynamicRuntimeAbi;
+  packageAbi?: string;
   required: boolean;
   installedVersion: string | null;
   availableVersion: string | null;
   hasOfficialArtifact: boolean;
   status: 'INSTALLED' | 'FAILED' | 'NOT INSTALLED';
+  displayBadge: DependencyTreeDisplayBadge;
   missingDependencies: string[];
   children: DependencyTreeNode[];
   isCycle?: boolean;
   isMissing?: boolean;
   isOptional?: boolean;
   isSystemBackend?: boolean;
+  isCiPending?: boolean;
   matchedId?: string | null;
   reasonNote?: string | null;
 }
@@ -1283,12 +1301,14 @@ export function buildDependencyTree(
         availableVersion: null,
         hasOfficialArtifact: false,
         status: 'FAILED',
+        displayBadge: 'FAILED',
         missingDependencies: [id],
         children: [],
         isMissing: true,
       };
     }
     const isSystemBackend = SYSTEM_BACKEND_COMPONENT_IDS.has(comp.id);
+    const isCiPending = CI_NOT_BUILT_COMPONENT_IDS.has(comp.id);
     const hasOfficialArtifact = Boolean(
       comp.downloadUrl && comp.sha256 && (comp.fileSizeBytes ?? 0) > 0
     );
@@ -1297,16 +1317,19 @@ export function buildDependencyTree(
         id: comp.id,
         name: comp.name,
         architecture: comp.architecture,
+        ...(comp.packageAbi ? { packageAbi: comp.packageAbi } : {}),
         required: comp.required,
         installedVersion: resolveInstalledVersion(comp.id, null),
         availableVersion: comp.version,
         hasOfficialArtifact,
         status: 'FAILED',
+        displayBadge: 'FAILED',
         missingDependencies: [],
         children: [],
         isCycle: true,
         isOptional: !comp.required,
         isSystemBackend,
+        isCiPending,
       };
     }
     const nextStack = new Set(stack);
@@ -1328,19 +1351,37 @@ export function buildDependencyTree(
         ? 'INSTALLED'
         : 'NOT INSTALLED';
 
+    const displayBadge: DependencyTreeDisplayBadge =
+      status === 'FAILED'
+        ? 'FAILED'
+        : status === 'INSTALLED'
+          ? 'INSTALLED'
+          : isSystemBackend
+            ? 'SYSTEM'
+            : isCiPending && !hasOfficialArtifact
+              ? 'CI PENDING'
+              : !comp.required
+                ? 'OPTIONAL · NOT INSTALLED'
+                : !hasOfficialArtifact
+                  ? 'NOT AVAILABLE'
+                  : 'NOT INSTALLED';
+
     return {
       id: comp.id,
       name: comp.name,
       architecture: comp.architecture,
+      ...(comp.packageAbi ? { packageAbi: comp.packageAbi } : {}),
       required: comp.required,
       installedVersion: resolveInstalledVersion(comp.id, matchedId),
       availableVersion: comp.version,
       hasOfficialArtifact,
       status,
+      displayBadge,
       missingDependencies,
       children,
       isOptional: !comp.required,
       isSystemBackend,
+      isCiPending,
       matchedId: matchedId && matchedId !== comp.id ? matchedId : null,
       reasonNote: buildReasonNote(comp, status, matchedId, hasOfficialArtifact),
     };

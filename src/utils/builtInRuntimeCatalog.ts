@@ -323,9 +323,9 @@ export const BUILT_IN_ENGINE_COMPONENTS: BuiltInEngineComponent[] = [
     releaseArtifactUrl: null,
     verifiedSha256: null,
     availability: 'source_configured_not_bundled',
-    availabilityLabel: 'Fallback Otomatis',
+    availabilityLabel: 'System Backend (Vulkan/GLES)',
     summary:
-      'Backend grafis otomatis menggunakan Vulkan sistem Android atau fallback OpenGL ES 3.0+ bila Turnip tidak didukung oleh vendor GPU perangkat.',
+      'Penanda backend grafis bawaan sistem Android (Vulkan atau fallback OpenGL ES 3.0+) — bukan paket unduhan CI terpisah.',
     complianceNote: 'MIT License untuk komponen Mesa bila dibundel.',
   },
   {
@@ -346,11 +346,11 @@ export const BUILT_IN_ENGINE_COMPONENTS: BuiltInEngineComponent[] = [
     releaseArtifactUrl: null,
     verifiedSha256: null,
     availability: 'source_configured_not_bundled',
-    availabilityLabel: 'Butuh Vulkan 1.3',
+    availabilityLabel: 'Opsional (PE DLL · Vulkan)',
     summary:
-      'Translasi Direct3D 9/10/11 ke Vulkan. Hanya diaktifkan secara otomatis jika driver Vulkan perangkat memenuhi persyaratan ekstensi.',
+      'Paket opsional DLL Direct3D 9/10/11 ke Vulkan (ABI paket x64+x32-pe-dll). Hanya dipasang jika dibutuhkan dan didukung driver Vulkan perangkat.',
     complianceNote: 'zlib License: wajib menyertakan pemberitahuan lisensi zlib asli.',
-    upstreamLatestRef: 'Rilis upstream terbaru: DXVK v3.2.1 (Windows DLL/x86_64 tarball — butuh integrasi prefix Wine).',
+    upstreamLatestRef: 'Workflow CI build-dxvk menghasilkan arsip dxvk-*-dll-bundle.tar.xz (x64+x32-pe-dll).',
   },
   {
     id: 'vkd3d-proton',
@@ -370,9 +370,9 @@ export const BUILT_IN_ENGINE_COMPONENTS: BuiltInEngineComponent[] = [
     releaseArtifactUrl: null,
     verifiedSha256: null,
     availability: 'source_configured_not_bundled',
-    availabilityLabel: 'Opsional (Vulkan 1.3+)',
+    availabilityLabel: 'CI Pending (D3D12)',
     summary:
-      'Translasi Direct3D 12 ke Vulkan untuk perangkat ARM64 dengan driver Vulkan modern dan ekstensi descriptor indexing.',
+      'Komponen opsional translasi Direct3D 12 ke Vulkan untuk ARM64. Belum memiliki job build CI; siap dihubungkan saat artefak tersedia.',
     complianceNote: 'LGPL-2.1: wajib menyertakan teks lisensi LGPL-2.1 dan akses source code.',
   },
 ];

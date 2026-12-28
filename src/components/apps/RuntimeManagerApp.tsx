@@ -36,6 +36,7 @@ import {
 import {
   detectActualRuntimeArchitecture,
   formatArchDebugLogs,
+  getComponentAliases,
   getEmbeddedManifestForAbi,
   loadRuntimeManifestForAbi,
   toBuiltInEngineComponents,
@@ -836,15 +837,20 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
       }
     }
     return Array.from(ids).map((id) => {
+      const candidateIds = [id, ...getComponentAliases(id)];
       const comp =
-        activeEngineComponents.find((c) => c.id === id) ??
-        BUILT_IN_ENGINE_COMPONENTS.find((c) => c.id === id);
-      const manifestMatch = manifestStatus?.manifest?.components.find((c) => c.id === id);
+        activeEngineComponents.find((c) => candidateIds.includes(c.id)) ??
+        BUILT_IN_ENGINE_COMPONENTS.find((c) => candidateIds.includes(c.id));
+      const manifestMatch = manifestStatus?.manifest?.components.find((c) =>
+        candidateIds.includes(c.id)
+      );
       const candidateUrl = manifestMatch?.downloadUrl ?? comp?.releaseArtifactUrl ?? '';
       const hasValidUrl = /^https:\/\//i.test(candidateUrl);
       const candidateSha = (manifestMatch?.sha256 ?? comp?.verifiedSha256 ?? '').trim();
       const hasValidShaHex = isValidSha256Hex(candidateSha);
-      const nativeCompState = nativeSnapshot?.componentStates?.[id];
+      const nativeCompState = candidateIds
+        .map((cid) => nativeSnapshot?.componentStates?.[cid])
+        .find((s) => Boolean(s));
       const shaStatus: 'VERIFIED' | 'INVALID' | 'PENDING' =
         manifestMatch?.verificationStatus === 'INVALID' ||
         (candidateSha.length > 0 && !hasValidShaHex) ||
@@ -853,7 +859,7 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
           ? 'INVALID'
           : hasValidShaHex &&
               (manifestMatch?.verificationStatus === 'VERIFIED' ||
-                nativeSnapshot?.verifiedComponentIds.includes(id))
+                candidateIds.some((cid) => nativeSnapshot?.verifiedComponentIds.includes(cid)))
             ? 'VERIFIED'
             : 'PENDING';
       const fileSizeBytes =
@@ -865,7 +871,7 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
       return {
         id,
         name: manifestMatch?.name ?? comp?.name ?? id,
-        version: manifestMatch?.version ?? comp?.version ?? null,
+        version: nativeCompState?.version ?? manifestMatch?.version ?? comp?.version ?? null,
         hasValidUrl,
         shaStatus,
         shaPreview: hasValidShaHex ? `${candidateSha.slice(0, 12)}…` : null,

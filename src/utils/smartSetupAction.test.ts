@@ -152,3 +152,29 @@ test('buildManagedRuntimeComponents exposes all 5 required components with hones
   assert.equal(list[2].installStatus, 'MISSING');
   assert.equal(list[4].installStatus, 'CONTRACT_READY');
 });
+
+test('resolveSmartSetupAction accepts mesa-turnip-adreno on ARM64 without requiring CI-absent mesa-fallback tarball', () => {
+  const readyWithTurnip = resolveSmartSetupAction({
+    nativeSnapshot: makeSnapshot({
+      state: 'READY',
+      canOpenRuntime: true,
+      verifiedComponentIds: ['wine-arm64', 'box64-dynarec', 'mesa-turnip-adreno'],
+    }),
+    box64Status: 'VALIDATED',
+    bridgeAvailable: true,
+  });
+  assert.equal(readyWithTurnip.state, 'READY_MANAGED');
+  assert.equal(readyWithTurnip.wizardCompleted, true);
+
+  const missingAllGfx = resolveSmartSetupAction({
+    nativeSnapshot: makeSnapshot({
+      state: 'READY',
+      canOpenRuntime: true,
+      verifiedComponentIds: ['wine-arm64', 'box64-dynarec'],
+    }),
+    box64Status: 'VALIDATED',
+    bridgeAvailable: true,
+  });
+  assert.equal(missingAllGfx.state, 'DOWNLOADED_NOT_CONFIGURED');
+  assert.equal(missingAllGfx.wizardCompleted, false);
+});

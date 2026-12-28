@@ -301,28 +301,40 @@ test('buildDependencyTree resolves mesa-turnip-adreno alias, reads componentStat
 
   const turnipNode = tree.nodes.find((n) => n.id === 'mesa-turnip');
   assert.equal(turnipNode?.status, 'INSTALLED');
+  assert.equal(turnipNode?.displayBadge, 'INSTALLED');
   assert.equal(turnipNode?.matchedId, 'mesa-turnip-adreno');
   assert.equal(turnipNode?.installedVersion, 'mesa-24.3.4');
 
   const wineNode = tree.nodes.find((n) => n.id === 'wine-arm64');
   assert.equal(wineNode?.status, 'INSTALLED');
+  assert.equal(wineNode?.displayBadge, 'INSTALLED');
   assert.equal(wineNode?.installedVersion, 'wine-9.22');
 
   // Unvalidated componentStates must NEVER fake INSTALLED
   const dxvkNode = tree.nodes.find((n) => n.id === 'dxvk-vulkan');
   assert.equal(dxvkNode?.status, 'NOT INSTALLED');
+  assert.equal(dxvkNode?.displayBadge, 'OPTIONAL · NOT INSTALLED');
+  assert.equal(dxvkNode?.packageAbi, 'x64+x32-pe-dll');
   assert.equal(dxvkNode?.isOptional, true);
   assert.ok(dxvkNode?.reasonNote?.includes('Opsional'));
 
   const vkd3dNode = tree.nodes.find((n) => n.id === 'vkd3d-proton');
   assert.equal(vkd3dNode?.status, 'NOT INSTALLED');
+  assert.equal(vkd3dNode?.displayBadge, 'CI PENDING');
   assert.equal(vkd3dNode?.isOptional, true);
   assert.ok(vkd3dNode?.reasonNote?.includes('CI'));
 
   const fallbackNode = tree.nodes.find((n) => n.id === 'mesa-fallback');
   assert.equal(fallbackNode?.status, 'NOT INSTALLED');
+  assert.equal(fallbackNode?.displayBadge, 'SYSTEM');
   assert.equal(fallbackNode?.isSystemBackend, true);
   assert.ok(fallbackNode?.reasonNote?.includes('Backend sistem'));
+
+  // Required component with no artifact displays NOT AVAILABLE
+  const missingReqTree = buildDependencyTree(manifest, { verifiedIds: [], failedIds: ['box64-dynarec'] });
+  assert.equal(missingReqTree.nodes.find((n) => n.id === 'wine-arm64')?.displayBadge, 'NOT AVAILABLE');
+  assert.equal(missingReqTree.nodes.find((n) => n.id === 'box64-dynarec')?.displayBadge, 'FAILED');
+  assert.equal(missingReqTree.nodes.find((n) => n.id === 'mesa-turnip')?.displayBadge, 'OPTIONAL · NOT INSTALLED');
 
   // Native Kotlin fixes
   const bootstrapper = findSourceFileByPath(
@@ -332,11 +344,25 @@ test('buildDependencyTree resolves mesa-turnip-adreno alias, reads componentStat
     bootstrapper?.content.includes('comp.androidAbi.equals("x64+x32-pe-dll", ignoreCase = true)'),
     'RuntimeBootstrapper must not drop x64+x32-pe-dll (dxvk-vulkan) on ARM64'
   );
+  assert.ok(
+    bootstrapper?.content.includes('val repairAliases = when (componentId)'),
+    'repairSingleComponent must resolve mesa-turnip <-> mesa-turnip-adreno aliases'
+  );
+  assert.ok(
+    bootstrapper?.content.includes('isSystemBackend -> "SYSTEM"'),
+    'buildComponentRecords must expose SYSTEM status for mesa-fallback'
+  );
 
   const repo = findSourceFileByPath(
     'runtime/builtin/src/main/java/com/nexora/runtime/builtin/BuiltInRuntimeRepository.kt'
   );
   assert.ok(repo?.content.includes('add("mesa-turnip-adreno")'));
+  const peDllMatches = repo?.content.match(/comp\.androidAbi\.equals\("x64\+x32-pe-dll", ignoreCase = true\)/g) ?? [];
+  assert.equal(
+    peDllMatches.length,
+    2,
+    'Both loadBuiltInCatalogForAbi and loadBestCatalogForAbi must preserve x64+x32-pe-dll on arm64-v8a'
+  );
 
   const tester = findSourceFileByPath(
     'runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeComponentTester.kt'

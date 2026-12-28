@@ -265,10 +265,17 @@ if [ "$REQUIRE_PSP_CORE" = "true" ]; then
     echo "ERROR: Direktori assets/ppsspp/ kosong atau hilang di APK PSP!" >&2
     exit 1
   fi
-  if ! grep -qx "assets/ppsspp/LICENSE.TXT" <<< "$PSP_ASSETS"; then
-    echo "ERROR: assets/ppsspp/LICENSE.TXT (GPL-2.0-or-later) hilang di APK PSP!" >&2
+  for req_psp_asset in "LICENSE.TXT" "ppge_atlas.zim" "ui_atlas.zim" "compat.ini" "nexora_ppsspp_manifest.json"; do
+    if ! grep -qx "assets/ppsspp/$req_psp_asset" <<< "$PSP_ASSETS"; then
+      echo "ERROR: assets/ppsspp/$req_psp_asset hilang di APK PSP!" >&2
+      exit 1
+    fi
+  done
+  if grep -iE "\\.(iso|cso|pbp)$|bios" <<< "$PSP_ASSETS"; then
+    echo "ERROR: Terdeteksi file game/BIOS terlarang di dalam assets/ppsspp/ APK!" >&2
     exit 1
   fi
+  echo "PASS: Seluruh 5 aset wajib PPSSPP (LICENSE.TXT, ppge_atlas.zim, ui_atlas.zim, compat.ini, nexora_ppsspp_manifest.json) terkemas di APK."
 fi
 
 READELF_BIN=""
@@ -276,6 +283,14 @@ if command -v llvm-readelf >/dev/null 2>&1; then
   READELF_BIN="llvm-readelf"
 elif command -v readelf >/dev/null 2>&1; then
   READELF_BIN="readelf"
+fi
+NM_BIN=""
+if command -v llvm-nm >/dev/null 2>&1; then
+  NM_BIN="llvm-nm"
+elif [ -n "\${ANDROID_NDK_HOME:-}" ] && [ -x "\${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" ]; then
+  NM_BIN="\${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+elif command -v nm >/dev/null 2>&1; then
+  NM_BIN="nm"
 fi
 if [ -n "$READELF_BIN" ]; then
   TMP_SO_DIR=$(mktemp -d)
@@ -288,6 +303,10 @@ if [ -n "$READELF_BIN" ]; then
     SO_BYTES=$(stat -c%s "$so")
     if [ "$SO_BYTES" -le 0 ]; then
       echo "ERROR: Library $(basename "$so") kosong (0 byte)!" >&2
+      exit 1
+    fi
+    if [ "$(basename "$so")" = "libppsspp_jni.so" ] && [ "$SO_BYTES" -lt 102400 ]; then
+      echo "ERROR: libppsspp_jni.so terlalu kecil ($SO_BYTES bytes) — dicurigai stub/dummy!" >&2
       exit 1
     fi
     HDR=$("$READELF_BIN" -h "$so")
@@ -312,6 +331,16 @@ if [ -n "$READELF_BIN" ]; then
     if [ "$EXPECTED_ABI" = "armeabi-v7a" ] && grep -q "/system/lib64" <<< "$DYN"; then
       echo "ERROR: Library 32-bit $(basename "$so") mereferensikan /system/lib64!" >&2
       exit 1
+    fi
+    if [ "$REQUIRE_PSP_CORE" = "true" ] && [ "$(basename "$so")" = "libppsspp_jni.so" ] && [ -n "$NM_BIN" ]; then
+      PSP_SYMS=$("$NM_BIN" -D --defined-only "$so" 2>/dev/null || true)
+      for req_sym in "JNI_OnLoad" "Java_org_ppsspp_ppsspp_NativeApp_init"; do
+        if ! grep -q "$req_sym" <<< "$PSP_SYMS"; then
+          echo "ERROR: Simbol wajib $req_sym tidak ditemukan di libppsspp_jni.so ($EXPECTED_ABI)!" >&2
+          exit 1
+        fi
+      done
+      echo "JNI OK: libppsspp_jni.so ($EXPECTED_ABI) mengekspor JNI_OnLoad & NativeApp_init"
     fi
   done
   if [ "$SO_COUNT" -eq 0 ]; then

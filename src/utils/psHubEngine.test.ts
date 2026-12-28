@@ -303,7 +303,10 @@ test('Vulkan fallback & remediation hints point to nexora-psp-build.yml accurate
   assert.equal(glesFallback.vulkanSupported, false);
   assert.equal(glesFallback.gles3Supported, true);
   assert.equal(glesFallback.vulkanFallbackActive, true);
-  assert.match(getPspCoreRemediationHint('library_missing'), /nexora-psp-build\.yml/);
+  const missingHint = getPspCoreRemediationHint('library_missing');
+  assert.match(missingHint, /nexora-debug-ota\.yml/);
+  assert.match(missingHint, /nexora-android-build\.yml/);
+  assert.match(missingHint, /nexora-psp-build\.yml/);
   assert.match(getPspCoreRemediationHint('assets_missing'), /ui_atlas\.zim/);
 });
 
@@ -361,6 +364,20 @@ test('native PPSSPP sources enforce all-required assets, APK dlopen fallback, an
   assert.ok(jni.content.includes('Java_com_nexora_system_pshub_PspNativeCore_runLaunchTestJson'));
   assert.ok(jni.content.includes('collectMissingSymbolsJsonLocked'));
   assert.ok(jni.content.includes('hasRequiredJniBridgeLocked'));
+  assert.ok(jni.content.includes('\\"coreVersion\\":\\"v1.18.1\\"'));
+  for (const fnName of [
+    'Java_com_nexora_system_pshub_PspNativeCore_pauseEmulation',
+    'Java_com_nexora_system_pshub_PspNativeCore_resumeEmulation',
+    'Java_com_nexora_system_pshub_PspNativeCore_sendTouchInput',
+  ]) {
+    const startIdx = jni.content.indexOf(fnName);
+    assert.ok(startIdx !== -1, `Missing JNI function ${fnName}`);
+    const body = jni.content.slice(startIdx, startIdx + 900);
+    assert.ok(
+      body.includes('resolveNativeAppClassLocked('),
+      `${fnName} must resolve org.ppsspp.ppsspp.NativeApp instead of passing raw PspNativeCore clazz`
+    );
+  }
 
   assert.ok(assetsMgr.content.includes('sha256Hex('));
   assert.ok(assetsMgr.content.includes('readExpectedSha256Map'));
@@ -368,6 +385,7 @@ test('native PPSSPP sources enforce all-required assets, APK dlopen fallback, an
   const buildSh = stage23PlaystationHubFiles.find((f) => f.path === 'scripts/build_ppsspp_android.sh')!;
   assert.ok(buildSh.content.includes('ARM64_STATUS="UNSUPPORTED"'));
   assert.ok(buildSh.content.includes('ARMV7_STATUS="UNSUPPORTED"'));
+  assert.ok(buildSh.content.includes('REQUIRE_ARM64='));
   assert.ok(buildSh.content.includes('-DUSING_EGL=ON'));
 });
 

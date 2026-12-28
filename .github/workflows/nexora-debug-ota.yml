@@ -31,7 +31,7 @@ jobs:
   build-debug-ota:
     name: Build Debug OTA APKs (arm64-v8a & armeabi-v7a)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -225,11 +225,11 @@ jobs:
           mkdir -p "$PROJECT_DIR/app/src/main/assets"
           cp -R dist/. "$PROJECT_DIR/app/src/main/assets/"
 
-      - name: Install native build dependencies (ninja-build)
+      - name: Install native build dependencies (ninja-build, pkg-config)
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ninja-build
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -245,6 +245,43 @@ jobs:
       - name: Add Android build-tools to PATH
         shell: bash
         run: echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Cache official PPSSPP source & submodules
+        uses: actions/cache@v4
+        with:
+          path: /tmp/nexora-ppsspp-src
+          key: ppsspp-src-v1.18.1-ndk27.2.12479018
+
+      - name: Build official PPSSPP native core (arm64-v8a & armeabi-v7a)
+        id: build_ppsspp
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          PPSSPP_WORK_DIR: /tmp/nexora-ppsspp-src
+          PPSSPP_REPORT_DIR: ${{ github.workspace }}/debug-ota-artifacts/reports
+          REQUIRE_ARM64: "1"
+        run: |
+          set -euo pipefail
+          chmod +x "$PROJECT_DIR/scripts/build_ppsspp_android.sh"
+          bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "v1.18.1" 2>&1 | tee "$GITHUB_WORKSPACE/debug-ota-artifacts/reports/ppsspp-cmake-build.log"
+          MANIFEST="$GITHUB_WORKSPACE/debug-ota-artifacts/reports/ppsspp-build-manifest.json"
+          test -s "$MANIFEST"
+          ARM64_STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("arm64Status","UNSUPPORTED"))' "$MANIFEST")"
+          ARMV7_STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("armv7Status","UNSUPPORTED"))' "$MANIFEST")"
+          echo "arm64_status=$ARM64_STATUS" >> "$GITHUB_OUTPUT"
+          echo "armv7_status=$ARMV7_STATUS" >> "$GITHUB_OUTPUT"
+          echo "PPSSPP ABI Build Status: arm64-v8a=$ARM64_STATUS armeabi-v7a=$ARMV7_STATUS"
+          if [ "$ARM64_STATUS" != "BUILT" ]; then
+            echo "ERROR: arm64-v8a libppsspp_jni.so wajib berhasil dikompilasi untuk Debug OTA APK!" >&2
+            exit 1
+          fi
+          test -s "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
+          if [ "$ARMV7_STATUS" = "BUILT" ]; then
+            test -s "$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
+          fi
+          for REQ_ASSET in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+            test -s "$PROJECT_DIR/app/src/main/assets/ppsspp/$REQ_ASSET"
+          done
 
       - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v5
@@ -422,21 +459,36 @@ jobs:
         id: verify_apks
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           set -euo pipefail
           ARM64_APK="$GITHUB_WORKSPACE/debug-ota-artifacts/arm64/NEXORA-debug-arm64.apk"
           ARM32_APK="$GITHUB_WORKSPACE/debug-ota-artifacts/armv7/NEXORA-debug-armv7.apk"
+          ARMV7_STATUS="${{ steps.build_ppsspp.outputs.armv7_status }}"
           test -s "$ARM64_APK"
           test -s "$ARM32_APK"
           unzip -Z1 "$ARM64_APK" "lib/arm64-v8a/libnexora_native.so" | grep -q "libnexora_native.so"
+          unzip -Z1 "$ARM64_APK" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+          for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+            unzip -Z1 "$ARM64_APK" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+          done
           unzip -Z1 "$ARM32_APK" "lib/armeabi-v7a/libnexora_native.so" | grep -q "libnexora_native.so"
+          ARMV7_REQ_PSP="false"
+          if [ "$ARMV7_STATUS" = "BUILT" ]; then
+            ARMV7_REQ_PSP="true"
+            unzip -Z1 "$ARM32_APK" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+            for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+              unzip -Z1 "$ARM32_APK" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+            done
+          fi
 
           {
-            echo "=== ARM64 Debug (arm64-v8a) ==="
-            bash scripts/verify_apk_arm64.sh "$ARM64_APK" "true" "arm64-v8a"
+            echo "=== ARM64 Debug (arm64-v8a, PSP Core REQUIRED) ==="
+            bash scripts/verify_apk_arm64.sh "$ARM64_APK" "true" "arm64-v8a" "true"
             echo ""
-            echo "=== ARMv7 Debug (armeabi-v7a) ==="
-            bash scripts/verify_apk_arm64.sh "$ARM32_APK" "true" "armeabi-v7a"
+            echo "=== ARMv7 Debug (armeabi-v7a, PSP Core required=$ARMV7_REQ_PSP) ==="
+            bash scripts/verify_apk_arm64.sh "$ARM32_APK" "true" "armeabi-v7a" "$ARMV7_REQ_PSP"
           } 2>&1 | tee "$GITHUB_WORKSPACE/debug-ota-artifacts/reports/debug-abi-verification.txt"
 
           PKG64=$(aapt2 dump badging "$ARM64_APK" | grep -m1 -oE "package: name='[^']+'" | cut -d"'" -f2)
@@ -485,6 +537,8 @@ jobs:
           BRANCH: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
           PERSISTENT_DEBUG_KEY: ${{ steps.debug_keystore.outputs.persistent }}
+          PSP_ARM64_STATUS: ${{ steps.build_ppsspp.outputs.arm64_status }}
+          PSP_ARMV7_STATUS: ${{ steps.build_ppsspp.outputs.armv7_status }}
           CHANGELOG_RAW: ${{ inputs.changelog || 'Debug OTA build dari GitHub Actions Artifacts;Pembaruan tanpa GitHub Release' }}
         run: |
           set -euo pipefail
@@ -520,6 +574,10 @@ jobs:
               throw new Error("Invalid buildNumber");
             }
 
+            const pspCoreAbis = [];
+            if (process.env.PSP_ARM64_STATUS === "BUILT") pspCoreAbis.push("arm64-v8a");
+            if (process.env.PSP_ARMV7_STATUS === "BUILT") pspCoreAbis.push("armeabi-v7a");
+
             const versionJson = {
               versionName: process.env.VERSION_NAME,
               versionCode,
@@ -527,6 +585,9 @@ jobs:
               commitSHA: process.env.COMMIT_SHA,
               buildDate: process.env.BUILD_DATE,
               supportedABIs: ["arm64-v8a", "armeabi-v7a"],
+              pspCoreBundled: pspCoreAbis.includes("arm64-v8a"),
+              pspCoreVersion: "v1.18.1",
+              pspCoreAbis,
               artifactName: {
                 "arm64-v8a": "NEXORA-debug-arm64",
                 "armeabi-v7a": "NEXORA-debug-armv7",
@@ -572,6 +633,9 @@ jobs:
               signingCertSha256: process.env.SIGNING_CERT,
               persistentDebugKeystore: process.env.PERSISTENT_DEBUG_KEY === "true",
               supportedABIs: ["arm64-v8a", "armeabi-v7a"],
+              pspCoreBundled: pspCoreAbis.includes("arm64-v8a"),
+              pspCoreVersion: "v1.18.1",
+              pspCoreAbis,
               files: {
                 "NEXORA-debug-arm64.apk": {
                   artifactName: "NEXORA-debug-arm64",
@@ -608,6 +672,9 @@ jobs:
             echo "Commit SHA: ${{ github.sha }}"
             echo "Project layout: ${{ steps.project.outputs.layout || 'unknown' }}"
             echo "Verify generated native source: ${{ steps.verify_native_source.outcome }}"
+            echo "PPSSPP native core build: ${{ steps.build_ppsspp.outcome }}"
+            echo "PPSSPP ARM64 (arm64-v8a) status: ${{ steps.build_ppsspp.outputs.arm64_status || 'UNSUPPORTED' }}"
+            echo "PPSSPP ARMv7 (armeabi-v7a) status: ${{ steps.build_ppsspp.outputs.armv7_status || 'UNSUPPORTED' }}"
             echo "ABI policy check: ${{ steps.verify_policy.outcome }}"
             echo "ARM64 native CMake/Ninja build: ${{ steps.native_cmake_arm64.outcome }}"
             echo "ARMv7 native CMake/Ninja build: ${{ steps.native_cmake_armv7.outcome }}"

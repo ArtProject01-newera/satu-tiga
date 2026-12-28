@@ -50,7 +50,9 @@ import {
   detectActualRuntimeArchitecture,
   formatArchDebugLogs,
   getEmbeddedManifestForAbi,
+  loadRuntimeManifestForAbi,
   type DependencyTreeNode,
+  type DynamicRuntimeManifest,
 } from '../../../utils/dynamicRuntimeManifest';
 import {
   buildDiagnosticExportReport,
@@ -83,23 +85,32 @@ interface AdvancedProps {
 }
 
 function DependencyTreeRow({ node, depth }: { node: DependencyTreeNode; depth: number }) {
-  const isOptionalMissing = node.status === 'NOT INSTALLED' && !node.required;
+  const badge = node.displayBadge;
   const statusCls =
-    node.status === 'INSTALLED'
+    badge === 'INSTALLED'
       ? 'text-emerald-600 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/10'
-      : node.status === 'FAILED'
+      : badge === 'FAILED'
         ? 'text-rose-600 dark:text-rose-300 border-rose-500/30 bg-rose-500/10'
-        : isOptionalMissing
-          ? 'text-slate-600 dark:text-slate-300 border-slate-400/30 bg-slate-500/10'
-          : 'text-amber-600 dark:text-amber-300 border-amber-500/30 bg-amber-500/10';
+        : badge === 'SYSTEM'
+          ? 'text-sky-600 dark:text-sky-300 border-sky-500/30 bg-sky-500/10'
+          : badge === 'CI PENDING'
+            ? 'text-violet-600 dark:text-violet-300 border-violet-500/30 bg-violet-500/10'
+            : badge === 'OPTIONAL · NOT INSTALLED'
+              ? 'text-slate-600 dark:text-slate-300 border-slate-400/30 bg-slate-500/10'
+              : badge === 'NOT AVAILABLE'
+                ? 'text-orange-600 dark:text-orange-300 border-orange-500/30 bg-orange-500/10'
+                : 'text-amber-600 dark:text-amber-300 border-amber-500/30 bg-amber-500/10';
   const availableLabel =
     node.availableVersion ||
     (node.status === 'INSTALLED'
       ? 'terpasang'
       : node.isSystemBackend
         ? 'system'
-        : 'CI pending');
-  const statusLabel = isOptionalMissing ? 'OPTIONAL · NOT INSTALLED' : node.status;
+        : node.isCiPending
+          ? 'CI pending'
+          : node.hasOfficialArtifact
+            ? 'tersedia'
+            : 'belum tersedia');
   return (
     <div className="space-y-1">
       <div
@@ -113,7 +124,12 @@ function DependencyTreeRow({ node, depth }: { node: DependencyTreeNode; depth: n
             <span className="text-[10px] text-slate-500 dark:text-slate-400">
               ({node.installedVersion || 'none'} / {availableLabel})
             </span>
-            {node.isSystemBackend && (
+            {node.packageAbi && (
+              <span className="text-[9.5px] px-1 rounded border border-slate-400/30 bg-slate-500/10 text-slate-600 dark:text-slate-300">
+                {node.packageAbi}
+              </span>
+            )}
+            {node.isSystemBackend && badge !== 'SYSTEM' && (
               <span className="text-[9.5px] px-1 rounded border border-sky-400/30 bg-sky-500/10 text-sky-600 dark:text-sky-300">
                 SYSTEM
               </span>
@@ -136,7 +152,7 @@ function DependencyTreeRow({ node, depth }: { node: DependencyTreeNode; depth: n
           )}
         </div>
         <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold shrink-0 ${statusCls}`}>
-          {statusLabel}
+          {badge}
         </span>
       </div>
       {node.children.map((child, idx) => (
@@ -166,10 +182,27 @@ export function RuntimePanel({
   const gpu = useMemo(() => probeBrowserGpu(), []);
   const runtimeArch = useMemo(() => detectActualRuntimeArchitecture(), []);
   const isArmv7 = runtimeArch.activeAbi === 'armeabi-v7a';
-  const activeManifest = useMemo(
+  const embeddedManifest = useMemo(
     () => getEmbeddedManifestForAbi(runtimeArch.activeAbi),
     [runtimeArch.activeAbi]
   );
+  const [loadedManifest, setLoadedManifest] = useState<DynamicRuntimeManifest | null>(null);
+  const activeManifest =
+    loadedManifest && loadedManifest.architecture === runtimeArch.activeAbi
+      ? loadedManifest
+      : embeddedManifest;
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadRuntimeManifestForAbi(runtimeArch.activeAbi).then((res) => {
+      if (!cancelled && res.ok && res.manifest) {
+        setLoadedManifest(res.manifest);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtimeArch.activeAbi]);
 
   const pushRuntimeLog = useCallback(
     (

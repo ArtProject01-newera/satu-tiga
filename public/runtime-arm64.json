@@ -140,6 +140,7 @@
       "category": "Compatibility Library",
       "role": "d3d_dxvk",
       "architecture": "arm64-v8a",
+      "packageAbi": "x64+x32-pe-dll",
       "windowsTargetArch": "all_d3d",
       "version": null,
       "downloadUrl": null,

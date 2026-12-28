@@ -472,26 +472,71 @@ export function PsHubSettingsPanel({
           (ppssppStatus.errorCode ||
             ppssppStatus.missingAssets.length > 0 ||
             ppssppStatus.initSteps.length > 0) && (
-            <div className="rounded-xl border border-amber-400/25 bg-black/25 px-3 py-2 text-[11px] text-slate-200 space-y-1.5">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <div className="rounded-xl border border-amber-400/25 bg-black/25 px-3 py-2.5 text-[11px] text-slate-200 space-y-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-1.5 text-[10.5px]">
                 {ppssppStatus.errorCode && (
-                  <span>
-                    Kode error:{' '}
+                  <div>
+                    <span className="text-slate-400">Kode error: </span>
                     <span className="font-mono font-bold text-amber-300">
                       {ppssppStatus.errorCode}
                     </span>
-                  </span>
+                  </div>
                 )}
-                {ppssppStatus.deviceAbi && (
-                  <span className="text-slate-300">
-                    ABI perangkat: <span className="font-mono">{ppssppStatus.deviceAbi}</span>
+                <div>
+                  <span className="text-slate-400">Versi Core: </span>
+                  <span className="font-mono text-slate-100">
+                    {ppssppStatus.coreVersion || PPSSPP_PINNED_VERSION}
                   </span>
-                )}
+                </div>
+                <div>
+                  <span className="text-slate-400">ABI (Perangkat / Dimuat): </span>
+                  <span className="font-mono text-slate-100">
+                    {ppssppStatus.deviceAbi || 'unknown'} / {ppssppStatus.loadedAbi || 'none'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400">JNI Load: </span>
+                  <span
+                    className={`font-mono font-bold ${
+                      ppssppStatus.nativeLibLoaded && ppssppStatus.jniOnLoadFound
+                        ? 'text-emerald-300'
+                        : ppssppStatus.nativeLibLoaded
+                          ? 'text-amber-300'
+                          : 'text-rose-300'
+                    }`}
+                  >
+                    {ppssppStatus.nativeLibLoaded ? 'LOADED' : 'MISSING'}
+                  </span>
+                  <span className="text-slate-400 font-mono">
+                    {' '}
+                    (JNI_OnLoad: {ppssppStatus.jniOnLoadFound ? 'OK' : 'NO'}, simbol: {ppssppStatus.jniNativeAppSymbols ?? 0})
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400">Assets PPSSPP: </span>
+                  <span
+                    className={`font-mono font-bold ${
+                      ppssppStatus.runtimeAssetsPresent && ppssppStatus.missingAssets.length === 0
+                        ? 'text-emerald-300'
+                        : 'text-amber-300'
+                    }`}
+                  >
+                    {ppssppStatus.runtimeAssetsPresent && ppssppStatus.missingAssets.length === 0
+                      ? 'OK'
+                      : 'MISSING'}
+                  </span>
+                </div>
+                <div className="sm:col-span-2 lg:col-span-3 break-all">
+                  <span className="text-slate-400">Path Library: </span>
+                  <span className="font-mono text-slate-200">
+                    {ppssppStatus.loadedLibPath || ppssppStatus.nativeLibDir || 'tidak ditemukan'}
+                  </span>
+                </div>
                 {ppssppStatus.missingAssets.length > 0 && (
-                  <span className="text-amber-200">
+                  <div className="sm:col-span-2 lg:col-span-3 text-amber-200">
                     Assets hilang:{' '}
                     <span className="font-mono">{ppssppStatus.missingAssets.join(', ')}</span>
-                  </span>
+                  </div>
                 )}
               </div>
               {ppssppStatus.errorCode && (
@@ -501,8 +546,10 @@ export function PsHubSettingsPanel({
                   {ppssppStatus.errorCode === 'library_missing' && (
                     <>
                       {' '}
-                      Pasang <span className="font-mono font-semibold">NEXORA-PSP-ARM64-debug.apk</span> (atau{' '}
-                      <span className="font-mono font-semibold">NEXORA-PSP-ARM64.apk</span>) untuk perangkat 64-bit.
+                      Pasang <span className="font-mono font-semibold">NEXORA-debug-arm64.apk</span>,{' '}
+                      <span className="font-mono font-semibold">NEXORA-ARM64-debug.apk</span>,{' '}
+                      <span className="font-mono font-semibold">NEXORA-PSP-ARM64-debug.apk</span>, atau{' '}
+                      <span className="font-mono font-semibold">NEXORA-PSP-ARM64.apk</span> untuk perangkat 64-bit.
                     </>
                   )}
                 </div>

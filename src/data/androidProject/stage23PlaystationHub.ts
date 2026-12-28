@@ -498,6 +498,7 @@ std::string buildDiagnosticsJsonLocked() {
     oss << "{"
         << "\\"coreReady\\":" << (coreReady ? "true" : "false") << ","
         << "\\"coreState\\":\\"" << (coreReady ? "CORE READY" : "CORE NOT AVAILABLE") << "\\","
+        << "\\"coreVersion\\":\\"v1.18.1\\","
         << "\\"compiledAbi\\":\\"" << kCompiledAbi << "\\","
         << "\\"is64Bit\\":" << (kIs64Bit ? "true" : "false") << ","
         << "\\"lifecycleState\\":" << static_cast<int>(g_state) << ","
@@ -925,7 +926,8 @@ Java_com_nexora_system_pshub_PspNativeCore_pauseEmulation(JNIEnv* env, jclass cl
     if (g_state == CoreLifecycleState::Running) {
         if (g_syms.hasNativeAppPause && g_syms.fnPause != nullptr) {
             using PauseFn = void(JNICALL*)(JNIEnv*, jclass);
-            reinterpret_cast<PauseFn>(g_syms.fnPause)(env, clazz);
+            reinterpret_cast<PauseFn>(g_syms.fnPause)(env, resolveNativeAppClassLocked(env, clazz));
+            if (env->ExceptionCheck()) env->ExceptionClear();
         }
         g_state = CoreLifecycleState::Paused;
     }
@@ -937,7 +939,8 @@ Java_com_nexora_system_pshub_PspNativeCore_resumeEmulation(JNIEnv* env, jclass c
     if (g_state == CoreLifecycleState::Paused) {
         if (g_syms.hasNativeAppResume && g_syms.fnResume != nullptr) {
             using ResumeFn = void(JNICALL*)(JNIEnv*, jclass);
-            reinterpret_cast<ResumeFn>(g_syms.fnResume)(env, clazz);
+            reinterpret_cast<ResumeFn>(g_syms.fnResume)(env, resolveNativeAppClassLocked(env, clazz));
+            if (env->ExceptionCheck()) env->ExceptionClear();
         }
         g_state = CoreLifecycleState::Running;
     }
@@ -1020,7 +1023,12 @@ Java_com_nexora_system_pshub_PspNativeCore_sendTouchInput(
     }
     using TouchFn = jboolean(JNICALL*)(JNIEnv*, jclass, jfloat, jfloat, jint, jint);
     auto fn = reinterpret_cast<TouchFn>(g_syms.fnTouch);
-    return fn(env, clazz, x, y, data, pointerId);
+    const jboolean handled = fn(env, resolveNativeAppClassLocked(env, clazz), x, y, data, pointerId);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return JNI_FALSE;
+    }
+    return handled;
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -1838,7 +1846,7 @@ object PspAssetsManager {
                 inApk && !readable -> "File ada tapi kosong/tidak terbaca. Jalankan Repair PPSSPP."
                 !inApk && readable -> "Terekstrak lokal, namun tidak ada di assets/ppsspp/ APK ini."
                 fileName == "ui_atlas.zim" -> "Hilang (catatan: PPSSPP v1.18.1 resmi memakai ui_atlas.zim, bukan ui_atlas.zip)."
-                else -> "Hilang dari APK assets/ppsspp/. Build ulang dengan workflow nexora-psp-build.yml."
+                else -> "Hilang dari APK assets/ppsspp/. Build ulang dengan workflow nexora-debug-ota.yml, nexora-android-build.yml, atau nexora-psp-build.yml."
             }
             AssetFileReport(
                 name = fileName,
@@ -1896,7 +1904,7 @@ object PspAssetsManager {
                 missingFiles = missingInApk,
                 extractedFileCount = 0,
                 manifestVersion = null,
-                error = "Direktori assets/ppsspp/ belum dikemas ke dalam APK. Jalankan workflow GitHub Actions 'nexora-psp-build.yml'.",
+                error = "Direktori assets/ppsspp/ belum dikemas ke dalam APK. Pasang APK dari workflow GitHub Actions 'nexora-debug-ota.yml', 'nexora-android-build.yml', atau 'nexora-psp-build.yml'.",
                 files = inspectAssetFiles(context),
             )
         }
@@ -2540,6 +2548,9 @@ object PspNativeBridge {
                 )
             }
         }
+        val cachedNativeDiag = if (status.nativeBridgeLoaded) {
+            runCatching { JSONObject(PspNativeCore.getCoreDiagnosticsJson()) }.getOrNull()
+        } else null
         return JSONObject()
             .put("installed", status.coreAvailable)
             .put("coreAvailable", status.coreAvailable)
@@ -2577,12 +2588,12 @@ object PspNativeBridge {
             .put("rendererReady", status.rendererReady)
             .put("audioBackend", status.audioBackend)
             .put("audioReady", status.audioBackend.isNotBlank() && status.audioBackend != "Unavailable" && status.audioBackend != "None")
-            .put("gameLoaded", runCatching { if (status.nativeBridgeLoaded) JSONObject(PspNativeCore.getCoreDiagnosticsJson()).optBoolean("gameLoaded", false) else false }.getOrDefault(false))
-            .put("launchTestPassed", runCatching { if (status.nativeBridgeLoaded) JSONObject(PspNativeCore.getCoreDiagnosticsJson()).optBoolean("launchTestPassed", false) else false }.getOrDefault(false))
-            .put("jniOnLoadFound", runCatching { if (status.nativeBridgeLoaded) JSONObject(PspNativeCore.getCoreDiagnosticsJson()).optBoolean("jniOnLoadFound", false) else false }.getOrDefault(false))
-            .put("jniNativeAppSymbols", runCatching { if (status.nativeBridgeLoaded) JSONObject(PspNativeCore.getCoreDiagnosticsJson()).optInt("jniNativeAppSymbols", 0) else 0 }.getOrDefault(0))
-            .put("missingJniSymbols", runCatching { if (status.nativeBridgeLoaded) JSONObject(PspNativeCore.getCoreDiagnosticsJson()).optJSONArray("missingJniSymbols") ?: JSONArray() else JSONArray() }.getOrDefault(JSONArray()))
-            .put("loadedLibPath", runCatching { if (status.nativeBridgeLoaded) JSONObject(PspNativeCore.getCoreDiagnosticsJson()).optString("loadedLibPath").ifBlank { null } else null }.getOrNull() ?: JSONObject.NULL)
+            .put("gameLoaded", cachedNativeDiag?.optBoolean("gameLoaded", false) ?: false)
+            .put("launchTestPassed", cachedNativeDiag?.optBoolean("launchTestPassed", false) ?: false)
+            .put("jniOnLoadFound", cachedNativeDiag?.optBoolean("jniOnLoadFound", false) ?: false)
+            .put("jniNativeAppSymbols", cachedNativeDiag?.optInt("jniNativeAppSymbols", 0) ?: 0)
+            .put("missingJniSymbols", cachedNativeDiag?.optJSONArray("missingJniSymbols") ?: JSONArray())
+            .put("loadedLibPath", cachedNativeDiag?.optString("loadedLibPath")?.ifBlank { null } ?: JSONObject.NULL)
             .put("vulkanFallbackActive", !status.vulkanSupported && status.gles3Supported)
             .put("errorCode", status.errorCode ?: JSONObject.NULL)
             .put("reason", status.reason ?: JSONObject.NULL)
@@ -3315,7 +3326,7 @@ class PpssppIntegrationManager(private val context: Context) {
                 .put(
                     "message",
                     "CORE NOT AVAILABLE — " + (core.technicalError
-                        ?: "Core native PPSSPP (\${core.coreVersion}) belum dikemas pada APK ini. Jalankan workflow GitHub Actions 'NEXORA PSP Emulator Build' untuk mengompilasi libppsspp_jni.so untuk arm64-v8a & armeabi-v7a.")
+                        ?: "Core native PPSSPP (\${core.coreVersion}) belum dikemas pada APK ini. Pasang APK terbaru dari workflow GitHub Actions 'nexora-debug-ota.yml', 'nexora-android-build.yml', atau 'nexora-psp-build.yml' (arm64-v8a & armeabi-v7a).")
                 )
                 .put("deviceAbi", core.deviceAbi)
                 .put("upstreamRepo", UPSTREAM_REPO_URL)
@@ -3965,8 +3976,9 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
                     appendLine()
                     appendLine("Error Teknis: \${overrideError ?: status.technicalError ?: status.reason ?: "native_core_not_bundled"}")
                     appendLine()
-                    appendLine("Jalankan workflow GitHub Actions 'NEXORA PSP Emulator Build'")
-                    appendLine("untuk mengompilasi libppsspp_jni.so (\${status.coreVersion}) arm64-v8a & armeabi-v7a.")
+                    appendLine("Pasang APK terbaru dari GitHub Actions:")
+                    appendLine("nexora-debug-ota.yml / nexora-android-build.yml / nexora-psp-build.yml")
+                    appendLine("untuk libppsspp_jni.so (\${status.coreVersion}) + assets/ppsspp/ (\${status.deviceAbi}).")
                 }
                 textSize = 13f
                 setTextColor(Color.parseColor("#CBD5E1"))
@@ -4419,6 +4431,7 @@ build_abi() {
 ARM64_STATUS="SKIPPED"
 ARMV7_STATUS="SKIPPED"
 UNSUPPORTED_ABIS_JSON="[]"
+REQUIRE_ARM64="\${REQUIRE_ARM64:-0}"
 
 if [ "\$TARGET_ABI" = "all" ] || [ "\$TARGET_ABI" = "arm64-v8a" ]; then
   if build_abi "arm64-v8a"; then
@@ -4426,8 +4439,8 @@ if [ "\$TARGET_ABI" = "all" ] || [ "\$TARGET_ABI" = "arm64-v8a" ]; then
   else
     ARM64_STATUS="UNSUPPORTED"
     rm -f "\$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
-    if [ "\$TARGET_ABI" = "arm64-v8a" ]; then
-      echo "ERROR: Build tunggal arm64-v8a gagal." >&2
+    if [ "\$TARGET_ABI" = "arm64-v8a" ] || [ "\$REQUIRE_ARM64" = "1" ]; then
+      echo "ERROR: Build wajib arm64-v8a libppsspp_jni.so gagal (tidak boleh melanjutkan tanpa PSP Core ARM64)." >&2
       exit 1
     fi
   fi

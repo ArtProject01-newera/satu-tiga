@@ -49,7 +49,8 @@ export interface PersistedSmartSetupState {
 
 export const SMART_SETUP_STORAGE_KEY = 'nexora.runtime.smartSetup.v1';
 
-const REQUIRED_CORE_IDS = ['wine-arm64', 'box64-dynarec', 'mesa-fallback'] as const;
+const REQUIRED_CORE_IDS = ['wine-arm64', 'box64-dynarec'] as const;
+const ARM64_GRAPHICS_BACKEND_IDS = ['mesa-fallback', 'mesa-turnip', 'mesa-turnip-adreno'] as const;
 
 const ERROR_STATES = new Set([
   'ERROR',
@@ -129,7 +130,16 @@ export function resolveSmartSetupAction(input: {
     };
   }
 
-  const allCoreVerified = requiredCoreIds.every((id) => verified.has(id));
+  const componentStates = snap?.componentStates ?? {};
+  const isValidatedState = (id: string) =>
+    componentStates[id]?.status === 'INSTALLED' && componentStates[id]?.validationStatus === 'VALIDATED';
+  const hasArm64GraphicsBackend = ARM64_GRAPHICS_BACKEND_IDS.some(
+    (id) => verified.has(id) || isValidatedState(id)
+  );
+  const allCoreVerified = isArmv7
+    ? requiredCoreIds.every((id) => verified.has(id) || isValidatedState(id))
+    : requiredCoreIds.every((id) => verified.has(id) || isValidatedState(id)) &&
+      hasArm64GraphicsBackend;
   const translatorValidated = isArmv7 ? true : input.box64Status === 'VALIDATED';
 
   // 3) All components installed, configured, AND genuinely validated (never in Web Preview!)
@@ -301,11 +311,11 @@ export function buildManagedRuntimeComponents(input: {
       name: 'DXVK',
       roleLabel: 'Direct3D 9/10/11 → Vulkan',
       version: extractComponentVersionFromLogs(snap, 'dxvk-vulkan'),
-      architecture: 'arm64-v8a / PE64 DLL',
+      architecture: 'arm64-v8a / x64+x32-pe-dll',
       license: 'zlib',
       installStatus: statusFor('dxvk-vulkan'),
       validationStatus: validationForNative('dxvk-vulkan'),
-      sourceNote: 'Membutuhkan driver Vulkan yang kompatibel pada perangkat Android ARM64.',
+      sourceNote: 'Opsional (D3D9/10/11→Vulkan). Membutuhkan driver Vulkan yang kompatibel pada perangkat Android ARM64.',
       canDownloadIndividually: true,
       componentIdForBridge: 'dxvk-vulkan',
     },

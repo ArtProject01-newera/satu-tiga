@@ -20,7 +20,7 @@ jobs:
   build-android-dual-abi:
     name: Build Debug & Release APKs (arm64-v8a & armeabi-v7a)
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -114,6 +114,12 @@ jobs:
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Resolved layout=$LAYOUT dir=$PROJECT_DIR"
 
+      - name: Install native build dependencies (ninja-build, pkg-config)
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config
+
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -128,6 +134,43 @@ jobs:
       - name: Add Android build-tools to PATH
         shell: bash
         run: echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Cache official PPSSPP source & submodules
+        uses: actions/cache@v4
+        with:
+          path: /tmp/nexora-ppsspp-src
+          key: ppsspp-src-v1.18.1-ndk27.2.12479018
+
+      - name: Build official PPSSPP native core (arm64-v8a & armeabi-v7a)
+        id: build_ppsspp
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          PPSSPP_WORK_DIR: /tmp/nexora-ppsspp-src
+          PPSSPP_REPORT_DIR: ${{ github.workspace }}/ci-artifacts/reports
+          REQUIRE_ARM64: "1"
+        run: |
+          set -euo pipefail
+          chmod +x "$PROJECT_DIR/scripts/build_ppsspp_android.sh"
+          bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "v1.18.1" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/ppsspp-cmake-build.log"
+          MANIFEST="$GITHUB_WORKSPACE/ci-artifacts/reports/ppsspp-build-manifest.json"
+          test -s "$MANIFEST"
+          ARM64_STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("arm64Status","UNSUPPORTED"))' "$MANIFEST")"
+          ARMV7_STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("armv7Status","UNSUPPORTED"))' "$MANIFEST")"
+          echo "arm64_status=$ARM64_STATUS" >> "$GITHUB_OUTPUT"
+          echo "armv7_status=$ARMV7_STATUS" >> "$GITHUB_OUTPUT"
+          echo "PPSSPP ABI Build Status: arm64-v8a=$ARM64_STATUS armeabi-v7a=$ARMV7_STATUS"
+          if [ "$ARM64_STATUS" != "BUILT" ]; then
+            echo "ERROR: arm64-v8a libppsspp_jni.so wajib berhasil dikompilasi!" >&2
+            exit 1
+          fi
+          test -s "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
+          if [ "$ARMV7_STATUS" = "BUILT" ]; then
+            test -s "$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
+          fi
+          for REQ_ASSET in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+            test -s "$PROJECT_DIR/app/src/main/assets/ppsspp/$REQ_ASSET"
+          done
 
       - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v5
@@ -222,11 +265,14 @@ jobs:
         id: build_debug
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           set -euo pipefail
           LOG_FILE="$GITHUB_WORKSPACE/ci-artifacts/reports/gradle-debug-build.log" "$RUNNER_TEMP/gradle-retry.sh" :app:assembleDebug --stacktrace
           DEBUG_ARM64="app/build/outputs/apk/debug/app-arm64-v8a-debug.apk"
           DEBUG_ARM32="app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk"
+          ARMV7_STATUS="${{ steps.build_ppsspp.outputs.armv7_status }}"
           for f in "$DEBUG_ARM64" "$DEBUG_ARM32"; do
             if [ ! -f "$f" ]; then
               echo "ERROR: Expected Debug APK not found: $f"
@@ -236,8 +282,20 @@ jobs:
           done
           cp "$DEBUG_ARM64" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-ARM64-debug.apk"
           cp "$DEBUG_ARM32" "$GITHUB_WORKSPACE/ci-artifacts/apks/NEXORA-ARMv7-32bit-debug.apk"
-          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM64" false "arm64-v8a" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-arm64-report.txt"
-          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM32" false "armeabi-v7a" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-armv7-report.txt"
+          unzip -Z1 "$DEBUG_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+          for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+            unzip -Z1 "$DEBUG_ARM64" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+          done
+          ARMV7_REQ_PSP="false"
+          if [ "$ARMV7_STATUS" = "BUILT" ]; then
+            ARMV7_REQ_PSP="true"
+            unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+            for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+              unzip -Z1 "$DEBUG_ARM32" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+            done
+          fi
+          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM64" false "arm64-v8a" true 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-arm64-report.txt"
+          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM32" false "armeabi-v7a" "$ARMV7_REQ_PSP" 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-armv7-report.txt"
           PKG_ARM64=$(aapt2 dump badging "$DEBUG_ARM64" | grep -m1 -oE "package: name='[^']+'" | cut -d"'" -f2)
           PKG_ARM32=$(aapt2 dump badging "$DEBUG_ARM32" | grep -m1 -oE "package: name='[^']+'" | cut -d"'" -f2)
           echo "Debug applicationId parity: arm64=$PKG_ARM64 armv7=$PKG_ARM32" | tee -a "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-debug-parity.txt"
@@ -308,6 +366,8 @@ jobs:
         if: steps.keystore.outputs.signed == 'true' && steps.build_release.outcome == 'success'
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           set -euo pipefail
           REL_ARM64="${{ steps.build_release.outputs.rel_arm64 }}"
@@ -371,7 +431,11 @@ jobs:
               echo "WARNING: No published release with manifest.json found; continuing APK verification."
             fi
             echo ""
-            bash scripts/verify_apk_arm64.sh "$REL_ARM64" "$VERIFY_SIG" "arm64-v8a"
+            unzip -Z1 "$REL_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+            for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+              unzip -Z1 "$REL_ARM64" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+            done
+            bash scripts/verify_apk_arm64.sh "$REL_ARM64" "$VERIFY_SIG" "arm64-v8a" true
           } 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-arm64-report.txt"
           (cd "$GITHUB_WORKSPACE/ci-artifacts/apks" && sha256sum NEXORA-ARM64.apk > "$GITHUB_WORKSPACE/ci-artifacts/reports/SHA256-ARM64.txt")
 
@@ -380,10 +444,14 @@ jobs:
         if: steps.keystore.outputs.signed == 'true' && steps.build_release.outcome == 'success'
         shell: bash
         working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           set -euo pipefail
           REL_ARM32="${{ steps.build_release.outputs.rel_arm32 }}"
           VERIFY_SIG="${{ steps.build_release.outputs.verify_sig }}"
+          ARMV7_STATUS="${{ steps.build_ppsspp.outputs.armv7_status }}"
+          ARMV7_REQ_PSP="false"
           if [ ! -f "$REL_ARM32" ]; then
             echo "ERROR: Expected ARMv7 32-bit Release APK not found: $REL_ARM32"
             exit 1
@@ -396,7 +464,14 @@ jobs:
             echo "=== ARMv7 runtime availability check ==="
             echo "NOTE: Box86 + Wine 32-bit Bionic runtime must be built via build-runtime.yml (include_armv7=true) and device-tested before claiming Wine ARMv7 works."
             echo ""
-            bash scripts/verify_apk_arm64.sh "$REL_ARM32" "$VERIFY_SIG" "armeabi-v7a"
+            if [ "$ARMV7_STATUS" = "BUILT" ]; then
+              ARMV7_REQ_PSP="true"
+              unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+              for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+                unzip -Z1 "$REL_ARM32" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+              done
+            fi
+            bash scripts/verify_apk_arm64.sh "$REL_ARM32" "$VERIFY_SIG" "armeabi-v7a" "$ARMV7_REQ_PSP"
           } 2>&1 | tee "$GITHUB_WORKSPACE/ci-artifacts/reports/abi-release-armv7-report.txt"
           (cd "$GITHUB_WORKSPACE/ci-artifacts/apks" && sha256sum NEXORA-ARMv7-32bit.apk > "$GITHUB_WORKSPACE/ci-artifacts/reports/SHA256-ARMv7-32bit.txt")
           REL_ARM64="${{ steps.build_release.outputs.rel_arm64 }}"
@@ -434,6 +509,9 @@ jobs:
             echo "Gradle command: ${{ steps.gradle_cmd.outputs.cmd || 'unknown' }}"
             echo "Target ABIs: arm64-v8a, armeabi-v7a"
             echo "minSdk: 29 (Android 10+)"
+            echo "PPSSPP core build outcome: ${{ steps.build_ppsspp.outcome }}"
+            echo "PPSSPP ARM64 (arm64-v8a) status: ${{ steps.build_ppsspp.outputs.arm64_status || 'UNSUPPORTED' }}"
+            echo "PPSSPP ARMv7 (armeabi-v7a) status: ${{ steps.build_ppsspp.outputs.armv7_status || 'UNSUPPORTED' }}"
             echo "Unit tests outcome: ${{ steps.unit_tests.outcome }}"
             echo "Debug build outcome: ${{ steps.build_debug.outcome }}"
             echo "Release build outcome: ${{ steps.build_release.outcome }}"

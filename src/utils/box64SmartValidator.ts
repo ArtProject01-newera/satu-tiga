@@ -740,14 +740,19 @@ export function evaluateBox64Validation(
       repairable: false,
       durationMs: 0,
     });
-  } else if (failedIds.includes('wine-arm64') || failedIds.includes('mesa-fallback')) {
+  } else if (
+    failedIds.includes('wine-arm64') ||
+    failedIds.includes('mesa-fallback') ||
+    failedIds.includes('mesa-turnip') ||
+    failedIds.includes('mesa-turnip-adreno')
+  ) {
     priorChecks.push({
       id: 'runtime_dependency',
       label: 'Runtime Dependency Check',
       labelEn: 'Runtime Dependency Check',
       required: true,
       state: 'FAIL',
-      detail: 'Dependency inti (wine-arm64 / mesa-fallback) dilaporkan gagal verifikasi.',
+      detail: 'Dependency inti (wine-arm64 / mesa-fallback / mesa-turnip-adreno) dilaporkan gagal verifikasi.',
       cause: 'Salah satu library runtime rusak atau hilang.',
       remediation: 'Klik Repair Runtime atau Reinstall Components.',
       repairable: false,
@@ -757,7 +762,7 @@ export function evaluateBox64Validation(
   } else {
     const absent: string[] = [];
     if (!hasWineVerified) absent.push('wine-arm64');
-    if (!hasMesaVerified) absent.push('mesa-fallback/mesa-turnip');
+    if (!hasMesaVerified) absent.push('mesa-fallback/mesa-turnip/mesa-turnip-adreno');
     priorChecks.push({
       id: 'runtime_dependency',
       label: 'Runtime Dependency Check',

@@ -247,6 +247,8 @@ export function PsHubDiagnosticsPanel({
               {!isNativeBridgeAvailable && (
                 <span className="text-amber-200 font-semibold">
                   Mode Web Preview terdeteksi — bridge JNI Android hanya aktif di APK hasil workflow{' '}
+                  <code className="font-mono">nexora-debug-ota.yml</code>,{' '}
+                  <code className="font-mono">nexora-android-build.yml</code>, atau{' '}
                   <code className="font-mono">nexora-psp-build.yml</code>.
                 </span>
               )}
@@ -683,6 +685,8 @@ export function PsHubDiagnosticsPanel({
             <div className="text-[11px] text-slate-300">
               Jalankan <span className="font-semibold text-white">Scan PPSSPP Files</span> atau{' '}
               <span className="font-semibold text-white">Restart PSP Core</span> pada APK Android hasil{' '}
+              <code className="font-mono text-sky-200">nexora-debug-ota.yml</code>,{' '}
+              <code className="font-mono text-sky-200">nexora-android-build.yml</code>, atau{' '}
               <code className="font-mono text-sky-200">nexora-psp-build.yml</code> untuk menampilkan hasil startup 6-tahap lengkap.
             </div>
           )}

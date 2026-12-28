@@ -718,7 +718,7 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
       note:
         name === 'ui_atlas.zim'
           ? 'Belum tersedia (PPSSPP v1.18.1 resmi memakai ui_atlas.zim, bukan ui_atlas.zip).'
-          : 'Belum tersedia pada mode ini. Jalankan APK dari workflow nexora-psp-build.yml.',
+          : 'Belum tersedia pada mode ini. Jalankan APK dari workflow nexora-debug-ota.yml, nexora-android-build.yml, atau nexora-psp-build.yml.',
     })),
     storageWritable: false,
     freeStorageMb: null,
@@ -1236,7 +1236,7 @@ export function evaluatePspNinePointDiagnostics(
       detail: status.nativeLibLoaded
         ? `libppsspp_jni.so dimuat (${status.loadedAbi ?? status.deviceAbi ?? 'ARM'})`
         : !isNativeBridgeAvailable
-          ? 'Web Preview — libppsspp_jni.so hanya ada di APK hasil nexora-psp-build.yml'
+          ? 'Web Preview — libppsspp_jni.so hanya ada di APK hasil nexora-debug-ota.yml, nexora-android-build.yml, atau nexora-psp-build.yml'
           : status.technicalError ?? 'libppsspp_jni.so tidak ditemukan di APK',
     },
     {
@@ -1335,7 +1335,7 @@ export function evaluatePspNinePointDiagnostics(
         : launchTestStatus === 'PASS'
           ? 'Self-test peluncuran emulator berhasil'
           : !isNativeBridgeAvailable
-            ? 'Uji peluncuran emulator membutuhkan APK hasil nexora-psp-build.yml'
+            ? 'Uji peluncuran emulator membutuhkan APK hasil nexora-debug-ota.yml, nexora-android-build.yml, atau nexora-psp-build.yml'
             : 'Jalankan Validate Core untuk menguji kesiapan peluncuran',
     },
   ];
@@ -1519,13 +1519,13 @@ export function evaluatePspCoreSummaryMatrix(
 export function getPspCoreRemediationHint(errorCode: PspCoreErrorCode): string {
   switch (errorCode) {
     case 'library_missing':
-      return 'APK saat ini belum memuat libppsspp_jni.so. Bangun dan pasang APK dari workflow GitHub Actions "nexora-psp-build.yml" (bukan nexora-debug-ota.yml atau nexora-android-build.yml).';
+      return 'APK saat ini belum memuat libppsspp_jni.so. Bangun ulang dan pasang APK dari workflow GitHub Actions "nexora-debug-ota.yml", "nexora-android-build.yml", atau "nexora-psp-build.yml" (yang mengintegrasikan PPSSPP v1.18.1 untuk ARM64).';
     case 'abi_mismatch':
       return 'Arsitektur CPU perangkat tidak cocok dengan library native di APK. Pasang NEXORA-PSP-ARM64.apk untuk perangkat 64-bit atau NEXORA-PSP-ARMv7-32bit.apk untuk perangkat 32-bit.';
     case 'jni_failed':
       return 'Simbol JNI_OnLoad / NativeApp_* atau class org.ppsspp.ppsspp.NativeApp gagal diverifikasi. Periksa log build CMake/NDK dan pastikan libppsspp_jni.so tidak corrupt.';
     case 'assets_missing':
-      return 'Assets resmi PPSSPP (LICENSE.TXT, ppge_atlas.zim, ui_atlas.zim, compat.ini, nexora_ppsspp_manifest.json) tidak lengkap di APK. Bangun ulang via "nexora-psp-build.yml".';
+      return 'Assets resmi PPSSPP (LICENSE.TXT, ppge_atlas.zim, ui_atlas.zim, compat.ini, nexora_ppsspp_manifest.json) tidak lengkap di APK. Bangun ulang via "nexora-debug-ota.yml", "nexora-android-build.yml", atau "nexora-psp-build.yml".';
     case 'assets_extract_failed':
       return 'Assets ada di APK tetapi gagal diekstrak ke penyimpanan internal. Periksa ruang penyimpanan kosong lalu tekan "Repair Missing Files".';
     case 'renderer_unavailable':

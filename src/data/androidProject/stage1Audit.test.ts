@@ -2469,9 +2469,44 @@ test('Stage 23: NEXORA Integrated PSP Emulator native bridge, config, save manag
   assert.ok(diskWf.includes('id: native_checks'));
   assert.ok(diskWf.includes('GITHUB_STEP_SUMMARY'));
   assert.ok(!diskWf.includes('continue-on-error'), 'nexora-psp-build.yml must never hide errors with continue-on-error');
-  for (const requiredAsset of ['ppge_atlas.zim', 'ui_atlas.zim', 'compat.ini', 'nexora_ppsspp_manifest.json']) {
+  for (const requiredAsset of ['LICENSE.TXT', 'ppge_atlas.zim', 'ui_atlas.zim', 'compat.ini', 'nexora_ppsspp_manifest.json']) {
     assert.ok(diskWf.includes(requiredAsset), `nexora-psp-build.yml must verify ${requiredAsset} inside APKs`);
   }
+  assert.ok(diskWf.includes('REQUIRE_ARM64: "1"'), 'nexora-psp-build.yml must enforce REQUIRE_ARM64=1');
+
+  for (const mainWfPath of ['.github/workflows/nexora-debug-ota.yml', '.github/workflows/nexora-android-build.yml']) {
+    const mainDiskWf = fs.readFileSync(mainWfPath, 'utf8');
+    const mainEmbeddedWf = findSourceFileByPath(mainWfPath);
+    assert.ok(mainEmbeddedWf, `${mainWfPath} must be registered in buildAndCiFiles.ts`);
+    assert.equal(mainEmbeddedWf!.content, mainDiskWf, `${mainWfPath} must stay byte-for-byte synced with buildAndCiFiles.ts`);
+    assert.ok(mainDiskWf.includes('build_ppsspp_android.sh'), `${mainWfPath} must build official PPSSPP native core`);
+    assert.ok(mainDiskWf.includes('REQUIRE_ARM64: "1"'), `${mainWfPath} must enforce REQUIRE_ARM64=1`);
+    assert.ok(mainDiskWf.includes('libppsspp_jni.so'), `${mainWfPath} must verify libppsspp_jni.so`);
+    for (const requiredAsset of ['LICENSE.TXT', 'ppge_atlas.zim', 'ui_atlas.zim', 'compat.ini', 'nexora_ppsspp_manifest.json']) {
+      assert.ok(mainDiskWf.includes(requiredAsset), `${mainWfPath} must verify ${requiredAsset} inside APKs`);
+    }
+    const clearAssetsIdx = mainDiskWf.indexOf('rm -rf "$PROJECT_DIR/app/src/main/assets"');
+    const buildPpssppIdx = mainDiskWf.indexOf('build_ppsspp_android.sh');
+    assert.ok(
+      clearAssetsIdx !== -1 && buildPpssppIdx > clearAssetsIdx,
+      `${mainWfPath} must run build_ppsspp_android.sh AFTER clearing/populating app/src/main/assets`
+    );
+    assert.ok(
+      /verify_apk_arm64\.sh[^\n]*"arm64-v8a"\s+"?true"?/.test(mainDiskWf),
+      `${mainWfPath} must invoke verify_apk_arm64.sh with REQUIRE_PSP_CORE=true for arm64-v8a`
+    );
+  }
+
+  const verifyScript = findSourceFileByPath('scripts/verify_apk_arm64.sh')!;
+  for (const requiredAsset of ['LICENSE.TXT', 'ppge_atlas.zim', 'ui_atlas.zim', 'compat.ini', 'nexora_ppsspp_manifest.json']) {
+    assert.ok(verifyScript.content.includes(requiredAsset), `verify_apk_arm64.sh must check ${requiredAsset}`);
+  }
+  assert.ok(verifyScript.content.includes('102400'), 'verify_apk_arm64.sh must reject dummy libppsspp_jni.so < 100KB');
+  assert.ok(verifyScript.content.includes('JNI_OnLoad'), 'verify_apk_arm64.sh must check JNI_OnLoad symbol');
+  assert.ok(
+    verifyScript.content.includes('Java_org_ppsspp_ppsspp_NativeApp_init'),
+    'verify_apk_arm64.sh must check Java_org_ppsspp_ppsspp_NativeApp_init symbol'
+  );
 
   const assetsMgr = findSourceFileByPath('core/system/src/main/java/com/nexora/system/pshub/PspAssetsManager.kt');
   assert.ok(assetsMgr, 'Missing PspAssetsManager.kt');
@@ -2490,6 +2525,7 @@ test('Stage 23: NEXORA Integrated PSP Emulator native bridge, config, save manag
   const buildScript = findSourceFileByPath('scripts/build_ppsspp_android.sh')!;
   assert.ok(buildScript.content.includes('-DANDROID_STL=c++_static'));
   assert.ok(buildScript.content.includes('nexora_ppsspp_manifest.json'));
+  assert.ok(buildScript.content.includes('REQUIRE_ARM64='));
 
   const hubUi = fs.readFileSync('src/components/apps/PlaystationHubApp.tsx', 'utf8');
   for (const token of [

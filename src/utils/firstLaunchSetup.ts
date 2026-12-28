@@ -3,6 +3,7 @@ import type {
   NativeRuntimeSnapshot,
 } from './applicationLaunchManager';
 import { BUILT_IN_ENGINE_COMPONENTS, type BuiltInEngineComponent } from './builtInRuntimeCatalog';
+import { getComponentAliases } from './dynamicRuntimeManifest';
 
 export type DeviceCompatibilityState = 'DEVICE_SUPPORTED' | 'DEVICE_UNSUPPORTED';
 
@@ -632,6 +633,7 @@ export function categorizeSetupError(
     lower.includes('wine-arm32') ||
     lower.includes('box86-dynarec') ||
     lower.includes('mesa-turnip-adreno') ||
+    lower.includes('mesa-turnip') ||
     lower.includes('mesa-fallback') ||
     lower.includes('dxvk-vulkan') ||
     lower.includes('belum dirilis') ||
@@ -767,11 +769,12 @@ export function buildSetupComponentRows(params: {
     BUILT_IN_ENGINE_COMPONENTS.find((c) => c.id === id);
 
   const toRow = (id: string, displayName: string, noteOverride?: string, requiredOverride?: boolean): SetupComponentRow => {
-    const spec = findSpec(id);
-    const remote = manifestMap.get(id);
-    const isVerified = verified.has(id);
-    const isFailed = failed.has(id);
-    const isActive = params.activeComponentId === id;
+    const candidateIds = [id, ...getComponentAliases(id)];
+    const spec = candidateIds.map((cid) => findSpec(cid)).find((s) => Boolean(s));
+    const remote = candidateIds.map((cid) => manifestMap.get(cid)).find((r) => Boolean(r));
+    const isVerified = candidateIds.some((cid) => verified.has(cid));
+    const isFailed = candidateIds.some((cid) => failed.has(cid));
+    const isActive = Boolean(params.activeComponentId && candidateIds.includes(params.activeComponentId));
     const hasArtifact = Boolean(remote?.downloadUrl || spec?.releaseArtifactUrl || spec?.bundledInBuild);
 
     return {
@@ -856,7 +859,7 @@ export function buildSetupComponentRows(params: {
   return [
     toRow('wine-arm64', 'Wine Runtime'),
     toRow('box64-dynarec', 'Box64 Runtime'),
-    toRow('mesa-turnip-adreno', 'Mesa Graphics Driver', 'Mesa/Turnip hanya aktif jika GPU Adreno kompatibel'),
+    toRow('mesa-turnip-adreno', 'Mesa Graphics Driver', 'Mesa/Turnip (alias mesa-turnip) hanya aktif jika GPU Adreno kompatibel'),
     toRow(
       'dxvk-vulkan',
       'DXVK (jika didukung)',

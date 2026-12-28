@@ -325,9 +325,9 @@ object RuntimeCatalog {
                 val isArmv7Entry = rootArch.equals("armeabi-v7a", ignoreCase = true) ||
                     abi.equals("armeabi-v7a", ignoreCase = true)
                 val defaultRequired = if (isArmv7Entry) {
-                    id in setOf("wine-arm32", "mesa-fallback-armv7")
+                    id in setOf("wine-arm32")
                 } else {
-                    id in setOf("wine-arm64", "box64-dynarec", "mesa-turnip-adreno")
+                    id in setOf("wine-arm64", "box64-dynarec")
                 }
                 add(
                     RuntimeComponentSpec(
@@ -566,7 +566,8 @@ class BuiltInRuntimeRepository(
                     !comp.id.contains("box64", ignoreCase = true) &&
                     !comp.id.contains("wine-arm64", ignoreCase = true)
             } else {
-                comp.androidAbi.equals("arm64-v8a", ignoreCase = true)
+                comp.androidAbi.equals("arm64-v8a", ignoreCase = true) ||
+                    comp.androidAbi.equals("x64+x32-pe-dll", ignoreCase = true)
             }
         }.orEmpty()
         return if (filtered.isNotEmpty() && filtered.any { it.required }) {
@@ -594,7 +595,8 @@ class BuiltInRuntimeRepository(
                         !comp.id.contains("box64", ignoreCase = true) &&
                         !comp.id.contains("wine-arm64", ignoreCase = true)
                 } else {
-                    comp.androidAbi.equals("arm64-v8a", ignoreCase = true)
+                    comp.androidAbi.equals("arm64-v8a", ignoreCase = true) ||
+                        comp.androidAbi.equals("x64+x32-pe-dll", ignoreCase = true)
                 }
             }
             if (matching.isNotEmpty()) {
@@ -3085,15 +3087,29 @@ class RuntimeBootstrapper(
         val missingSet = missingIds.toSet()
         val records = linkedMapOf<String, PersistedComponentRecord>()
         for (comp in components) {
-            val dir = repository.componentDir(comp.id)
-            val marker = repository.readInstalledMarker(comp.id)
+            val aliases = when (comp.id) {
+                "mesa-turnip" -> listOf("mesa-turnip", "mesa-turnip-adreno")
+                "mesa-turnip-adreno" -> listOf("mesa-turnip-adreno", "mesa-turnip")
+                else -> listOf(comp.id)
+            }
+            val resolvedId = aliases.firstOrNull { cid ->
+                verifiedSet.contains(cid) ||
+                    failedSet.contains(cid) ||
+                    repository.readInstalledMarker(cid) != null ||
+                    repository.componentDir(cid).let { it.exists() && it.isDirectory }
+            } ?: comp.id
+            val dir = repository.componentDir(resolvedId)
+            val marker = repository.readInstalledMarker(resolvedId)
             val exists = dir.exists() && dir.isDirectory
-            val isVerified = verifiedSet.contains(comp.id)
-            val isFailed = failedSet.contains(comp.id)
-            val isMissing = missingSet.contains(comp.id)
+            val isVerified = aliases.any { verifiedSet.contains(it) }
+            val isFailed = aliases.any { failedSet.contains(it) }
+            val isMissing = aliases.all { missingSet.contains(it) || !verifiedSet.contains(it) } &&
+                missingSet.contains(comp.id)
+            val isSystemBackend = comp.id == "mesa-fallback" || comp.id == "mesa-fallback-armv7"
             val status = when {
                 isVerified -> "INSTALLED"
                 isFailed -> "ERROR"
+                isSystemBackend -> "SYSTEM"
                 isMissing -> "NOT_INSTALLED"
                 exists && marker != null -> "INSTALLED"
                 else -> "NOT_INSTALLED"
@@ -3101,6 +3117,7 @@ class RuntimeBootstrapper(
             val validationStatus = when {
                 isVerified -> "VALIDATED"
                 isFailed -> "INVALID"
+                isSystemBackend -> "SYSTEM"
                 isMissing -> "INVALID"
                 exists && marker != null -> "NEEDS_VALIDATION"
                 else -> "NEEDS_VALIDATION"
@@ -3558,7 +3575,12 @@ class RuntimeBootstrapper(
                 catalogComponents = localCatalog.components,
             )
         }
-        val targetSpec = localCatalog.components.firstOrNull { it.id == componentId }
+        val repairAliases = when (componentId) {
+            "mesa-turnip" -> setOf("mesa-turnip", "mesa-turnip-adreno")
+            "mesa-turnip-adreno" -> setOf("mesa-turnip-adreno", "mesa-turnip")
+            else -> setOf(componentId)
+        }
+        val targetSpec = localCatalog.components.firstOrNull { it.id in repairAliases }
             ?: return emit(
                 state = BuiltInEngineState.RUNTIME_MISSING,
                 step = 6,
