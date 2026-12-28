@@ -699,70 +699,141 @@
 /* NEXORA Initial Setup Premium Windows 11 Glassmorphism Tokens */
 .nexora-setup-frame {
   background: linear-gradient(
-    140deg,
-    rgba(56, 189, 248, 0.55) 0%,
-    rgba(99, 102, 241, 0.42) 48%,
-    rgba(168, 85, 247, 0.58) 100%
+    135deg,
+    rgba(34, 211, 238, 0.72) 0%,
+    rgba(59, 130, 246, 0.56) 45%,
+    rgba(168, 85, 247, 0.75) 100%
   );
   box-shadow:
-    0 32px 84px rgba(2, 6, 23, 0.78),
-    0 0 42px rgba(59, 130, 246, 0.18),
-    0 0 64px rgba(139, 92, 246, 0.12);
+    0 32px 90px rgba(2, 6, 23, 0.85),
+    0 0 46px rgba(34, 211, 238, 0.18),
+    0 0 72px rgba(139, 92, 246, 0.16);
 }
 
 .nexora-setup-surface {
   background:
-    radial-gradient(62% 42% at 18% 0%, rgba(56, 189, 248, 0.14), transparent 62%),
-    radial-gradient(54% 38% at 92% 4%, rgba(139, 92, 246, 0.18), transparent 60%),
-    radial-gradient(48% 36% at 50% 100%, rgba(37, 99, 235, 0.1), transparent 68%),
-    linear-gradient(155deg, rgba(6, 11, 32, 0.94) 0%, rgba(9, 15, 42, 0.96) 55%, rgba(10, 13, 38, 0.97) 100%);
-  backdrop-filter: blur(16px) saturate(135%);
-  -webkit-backdrop-filter: blur(16px) saturate(135%);
+    radial-gradient(58% 42% at 62% 2%, rgba(37, 99, 235, 0.2), transparent 64%),
+    radial-gradient(48% 36% at 96% 6%, rgba(168, 85, 247, 0.22), transparent 62%),
+    radial-gradient(42% 38% at 10% 96%, rgba(14, 165, 233, 0.14), transparent 65%),
+    linear-gradient(155deg, rgba(4, 9, 28, 0.96) 0%, rgba(6, 13, 38, 0.97) 52%, rgba(8, 10, 34, 0.98) 100%);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
 }
 
 .nexora-setup-sidebar {
-  background: linear-gradient(180deg, rgba(10, 18, 48, 0.78) 0%, rgba(7, 13, 36, 0.88) 100%);
-  border-color: rgba(129, 140, 248, 0.18);
+  background: linear-gradient(180deg, rgba(7, 14, 42, 0.86) 0%, rgba(5, 10, 30, 0.92) 100%);
+  border-color: rgba(125, 211, 252, 0.16);
 }
 
 .nexora-setup-panel {
-  background: linear-gradient(155deg, rgba(14, 24, 60, 0.68) 0%, rgba(9, 16, 44, 0.78) 100%);
-  border: 1px solid rgba(129, 140, 248, 0.22);
+  background: linear-gradient(160deg, rgba(12, 22, 58, 0.72) 0%, rgba(8, 14, 40, 0.82) 100%);
+  border: 1px solid rgba(129, 140, 248, 0.24);
   box-shadow:
-    0 12px 30px rgba(2, 6, 23, 0.36),
-    inset 0 1px 0 rgba(191, 219, 254, 0.1);
+    0 12px 32px rgba(2, 6, 23, 0.42),
+    inset 0 1px 0 rgba(191, 219, 254, 0.12);
+}
+
+.nexora-setup-detection-card {
+  background:
+    radial-gradient(42% 72% at 14% 55%, rgba(34, 211, 238, 0.16), transparent 68%),
+    radial-gradient(38% 68% at 88% 50%, rgba(16, 185, 129, 0.08), transparent 70%),
+    linear-gradient(155deg, rgba(9, 20, 56, 0.86) 0%, rgba(8, 15, 44, 0.9) 55%, rgba(11, 14, 44, 0.92) 100%);
+  border: 1.5px solid transparent;
+  background-clip: padding-box;
+  position: relative;
+  box-shadow:
+    0 18px 44px rgba(2, 6, 23, 0.56),
+    0 0 28px rgba(34, 211, 238, 0.2),
+    inset 0 1px 0 rgba(186, 230, 253, 0.2);
+}
+
+.nexora-setup-detection-card::before {
+  content: '';
+  position: absolute;
+  inset: -1.5px;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: linear-gradient(125deg, #22d3ee 0%, #3b82f6 42%, #8b5cf6 76%, #38bdf8 100%);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+.nexora-setup-compat-ok {
+  background:
+    radial-gradient(60% 55% at 50% 25%, rgba(16, 185, 129, 0.22), transparent 70%),
+    linear-gradient(180deg, rgba(8, 30, 42, 0.78) 0%, rgba(6, 20, 38, 0.88) 100%);
+  border: 1px solid rgba(52, 211, 153, 0.34);
+  box-shadow: inset 0 1px 0 rgba(167, 243, 208, 0.14);
+}
+
+.nexora-setup-compat-warn {
+  background:
+    radial-gradient(60% 55% at 50% 25%, rgba(245, 158, 11, 0.2), transparent 70%),
+    linear-gradient(180deg, rgba(36, 24, 20, 0.78) 0%, rgba(20, 16, 36, 0.88) 100%);
+  border: 1px solid rgba(251, 191, 36, 0.36);
+  box-shadow: inset 0 1px 0 rgba(253, 230, 138, 0.14);
+}
+
+.nexora-setup-compat-err {
+  background:
+    radial-gradient(60% 55% at 50% 25%, rgba(244, 63, 94, 0.2), transparent 70%),
+    linear-gradient(180deg, rgba(40, 16, 34, 0.78) 0%, rgba(20, 12, 34, 0.88) 100%);
+  border: 1px solid rgba(251, 113, 133, 0.36);
+  box-shadow: inset 0 1px 0 rgba(254, 205, 211, 0.14);
+}
+
+.nexora-setup-brand-card {
+  background:
+    radial-gradient(95% 90% at 22% 105%, rgba(56, 189, 248, 0.42), transparent 64%),
+    radial-gradient(90% 85% at 82% 105%, rgba(168, 85, 247, 0.48), transparent 64%),
+    linear-gradient(180deg, rgba(12, 22, 58, 0.86) 0%, rgba(10, 14, 42, 0.94) 100%);
+  border: 1px solid rgba(139, 92, 246, 0.36);
+  box-shadow:
+    0 12px 28px rgba(2, 6, 23, 0.45),
+    0 0 24px rgba(124, 58, 237, 0.18),
+    inset 0 1px 0 rgba(191, 219, 254, 0.16);
+}
+
+.nexora-setup-title-grad {
+  background: linear-gradient(90deg, #22d3ee 0%, #38bdf8 40%, #818cf8 76%, #c084fc 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 .nexora-setup-tile {
-  background: linear-gradient(155deg, rgba(18, 30, 72, 0.72) 0%, rgba(11, 20, 52, 0.82) 100%);
+  background: linear-gradient(155deg, rgba(16, 28, 68, 0.72) 0%, rgba(10, 18, 48, 0.82) 100%);
   border: 1px solid rgba(125, 211, 252, 0.18);
   transition: border-color 160ms ease, background-color 160ms ease;
 }
 
 .nexora-setup-tile:hover {
-  border-color: rgba(125, 211, 252, 0.34);
+  border-color: rgba(125, 211, 252, 0.36);
 }
 
 .nexora-setup-nav-active {
-  background: linear-gradient(110deg, #2563eb 0%, #4f46e5 52%, #7c3aed 100%);
-  border: 1px solid rgba(196, 181, 253, 0.42);
+  background: linear-gradient(100deg, #06b6d4 0%, #2563eb 42%, #7c3aed 82%, #a855f7 100%);
+  border: 1px solid rgba(186, 230, 253, 0.48);
   box-shadow:
-    0 8px 22px rgba(79, 70, 229, 0.42),
-    inset 0 1px 0 rgba(255, 255, 255, 0.26);
+    0 8px 24px rgba(59, 130, 246, 0.42),
+    0 0 18px rgba(139, 92, 246, 0.3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
 .nexora-setup-cta {
-  background: linear-gradient(105deg, #06b6d4 0%, #2563eb 42%, #7c3aed 88%, #a855f7 100%);
-  border: 1px solid rgba(196, 181, 253, 0.5);
+  background: linear-gradient(95deg, #06b6d4 0%, #2563eb 42%, #7c3aed 80%, #a855f7 100%);
+  border: 1px solid rgba(196, 181, 253, 0.56);
   box-shadow:
-    0 10px 28px rgba(79, 70, 229, 0.48),
-    0 0 20px rgba(56, 189, 248, 0.22),
-    inset 0 1px 0 rgba(255, 255, 255, 0.32);
+    0 10px 30px rgba(79, 70, 229, 0.52),
+    0 0 22px rgba(34, 211, 238, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.36);
   transition: filter 160ms ease, transform 160ms ease;
 }
 
 .nexora-setup-cta:hover:not(:disabled) {
-  filter: brightness(1.09);
+  filter: brightness(1.1);
 }
 
 .nexora-setup-cta:active:not(:disabled) {
@@ -770,15 +841,35 @@
 }
 
 .nexora-setup-secondary {
-  background: rgba(17, 29, 68, 0.72);
-  border: 1px solid rgba(129, 140, 248, 0.28);
-  box-shadow: inset 0 1px 0 rgba(191, 219, 254, 0.1);
-  transition: background-color 160ms ease, border-color 160ms ease;
+  background: linear-gradient(180deg, rgba(16, 28, 66, 0.8) 0%, rgba(10, 18, 46, 0.88) 100%);
+  border: 1px solid rgba(125, 211, 252, 0.32);
+  box-shadow: inset 0 1px 0 rgba(191, 219, 254, 0.14);
+  transition: background-color 160ms ease, border-color 160ms ease, filter 160ms ease;
 }
 
 .nexora-setup-secondary:hover:not(:disabled) {
-  background: rgba(29, 44, 96, 0.85);
-  border-color: rgba(125, 211, 252, 0.44);
+  filter: brightness(1.14);
+  border-color: rgba(125, 211, 252, 0.54);
+}
+
+@keyframes nexoraChipFloat {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+.nexora-chip-float {
+  animation: nexoraChipFloat 5s ease-in-out infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nexora-chip-float {
+    animation: none;
+  }
 }
 
 .nexora-power-saver .nexora-setup-surface,
@@ -787,6 +878,7 @@
   -webkit-backdrop-filter: none !important;
   background: #070f2b;
 }
+
 
 /* NEXORA X-GAME — Dark Neon Purple, Electric Blue & Obsidian Black Tokens */
 .nexora-booster-shell {

@@ -1,34 +1,43 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Box,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardCopy,
   Cpu,
   Download,
   FileText,
+  Flag,
+  Gamepad2,
   HardDrive,
   Home,
   Info,
-  Layers,
+  LayoutGrid,
   Loader2,
   Maximize2,
   MemoryStick,
   Minimize2,
   RefreshCw,
+  Rocket,
+  Search,
   Settings,
-  Shield,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
+  Tag,
   Trash2,
+  Wine,
   Wrench,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 const duskRibbonBackdrop = '/src/assets/images/nexora_wallpaper_dusk_1798134628179.jpg';
-import { NexoraLogo } from './NexoraLogo';
 import type {
   NativeRuntimeDeviceReport,
   NativeRuntimeSnapshot,
@@ -40,17 +49,20 @@ import {
 } from '../utils/builtInRuntimeCatalog';
 import {
   buildSetupComponentRows,
+  buildSevenStepSetupProgress,
   categorizeSetupError,
   estimateLowMemoryInstallPlan,
   evaluateArchitectureBreakdown,
   formatDownloadSpeed,
   getSetupStagesForAbi,
   mapNativeStateToFirstLaunchStatus,
+  resolveAutomaticRuntimeProfile,
   saveFirstLaunchMemory,
   type FirstLaunchMemory,
   type FirstLaunchStatus,
   type SetupErrorInfo,
   type SetupStageItem,
+  type SevenStepItem,
 } from '../utils/firstLaunchSetup';
 import { probeBrowserGpu } from '../utils/gpuProbe';
 import {
@@ -96,65 +108,67 @@ const SIDEBAR_ITEMS: ReadonlyArray<{
   { id: 'about', label: 'Tentang', icon: Info },
 ];
 
+const NEXORA_APP_FALLBACK_VERSION = '0.2.0-desktop';
+
 const STATUS_BADGE: Record<FirstLaunchStatus, { label: string; cls: string; icon: 'ok' | 'warn' | 'err' | 'busy' }> = {
   NOT_INSTALLED: {
-    label: 'Belum Terpasang',
-    cls: 'bg-sky-500/18 text-sky-100 border-sky-300/35',
+    label: 'Siap Install',
+    cls: 'bg-emerald-500/16 text-emerald-200 border-emerald-400/45 shadow-[0_0_16px_rgba(16,185,129,0.2)]',
     icon: 'ok',
   },
   DEVICE_SUPPORTED: {
-    label: 'DEVICE_SUPPORTED',
-    cls: 'bg-emerald-500/20 text-emerald-100 border-emerald-300/45',
+    label: 'Siap Install',
+    cls: 'bg-emerald-500/18 text-emerald-100 border-emerald-300/45 shadow-[0_0_16px_rgba(16,185,129,0.22)]',
     icon: 'ok',
   },
   DEVICE_UNSUPPORTED: {
-    label: 'DEVICE_UNSUPPORTED',
-    cls: 'bg-rose-500/22 text-rose-100 border-rose-300/45',
+    label: 'Tidak Kompatibel',
+    cls: 'bg-rose-500/20 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
   RUNTIME_MISSING: {
-    label: 'RUNTIME_MISSING',
-    cls: 'bg-amber-500/22 text-amber-100 border-amber-300/45',
+    label: 'Runtime Belum Rilis',
+    cls: 'bg-amber-500/20 text-amber-100 border-amber-400/45',
     icon: 'warn',
   },
   DOWNLOADING: {
-    label: 'DOWNLOADING',
-    cls: 'bg-sky-500/25 text-sky-100 border-sky-300/45',
+    label: 'Mengunduh...',
+    cls: 'bg-cyan-500/20 text-cyan-100 border-cyan-300/50',
     icon: 'busy',
   },
   DOWNLOAD_FAILED: {
-    label: 'DOWNLOAD_FAILED',
-    cls: 'bg-rose-500/24 text-rose-100 border-rose-300/45',
+    label: 'Unduhan Gagal',
+    cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
   INSTALLING: {
-    label: 'INSTALLING',
-    cls: 'bg-indigo-500/25 text-indigo-100 border-indigo-300/45',
+    label: 'Memasang...',
+    cls: 'bg-indigo-500/25 text-indigo-100 border-indigo-300/50',
     icon: 'busy',
   },
   INSTALLATION_FAILED: {
-    label: 'INSTALLATION_FAILED',
-    cls: 'bg-rose-500/24 text-rose-100 border-rose-300/45',
+    label: 'Instalasi Gagal',
+    cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
   VERIFYING: {
-    label: 'VERIFYING',
-    cls: 'bg-violet-500/25 text-violet-100 border-violet-300/45',
+    label: 'Memverifikasi...',
+    cls: 'bg-violet-500/24 text-violet-100 border-violet-300/50',
     icon: 'busy',
   },
   CHECKSUM_FAILED: {
-    label: 'CHECKSUM_FAILED',
-    cls: 'bg-rose-500/24 text-rose-100 border-rose-300/45',
+    label: 'Checksum Gagal',
+    cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
   INSTALLED: {
-    label: 'INSTALLED',
-    cls: 'bg-emerald-500/24 text-emerald-100 border-emerald-300/45',
+    label: 'Terpasang',
+    cls: 'bg-emerald-500/22 text-emerald-100 border-emerald-300/50 shadow-[0_0_16px_rgba(16,185,129,0.28)]',
     icon: 'ok',
   },
   FAILED: {
-    label: 'FAILED',
-    cls: 'bg-rose-500/22 text-rose-100 border-rose-300/45',
+    label: 'Gagal',
+    cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
 };
@@ -164,8 +178,8 @@ function WindowsPaneGlyph({ className = 'w-12 h-12' }: { className?: string }) {
     <svg viewBox="0 0 48 48" fill="none" aria-hidden="true" className={className}>
       <defs>
         <linearGradient id="nexoraWinPaneA" x1="4" y1="6" x2="44" y2="42" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#38bdf8" />
-          <stop offset="55%" stopColor="#2563eb" />
+          <stop offset="0%" stopColor="#22d3ee" />
+          <stop offset="52%" stopColor="#3b82f6" />
           <stop offset="100%" stopColor="#6366f1" />
         </linearGradient>
       </defs>
@@ -174,6 +188,195 @@ function WindowsPaneGlyph({ className = 'w-12 h-12' }: { className?: string }) {
       <path d="M5 25.5H21.5V39.8L5 37.5V25.5Z" fill="url(#nexoraWinPaneA)" />
       <path d="M24.5 25.5H43V42.8L24.5 40.2V25.5Z" fill="url(#nexoraWinPaneA)" />
     </svg>
+  );
+}
+
+function NexoraHeroBadgeIcon({ size = 'hero' }: { size?: 'sidebar' | 'hero' }) {
+  const isSidebar = size === 'sidebar';
+  return (
+    <div
+      aria-hidden="true"
+      className={`relative shrink-0 flex items-center justify-center overflow-hidden ${
+        isSidebar
+          ? 'w-9 h-9 rounded-xl shadow-[0_0_18px_rgba(59,130,246,0.52)] border border-sky-200/45'
+          : 'w-14 h-14 sm:w-[74px] sm:h-[74px] rounded-[20px] shadow-[0_0_32px_rgba(56,189,248,0.45),0_0_52px_rgba(139,92,246,0.34)] border border-sky-200/50'
+      }`}
+      style={{
+        background: 'linear-gradient(135deg, #06b6d4 0%, #2563eb 48%, #7c3aed 82%, #c026d3 100%)',
+      }}
+    >
+      <div
+        className="absolute inset-0 pointer-events-none"
+        style={{
+          background:
+            'radial-gradient(65% 55% at 22% 18%, rgba(255,255,255,0.42), transparent 65%), radial-gradient(60% 50% at 80% 88%, rgba(232,121,249,0.4), transparent 65%)',
+        }}
+      />
+      <svg
+        viewBox="0 0 48 48"
+        fill="none"
+        className={isSidebar ? 'relative z-10 w-5 h-5' : 'relative z-10 w-9 h-9 sm:w-11 sm:h-11'}
+      >
+        <path
+          d="M11 37V11L37 37V11"
+          stroke="#ffffff"
+          strokeWidth={isSidebar ? '3.8' : '3.2'}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </div>
+  );
+}
+
+function WindowsWaveBackdrop() {
+  return (
+    <svg
+      viewBox="0 0 760 220"
+      fill="none"
+      preserveAspectRatio="xMaxYMid slice"
+      aria-hidden="true"
+      className="absolute inset-0 w-full h-full pointer-events-none select-none"
+    >
+      <defs>
+        <linearGradient id="winWaveGrad1" x1="220" y1="20" x2="720" y2="210" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#0ea5e9" stopOpacity="0.1" />
+          <stop offset="48%" stopColor="#2563eb" stopOpacity="0.58" />
+          <stop offset="100%" stopColor="#7c3aed" stopOpacity="0.62" />
+        </linearGradient>
+        <linearGradient id="winWaveGrad2" x1="330" y1="0" x2="750" y2="195" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.45" />
+          <stop offset="52%" stopColor="#3b82f6" stopOpacity="0.72" />
+          <stop offset="100%" stopColor="#a855f7" stopOpacity="0.42" />
+        </linearGradient>
+        <linearGradient id="winWaveGrad3" x1="400" y1="15" x2="700" y2="185" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#60a5fa" stopOpacity="0.6" />
+          <stop offset="58%" stopColor="#1d4ed8" stopOpacity="0.82" />
+          <stop offset="100%" stopColor="#0f172a" stopOpacity="0.2" />
+        </linearGradient>
+        <radialGradient id="winWaveGlow" cx="68%" cy="48%" r="42%">
+          <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.34" />
+          <stop offset="55%" stopColor="#7c3aed" stopOpacity="0.2" />
+          <stop offset="100%" stopColor="#030716" stopOpacity="0" />
+        </radialGradient>
+      </defs>
+      <rect width="760" height="220" fill="url(#winWaveGlow)" />
+      <path
+        d="M280 220C325 140 398 92 490 92C585 92 642 42 760 8V220H280Z"
+        fill="url(#winWaveGrad1)"
+      />
+      <path
+        d="M362 195C348 118 408 46 492 34C562 24 622 68 656 122C612 88 548 64 494 84C438 104 416 154 446 212L362 195Z"
+        fill="url(#winWaveGrad2)"
+      />
+      <path
+        d="M424 148C416 98 460 52 518 48C568 44 612 82 624 128C592 98 544 82 504 100C468 116 456 146 472 178L424 148Z"
+        fill="url(#winWaveGrad3)"
+      />
+      <path
+        d="M472 176C488 124 548 88 612 104C668 118 708 158 752 132L760 220H472V176Z"
+        fill="url(#winWaveGrad1)"
+        opacity="0.72"
+      />
+      <path
+        d="M0 165C145 142 260 198 410 158C548 122 650 185 760 148"
+        stroke="#38bdf8"
+        strokeOpacity="0.24"
+        strokeWidth="1.5"
+      />
+    </svg>
+  );
+}
+
+function IsometricRuntimeChip() {
+  return (
+    <div className="relative flex items-center justify-center w-full max-w-[196px] mx-auto nexora-chip-float select-none">
+      <svg
+        viewBox="0 0 220 176"
+        fill="none"
+        aria-hidden="true"
+        className="w-full h-auto drop-shadow-[0_14px_26px_rgba(34,211,238,0.28)]"
+      >
+        <defs>
+          <linearGradient id="isoChipBase" x1="28" y1="90" x2="192" y2="152" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#0891b2" stopOpacity="0.82" />
+            <stop offset="50%" stopColor="#3b82f6" stopOpacity="0.9" />
+            <stop offset="100%" stopColor="#7c3aed" stopOpacity="0.88" />
+          </linearGradient>
+          <linearGradient id="isoChipMid" x1="42" y1="68" x2="178" y2="128" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#0f255c" />
+            <stop offset="52%" stopColor="#1e2d78" />
+            <stop offset="100%" stopColor="#3b1d7e" />
+          </linearGradient>
+          <linearGradient id="isoChipTop" x1="56" y1="26" x2="164" y2="108" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#22d3ee" />
+            <stop offset="48%" stopColor="#2563eb" />
+            <stop offset="100%" stopColor="#a855f7" />
+          </linearGradient>
+          <linearGradient id="isoChipSideL" x1="40" y1="86" x2="110" y2="148" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#0ea5e9" />
+            <stop offset="100%" stopColor="#1e3a8a" />
+          </linearGradient>
+          <linearGradient id="isoChipSideR" x1="110" y1="148" x2="180" y2="86" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#4f46e5" />
+            <stop offset="100%" stopColor="#a855f7" />
+          </linearGradient>
+          <radialGradient id="isoFloorGlow" cx="50%" cy="68%" r="48%">
+            <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.48" />
+            <stop offset="55%" stopColor="#7c3aed" stopOpacity="0.22" />
+            <stop offset="100%" stopColor="#030716" stopOpacity="0" />
+          </radialGradient>
+        </defs>
+
+        {/* Ambient Floor Glow */}
+        <ellipse cx="110" cy="126" rx="92" ry="38" fill="url(#isoFloorGlow)" />
+
+        {/* Subtle Circuit Traces */}
+        <path d="M22 120L52 104M36 138L66 122M198 120L168 104M184 138L154 122" stroke="#38bdf8" strokeOpacity="0.45" strokeWidth="1.5" strokeLinecap="round" />
+        <path d="M110 156V168M84 148L72 158M136 148L148 158" stroke="#a855f7" strokeOpacity="0.45" strokeWidth="1.5" strokeLinecap="round" />
+
+        {/* Outer Glowing Platform Frame */}
+        <polygon points="110,60 190,102 110,144 30,102" fill="#071235" fillOpacity="0.88" stroke="url(#isoChipBase)" strokeWidth="2" />
+        <polygon points="30,102 110,144 110,152 30,110" fill="#0e4a7b" fillOpacity="0.9" />
+        <polygon points="110,144 190,102 190,110 110,152" fill="#4c1d95" fillOpacity="0.92" />
+
+        {/* Chip Pins along Left & Right */}
+        {[0, 1, 2, 3, 4].map((i) => {
+          const lx = 50 + i * 11;
+          const ly = 113 + i * 6;
+          const rx = 170 - i * 11;
+          const ry = 113 + i * 6;
+          return (
+            <g key={i}>
+              <line x1={lx} y1={ly} x2={lx - 8} y2={ly + 4} stroke="#22d3ee" strokeWidth="2.5" strokeLinecap="round" />
+              <line x1={rx} y1={ry} x2={rx + 8} y2={ry + 4} stroke="#c084fc" strokeWidth="2.5" strokeLinecap="round" />
+            </g>
+          );
+        })}
+
+        {/* Middle Stacked Silicon Plate */}
+        <polygon points="110,48 172,81 110,114 48,81" fill="url(#isoChipMid)" stroke="#38bdf8" strokeOpacity="0.7" strokeWidth="1.5" />
+        <polygon points="48,81 110,114 110,126 48,93" fill="url(#isoChipSideL)" opacity="0.92" />
+        <polygon points="110,114 172,81 172,93 110,126" fill="url(#isoChipSideR)" opacity="0.92" />
+
+        {/* Top Glowing Processor Die */}
+        <polygon points="110,30 158,56 110,82 62,56" fill="url(#isoChipTop)" stroke="#e0f2fe" strokeOpacity="0.78" strokeWidth="1.5" />
+        <polygon points="62,56 110,82 110,92 62,66" fill="#1d4ed8" />
+        <polygon points="110,82 158,56 158,66 110,92" fill="#6d28d9" />
+        <polygon points="110,37 146,56 110,75 74,56" fill="#0b1b4a" fillOpacity="0.45" stroke="#bae6fd" strokeOpacity="0.45" strokeWidth="1" />
+
+        {/* Stylized Isometric N Monogram */}
+        <g transform="translate(110 56) scale(1 0.56) rotate(-45)">
+          <path
+            d="M-13 13V-13L13 13V-13"
+            stroke="#ffffff"
+            strokeWidth="5.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </g>
+      </svg>
+    </div>
   );
 }
 
@@ -208,6 +411,7 @@ export function InitialSetupScreen({
   const [localActiveLabel, setLocalActiveLabel] = useState<string | null>(null);
   const [failedIds, setFailedIds] = useState<string[]>([]);
   const [manifestVerifiedIds, setManifestVerifiedIds] = useState<string[]>([]);
+  const [notifExpanded, setNotifExpanded] = useState(false);
 
   const memoryRef = useRef(memory);
   memoryRef.current = memory;
@@ -565,9 +769,19 @@ export function InitialSetupScreen({
       setStage(1, 'running', 'Memeriksa spesifikasi perangkat...');
       const report = await runHostPreflight();
       setPreflight(report);
+      const reportBreakdown = evaluateArchitectureBreakdown({
+        deviceReport,
+        browserHint: {
+          isAndroid: report.isAndroid,
+          androidVersion: report.androidVersion,
+          abiDetected: report.abiDetected,
+          isArm64: report.isArm64,
+        },
+      });
       const deviceOk = report.isAndroid
-        ? (report.androidVersion ?? 0) >= 10 && report.isArm64
-        : report.isArm64;
+        ? (report.androidVersion ?? 0) >= 10 &&
+          (reportBreakdown.supportsArm64Runtime || reportBreakdown.supportsArmv7Runtime)
+        : reportBreakdown.supportsArm64Runtime || reportBreakdown.supportsArmv7Runtime;
       setStage(
         1,
         deviceOk ? 'completed' : 'blocked',
@@ -794,31 +1008,90 @@ export function InitialSetupScreen({
     return [...nativeEntries.reverse(), ...localLogs].slice(0, 80);
   }, [snapshot?.logs, localLogs]);
 
-  const deviceCards = [
+  const runtimeProfile = useMemo(
+    () =>
+      resolveAutomaticRuntimeProfile({
+        archBreakdown,
+        deviceReport,
+        snapshot,
+        manifest: remoteManifest,
+        installedVersion: memory.installedVersion,
+        hasRuntimeMissingError:
+          effectiveStatus === 'RUNTIME_MISSING' || errorInfo?.code === 'RUNTIME_MISSING',
+      }),
+    [archBreakdown, deviceReport, snapshot, remoteManifest, memory.installedVersion, effectiveStatus, errorInfo?.code]
+  );
+
+  const sevenStepFlow = useMemo(
+    () =>
+      buildSevenStepSetupProgress({
+        stages,
+        status: effectiveStatus,
+        isBusy: busy,
+      }),
+    [stages, effectiveStatus, busy]
+  );
+
+  const androidVersionShort =
+    archBreakdown.source === 'android_native_jni'
+      ? `API ${archBreakdown.sdkInt}`
+      : preflight?.isAndroid
+        ? `${preflight.androidVersion ?? '?'}`
+        : 'Web';
+
+  const appVersionDisplay =
+    snapshot?.installerVersion || memory.installerVersion || NEXORA_APP_FALLBACK_VERSION;
+
+  const runtimeFooterStatus = useMemo(() => {
+    if (effectiveStatus === 'INSTALLED') {
+      return { label: 'Runtime Ready', cls: 'text-emerald-300', icon: 'ok' as const };
+    }
+    if (busy) {
+      return { label: 'Memasang...', cls: 'text-cyan-300', icon: 'busy' as const };
+    }
+    if (effectiveStatus === 'DEVICE_UNSUPPORTED') {
+      return { label: 'Tidak Kompatibel', cls: 'text-rose-300', icon: 'err' as const };
+    }
+    if (effectiveStatus === 'RUNTIME_MISSING') {
+      return { label: 'Runtime Missing', cls: 'text-amber-300', icon: 'warn' as const };
+    }
+    if (
+      effectiveStatus === 'FAILED' ||
+      effectiveStatus === 'DOWNLOAD_FAILED' ||
+      effectiveStatus === 'CHECKSUM_FAILED' ||
+      effectiveStatus === 'INSTALLATION_FAILED'
+    ) {
+      return { label: 'Perlu Perbaikan', cls: 'text-rose-300', icon: 'err' as const };
+    }
+    return {
+      label: runtimeProfile.compatibilityKind === 'compatible' ? 'Siap Install' : 'Perlu Verifikasi',
+      cls: runtimeProfile.compatibilityKind === 'compatible' ? 'text-violet-300' : 'text-amber-300',
+      icon: runtimeProfile.compatibilityKind === 'compatible' ? ('ok' as const) : ('warn' as const),
+    };
+  }, [effectiveStatus, busy, runtimeProfile.compatibilityKind]);
+
+  const deviceInfoItems = [
     {
-      label: 'Android Versi',
+      label: 'Android Version',
       icon: Smartphone,
-      tint: 'bg-sky-500/18 text-sky-300 border-sky-400/28',
+      iconColor: 'text-emerald-400',
       value:
         archBreakdown.source === 'android_native_jni'
           ? `API ${archBreakdown.sdkInt}`
           : preflight?.isAndroid
-            ? `Android ${preflight.androidVersion ?? '?'}`
+            ? `${preflight.androidVersion ?? '?'}`
             : 'Web Preview',
     },
     {
-      label: 'CPU & ABI Native',
+      label: 'CPU Architecture',
       icon: Cpu,
-      tint: 'bg-indigo-500/20 text-indigo-200 border-indigo-400/30',
-      value:
-        archBreakdown.supportedAbis.length > 0
-          ? archBreakdown.supportedAbis.join(', ')
-          : archBreakdown.primaryAbi,
+      iconColor: 'text-indigo-300',
+      value: runtimeProfile.deviceAbiLabel,
     },
     {
       label: 'RAM Tersedia',
       icon: MemoryStick,
-      tint: 'bg-cyan-500/18 text-cyan-200 border-cyan-400/28',
+      iconColor: 'text-cyan-300',
       value: deviceReport?.totalRamBytes
         ? formatBytes(deviceReport.totalRamBytes)
         : preflight?.memoryGb
@@ -826,22 +1099,9 @@ export function InitialSetupScreen({
           : 'Host-managed',
     },
     {
-      label: 'Arsitektur (CPU/OS/App)',
-      icon: ShieldCheck,
-      tint: 'bg-violet-500/20 text-violet-200 border-violet-400/30',
-      value:
-        archBreakdown.source === 'android_native_jni'
-          ? `CPU ${archBreakdown.cpuIs64Bit ? '64' : '32'} · OS ${archBreakdown.osIs64Bit ? '64' : '32'} · App ${archBreakdown.appProcessIs64Bit ? '64' : '32'}`
-          : archBreakdown.cpuIs64Bit === true
-            ? 'Hint 64-bit (perlu JNI)'
-            : archBreakdown.cpuIs64Bit === false
-              ? 'Hint 32-bit (perlu JNI)'
-              : 'Perlu JNI',
-    },
-    {
-      label: 'Storage Kosong',
+      label: 'Penyimpanan Bebas',
       icon: HardDrive,
-      tint: 'bg-blue-500/18 text-sky-200 border-blue-400/28',
+      iconColor: 'text-sky-300',
       value: deviceReport?.availableStorageBytes
         ? formatBytes(deviceReport.availableStorageBytes)
         : preflight?.storage.supported
@@ -849,15 +1109,80 @@ export function InitialSetupScreen({
           : 'Host-managed',
     },
     {
-      label: 'Backend Grafis',
-      icon: Layers,
-      tint: 'bg-purple-500/20 text-purple-200 border-purple-400/30',
-      value: selectedGraphicsLabel,
+      label: 'App Bitness',
+      icon: ShieldCheck,
+      iconColor: 'text-blue-400',
+      value: runtimeProfile.processBitnessLabel,
+    },
+    {
+      label: 'Graphics Backend',
+      icon: Gamepad2,
+      iconColor: 'text-violet-300',
+      value: selectedGraphicsLabel === 'OPENGLES_FALLBACK' ? 'OpenGL ES' : selectedGraphicsLabel,
     },
   ];
 
-  const leftStages = stages.slice(0, 4);
-  const rightStages = stages.slice(4, 8);
+  const notifState = useMemo(() => {
+    if (errorInfo) {
+      return {
+        tone: errorInfo.code === 'RUNTIME_MISSING' ? ('warn' as const) : ('error' as const),
+        summary: `${errorInfo.title} — ${errorInfo.message}`,
+        detailTitle: `${errorInfo.title} (${errorInfo.code})`,
+        detailMessage: errorInfo.message,
+        detailSolution: errorInfo.solution,
+      };
+    }
+    if (busy) {
+      return {
+        tone: 'info' as const,
+        summary:
+          localActiveLabel ||
+          (snapshot?.activeComponentId
+            ? `Memproses ${snapshot.activeComponentId} (${progressPercent}%)...`
+            : `Instalasi sedang berjalan (${progressPercent}%)...`),
+        detailTitle: `Proses Aktif (${progressPercent}%)`,
+        detailMessage:
+          downloadSpeedBps > 0
+            ? `Kecepatan unduhan: ${formatDownloadSpeed(downloadSpeedBps)}.`
+            : 'Tetap terhubung ke internet sampai verifikasi selesai.',
+        detailSolution: null,
+      };
+    }
+    if (effectiveStatus === 'INSTALLED') {
+      return {
+        tone: 'success' as const,
+        summary: 'Seluruh komponen runtime inti telah terverifikasi dan siap digunakan.',
+        detailTitle: 'Instalasi Terverifikasi',
+        detailMessage: `${snapshot?.verifiedComponentIds?.length ?? 0} komponen inti lolos validasi SHA-256 & ELF.`,
+        detailSolution: null,
+      };
+    }
+    if (runtimeProfile.abiMismatchNotice) {
+      return {
+        tone: 'warn' as const,
+        summary: runtimeProfile.abiMismatchNotice,
+        detailTitle: 'Deteksi Arsitektur Otomatis',
+        detailMessage: runtimeProfile.abiMismatchNotice,
+        detailSolution: 'Pastikan APK dan runtime yang digunakan sesuai kebutuhan performa perangkat Anda.',
+      };
+    }
+    if (archBreakdown.warnings.length > 0 && archBreakdown.source === 'android_native_jni') {
+      return {
+        tone: 'warn' as const,
+        summary: archBreakdown.warnings[0],
+        detailTitle: 'Catatan Kompatibilitas',
+        detailMessage: archBreakdown.warnings.join(' '),
+        detailSolution: null,
+      };
+    }
+    return {
+      tone: 'info' as const,
+      summary: 'Pastikan koneksi internet stabil untuk mengunduh runtime yang diperlukan.',
+      detailTitle: 'Informasi Instalasi',
+      detailMessage: memoryPlan.summary,
+      detailSolution: `Minimum penyimpanan: ${formatBytes(memoryPlan.minRequiredStorageBytes)}. Target manifest: ${isArmv7 ? 'runtime-armv7.json' : 'runtime-arm64.json'}.`,
+    };
+  }, [errorInfo, busy, localActiveLabel, snapshot, progressPercent, downloadSpeedBps, effectiveStatus, runtimeProfile.abiMismatchNotice, archBreakdown, memoryPlan, isArmv7]);
 
   const progressFillClass =
     effectiveStatus === 'INSTALLED'
@@ -891,57 +1216,72 @@ export function InitialSetupScreen({
     return <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />;
   };
 
-  const renderStageRow = (stage: SetupStageItem, showConnector: boolean) => {
+  const renderSevenStepIcon = (id: SevenStepItem['id'], status: SevenStepItem['status']) => {
+    if (status === 'running') return <Loader2 className="w-4 h-4 animate-spin" />;
+    if (status === 'failed') return <XCircle className="w-4 h-4" />;
+    if (status === 'completed' && id !== 1) return <Check className="w-4 h-4 stroke-[2.75]" />;
+    switch (id) {
+      case 1:
+        return <Search className="w-4 h-4" />;
+      case 2:
+        return <Download className="w-4 h-4" />;
+      case 3:
+        return <ShieldCheck className="w-4 h-4" />;
+      case 4:
+        return <Archive className="w-4 h-4" />;
+      case 5:
+        return <SlidersHorizontal className="w-4 h-4" />;
+      case 6:
+        return <Rocket className="w-4 h-4" />;
+      case 7:
+        return <Flag className="w-4 h-4" />;
+    }
+  };
+
+  const renderStageRow = (stage: SetupStageItem) => {
     const isHighlighted =
       stage.status === 'running' ||
       (stage.id === 1 && stage.status === 'completed' && effectiveStatus !== 'INSTALLED');
     return (
-      <div key={stage.id} className="relative flex gap-2.5">
-        <div
-          className={`relative w-full rounded-xl px-3 py-2.5 transition-colors flex items-start gap-2.5 min-w-0 ${
-            isHighlighted
-              ? 'bg-gradient-to-r from-indigo-500/32 via-violet-500/24 to-blue-500/18 border border-violet-400/55 shadow-[0_6px_18px_rgba(99,102,241,0.22)]'
-              : 'border border-transparent hover:bg-white/[0.04]'
-          }`}
-        >
-          <div className="relative flex flex-col items-center shrink-0 mt-0.5">
-            {stage.status === 'completed' && (
-              <span className="w-5 h-5 rounded-full bg-emerald-400 text-slate-950 flex items-center justify-center">
-                <Check className="w-3.5 h-3.5 stroke-[2.75]" />
-              </span>
-            )}
-            {stage.status === 'running' && (
-              <span className="w-5 h-5 rounded-full bg-sky-500/25 border border-sky-300/60 flex items-center justify-center">
-                <Loader2 className="w-3.5 h-3.5 text-sky-200 animate-spin" />
-              </span>
-            )}
-            {stage.status === 'blocked' && (
-              <span className="w-5 h-5 rounded-full bg-amber-500/20 border border-amber-300/50 flex items-center justify-center">
-                <AlertTriangle className="w-3 h-3 text-amber-300" />
-              </span>
-            )}
-            {stage.status === 'failed' && (
-              <span className="w-5 h-5 rounded-full bg-rose-500/20 border border-rose-300/50 flex items-center justify-center">
-                <XCircle className="w-3.5 h-3.5 text-rose-300" />
-              </span>
-            )}
-            {stage.status === 'pending' && (
-              <span className="w-5 h-5 rounded-full border-2 border-slate-400/45 bg-transparent inline-block" />
-            )}
-            {showConnector && (
-              <span
-                aria-hidden="true"
-                className="w-px h-5 bg-indigo-300/22 mt-1 hidden sm:block"
-              />
-            )}
+      <div
+        key={stage.id}
+        className={`relative w-full rounded-xl px-3.5 py-2.5 transition-colors flex items-start gap-2.5 min-w-0 ${
+          isHighlighted
+            ? 'bg-gradient-to-r from-indigo-500/32 via-violet-500/24 to-blue-500/18 border border-violet-400/55 shadow-[0_6px_18px_rgba(99,102,241,0.22)]'
+            : 'border border-white/[0.06] bg-white/[0.02] hover:bg-white/[0.05]'
+        }`}
+      >
+        <div className="relative flex flex-col items-center shrink-0 mt-0.5">
+          {stage.status === 'completed' && (
+            <span className="w-5 h-5 rounded-full bg-emerald-400 text-slate-950 flex items-center justify-center">
+              <Check className="w-3.5 h-3.5 stroke-[2.75]" />
+            </span>
+          )}
+          {stage.status === 'running' && (
+            <span className="w-5 h-5 rounded-full bg-cyan-500/25 border border-cyan-300/60 flex items-center justify-center">
+              <Loader2 className="w-3.5 h-3.5 text-cyan-200 animate-spin" />
+            </span>
+          )}
+          {stage.status === 'blocked' && (
+            <span className="w-5 h-5 rounded-full bg-amber-500/20 border border-amber-300/50 flex items-center justify-center">
+              <AlertTriangle className="w-3 h-3 text-amber-300" />
+            </span>
+          )}
+          {stage.status === 'failed' && (
+            <span className="w-5 h-5 rounded-full bg-rose-500/20 border border-rose-300/50 flex items-center justify-center">
+              <XCircle className="w-3.5 h-3.5 text-rose-300" />
+            </span>
+          )}
+          {stage.status === 'pending' && (
+            <span className="w-5 h-5 rounded-full border-2 border-slate-400/45 bg-transparent inline-block" />
+          )}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-[12.5px] font-semibold text-white leading-snug">
+            {stage.id}. {stage.label}
           </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-[12.5px] font-semibold text-white leading-snug">
-              {stage.id}. {stage.label}
-            </div>
-            <div className="text-[11px] text-slate-300/82 leading-snug mt-0.5 break-words">
-              {stage.detail}
-            </div>
+          <div className="text-[11px] text-slate-300/82 leading-snug mt-0.5 break-words">
+            {stage.detail}
           </div>
         </div>
       </div>
@@ -951,7 +1291,7 @@ export function InitialSetupScreen({
   return (
     <div
       className={`fixed inset-0 z-[9990] flex items-center justify-center overflow-hidden bg-[#030716] ${
-        maximized ? 'p-0' : 'p-0 sm:p-4 lg:p-6'
+        maximized ? 'p-0' : 'p-0 sm:p-3 lg:p-5'
       }`}
     >
       {/* Ambient Backdrop */}
@@ -960,111 +1300,48 @@ export function InitialSetupScreen({
         alt=""
         aria-hidden="true"
         referrerPolicy="no-referrer"
-        className="fixed inset-0 w-full h-full object-cover opacity-30 scale-105 pointer-events-none select-none"
+        className="fixed inset-0 w-full h-full object-cover opacity-25 scale-105 pointer-events-none select-none"
       />
       <div
         aria-hidden="true"
         className="fixed inset-0 pointer-events-none"
         style={{
           background:
-            'radial-gradient(60% 48% at 15% 8%, rgba(56,189,248,0.22), transparent 65%), radial-gradient(52% 45% at 88% 12%, rgba(168,85,247,0.24), transparent 62%), linear-gradient(155deg, rgba(3,7,22,0.88) 0%, rgba(5,10,30,0.92) 60%, rgba(8,8,28,0.95) 100%)',
+            'radial-gradient(60% 48% at 15% 8%, rgba(34,211,238,0.2), transparent 65%), radial-gradient(52% 45% at 88% 12%, rgba(168,85,247,0.24), transparent 62%), linear-gradient(155deg, rgba(2,6,20,0.9) 0%, rgba(4,9,28,0.94) 60%, rgba(7,7,26,0.96) 100%)',
         }}
       />
 
-      {/* Outer Neon Border Frame */}
+      {/* Outer Glowing Neon Frame */}
       <div
         className={`relative w-full nexora-setup-frame flex flex-col overflow-hidden ${
           maximized
             ? 'h-full max-w-none rounded-none p-0'
-            : 'h-full sm:h-[min(820px,94dvh)] sm:max-w-[1280px] rounded-none sm:rounded-[24px] p-0 sm:p-[1.5px]'
+            : 'h-full sm:h-[min(812px,94dvh)] sm:max-w-[1320px] rounded-none sm:rounded-[22px] p-0 sm:p-[1.5px]'
         }`}
       >
         {/* Main Dark Navy Glass Shell */}
         <div
-          className={`nexora-setup-surface w-full h-full flex flex-col overflow-hidden text-white ${
-            maximized ? 'rounded-none' : 'rounded-none sm:rounded-[22.5px]'
+          className={`nexora-setup-surface w-full h-full flex flex-col lg:flex-row overflow-hidden text-white ${
+            maximized ? 'rounded-none' : 'rounded-none sm:rounded-[20.5px]'
           }`}
         >
-          {/* Top Window Title Bar */}
-          <header className="relative flex items-center justify-between gap-4 px-4 sm:px-5 h-14 sm:h-16 border-b border-indigo-300/15 bg-[#060d28]/70 shrink-0">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-br from-sky-400 via-blue-600 to-violet-600 border border-sky-200/35 shadow-[0_6px_18px_rgba(59,130,246,0.45)] flex items-center justify-center shrink-0">
-                <NexoraLogo size="sm" className="drop-shadow-none" />
-              </div>
-              <div className="min-w-0 leading-tight">
-                <div className="text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap truncate">
-                  NEXORA
+          {/* Full-Height Left Sidebar Navigation (Desktop / Landscape) */}
+          <aside className="hidden lg:flex w-[212px] xl:w-[228px] shrink-0 flex-col justify-between p-3.5 border-r nexora-setup-sidebar overflow-y-auto nexora-scrollbar">
+            <div className="space-y-4">
+              {/* Top Sidebar Brand */}
+              <div className="flex items-center gap-3 px-1.5 pt-1">
+                <NexoraHeroBadgeIcon size="sidebar" />
+                <div className="min-w-0 leading-tight">
+                  <div className="text-[15px] font-extrabold tracking-wide text-white whitespace-nowrap truncate">
+                    NEXORA
+                  </div>
+                  <div className="text-[10.5px] text-sky-200/75 whitespace-nowrap truncate">
+                    Windows Environment
+                  </div>
                 </div>
-                <div className="text-[11px] text-sky-200/75 whitespace-nowrap truncate">
-                  Windows Environment
-                </div>
               </div>
-            </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setMaximized((prev) => !prev)}
-                aria-label={maximized ? 'Pulihkan ukuran jendela' : 'Perbesar jendela'}
-                title={maximized ? 'Restore' : 'Maximize'}
-                className="w-9 h-9 rounded-lg hover:bg-white/10 text-slate-300 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer"
-              >
-                {maximized ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-              </button>
-              {!isNativeAndroid ? (
-                <button
-                  type="button"
-                  onClick={onPreviewDesktopWithoutEngine}
-                  aria-label="Buka pratinjau desktop tanpa Windows Engine"
-                  title="Tutup ke Pratinjau Desktop"
-                  className="w-9 h-9 rounded-lg hover:bg-rose-500/25 text-slate-300 hover:text-rose-100 inline-flex items-center justify-center transition-colors cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setActiveNav('about')}
-                  aria-label="Informasi NEXORA"
-                  title="Tentang"
-                  className="w-9 h-9 rounded-lg hover:bg-white/10 text-slate-300 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer"
-                >
-                  <Info className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          </header>
-
-          {/* Compact Mobile / Portrait Nav Strip */}
-          <nav
-            aria-label="Navigasi Setup"
-            className="flex lg:hidden items-center gap-1.5 px-3 py-2 border-b border-indigo-300/15 bg-[#070f2b]/75 overflow-x-auto nexora-scrollbar shrink-0"
-          >
-            {SIDEBAR_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = activeNav === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveNav(item.id)}
-                  className={`min-h-[38px] px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                    active
-                      ? 'nexora-setup-nav-active text-white'
-                      : 'text-slate-300 hover:text-white hover:bg-white/8'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5 shrink-0" />
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Main Workspace: Sidebar + Content Viewport */}
-          <div className="flex-1 min-h-0 flex overflow-hidden">
-            {/* Desktop / Landscape Sidebar Navigation */}
-            <aside className="hidden lg:flex w-[216px] xl:w-[228px] shrink-0 flex-col justify-between p-3.5 border-r nexora-setup-sidebar overflow-y-auto nexora-scrollbar">
+              {/* Navigation Menu */}
               <nav aria-label="Menu Setup" className="space-y-1.5">
                 {SIDEBAR_ITEMS.map((item) => {
                   const Icon = item.icon;
@@ -1074,7 +1351,7 @@ export function InitialSetupScreen({
                       key={item.id}
                       type="button"
                       onClick={() => setActiveNav(item.id)}
-                      className={`w-full h-11 px-3.5 rounded-xl text-[13.5px] font-medium flex items-center gap-3 whitespace-nowrap transition-colors cursor-pointer ${
+                      className={`w-full h-11 px-3.5 rounded-xl text-[13.5px] font-medium flex items-center gap-3 whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70 ${
                         active
                           ? 'nexora-setup-nav-active text-white font-semibold'
                           : 'text-slate-300/90 hover:text-white hover:bg-white/[0.07]'
@@ -1086,469 +1363,675 @@ export function InitialSetupScreen({
                   );
                 })}
               </nav>
+            </div>
 
-              {/* Bottom Brand Feature Card */}
-              <div className="mt-4 relative rounded-2xl border border-indigo-300/20 bg-gradient-to-b from-[#0d1842]/80 to-[#090f2e]/95 overflow-hidden pt-5 pb-4 px-3 text-center">
-                <div className="relative z-10 flex flex-col items-center gap-1.5">
-                  <WindowsPaneGlyph className="w-8 h-8" />
-                  <div className="text-sm font-bold tracking-wide text-white mt-0.5">NEXORA</div>
-                  <div className="text-[11px] text-sky-200/80 leading-snug">
-                    Windows Environment
-                  </div>
-                  <div className="text-[10.5px] font-mono text-indigo-200/75 pt-0.5">
-                    Android 10+ · {archShortLabel}
-                  </div>
+            {/* Bottom Branding Card */}
+            <div className="mt-4 relative rounded-2xl nexora-setup-brand-card overflow-hidden pt-5 pb-4 px-3.5 text-center">
+              <div className="relative z-10 flex flex-col items-center gap-1.5">
+                <WindowsPaneGlyph className="w-9 h-9 drop-shadow-[0_0_16px_rgba(56,189,248,0.45)]" />
+                <div className="text-sm font-extrabold tracking-wider text-white mt-0.5">
+                  NEXORA
                 </div>
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-x-0 bottom-0 h-14 opacity-80"
-                  style={{
-                    background:
-                      'radial-gradient(90% 110% at 30% 110%, rgba(56,189,248,0.45), transparent 65%), radial-gradient(85% 100% at 78% 110%, rgba(168,85,247,0.52), transparent 62%)',
-                  }}
-                />
+                <div className="text-[10.5px] text-sky-100/80 leading-snug">
+                  Windows Environment
+                </div>
+                <div className="w-full h-px bg-indigo-300/18 my-1" />
+                <div className="text-[10.5px] text-indigo-100/80 leading-snug">
+                  Run Windows Apps on Android
+                </div>
               </div>
-            </aside>
+            </div>
+          </aside>
 
-            {/* Right Column: Scrollable Main Area + Fixed Action Bar */}
-            <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-              <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-3.5 sm:p-5 space-y-3.5 sm:space-y-4 nexora-scrollbar">
-                {activeNav === 'home' && (
-                  <>
-                    {/* Signature Hero Banner */}
-                    <section className="relative rounded-2xl border border-sky-300/28 overflow-hidden bg-gradient-to-r from-[#091844] via-[#0e2260] to-[#1a185c] shadow-[0_16px_38px_rgba(2,6,23,0.45)]">
-                      <img
-                        src={duskRibbonBackdrop}
-                        alt=""
-                        aria-hidden="true"
-                        referrerPolicy="no-referrer"
-                        className="absolute inset-y-0 right-0 w-full sm:w-[66%] h-full object-cover object-center opacity-55 mix-blend-screen pointer-events-none select-none"
-                      />
-                      <div
-                        aria-hidden="true"
-                        className="absolute inset-0 pointer-events-none"
-                        style={{
-                          background:
-                            'linear-gradient(95deg, rgba(8,20,58,0.96) 0%, rgba(10,25,74,0.86) 44%, rgba(18,32,96,0.38) 78%, rgba(42,24,104,0.48) 100%)',
-                        }}
-                      />
-                      <div className="relative z-10 px-5 sm:px-7 py-5 sm:py-6 flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-5">
-                        <div className="shrink-0 drop-shadow-[0_0_24px_rgba(56,189,248,0.42)]">
-                          <WindowsPaneGlyph className="w-12 h-12 sm:w-16 sm:h-16" />
-                        </div>
-                        <div className="min-w-0 space-y-2">
-                          <h1 className="text-xl sm:text-2xl xl:text-[28px] font-bold tracking-tight text-white leading-tight text-balance">
-                            NEXORA INITIAL SETUP
+          {/* Mobile / Tablet Compact Header + Nav Strip */}
+          <div className="lg:hidden shrink-0 border-b border-indigo-300/15 bg-[#060d28]/88">
+            <div className="flex items-center justify-between gap-3 px-3.5 h-13">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <NexoraHeroBadgeIcon size="sidebar" />
+                <div className="min-w-0 leading-tight">
+                  <div className="text-sm font-extrabold tracking-wide text-white truncate">NEXORA</div>
+                  <div className="text-[10px] text-sky-200/75 truncate">Windows Environment</div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setMaximized((prev) => !prev)}
+                  aria-label={maximized ? 'Pulihkan ukuran jendela' : 'Perbesar jendela'}
+                  className="w-8 h-8 rounded-lg hover:bg-white/10 text-slate-300 hover:text-white inline-flex items-center justify-center cursor-pointer"
+                >
+                  {maximized ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                </button>
+                {!isNativeAndroid ? (
+                  <button
+                    type="button"
+                    onClick={onPreviewDesktopWithoutEngine}
+                    aria-label="Tutup ke Pratinjau Desktop"
+                    className="w-8 h-8 rounded-lg hover:bg-rose-500/25 text-slate-300 hover:text-rose-100 inline-flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('about')}
+                    aria-label="Tentang NEXORA"
+                    className="w-8 h-8 rounded-lg hover:bg-white/10 text-slate-300 hover:text-white inline-flex items-center justify-center cursor-pointer"
+                  >
+                    <Info className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+            <nav
+              aria-label="Navigasi Setup"
+              className="flex items-center gap-1.5 px-3 pb-2 overflow-x-auto nexora-scrollbar"
+            >
+              {SIDEBAR_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = activeNav === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveNav(item.id)}
+                    className={`min-h-[34px] px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      active
+                        ? 'nexora-setup-nav-active text-white'
+                        : 'text-slate-300 hover:text-white hover:bg-white/8'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          {/* Right Workspace: Scrollable Main Content + Persistent Action Footer */}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden relative">
+            {/* Desktop Window Controls floating top-right */}
+            <div className="hidden lg:flex items-center gap-1 absolute top-2.5 right-3 z-30">
+              <button
+                type="button"
+                onClick={() => setMaximized((prev) => !prev)}
+                aria-label={maximized ? 'Pulihkan ukuran jendela' : 'Perbesar jendela'}
+                title={maximized ? 'Restore' : 'Maximize'}
+                className="w-8 h-8 rounded-lg hover:bg-white/12 text-slate-200/85 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer"
+              >
+                {maximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              </button>
+              {!isNativeAndroid ? (
+                <button
+                  type="button"
+                  onClick={onPreviewDesktopWithoutEngine}
+                  aria-label="Buka pratinjau desktop tanpa Windows Engine"
+                  title="Tutup ke Pratinjau Desktop"
+                  className="w-8 h-8 rounded-lg hover:bg-rose-500/30 text-slate-200/85 hover:text-rose-100 inline-flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveNav('about')}
+                  aria-label="Informasi NEXORA"
+                  title="Tentang"
+                  className="w-8 h-8 rounded-lg hover:bg-white/12 text-slate-200/85 hover:text-white inline-flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  <Info className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden nexora-scrollbar">
+              {activeNav === 'home' && (
+                <div className="flex flex-col">
+                  {/* Compact Windows 11 Abstract Wave Hero Header */}
+                  <section className="relative overflow-hidden px-4 sm:px-6 lg:px-7 pt-5 pb-4 lg:pt-6 lg:pb-5 border-b border-indigo-300/12 bg-gradient-to-r from-[#050d28] via-[#091848] to-[#12164c]">
+                    <img
+                      src={duskRibbonBackdrop}
+                      alt=""
+                      aria-hidden="true"
+                      referrerPolicy="no-referrer"
+                      className="absolute inset-y-0 right-0 w-full sm:w-[68%] h-full object-cover object-center opacity-28 mix-blend-screen pointer-events-none select-none"
+                    />
+                    <WindowsWaveBackdrop />
+                    <div
+                      aria-hidden="true"
+                      className="absolute inset-0 pointer-events-none"
+                      style={{
+                        background:
+                          'linear-gradient(96deg, rgba(4,10,32,0.94) 0%, rgba(6,15,48,0.82) 45%, rgba(12,24,72,0.34) 78%, rgba(28,16,80,0.42) 100%)',
+                      }}
+                    />
+
+                    <div className="relative z-10 flex items-center gap-4 sm:gap-5 pr-0 lg:pr-20">
+                      <NexoraHeroBadgeIcon size="hero" />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                          <h1 className="text-[22px] sm:text-[28px] xl:text-[31px] font-extrabold tracking-tight text-white leading-none">
+                            NEXORA
                           </h1>
-                          <p className="text-xs sm:text-sm text-sky-100/85 max-w-xl leading-relaxed">
-                            Prepare your device for the NEXORA Windows Environment.
-                          </p>
-                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                            <span
-                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold font-mono whitespace-nowrap ${statusMeta.cls}`}
-                            >
-                              {renderStatusIcon(statusMeta.icon)}
-                              {statusMeta.label}
-                            </span>
-                            {archBreakdown.source === 'android_native_jni' && (
-                              <span
-                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold font-mono whitespace-nowrap ${
-                                  archBreakdown.deviceStatus === 'DEVICE_SUPPORTED'
-                                    ? 'bg-emerald-500/18 text-emerald-100 border-emerald-300/40'
-                                    : 'bg-rose-500/20 text-rose-100 border-rose-300/40'
-                                }`}
-                              >
-                                {archBreakdown.deviceStatus}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    </section>
-
-                    {/* Dual Architecture & Automatic Runtime Selection */}
-                    <section className="nexora-setup-panel rounded-2xl p-4 space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <Cpu className="w-4 h-4 text-sky-300 shrink-0" />
-                          <h2 className="text-[13px] font-bold tracking-wide text-white">
-                            Automatic Runtime Selection &amp; Compatibility
-                          </h2>
-                        </div>
-                        <span className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-0.5 text-[10.5px] font-mono font-semibold text-sky-100">
-                          AUTO → {activeAbi}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <div
-                          className={`rounded-xl border p-3 space-y-1 ${
-                            !isArmv7
-                              ? 'border-emerald-400/45 bg-emerald-500/12'
-                              : 'border-white/10 bg-white/[0.03]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-bold text-white">ARM64 Installation</span>
-                            <span
-                              className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md border ${
-                                archBreakdown.supportsArm64Runtime
-                                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
-                                  : 'border-slate-500/40 bg-slate-500/15 text-slate-300'
-                              }`}
-                            >
-                              {!isArmv7 ? 'SELECTED' : archBreakdown.supportsArm64Runtime ? 'COMPATIBLE' : 'NOT ACTIVE'}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-slate-300/85">
-                            ABI <code className="font-mono">arm64-v8a</code> · Wine ARM64 + Box64 · ELF64 AArch64 · Manifest <code className="font-mono">runtime-arm64.json</code>
-                          </div>
-                        </div>
-                        <div
-                          className={`rounded-xl border p-3 space-y-1 ${
-                            isArmv7
-                              ? 'border-emerald-400/45 bg-emerald-500/12'
-                              : 'border-white/10 bg-white/[0.03]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-bold text-white">ARMv7 Installation</span>
-                            <span
-                              className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md border ${
-                                isArmv7
-                                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
-                                  : archBreakdown.supportsArmv7Runtime
-                                    ? 'border-sky-400/40 bg-sky-500/15 text-sky-200'
-                                    : 'border-slate-500/40 bg-slate-500/15 text-slate-300'
-                              }`}
-                            >
-                              {isArmv7 ? 'SELECTED' : archBreakdown.supportsArmv7Runtime ? 'SUPPORTED' : 'NOT PRESENT'}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-slate-300/85">
-                            ABI <code className="font-mono">armeabi-v7a</code> · Wine 32-bit (Win32) + Box86 · ELF32 ARM · Manifest <code className="font-mono">runtime-armv7.json</code>
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-1.5 border-t border-indigo-300/15 text-sky-100/85">
-                        <span>{memoryPlan.summary}</span>
-                        <span className="font-mono text-[10.5px] text-sky-200">
-                          Min Storage: {formatBytes(memoryPlan.minRequiredStorageBytes)} · Buffer: {formatBytes(memoryPlan.ioBufferBytes)}
-                        </span>
-                      </div>
-                    </section>
-
-                    {/* Full-Width Real Progress Indicator */}
-                    <section className="nexora-setup-panel rounded-2xl px-4 py-3 space-y-2">
-                      <div className="flex items-center justify-between gap-3 text-xs font-medium tabular-nums">
-                        <span className="text-sky-100/90 min-w-0 truncate">
-                          {localActiveLabel
-                            ? localActiveLabel
-                            : busy && snapshot?.activeComponentId
-                              ? `${snapshot.activeComponentId} — ${snapshot.activePhase || 'Memproses...'}`
-                              : snapshot?.totalBytes
-                                ? `${formatBytes(snapshot.downloadedBytes)} / ${formatBytes(snapshot.totalBytes)}`
-                                : remoteManifest
-                                  ? `${remoteManifest.components.length} komponen siap unduh${remoteManifest.releaseTag ? ` (${remoteManifest.releaseTag})` : ''}`
-                                  : `${snapshot?.verifiedComponentIds?.length ?? 0} komponen inti terverifikasi`}
-                        </span>
-                        <div className="flex items-center gap-3 shrink-0 font-mono">
-                          {busy && downloadSpeedBps > 0 && (
-                            <span className="text-sky-300">{formatDownloadSpeed(downloadSpeedBps)}</span>
-                          )}
-                          <span className="text-white font-semibold">{progressPercent}%</span>
-                        </div>
-                      </div>
-                      <div className="h-2.5 rounded-full bg-white/[0.1] overflow-hidden">
-                        <div
-                          className={`h-full rounded-full transition-all duration-300 ${progressFillClass}`}
-                          style={{ width: `${progressPercent}%` }}
-                        />
-                      </div>
-                    </section>
-
-                    {/* Two-Column Core Dashboard Grid */}
-                    <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
-                      {/* Left: Automatic Device Detection */}
-                      <section className="xl:col-span-5 nexora-setup-panel rounded-2xl p-4 flex flex-col gap-3 min-w-0">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-500/30 to-violet-500/30 border border-indigo-300/35 flex items-center justify-center shrink-0">
-                              <Shield className="w-4 h-4 text-sky-200" />
-                            </span>
-                            <h2 className="text-[13px] font-bold tracking-wide text-white truncate">
-                              Deteksi Perangkat Otomatis
-                            </h2>
-                          </div>
-                          <span className="text-[10.5px] font-mono text-sky-200/75 whitespace-nowrap shrink-0">
-                            {archBreakdown.source === 'android_native_jni' ? 'Android JNI' : 'Browser Hint'}
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11.5px] font-semibold whitespace-nowrap ${statusMeta.cls}`}
+                          >
+                            {renderStatusIcon(statusMeta.icon)}
+                            {statusMeta.label}
                           </span>
                         </div>
+                        <div className="text-[20px] sm:text-[26px] xl:text-[29px] font-extrabold tracking-tight leading-none nexora-setup-title-grad">
+                          INITIAL SETUP
+                        </div>
+                        <p className="text-xs sm:text-[13px] text-sky-100/82 pt-0.5 leading-snug max-w-xl">
+                          Prepare your device for the NEXORA Windows Environment.
+                        </p>
+                      </div>
+                    </div>
+                  </section>
 
-                        <div className="grid grid-cols-2 gap-2.5 flex-1 content-start">
-                          {deviceCards.map((item) => {
-                            const Icon = item.icon;
+                  {/* Body Content Stack */}
+                  <div className="px-3.5 sm:px-5 lg:px-6 py-3.5 sm:py-4 space-y-3.5">
+                    {/* 1. Device Information Horizontal Panel */}
+                    <section className="nexora-setup-panel rounded-2xl overflow-hidden">
+                      <div className="flex items-center justify-between gap-2 px-4 py-2 border-b border-indigo-300/12 bg-white/[0.02]">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-5 h-5 rounded-md bg-cyan-500/20 border border-cyan-300/35 flex items-center justify-center shrink-0">
+                            <Cpu className="w-3 h-3 text-cyan-300" />
+                          </span>
+                          <h2 className="text-[12.5px] font-bold tracking-wide text-white truncate">
+                            Informasi Perangkat
+                          </h2>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void refreshHostDetection()}
+                          disabled={detecting}
+                          className="text-[11px] font-medium text-sky-300 hover:text-white inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${detecting ? 'animate-spin' : ''}`} />
+                          Pindai Ulang
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 lg:divide-x divide-indigo-300/14">
+                        {deviceInfoItems.map((item) => {
+                          const Icon = item.icon;
+                          return (
+                            <div
+                              key={item.label}
+                              className="px-3.5 py-2.5 flex items-center gap-2.5 min-w-0"
+                            >
+                              <Icon className={`w-5 h-5 shrink-0 ${item.iconColor}`} />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[10.5px] text-slate-300/78 leading-tight truncate">
+                                  {item.label}
+                                </div>
+                                <div className="text-[13px] font-bold text-white leading-snug truncate tabular-nums">
+                                  {item.value}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+
+                    {/* 2. Single Prominent Automatic Runtime Detection Panel (NO manual ARM64/ARMv7 selector!) */}
+                    <section className="nexora-setup-detection-card rounded-2xl p-4 sm:px-5 sm:py-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-cyan-300/14">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Zap className="w-4 h-4 text-amber-300 fill-amber-300 shrink-0 drop-shadow-[0_0_8px_rgba(251,191,36,0.6)]" />
+                          <h2 className="text-[14px] sm:text-[15px] font-bold tracking-wide text-white truncate">
+                            Deteksi Runtime Otomatis
+                          </h2>
+                        </div>
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/38 bg-emerald-500/14 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200 whitespace-nowrap shrink-0">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              detecting
+                                ? 'bg-cyan-300 animate-pulse'
+                                : runtimeProfile.compatibilityKind === 'incompatible'
+                                  ? 'bg-rose-400'
+                                  : runtimeProfile.compatibilityKind === 'compatible'
+                                    ? 'bg-emerald-400'
+                                    : 'bg-amber-300'
+                            }`}
+                          />
+                          {detecting ? 'Memindai...' : runtimeProfile.detectionBadgeLabel}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center pt-3.5">
+                        {/* Left: Isometric Neon Glowing Processor Chip */}
+                        <div className="md:col-span-3 flex items-center justify-center">
+                          <IsometricRuntimeChip />
+                        </div>
+
+                        {/* Center: Clean 5-Row Automatic Detection Specs */}
+                        <div className="md:col-span-5 space-y-2 md:px-2 md:border-r md:border-indigo-300/14">
+                          {[
+                            {
+                              label: 'ABI Perangkat',
+                              value: runtimeProfile.deviceAbiLabel,
+                              icon: Smartphone,
+                              color: 'text-cyan-300',
+                            },
+                            {
+                              label: 'ABI Aplikasi',
+                              value: runtimeProfile.applicationAbiLabel,
+                              icon: LayoutGrid,
+                              color: 'text-sky-300',
+                            },
+                            {
+                              label: 'Runtime Terpilih',
+                              value: runtimeProfile.selectedRuntimeLabel,
+                              icon: Wine,
+                              color: 'text-indigo-300',
+                            },
+                            {
+                              label: 'Versi Runtime',
+                              value: runtimeProfile.runtimeVersionLabel,
+                              icon: Tag,
+                              color: 'text-violet-300',
+                            },
+                            {
+                              label: 'Process Bitness',
+                              value: runtimeProfile.processBitnessLabel,
+                              icon: Cpu,
+                              color: 'text-purple-300',
+                            },
+                          ].map((row) => {
+                            const Icon = row.icon;
                             return (
                               <div
-                                key={item.label}
-                                className="nexora-setup-tile rounded-xl p-3 flex items-start gap-2.5 min-w-0"
+                                key={row.label}
+                                className="grid grid-cols-[18px_124px_10px_minmax(0,1fr)] items-center gap-1.5 text-[12.5px] sm:text-[13px]"
                               >
-                                <span
-                                  className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${item.tint}`}
-                                >
-                                  <Icon className="w-4 h-4" />
+                                <Icon className={`w-4 h-4 shrink-0 ${row.color}`} />
+                                <span className="text-slate-200/88 truncate">{row.label}</span>
+                                <span className="text-slate-400 text-center">:</span>
+                                <span className="font-bold text-white truncate tabular-nums">
+                                  {row.value}
                                 </span>
-                                <div className="min-w-0 flex-1">
-                                  <div className="text-[10.5px] text-slate-300/80 leading-tight">
-                                    {item.label}
-                                  </div>
-                                  <div className="text-[12px] font-semibold text-white leading-snug mt-0.5 break-words tabular-nums">
-                                    {item.value}
-                                  </div>
-                                </div>
                               </div>
                             );
                           })}
                         </div>
 
-                        <div className="pt-2 border-t border-indigo-300/15 flex items-start justify-between gap-2 text-[11px] text-sky-100/80">
-                          <span className="leading-snug min-w-0">{archBreakdown.reason}</span>
-                          <button
-                            type="button"
-                            onClick={() => void refreshHostDetection()}
-                            disabled={detecting}
-                            className="text-sky-300 hover:text-white font-medium whitespace-nowrap shrink-0 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        {/* Right: Compatibility Status Card */}
+                        <div className="md:col-span-4">
+                          <div
+                            className={`rounded-2xl px-4 py-5 flex flex-col items-center justify-center text-center gap-2 min-h-[144px] ${
+                              runtimeProfile.compatibilityKind === 'compatible'
+                                ? 'nexora-setup-compat-ok'
+                                : runtimeProfile.compatibilityKind === 'incompatible'
+                                  ? 'nexora-setup-compat-err'
+                                  : 'nexora-setup-compat-warn'
+                            }`}
                           >
-                            <RefreshCw className={`w-3 h-3 ${detecting ? 'animate-spin' : ''}`} />
-                            Pindai
-                          </button>
-                        </div>
-                      </section>
-
-                      {/* Right: Structured Two-Column 8-Step Installation Tracker */}
-                      <section className="xl:col-span-7 nexora-setup-panel rounded-2xl p-4 flex flex-col gap-3 min-w-0">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-violet-500/30 to-indigo-500/30 border border-violet-300/35 flex items-center justify-center shrink-0">
-                              <Settings className="w-4 h-4 text-violet-200" />
-                            </span>
-                            <h2 className="text-[13px] font-bold tracking-wide text-white truncate">
-                              Tahapan Instalasi (8 Langkah)
-                            </h2>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => setActiveNav('components')}
-                            className="text-[11px] font-medium text-sky-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
-                          >
-                            Lihat Komponen →
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-x-3 gap-y-1 flex-1 content-start">
-                          <div className="space-y-1">
-                            {leftStages.map((stage, i) =>
-                              renderStageRow(stage, i < leftStages.length - 1)
-                            )}
-                          </div>
-                          <div className="space-y-1">
-                            {rightStages.map((stage, i) =>
-                              renderStageRow(stage, i < rightStages.length - 1)
-                            )}
-                          </div>
-                        </div>
-                      </section>
-                    </div>
-
-                    {/* Honest Error / Compatibility Warning Box */}
-                    {(errorInfo || archBreakdown.warnings.length > 0) && (
-                      <section className="rounded-2xl border border-amber-400/35 bg-amber-500/10 px-4 py-3.5 space-y-1.5 text-xs text-amber-50">
-                        {errorInfo ? (
-                          <>
-                            <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
-                              <span className="inline-flex items-center gap-2">
-                                <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
-                                {errorInfo.title}
-                              </span>
-                              <span className="font-mono text-[10.5px] text-amber-200/90">
-                                {errorInfo.code}
-                              </span>
+                            <div
+                              className={`w-12 h-12 rounded-full flex items-center justify-center ${
+                                runtimeProfile.compatibilityKind === 'compatible'
+                                  ? 'bg-emerald-400/20 ring-2 ring-emerald-400/65 shadow-[0_0_24px_rgba(16,185,129,0.5)] text-emerald-300'
+                                  : runtimeProfile.compatibilityKind === 'incompatible'
+                                    ? 'bg-rose-400/20 ring-2 ring-rose-400/65 shadow-[0_0_24px_rgba(244,63,94,0.42)] text-rose-300'
+                                    : 'bg-amber-400/20 ring-2 ring-amber-400/65 shadow-[0_0_24px_rgba(245,158,11,0.4)] text-amber-300'
+                              }`}
+                            >
+                              {runtimeProfile.compatibilityKind === 'compatible' ? (
+                                <Check className="w-6 h-6 stroke-[3]" />
+                              ) : runtimeProfile.compatibilityKind === 'incompatible' ? (
+                                <XCircle className="w-6 h-6" />
+                              ) : (
+                                <AlertTriangle className="w-6 h-6" />
+                              )}
                             </div>
-                            <p className="text-[11.5px] text-amber-100/90 leading-relaxed">
-                              {errorInfo.message}
+                            <div className="text-[15px] font-extrabold text-white leading-tight">
+                              {runtimeProfile.compatibilityTitle}
+                            </div>
+                            <p className="text-[11.5px] text-slate-200/86 leading-snug max-w-[230px]">
+                              {runtimeProfile.compatibilityDescription}
                             </p>
-                            <p className="text-[11px] text-amber-200/90 pt-1.5 border-t border-amber-300/20">
-                              <strong>Solusi:</strong> {errorInfo.solution}
-                            </p>
-                          </>
-                        ) : (
-                          <div className="flex items-start gap-2 text-[11.5px] text-amber-100/90">
-                            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
-                            <span>{archBreakdown.warnings[0]}</span>
                           </div>
-                        )}
-                      </section>
-                    )}
-                  </>
-                )}
+                        </div>
+                      </div>
+                    </section>
 
-                {activeNav === 'setup' && (
-                  <div className="space-y-4">
-                    <section className="nexora-setup-panel rounded-2xl p-5 space-y-3">
+                    {/* 3. Horizontal 7-Step Installation Stepper */}
+                    <section className="nexora-setup-panel rounded-2xl p-4 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h2 className="text-base font-bold text-white">Alur Instalasi Terstruktur</h2>
-                          <p className="text-xs text-slate-300/80 mt-0.5">
-                            Seluruh tahap berjalan jujur dan berhenti otomatis bila artefak resmi atau verifikasi SHA-256 belum tersedia.
-                          </p>
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Rocket className="w-4 h-4 text-sky-300 shrink-0" />
+                          <h2 className="text-[13.5px] font-bold tracking-wide text-white truncate">
+                            Proses Instalasi
+                          </h2>
                         </div>
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold font-mono ${statusMeta.cls}`}
-                        >
-                          {renderStatusIcon(statusMeta.icon)}
-                          {statusMeta.label}
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-400/40 bg-sky-500/16 px-3 py-0.5 text-[11px] font-semibold text-sky-100 whitespace-nowrap shrink-0 tabular-nums">
+                          <Zap className="w-3 h-3 text-cyan-300" />
+                          Langkah {sevenStepFlow.currentStepNumber} dari 7
                         </span>
                       </div>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-                        {stages.map((stage) => renderStageRow(stage, false))}
-                      </div>
-                    </section>
-                    {errorInfo && (
-                      <section className="rounded-2xl border border-amber-400/35 bg-amber-500/12 p-4 space-y-1.5 text-xs text-amber-50">
-                        <div className="flex items-center justify-between gap-2 font-semibold">
-                          <span className="inline-flex items-center gap-2">
-                            <AlertTriangle className="w-4 h-4 text-amber-300" />
-                            {errorInfo.title}
-                          </span>
-                          <span className="font-mono text-[10.5px]">{errorInfo.code}</span>
-                        </div>
-                        <p className="text-[11.5px] text-amber-100/90 leading-relaxed">
-                          {errorInfo.message}
-                        </p>
-                        <p className="text-[11px] text-amber-200 pt-1 border-t border-amber-300/20">
-                          <strong>Solusi:</strong> {errorInfo.solution}
-                        </p>
-                      </section>
-                    )}
-                  </div>
-                )}
 
-                {activeNav === 'components' && (
-                  <div className="space-y-4">
-                    <section className="nexora-setup-panel rounded-2xl p-4 sm:p-5 space-y-2.5 text-xs">
-                      <label htmlFor="nexora-manifest-url" className="block font-semibold text-white">
-                        URL manifest.json GitHub Releases (HTTPS)
-                      </label>
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          id="nexora-manifest-url"
-                          type="url"
-                          value={manifestUrl}
-                          onChange={(e) => setManifestUrl(e.target.value)}
-                          placeholder={DEFAULT_GITHUB_MANIFEST_URL}
-                          className="flex-1 min-w-0 h-10 px-3 rounded-xl bg-[#04091c]/80 border border-indigo-300/25 text-white font-mono text-[11px] focus:outline-none focus:border-sky-400"
-                        />
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleDownloadAndInstall('update')}
-                          className="nexora-setup-secondary h-10 px-4 rounded-xl text-white text-xs font-medium whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                        >
-                          <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
-                          Fetch Manifest
-                        </button>
-                      </div>
-                      {remoteManifest && (
-                        <p className="text-[11px] text-emerald-200/90 font-mono">
-                          Manifest aktif{remoteManifest.releaseTag ? ` · ${remoteManifest.releaseTag}` : ''} · {remoteManifest.components.length} komponen tervalidasi
-                        </p>
+                      {/* Real Progress Bar only when actively running or partially downloaded */}
+                      {(busy || progressPercent > 0) && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px] font-mono text-sky-100/85 tabular-nums">
+                            <span className="truncate">{localActiveLabel || snapshot?.activePhase || 'Memproses komponen...'}</span>
+                            <span className="flex items-center gap-2 shrink-0">
+                              {busy && downloadSpeedBps > 0 && (
+                                <span className="text-cyan-300">{formatDownloadSpeed(downloadSpeedBps)}</span>
+                              )}
+                              <span className="text-white font-semibold">{progressPercent}%</span>
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all duration-300 ${progressFillClass}`}
+                              style={{ width: `${progressPercent}%` }}
+                            />
+                          </div>
+                        </div>
                       )}
-                    </section>
 
-                    <section className="nexora-setup-panel rounded-2xl overflow-hidden">
-                      <div className="px-5 py-4 border-b border-indigo-300/15 flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h2 className="text-base font-bold text-white">Komponen NEXORA Windows Engine ({activeAbi})</h2>
-                          <p className="text-xs text-slate-300/80 mt-0.5">
-                            Tidak ada komponen yang ditandai Terpasang sebelum binary {activeAbi} ({archBreakdown.elfRequirement}) nyata lolos verifikasi SHA-256.
-                          </p>
-                        </div>
-                        <span className="text-[11px] font-mono text-sky-200/80 tabular-nums">
-                          {componentRows.filter((c) => c.installStatus === 'Terpasang').length}/{componentRows.length} terpasang
-                          {manifestVerifiedIds.length > 0 ? ` · ${manifestVerifiedIds.length} SHA-256 ok` : ''}
-                        </span>
-                      </div>
-                      <div className="divide-y divide-indigo-300/12">
-                        {componentRows.map((comp) => (
-                          <div key={comp.id} className="px-5 py-3.5 space-y-1.5 text-xs">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="min-w-0">
-                                <span className="font-semibold text-white">{comp.displayName}</span>
-                                <span className="ml-2 text-[11px] font-mono text-slate-300/75 tabular-nums">
-                                  {comp.version === 'Host Driver' || comp.version.toLowerCase().startsWith('belum')
-                                    ? comp.version
-                                    : /^[vV]/.test(comp.version)
-                                      ? comp.version
-                                      : `v${comp.version}`}{' '}
-                                  · {comp.sizeBytes ? formatBytes(comp.sizeBytes) : 'Ukuran belum dirilis'}
-                                </span>
-                              </div>
-                              <div className="flex items-center gap-2 shrink-0">
-                                {comp.id !== 'graphics-backend' &&
-                                  (comp.installStatus === 'Gagal' ||
-                                    failedIds.includes(comp.id) ||
-                                    snapshot?.missingRequired?.includes(comp.id)) &&
-                                  !snapshot?.verifiedComponentIds?.includes(comp.id) &&
-                                  typeof window !== 'undefined' &&
-                                  typeof window.NexoraAndroidBridge?.downloadComponentRuntime === 'function' && (
-                                    <button
-                                      type="button"
-                                      disabled={busy}
-                                      onClick={() => {
-                                        setErrorInfo(null);
-                                        setBusy(true);
-                                        appendLog('INFO', `Memperbaiki hanya komponen '${comp.id}' (komponen sehat dipertahankan)...`);
-                                        const ok = window.NexoraAndroidBridge?.downloadComponentRuntime?.(comp.id);
-                                        if (!ok) {
-                                          setBusy(false);
-                                          appendLog('ERROR', `Gagal menjadwalkan perbaikan komponen '${comp.id}'.`);
-                                        }
-                                      }}
-                                      className="px-2.5 py-0.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-300/40 text-amber-100 text-[10.5px] font-semibold cursor-pointer disabled:opacity-50"
-                                    >
-                                      Repair
-                                    </button>
-                                  )}
+                      {/* 7 Horizontal Steps (scrollable on tiny viewports, full row on desktop) */}
+                      <div className="overflow-x-auto nexora-scrollbar pb-1">
+                        <div className="relative flex items-start justify-between min-w-[660px] lg:min-w-0 gap-1 pt-1">
+                          {/* Connecting Base Track */}
+                          <div
+                            aria-hidden="true"
+                            className="absolute left-[7%] right-[7%] top-[21px] h-[2px] bg-slate-600/55"
+                          />
+                          {/* Active Progress Track */}
+                          <div
+                            aria-hidden="true"
+                            className="absolute left-[7%] top-[21px] h-[2px] bg-gradient-to-r from-emerald-400 via-cyan-400 to-violet-500 transition-all duration-300"
+                            style={{
+                              width: `${Math.max(
+                                0,
+                                Math.min(86, ((sevenStepFlow.currentStepNumber - 1) / 6) * 86)
+                              )}%`,
+                            }}
+                          />
+                          {sevenStepFlow.steps.map((step) => {
+                            const isCurrent = step.id === sevenStepFlow.currentStepNumber;
+                            const nodeClass =
+                              step.status === 'completed'
+                                ? isCurrent && effectiveStatus !== 'INSTALLED'
+                                  ? 'bg-gradient-to-br from-cyan-400 to-blue-600 text-white ring-4 ring-cyan-400/25 shadow-[0_0_20px_rgba(34,211,238,0.58)]'
+                                  : 'bg-emerald-500/25 border border-emerald-400 text-emerald-300 shadow-[0_0_16px_rgba(16,185,129,0.38)]'
+                                : step.status === 'running'
+                                  ? 'bg-gradient-to-br from-cyan-400 to-blue-600 text-white ring-4 ring-cyan-400/25 shadow-[0_0_20px_rgba(34,211,238,0.62)]'
+                                  : step.status === 'failed'
+                                    ? 'bg-rose-500/25 border border-rose-400 text-rose-300 shadow-[0_0_14px_rgba(244,63,94,0.4)]'
+                                    : isCurrent
+                                      ? 'bg-gradient-to-br from-sky-500 to-indigo-600 text-white ring-4 ring-sky-400/20 shadow-[0_0_16px_rgba(56,189,248,0.45)]'
+                                      : 'bg-[#101a3d] border border-indigo-300/28 text-slate-300/80';
+
+                            return (
+                              <div
+                                key={step.id}
+                                title={step.detail}
+                                className="relative z-10 flex-1 flex flex-col items-center text-center gap-1.5 px-1 min-w-0"
+                              >
                                 <span
-                                  className={`px-2.5 py-0.5 rounded-lg border font-mono text-[10.5px] font-semibold whitespace-nowrap ${
-                                    comp.installStatus === 'Terpasang'
-                                      ? 'bg-emerald-500/20 text-emerald-100 border-emerald-400/35'
-                                      : comp.installStatus === 'Gagal'
-                                        ? 'bg-rose-500/20 text-rose-100 border-rose-400/35'
-                                        : comp.downloadStatus === 'Siap Unduh'
-                                          ? 'bg-sky-500/22 text-sky-100 border-sky-300/40'
-                                          : 'bg-white/10 text-slate-200 border-white/15'
+                                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-all ${nodeClass}`}
+                                >
+                                  {renderSevenStepIcon(step.id, step.status)}
+                                </span>
+                                <span
+                                  className={`text-[11px] leading-tight max-w-[92px] ${
+                                    isCurrent || step.status === 'running'
+                                      ? 'font-bold text-white'
+                                      : step.status === 'completed'
+                                        ? 'font-semibold text-emerald-100/90'
+                                        : step.status === 'failed'
+                                          ? 'font-semibold text-rose-200'
+                                          : 'font-medium text-slate-300/75'
                                   }`}
                                 >
-                                  {comp.downloadStatus === 'Siap Unduh' && comp.installStatus === 'Belum Terpasang'
-                                    ? 'Siap Unduh'
-                                    : comp.installStatus}
+                                  {step.label}
                                 </span>
                               </div>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px] text-sky-100/75 font-mono">
-                              <span>Download: {comp.downloadStatus}</span>
-                              <span>Verifikasi: {comp.verifyStatus}</span>
-                              <span>{comp.required ? 'Komponen Inti' : 'Opsional'}</span>
-                            </div>
-                            <p className="text-[11px] text-slate-300/75 leading-relaxed">{comp.note}</p>
-                          </div>
-                        ))}
+                            );
+                          })}
+                        </div>
                       </div>
                     </section>
-                  </div>
-                )}
 
-                {activeNav === 'logs' && (
+                    {/* 4. Minimalist Notification Bar */}
+                    <section
+                      className={`rounded-2xl border transition-colors overflow-hidden ${
+                        notifState.tone === 'error'
+                          ? 'border-rose-400/35 bg-rose-500/10'
+                          : notifState.tone === 'warn'
+                            ? 'border-amber-400/35 bg-amber-500/10'
+                            : notifState.tone === 'success'
+                              ? 'border-emerald-400/35 bg-emerald-500/10'
+                              : 'border-indigo-300/22 bg-[#0b1536]/78'
+                      }`}
+                    >
+                      <div className="px-4 py-2.5 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5 min-w-0 text-xs sm:text-[12.5px]">
+                          {notifState.tone === 'error' ? (
+                            <XCircle className="w-4 h-4 text-rose-300 shrink-0" />
+                          ) : notifState.tone === 'warn' ? (
+                            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+                          ) : notifState.tone === 'success' ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />
+                          ) : (
+                            <Info className="w-4 h-4 text-sky-300 shrink-0" />
+                          )}
+                          <span className="text-slate-100/92 truncate">
+                            {notifState.summary}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setNotifExpanded((prev) => !prev)}
+                          className="nexora-setup-secondary h-7 px-3 rounded-lg text-[11px] font-semibold text-white inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Lihat Detail
+                          {notifExpanded ? (
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+
+                      {notifExpanded && (
+                        <div className="px-4 pb-3 pt-2 border-t border-white/10 space-y-1.5 text-[11.5px] text-slate-200/90">
+                          <div className="font-semibold text-white">{notifState.detailTitle}</div>
+                          <p className="leading-relaxed">{notifState.detailMessage}</p>
+                          {notifState.detailSolution && (
+                            <p className="text-sky-100/88">
+                              <strong>Solusi:</strong> {notifState.detailSolution}
+                            </p>
+                          )}
+                          <div className="pt-1 flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => setActiveNav('logs')}
+                              className="text-cyan-300 hover:text-white font-semibold underline-offset-4 hover:underline cursor-pointer"
+                            >
+                              Buka Logs Lengkap →
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setActiveNav('components')}
+                              className="text-sky-300 hover:text-white font-medium underline-offset-4 hover:underline cursor-pointer"
+                            >
+                              Lihat Status Komponen
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </section>
+                  </div>
+                </div>
+              )}
+
+              {activeNav === 'setup' && (
+                <div className="p-4 sm:p-5 space-y-4">
+                  <section className="nexora-setup-panel rounded-2xl p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-base font-bold text-white">Alur Instalasi Terstruktur</h2>
+                        <p className="text-xs text-slate-300/80 mt-0.5">
+                          Seluruh tahap berjalan jujur dan berhenti otomatis bila artefak resmi atau verifikasi SHA-256 belum tersedia.
+                        </p>
+                      </div>
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold ${statusMeta.cls}`}
+                      >
+                        {renderStatusIcon(statusMeta.icon)}
+                        {statusMeta.label}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                      {stages.map((stage) => renderStageRow(stage))}
+                    </div>
+                  </section>
+                  {errorInfo && (
+                    <section className="rounded-2xl border border-amber-400/35 bg-amber-500/12 p-4 space-y-1.5 text-xs text-amber-50">
+                      <div className="flex items-center justify-between gap-2 font-semibold">
+                        <span className="inline-flex items-center gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-300" />
+                          {errorInfo.title}
+                        </span>
+                        <span className="font-mono text-[10.5px]">{errorInfo.code}</span>
+                      </div>
+                      <p className="text-[11.5px] text-amber-100/90 leading-relaxed">
+                        {errorInfo.message}
+                      </p>
+                      <p className="text-[11px] text-amber-200 pt-1 border-t border-amber-300/20">
+                        <strong>Solusi:</strong> {errorInfo.solution}
+                      </p>
+                    </section>
+                  )}
+                </div>
+              )}
+
+              {activeNav === 'components' && (
+                <div className="p-4 sm:p-5 space-y-4">
+                  <section className="nexora-setup-panel rounded-2xl p-4 sm:p-5 space-y-2.5 text-xs">
+                    <label htmlFor="nexora-manifest-url" className="block font-semibold text-white">
+                      URL manifest.json GitHub Releases (HTTPS)
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        id="nexora-manifest-url"
+                        type="url"
+                        value={manifestUrl}
+                        onChange={(e) => setManifestUrl(e.target.value)}
+                        placeholder={DEFAULT_GITHUB_MANIFEST_URL}
+                        className="flex-1 min-w-0 h-10 px-3 rounded-xl bg-[#04091c]/80 border border-indigo-300/25 text-white font-mono text-[11px] focus:outline-none focus:border-sky-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleDownloadAndInstall('update')}
+                        className="nexora-setup-secondary h-10 px-4 rounded-xl text-white text-xs font-medium whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+                        Fetch Manifest
+                      </button>
+                    </div>
+                    {remoteManifest && (
+                      <p className="text-[11px] text-emerald-200/90 font-mono">
+                        Manifest aktif{remoteManifest.releaseTag ? ` · ${remoteManifest.releaseTag}` : ''} · {remoteManifest.components.length} komponen tervalidasi
+                      </p>
+                    )}
+                  </section>
+
+                  <section className="nexora-setup-panel rounded-2xl overflow-hidden">
+                    <div className="px-5 py-4 border-b border-indigo-300/15 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-base font-bold text-white">Komponen NEXORA Windows Engine ({activeAbi})</h2>
+                        <p className="text-xs text-slate-300/80 mt-0.5">
+                          Tidak ada komponen yang ditandai Terpasang sebelum binary {activeAbi} ({archBreakdown.elfRequirement}) nyata lolos verifikasi SHA-256.
+                        </p>
+                      </div>
+                      <span className="text-[11px] font-mono text-sky-200/80 tabular-nums">
+                        {componentRows.filter((c) => c.installStatus === 'Terpasang').length}/{componentRows.length} terpasang
+                        {manifestVerifiedIds.length > 0 ? ` · ${manifestVerifiedIds.length} SHA-256 ok` : ''}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-indigo-300/12">
+                      {componentRows.map((comp) => (
+                        <div key={comp.id} className="px-5 py-3.5 space-y-1.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="font-semibold text-white">{comp.displayName}</span>
+                              <span className="ml-2 text-[11px] font-mono text-slate-300/75 tabular-nums">
+                                {comp.version === 'Host Driver' || comp.version.toLowerCase().startsWith('belum')
+                                  ? comp.version
+                                  : /^[vV]/.test(comp.version)
+                                    ? comp.version
+                                    : `v${comp.version}`}{' '}
+                                · {comp.sizeBytes ? formatBytes(comp.sizeBytes) : 'Ukuran belum dirilis'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {comp.id !== 'graphics-backend' &&
+                                (comp.installStatus === 'Gagal' ||
+                                  failedIds.includes(comp.id) ||
+                                  snapshot?.missingRequired?.includes(comp.id)) &&
+                                !snapshot?.verifiedComponentIds?.includes(comp.id) &&
+                                typeof window !== 'undefined' &&
+                                typeof window.NexoraAndroidBridge?.downloadComponentRuntime === 'function' && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setErrorInfo(null);
+                                      setBusy(true);
+                                      appendLog('INFO', `Memperbaiki hanya komponen '${comp.id}' (komponen sehat dipertahankan)...`);
+                                      const ok = window.NexoraAndroidBridge?.downloadComponentRuntime?.(comp.id);
+                                      if (!ok) {
+                                        setBusy(false);
+                                        appendLog('ERROR', `Gagal menjadwalkan perbaikan komponen '${comp.id}'.`);
+                                      }
+                                    }}
+                                    className="px-2.5 py-0.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-300/40 text-amber-100 text-[10.5px] font-semibold cursor-pointer disabled:opacity-50"
+                                  >
+                                    Perbaiki
+                                  </button>
+                                )}
+                              <span
+                                className={`px-2.5 py-0.5 rounded-lg border font-mono text-[10.5px] font-semibold whitespace-nowrap ${
+                                  comp.installStatus === 'Terpasang'
+                                    ? 'bg-emerald-500/20 text-emerald-100 border-emerald-400/35'
+                                    : comp.installStatus === 'Gagal'
+                                      ? 'bg-rose-500/20 text-rose-100 border-rose-400/35'
+                                      : comp.downloadStatus === 'Siap Unduh'
+                                        ? 'bg-sky-500/22 text-sky-100 border-sky-300/40'
+                                        : 'bg-white/10 text-slate-200 border-white/15'
+                                }`}
+                              >
+                                {comp.downloadStatus === 'Siap Unduh' && comp.installStatus === 'Belum Terpasang'
+                                  ? 'Siap Unduh'
+                                  : comp.installStatus}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px] text-sky-100/75 font-mono">
+                            <span>Download: {comp.downloadStatus}</span>
+                            <span>Verifikasi: {comp.verifyStatus}</span>
+                            <span>{comp.required ? 'Komponen Inti' : 'Opsional'}</span>
+                          </div>
+                          <p className="text-[11px] text-slate-300/75 leading-relaxed">{comp.note}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                </div>
+              )}
+
+              {activeNav === 'logs' && (
+                <div className="p-4 sm:p-5">
                   <section className="nexora-setup-panel rounded-2xl overflow-hidden flex flex-col">
                     <div className="px-5 py-4 border-b border-indigo-300/15 flex flex-wrap items-center justify-between gap-2">
                       <div>
@@ -1581,10 +2064,10 @@ export function InitialSetupScreen({
                     {combinedLogs.length === 0 ? (
                       <div className="p-8 text-center space-y-2 text-xs text-slate-300/80">
                         <p>Belum ada catatan log pada sesi ini.</p>
-                        <p>Tekan Download &amp; Install, Repair, atau Check Updates untuk mulai mencatat.</p>
+                        <p>Tekan Download &amp; Install, Perbaiki, atau Cek Update untuk mulai mencatat.</p>
                       </div>
                     ) : (
-                      <div className="max-h-[420px] overflow-y-auto nexora-scrollbar divide-y divide-white/[0.06] font-mono text-[11px] bg-[#04091c]/70">
+                      <div className="max-h-[460px] overflow-y-auto nexora-scrollbar divide-y divide-white/[0.06] font-mono text-[11px] bg-[#04091c]/70">
                         {combinedLogs.map((entry) => (
                           <div key={entry.id} className="px-4 py-2.5 flex items-start gap-3">
                             <span className="text-slate-400 shrink-0 tabular-nums">{entry.time}</span>
@@ -1607,73 +2090,75 @@ export function InitialSetupScreen({
                       </div>
                     )}
                   </section>
-                )}
+                </div>
+              )}
 
-                {activeNav === 'settings' && (
-                  <div className="space-y-4">
-                    <section className="nexora-setup-panel rounded-2xl p-5 space-y-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h2 className="text-base font-bold text-white">Diagnostik Arsitektur & Perangkat</h2>
-                          <p className="text-xs text-slate-300/80 mt-0.5">
-                            Sumber aktif: <span className="font-mono text-sky-200">{archBreakdown.source === 'android_native_jni' ? 'Android Native JNI' : 'Browser Preview Hint'}</span>
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void refreshHostDetection()}
-                          disabled={detecting}
-                          className="nexora-setup-secondary h-9 px-3.5 rounded-xl text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                        >
-                          <RefreshCw className={`w-3.5 h-3.5 ${detecting ? 'animate-spin' : ''}`} />
-                          Deteksi Ulang
-                        </button>
+              {activeNav === 'settings' && (
+                <div className="p-4 sm:p-5 space-y-4">
+                  <section className="nexora-setup-panel rounded-2xl p-5 space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-base font-bold text-white">Diagnostik Arsitektur & Perangkat</h2>
+                        <p className="text-xs text-slate-300/80 mt-0.5">
+                          Sumber aktif: <span className="font-mono text-sky-200">{archBreakdown.source === 'android_native_jni' ? 'Android Native JNI' : 'Browser Preview Hint'}</span>
+                        </p>
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
-                        {[
-                          ['Status Perangkat', archBreakdown.deviceStatus],
-                          ['Android SDK / Versi', archBreakdown.sdkInt ? `API ${archBreakdown.sdkInt}` : preflight?.platform ?? 'Web Preview'],
-                          ['Primary ABI', archBreakdown.primaryAbi],
-                          ['Build.SUPPORTED_ABIS', archBreakdown.supportedAbis.join(', ') || '-'],
-                          ['SUPPORTED_64_BIT_ABIS', archBreakdown.supported64BitAbis.join(', ') || '-'],
-                          ['SUPPORTED_32_BIT_ABIS', archBreakdown.supported32BitAbis.join(', ') || '-'],
-                          ['CPU_ABI / CPU_ABI2', `${archBreakdown.legacyCpuAbi || '-'} / ${archBreakdown.legacyCpuAbi2 || '-'}`],
-                          ['CPU 64-bit', archBreakdown.cpuIs64Bit === null ? 'Perlu JNI' : archBreakdown.cpuIs64Bit ? 'Ya (64-bit)' : 'Tidak (32-bit)'],
-                          ['OS 64-bit', archBreakdown.osIs64Bit === null ? 'Perlu JNI' : archBreakdown.osIs64Bit ? 'Ya (64-bit)' : '32-bit OS'],
-                          ['Process.is64Bit()', archBreakdown.appProcessIs64Bit === null ? 'Perlu JNI' : archBreakdown.appProcessIs64Bit ? 'Ya (64-bit APK)' : '32-bit APK'],
-                          ['GPU Host', deviceReport?.gpuRenderer || autoGpu.vendorDetected],
-                          ['Vulkan / GLES', deviceReport ? (deviceReport.vulkanVersionRaw > 0 ? `Vulkan raw=${deviceReport.vulkanVersionRaw}` : deviceReport.glesVersion || 'GLES Fallback') : gpu.apiDetected],
-                        ].map(([k, v]) => (
-                          <div key={k} className="nexora-setup-tile rounded-xl p-3 min-w-0">
-                            <div className="text-[10.5px] text-slate-300/80">{k}</div>
-                            <div className="text-[12px] font-semibold font-mono text-white mt-0.5 break-words tabular-nums">
-                              {v}
-                            </div>
+                      <button
+                        type="button"
+                        onClick={() => void refreshHostDetection()}
+                        disabled={detecting}
+                        className="nexora-setup-secondary h-9 px-3.5 rounded-xl text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${detecting ? 'animate-spin' : ''}`} />
+                        Deteksi Ulang
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+                      {[
+                        ['Status Perangkat', archBreakdown.deviceStatus],
+                        ['Android SDK / Versi', archBreakdown.sdkInt ? `API ${archBreakdown.sdkInt}` : preflight?.platform ?? 'Web Preview'],
+                        ['Primary ABI', archBreakdown.primaryAbi],
+                        ['ABI Aplikasi (APK)', runtimeProfile.applicationAbiLabel],
+                        ['Build.SUPPORTED_ABIS', archBreakdown.supportedAbis.join(', ') || '-'],
+                        ['SUPPORTED_64_BIT_ABIS', archBreakdown.supported64BitAbis.join(', ') || '-'],
+                        ['SUPPORTED_32_BIT_ABIS', archBreakdown.supported32BitAbis.join(', ') || '-'],
+                        ['CPU_ABI / CPU_ABI2', `${archBreakdown.legacyCpuAbi || '-'} / ${archBreakdown.legacyCpuAbi2 || '-'}`],
+                        ['CPU 64-bit', archBreakdown.cpuIs64Bit === null ? 'Perlu JNI' : archBreakdown.cpuIs64Bit ? 'Ya (64-bit)' : 'Tidak (32-bit)'],
+                        ['OS 64-bit', archBreakdown.osIs64Bit === null ? 'Perlu JNI' : archBreakdown.osIs64Bit ? 'Ya (64-bit)' : '32-bit OS'],
+                        ['Process.is64Bit()', archBreakdown.appProcessIs64Bit === null ? 'Perlu JNI' : archBreakdown.appProcessIs64Bit ? 'Ya (64-bit APK)' : '32-bit APK'],
+                        ['GPU Host', deviceReport?.gpuRenderer || autoGpu.vendorDetected],
+                      ].map(([k, v]) => (
+                        <div key={k} className="nexora-setup-tile rounded-xl p-3 min-w-0">
+                          <div className="text-[10.5px] text-slate-300/80">{k}</div>
+                          <div className="text-[12px] font-semibold font-mono text-white mt-0.5 break-words tabular-nums">
+                            {v}
                           </div>
-                        ))}
-                      </div>
-                      <div className="text-[11.5px] text-sky-100/80 pt-2 border-t border-indigo-300/15 space-y-1">
-                        <p><strong>Kebijakan Penyimpanan & Keamanan:</strong> Non-root, disimpan di direktori privat aplikasi, hanya HTTPS resmi, wajib verifikasi SHA-256 sebelum eksekusi, dan rollback otomatis saat gagal.</p>
-                        {archBreakdown.warnings.map((w) => (
-                          <p key={w} className="text-amber-200/90 flex items-start gap-1.5">
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <span>{w}</span>
-                          </p>
-                        ))}
-                      </div>
-                    </section>
-                  </div>
-                )}
+                        </div>
+                      ))}
+                    </div>
+                    <div className="text-[11.5px] text-sky-100/80 pt-2 border-t border-indigo-300/15 space-y-1">
+                      <p><strong>Kebijakan Penyimpanan & Keamanan:</strong> Non-root, disimpan di direktori privat aplikasi, hanya HTTPS resmi, wajib verifikasi SHA-256 sebelum eksekusi, dan rollback otomatis saat gagal.</p>
+                      {archBreakdown.warnings.map((w) => (
+                        <p key={w} className="text-amber-200/90 flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>{w}</span>
+                        </p>
+                      ))}
+                    </div>
+                  </section>
+                </div>
+              )}
 
-                {activeNav === 'about' && (
+              {activeNav === 'about' && (
+                <div className="p-4 sm:p-5">
                   <section className="nexora-setup-panel rounded-2xl p-5 space-y-4 text-xs text-slate-200/90">
                     <div className="flex items-center gap-3.5">
-                      <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-sky-400 via-blue-600 to-violet-600 flex items-center justify-center shrink-0">
-                        <NexoraLogo size="md" className="drop-shadow-none" />
-                      </div>
+                      <NexoraHeroBadgeIcon size="sidebar" />
                       <div>
                         <h2 className="text-base font-bold text-white">NEXORA Windows Environment</h2>
-                        <p className="text-slate-300/80">Target Aktif: Android 10+ (API 29) · {activeAbi} · Non-Root</p>
+                        <p className="text-slate-300/80">
+                          Versi {appVersionDisplay} · Android 10+ (API 29) · {archShortLabel} · Non-Root
+                        </p>
                       </div>
                     </div>
                     <p className="leading-relaxed">
@@ -1707,64 +2192,78 @@ export function InitialSetupScreen({
                       </span>
                     </p>
                   </section>
-                )}
+                </div>
+              )}
+            </div>
+
+            {/* Persistent Bottom Primary Action Bar */}
+            <footer className="px-3.5 sm:px-5 lg:px-6 py-3 border-t border-indigo-300/16 bg-[#050b24]/92 backdrop-blur-xl flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 w-full md:w-auto">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDownloadAndInstall('install')}
+                  className="nexora-setup-cta flex-1 md:flex-none min-h-[42px] px-5 sm:px-6 rounded-xl text-white text-xs sm:text-[13.5px] font-bold tracking-wide inline-flex items-center justify-center gap-2 disabled:opacity-60 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+                >
+                  {busy ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <Download className="w-4 h-4 shrink-0" />
+                  )}
+                  {busy ? 'Memasang...' : 'Download & Install'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDownloadAndInstall('repair')}
+                  className="nexora-setup-secondary min-h-[42px] px-4 rounded-xl text-white text-xs sm:text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  <Wrench className="w-3.5 h-3.5 shrink-0" />
+                  Perbaiki
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDownloadAndInstall('update')}
+                  className="nexora-setup-secondary min-h-[42px] px-4 rounded-xl text-white text-xs sm:text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                  Cek Update
+                </button>
               </div>
 
-              {/* Persistent Bottom Primary Action Bar */}
-              <footer className="px-3.5 sm:px-5 py-3 border-t border-indigo-300/15 bg-[#060d28]/88 backdrop-blur-xl flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-                <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 w-full sm:w-auto">
+              <div className="flex flex-wrap items-center justify-between md:justify-end gap-x-3 gap-y-1 w-full md:w-auto text-[11px] text-sky-100/82 tabular-nums">
+                {!isNativeAndroid && (
                   <button
                     type="button"
-                    disabled={busy}
-                    onClick={() => void handleDownloadAndInstall('install')}
-                    className="nexora-setup-cta flex-1 sm:flex-none min-h-[44px] px-5 sm:px-7 rounded-xl text-white text-xs sm:text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                    onClick={onPreviewDesktopWithoutEngine}
+                    className="font-medium text-cyan-300 hover:text-white underline-offset-4 hover:underline whitespace-nowrap cursor-pointer mr-1"
                   >
-                    {busy ? (
-                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                    ) : (
-                      <Download className="w-4 h-4 shrink-0" />
-                    )}
-                    {busy ? 'MEMASANG...' : 'DOWNLOAD & INSTALL'}
+                    Pratinjau Desktop
                   </button>
-
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleDownloadAndInstall('repair')}
-                    className="nexora-setup-secondary min-h-[44px] px-4 rounded-xl text-white text-xs sm:text-[13px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                    Repair
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleDownloadAndInstall('update')}
-                    className="nexora-setup-secondary min-h-[44px] px-4 rounded-xl text-white text-xs sm:text-[13px] font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    Check Updates
-                  </button>
-                </div>
-
-                <div className="flex items-center justify-between sm:justify-end gap-3 w-full sm:w-auto text-[11px] text-sky-200/75">
-                  {!isNativeAndroid && (
-                    <button
-                      type="button"
-                      onClick={onPreviewDesktopWithoutEngine}
-                      className="font-medium text-sky-200 hover:text-white underline-offset-4 hover:underline whitespace-nowrap cursor-pointer"
-                    >
-                      Buka Pratinjau Desktop
-                    </button>
-                  )}
-                  <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] whitespace-nowrap">
-                    <Info className="w-3.5 h-3.5 text-sky-300/80 shrink-0" />
-                    NEXORA · Android 10+ {archShortLabel}
+                )}
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                    <span className="w-4 h-4 rounded-md bg-gradient-to-br from-cyan-400 to-purple-500 text-[9px] font-extrabold text-white flex items-center justify-center">
+                      N
+                    </span>
+                    <span className="font-medium text-white">NEXORA v{appVersionDisplay}</span>
+                  </span>
+                  <span className="text-indigo-300/35" aria-hidden="true">|</span>
+                  <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                    <Smartphone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    Android {androidVersionShort}
+                  </span>
+                  <span className="text-indigo-300/35" aria-hidden="true">|</span>
+                  <span className={`inline-flex items-center gap-1 font-semibold whitespace-nowrap ${runtimeFooterStatus.cls}`}>
+                    {renderStatusIcon(runtimeFooterStatus.icon)}
+                    {runtimeFooterStatus.label}
                   </span>
                 </div>
-              </footer>
-            </div>
+              </div>
+            </footer>
           </div>
         </div>
       </div>

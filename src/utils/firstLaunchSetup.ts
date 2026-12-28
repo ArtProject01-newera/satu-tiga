@@ -877,3 +877,385 @@ export function estimateLowMemoryInstallPlan(params: {
       : 'Mode standar: unduhan terverifikasi SHA-256 dengan buffer streaming 64 KB.',
   };
 }
+
+export type AutomaticCompatibilityKind =
+  | 'compatible'
+  | 'runtime_missing'
+  | 'pending_jni'
+  | 'incompatible';
+
+export interface AutomaticRuntimeProfile {
+  deviceAbiLabel: string;
+  applicationAbiLabel: string;
+  selectedRuntimeLabel: string;
+  selectedRuntimeAbi: 'arm64-v8a' | 'armeabi-v7a' | 'none';
+  runtimeVersionLabel: string;
+  processBitnessLabel: string;
+  compatibilityKind: AutomaticCompatibilityKind;
+  compatibilityTitle: string;
+  compatibilityDescription: string;
+  abiMismatchNotice: string | null;
+  detectionBadgeLabel: string;
+}
+
+export function formatAbiDisplay(abi: string | null | undefined): string {
+  const raw = (abi || '').trim();
+  if (!raw) return 'Tidak terdeteksi';
+  const lower = raw.toLowerCase();
+  if (lower === 'arm64-v8a') return 'ARM64-v8a';
+  if (lower === 'armeabi-v7a') return 'armeabi-v7a';
+  if (lower === 'armeabi') return 'armeabi (32-bit)';
+  if (lower === 'x86_64') return 'x86_64';
+  if (lower === 'x86') return 'x86';
+  return raw;
+}
+
+export function resolveAutomaticRuntimeProfile(params: {
+  archBreakdown: ArchitectureDetectionBreakdown;
+  deviceReport?: NativeRuntimeDeviceReport | null;
+  snapshot?: NativeRuntimeSnapshot | null;
+  manifest?: {
+    releaseTag?: string | null;
+    components?: ReadonlyArray<{ id: string; version: string }>;
+  } | null;
+  installedVersion?: string | null;
+  hasRuntimeMissingError?: boolean;
+}): AutomaticRuntimeProfile {
+  const { archBreakdown, deviceReport, snapshot, manifest, installedVersion, hasRuntimeMissingError } = params;
+  const isNative = archBreakdown.source === 'android_native_jni';
+
+  // 1. Device ABI (from Build.SUPPORTED_ABIS / primaryAbi / browser hint)
+  const deviceAbiRaw =
+    archBreakdown.supportedAbis.length > 0
+      ? archBreakdown.supportedAbis[0]
+      : archBreakdown.primaryAbi;
+  const deviceAbiLabel = isNative
+    ? archBreakdown.hasArm64Abi && archBreakdown.hasArmv7Abi
+      ? 'ARM64-v8a'
+      : formatAbiDisplay(deviceAbiRaw)
+    : archBreakdown.primaryAbi && archBreakdown.primaryAbi !== 'unknown'
+      ? formatAbiDisplay(archBreakdown.primaryAbi)
+      : 'Web Preview (Perlu JNI)';
+
+  // 2. Application ABI (explicitly distinguishes CPU ABI vs APK / native compiled ABI)
+  const nativeCompiled = (deviceReport?.nativeCompiledAbi || '').trim();
+  const appProcessAbi = (deviceReport?.appProcessAbi || '').trim();
+  const pointerBytes = deviceReport?.nativePointerSizeBytes;
+
+  let applicationAbiLabel = 'Perlu JNI';
+  let resolvedAppAbi: 'arm64-v8a' | 'armeabi-v7a' | 'other' | 'unknown' = 'unknown';
+
+  if (nativeCompiled) {
+    applicationAbiLabel = formatAbiDisplay(nativeCompiled);
+    resolvedAppAbi =
+      nativeCompiled.toLowerCase() === 'arm64-v8a'
+        ? 'arm64-v8a'
+        : nativeCompiled.toLowerCase().startsWith('armeabi')
+          ? 'armeabi-v7a'
+          : 'other';
+  } else if (appProcessAbi) {
+    applicationAbiLabel = formatAbiDisplay(appProcessAbi);
+    resolvedAppAbi =
+      appProcessAbi.toLowerCase() === 'arm64-v8a'
+        ? 'arm64-v8a'
+        : appProcessAbi.toLowerCase().startsWith('armeabi')
+          ? 'armeabi-v7a'
+          : 'other';
+  } else if (isNative && archBreakdown.appProcessIs64Bit !== null) {
+    if (archBreakdown.appProcessIs64Bit && archBreakdown.hasArm64Abi) {
+      applicationAbiLabel = 'ARM64-v8a';
+      resolvedAppAbi = 'arm64-v8a';
+    } else if (!archBreakdown.appProcessIs64Bit && archBreakdown.hasArmv7Abi) {
+      applicationAbiLabel = 'armeabi-v7a';
+      resolvedAppAbi = 'armeabi-v7a';
+    } else {
+      applicationAbiLabel = archBreakdown.appProcessIs64Bit ? '64-bit APK' : '32-bit APK';
+    }
+  } else if (pointerBytes === 8) {
+    applicationAbiLabel = 'ARM64-v8a (64-bit)';
+    resolvedAppAbi = 'arm64-v8a';
+  } else if (pointerBytes === 4) {
+    applicationAbiLabel = 'armeabi-v7a (32-bit)';
+    resolvedAppAbi = 'armeabi-v7a';
+  }
+
+  // 3. Detect 32-bit APK running on 64-bit ARM64 device
+  const arm32ApkOnArm64Device =
+    isNative &&
+    archBreakdown.hasArm64Abi &&
+    (resolvedAppAbi === 'armeabi-v7a' || archBreakdown.appProcessIs64Bit === false);
+
+  const arm64ApkOnArm32Device =
+    isNative &&
+    !archBreakdown.hasArm64Abi &&
+    archBreakdown.hasArmv7Abi &&
+    (resolvedAppAbi === 'arm64-v8a' || archBreakdown.appProcessIs64Bit === true);
+
+  let abiMismatchNotice: string | null = null;
+  if (arm32ApkOnArm64Device) {
+    abiMismatchNotice =
+      'Perangkat mendukung ARM64-v8a, namun APK/proses yang berjalan berarsitektur 32-bit (armeabi-v7a). Runtime dipilih otomatis ke Wine ARM32 + Box86 agar sesuai ABI aplikasi.';
+  } else if (arm64ApkOnArm32Device) {
+    abiMismatchNotice =
+      'APK 64-bit tidak cocok dengan perangkat ARMv7 32-bit. Gunakan build NEXORA-ARMv7-32bit.apk.';
+  }
+
+  // 4. Process Bitness
+  let processBitnessLabel = 'Perlu JNI';
+  if (isNative) {
+    if (archBreakdown.appProcessIs64Bit === true || pointerBytes === 8) {
+      processBitnessLabel = '64-bit';
+    } else if (archBreakdown.appProcessIs64Bit === false || pointerBytes === 4) {
+      processBitnessLabel = '32-bit';
+    }
+  } else if (archBreakdown.cpuIs64Bit === true) {
+    processBitnessLabel = 'Hint 64-bit';
+  } else if (archBreakdown.cpuIs64Bit === false) {
+    processBitnessLabel = 'Hint 32-bit';
+  }
+
+  // 5. Selected Runtime (never force mismatched runtime)
+  const canUseSelectedAbi =
+    !arm64ApkOnArm32Device &&
+    (archBreakdown.supportsArm64Runtime || archBreakdown.supportsArmv7Runtime);
+  const selectedRuntimeAbi: 'arm64-v8a' | 'armeabi-v7a' | 'none' = !canUseSelectedAbi
+    ? isNative
+      ? 'none'
+      : archBreakdown.activeAbi
+    : archBreakdown.activeAbi === 'armeabi-v7a' || arm32ApkOnArm64Device
+      ? 'armeabi-v7a'
+      : 'arm64-v8a';
+
+  const selectedRuntimeLabel =
+    selectedRuntimeAbi === 'arm64-v8a'
+      ? 'Wine ARM64 + Box64'
+      : selectedRuntimeAbi === 'armeabi-v7a'
+        ? 'Wine ARM32 + Box86'
+        : 'Tidak Tersedia';
+
+  // 6. Runtime Version (real from manifest / snapshot / installedVersion — never fabricated)
+  const wineId = selectedRuntimeAbi === 'armeabi-v7a' ? 'wine-arm32' : 'wine-arm64';
+  const manifestWine = manifest?.components?.find((c) => c.id === wineId);
+  const rawVersion =
+    installedVersion ||
+    snapshot?.installedVersion ||
+    manifestWine?.version ||
+    manifest?.releaseTag ||
+    null;
+  const runtimeVersionLabel = rawVersion
+    ? /^[vV]/.test(rawVersion) || rawVersion.includes('runtime')
+      ? rawVersion
+      : `v${rawVersion}`
+    : 'Belum dirilis';
+
+  // 7. Compatibility Status
+  const snapIsMissing =
+    snapshot?.state === 'RUNTIME_MISSING' ||
+    Boolean(hasRuntimeMissingError);
+
+  if (isNative && (archBreakdown.deviceStatus === 'DEVICE_UNSUPPORTED' || arm64ApkOnArm32Device)) {
+    return {
+      deviceAbiLabel,
+      applicationAbiLabel,
+      selectedRuntimeLabel,
+      selectedRuntimeAbi: 'none',
+      runtimeVersionLabel,
+      processBitnessLabel,
+      compatibilityKind: 'incompatible',
+      compatibilityTitle: 'Tidak Kompatibel',
+      compatibilityDescription:
+        abiMismatchNotice || archBreakdown.reason,
+      abiMismatchNotice,
+      detectionBadgeLabel: 'Deteksi Selesai',
+    };
+  }
+
+  if (!isNative && archBreakdown.deviceStatus === 'DEVICE_UNSUPPORTED') {
+    return {
+      deviceAbiLabel,
+      applicationAbiLabel,
+      selectedRuntimeLabel,
+      selectedRuntimeAbi,
+      runtimeVersionLabel,
+      processBitnessLabel,
+      compatibilityKind: 'pending_jni',
+      compatibilityTitle: 'Perlu Verifikasi JNI',
+      compatibilityDescription:
+        'Mode preview browser tidak mengekspos ABI native penuh. Pasang APK NEXORA di Android 10+ untuk deteksi otomatis.',
+      abiMismatchNotice,
+      detectionBadgeLabel: 'Browser Hint',
+    };
+  }
+
+  if (snapIsMissing && !isRuntimeSnapshotReady(snapshot)) {
+    return {
+      deviceAbiLabel,
+      applicationAbiLabel,
+      selectedRuntimeLabel,
+      selectedRuntimeAbi,
+      runtimeVersionLabel,
+      processBitnessLabel,
+      compatibilityKind: 'runtime_missing',
+      compatibilityTitle: 'Runtime Belum Tersedia',
+      compatibilityDescription:
+        abiMismatchNotice ||
+        `Perangkat kompatibel (${selectedRuntimeAbi === 'armeabi-v7a' ? 'ARMv7' : 'ARM64'}), namun paket runtime resmi belum terpasang atau belum dirilis.`,
+      abiMismatchNotice,
+      detectionBadgeLabel: isNative ? 'Deteksi Selesai' : 'Browser Hint',
+    };
+  }
+
+  return {
+    deviceAbiLabel,
+    applicationAbiLabel,
+    selectedRuntimeLabel,
+    selectedRuntimeAbi,
+    runtimeVersionLabel,
+    processBitnessLabel,
+    compatibilityKind: 'compatible',
+    compatibilityTitle: 'Kompatibel',
+    compatibilityDescription:
+      abiMismatchNotice ||
+      (selectedRuntimeAbi === 'armeabi-v7a'
+        ? 'Perangkat kompatibel dengan profil ARMv7 32-bit (Wine Win32 + Box86).'
+        : 'Perangkat Anda mendukung profil ARM64-v8a (Wine ARM64 + Box64).'),
+    abiMismatchNotice,
+    detectionBadgeLabel: isNative ? 'Deteksi Selesai' : 'Siap Verifikasi',
+  };
+}
+
+export type SevenStepId = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type SevenStepStatus = 'pending' | 'running' | 'completed' | 'failed';
+
+export interface SevenStepItem {
+  id: SevenStepId;
+  label: string;
+  status: SevenStepStatus;
+  detail: string;
+}
+
+/**
+ * Maps real 8-stage setup progress & native snapshot into the 7-step horizontal UI flow.
+ * Never fabricates completion without real stage/snapshot evidence.
+ */
+export function buildSevenStepSetupProgress(params: {
+  stages: ReadonlyArray<SetupStageItem>;
+  status: FirstLaunchStatus;
+  isBusy: boolean;
+}): {
+  steps: SevenStepItem[];
+  currentStepNumber: number;
+} {
+  const byId = new Map<number, SetupStageItem>();
+  for (const s of params.stages) byId.set(s.id, s);
+
+  const pickStatus = (ids: number[]): SevenStepStatus => {
+    const items = ids.map((id) => byId.get(id)).filter((x): x is SetupStageItem => Boolean(x));
+    if (items.length === 0) return 'pending';
+    if (items.some((x) => x.status === 'failed')) return 'failed';
+    if (items.some((x) => x.status === 'running')) return 'running';
+    if (items.every((x) => x.status === 'completed')) return 'completed';
+    if (items.some((x) => x.status === 'blocked')) return 'failed';
+    return 'pending';
+  };
+
+  const pickDetail = (ids: number[], fallback: string): string => {
+    for (const id of ids) {
+      const found = byId.get(id);
+      if (found && found.detail) return found.detail;
+    }
+    return fallback;
+  };
+
+  const step1 = pickStatus([1]);
+  let step2 = pickStatus([2, 3]);
+  let step3 = pickStatus([6]);
+  let step4 = pickStatus([4]);
+  let step5 = pickStatus([5]);
+  let step6 = pickStatus([7]);
+  let step7 = pickStatus([8]);
+
+  // Honor explicit native snapshot states for accurate live stepper updates
+  if (params.status === 'INSTALLED') {
+    step2 = 'completed';
+    step3 = 'completed';
+    step4 = 'completed';
+    step5 = 'completed';
+    step6 = 'completed';
+    step7 = 'completed';
+  } else if (params.status === 'DOWNLOADING' && params.isBusy) {
+    step2 = 'running';
+  } else if (params.status === 'VERIFYING' && params.isBusy) {
+    if (step2 === 'pending') step2 = 'completed';
+    step3 = 'running';
+  } else if (params.status === 'INSTALLING' && params.isBusy) {
+    if (step2 === 'pending') step2 = 'completed';
+    if (step3 === 'pending') step3 = 'completed';
+    step4 = 'running';
+  } else if (params.status === 'DOWNLOAD_FAILED' || params.status === 'RUNTIME_MISSING') {
+    if (step2 === 'pending') step2 = 'failed';
+  } else if (params.status === 'CHECKSUM_FAILED') {
+    if (step2 === 'pending') step2 = 'completed';
+    step3 = 'failed';
+  } else if (params.status === 'INSTALLATION_FAILED') {
+    if (step2 === 'pending') step2 = 'completed';
+    if (step3 === 'pending') step3 = 'completed';
+    if (step4 === 'pending') step4 = 'failed';
+  }
+
+  const steps: SevenStepItem[] = [
+    {
+      id: 1,
+      label: 'Deteksi Perangkat',
+      status: step1,
+      detail: pickDetail([1], 'Memeriksa ABI, Android version, RAM & GPU'),
+    },
+    {
+      id: 2,
+      label: 'Download Runtime',
+      status: step2,
+      detail: pickDetail([2, 3], 'Mengunduh runtime sesuai ABI aplikasi'),
+    },
+    {
+      id: 3,
+      label: 'Verifikasi File',
+      status: step3,
+      detail: pickDetail([6], 'Validasi integritas SHA-256 & header ELF'),
+    },
+    {
+      id: 4,
+      label: 'Ekstrak Komponen',
+      status: step4,
+      detail: pickDetail([4], 'Menyiapkan komponen grafis & arsip'),
+    },
+    {
+      id: 5,
+      label: 'Konfigurasi Lingkungan',
+      status: step5,
+      detail: pickDetail([5], 'Menyiapkan prefix & variabel lingkungan'),
+    },
+    {
+      id: 6,
+      label: 'Inisialisasi Engine',
+      status: step6,
+      detail: pickDetail([7], 'Memuat konfigurasi NEXORA Windows Engine'),
+    },
+    {
+      id: 7,
+      label: 'Selesai',
+      status: step7,
+      detail: pickDetail([8], 'Instalasi selesai dan siap dijalankan'),
+    },
+  ];
+
+  // Current step number: running step > first failed step > last completed + 1 (clamped 1..7)
+  const runningIdx = steps.findIndex((s) => s.status === 'running');
+  if (runningIdx >= 0) return { steps, currentStepNumber: runningIdx + 1 };
+  const failedIdx = steps.findIndex((s) => s.status === 'failed');
+  if (failedIdx >= 0) return { steps, currentStepNumber: failedIdx + 1 };
+  const allCompleted = steps.every((s) => s.status === 'completed');
+  if (allCompleted) return { steps, currentStepNumber: 7 };
+  const firstPendingIdx = steps.findIndex((s) => s.status === 'pending');
+  return { steps, currentStepNumber: firstPendingIdx >= 0 ? firstPendingIdx + 1 : 1 };
+}
+

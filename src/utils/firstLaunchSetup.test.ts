@@ -402,3 +402,149 @@ test('estimateLowMemoryInstallPlan enables staged extraction on ARMv7 and valida
   assert.equal(arm64High.lowMemoryMode, false);
   assert.equal(arm64High.hasEnoughStorage, true);
 });
+
+test('resolveAutomaticRuntimeProfile distinguishes Device ABI vs Application ABI and stays honest about unreleased versions', async () => {
+  const { evaluateArchitectureBreakdown, resolveAutomaticRuntimeProfile } = await import(
+    './firstLaunchSetup.ts'
+  );
+
+  // 1. Native ARM64 device running ARM64 APK with manifest
+  const arm64Report = {
+    sdkInt: 34,
+    primaryAbi: 'arm64-v8a',
+    supportedAbis: ['arm64-v8a', 'armeabi-v7a'],
+    supported64BitAbis: ['arm64-v8a'],
+    supported32BitAbis: ['armeabi-v7a'],
+    cpuIs64Bit: true,
+    osIs64Bit: true,
+    appProcessIs64Bit: true,
+    nativeCompiledAbi: 'arm64-v8a',
+    nativePointerSizeBytes: 8,
+    nativeRuntimeArch: 'arm64-v8a' as const,
+    nativeArm64Probe: true,
+    nativeArm32Probe: true,
+    hasVulkanLoader: true,
+    gpuVendor: 'Qualcomm',
+    gpuRenderer: 'Adreno 740',
+    vulkanVersionRaw: 1,
+    availableStorageBytes: 16e9,
+    totalRamBytes: 8e9,
+    cpuCores: 8,
+  };
+  const arm64Profile = resolveAutomaticRuntimeProfile({
+    archBreakdown: evaluateArchitectureBreakdown({ deviceReport: arm64Report }),
+    deviceReport: arm64Report,
+    manifest: {
+      releaseTag: 'runtime-arm64-v1',
+      components: [{ id: 'wine-arm64', version: '9.22' }],
+    },
+  });
+  assert.equal(arm64Profile.deviceAbiLabel, 'ARM64-v8a');
+  assert.equal(arm64Profile.applicationAbiLabel, 'ARM64-v8a');
+  assert.equal(arm64Profile.selectedRuntimeLabel, 'Wine ARM64 + Box64');
+  assert.equal(arm64Profile.runtimeVersionLabel, 'v9.22');
+  assert.equal(arm64Profile.processBitnessLabel, '64-bit');
+  assert.equal(arm64Profile.compatibilityKind, 'compatible');
+  assert.equal(arm64Profile.abiMismatchNotice, null);
+
+  // 2. Native ARM64 device running 32-bit ARMv7 APK -> must NOT force Wine ARM64 + Box64!
+  const mixedReport = {
+    ...arm64Report,
+    appProcessIs64Bit: false,
+    nativeCompiledAbi: 'armeabi-v7a',
+    nativePointerSizeBytes: 4,
+    nativeRuntimeArch: 'armeabi-v7a' as const,
+  };
+  const mixedProfile = resolveAutomaticRuntimeProfile({
+    archBreakdown: evaluateArchitectureBreakdown({ deviceReport: mixedReport }),
+    deviceReport: mixedReport,
+  });
+  assert.equal(mixedProfile.deviceAbiLabel, 'ARM64-v8a');
+  assert.equal(mixedProfile.applicationAbiLabel, 'armeabi-v7a');
+  assert.equal(mixedProfile.selectedRuntimeLabel, 'Wine ARM32 + Box86');
+  assert.equal(mixedProfile.runtimeVersionLabel, 'Belum dirilis');
+  assert.equal(mixedProfile.processBitnessLabel, '32-bit');
+  assert.equal(mixedProfile.compatibilityKind, 'compatible');
+  assert.ok(mixedProfile.abiMismatchNotice && mixedProfile.abiMismatchNotice.includes('32-bit'));
+
+  // 3. Native ARMv7-only device with missing runtime
+  const armv7OnlyReport = {
+    ...arm64Report,
+    primaryAbi: 'armeabi-v7a',
+    supportedAbis: ['armeabi-v7a', 'armeabi'],
+    supported64BitAbis: [],
+    supported32BitAbis: ['armeabi-v7a', 'armeabi'],
+    cpuIs64Bit: false,
+    osIs64Bit: false,
+    appProcessIs64Bit: false,
+    nativeCompiledAbi: 'armeabi-v7a',
+    nativePointerSizeBytes: 4,
+    nativeRuntimeArch: 'armeabi-v7a' as const,
+    nativeArm64Probe: false,
+    nativeArm32Probe: true,
+  };
+  const armv7Profile = resolveAutomaticRuntimeProfile({
+    archBreakdown: evaluateArchitectureBreakdown({ deviceReport: armv7OnlyReport }),
+    deviceReport: armv7OnlyReport,
+    hasRuntimeMissingError: true,
+  });
+  assert.equal(armv7Profile.deviceAbiLabel, 'armeabi-v7a');
+  assert.equal(armv7Profile.applicationAbiLabel, 'armeabi-v7a');
+  assert.equal(armv7Profile.selectedRuntimeLabel, 'Wine ARM32 + Box86');
+  assert.equal(armv7Profile.compatibilityKind, 'runtime_missing');
+
+  // 4. Incompatible ARM64 APK on ARMv7-only device
+  const badApkReport = {
+    ...armv7OnlyReport,
+    appProcessIs64Bit: true,
+    nativeCompiledAbi: 'arm64-v8a',
+    nativePointerSizeBytes: 8,
+  };
+  const badApkProfile = resolveAutomaticRuntimeProfile({
+    archBreakdown: evaluateArchitectureBreakdown({ deviceReport: badApkReport }),
+    deviceReport: badApkReport,
+  });
+  assert.equal(badApkProfile.compatibilityKind, 'incompatible');
+  assert.equal(badApkProfile.selectedRuntimeAbi, 'none');
+});
+
+test('buildSevenStepSetupProgress maps 8-stage setup & live snapshot into 7 honest horizontal steps', async () => {
+  const { buildSevenStepSetupProgress } = await import('./firstLaunchSetup.ts');
+
+  const baseStages = getSetupStagesForAbi('arm64-v8a');
+  baseStages[0] = { ...baseStages[0], status: 'completed', detail: 'API 34' };
+  const initial = buildSevenStepSetupProgress({
+    stages: baseStages,
+    status: 'NOT_INSTALLED',
+    isBusy: false,
+  });
+  assert.equal(initial.steps.length, 7);
+  assert.equal(initial.steps[0].status, 'completed');
+  assert.equal(initial.steps[1].status, 'pending');
+  assert.equal(initial.currentStepNumber, 2);
+
+  const downloading = buildSevenStepSetupProgress({
+    stages: baseStages,
+    status: 'DOWNLOADING',
+    isBusy: true,
+  });
+  assert.equal(downloading.steps[1].status, 'running');
+  assert.equal(downloading.currentStepNumber, 2);
+
+  const failedChecksum = buildSevenStepSetupProgress({
+    stages: baseStages,
+    status: 'CHECKSUM_FAILED',
+    isBusy: false,
+  });
+  assert.equal(failedChecksum.steps[2].status, 'failed');
+  assert.equal(failedChecksum.currentStepNumber, 3);
+
+  const installed = buildSevenStepSetupProgress({
+    stages: baseStages,
+    status: 'INSTALLED',
+    isBusy: false,
+  });
+  assert.ok(installed.steps.every((s) => s.status === 'completed'));
+  assert.equal(installed.currentStepNumber, 7);
+});
+
