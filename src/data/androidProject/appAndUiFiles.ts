@@ -1322,13 +1322,17 @@ class MainActivity : ComponentActivity() {
         )
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-            )
-            lastInsetTopPx = bars.top
-            lastInsetRightPx = bars.right
-            lastInsetBottomPx = bars.bottom
-            lastInsetLeftPx = bars.left
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val mode = loadSavedSystemBarsMode()
+            val hideNav = mode != MODE_SHOW_BARS
+            val hideStatus = mode != MODE_SHOW_BARS
+            // Avoid leftover empty padding when Navigation Bar / Status Bar is hidden,
+            // while still respecting physical display cutouts on device edges.
+            lastInsetTopPx = if (hideStatus) cutout.top else maxOf(sysBars.top, cutout.top)
+            lastInsetRightPx = if (hideNav) cutout.right else maxOf(sysBars.right, cutout.right)
+            lastInsetBottomPx = if (hideNav) cutout.bottom else maxOf(sysBars.bottom, cutout.bottom)
+            lastInsetLeftPx = if (hideNav) cutout.left else maxOf(sysBars.left, cutout.left)
             injectSafeAreaInsets()
             insets
         }
@@ -1451,6 +1455,8 @@ class MainActivity : ComponentActivity() {
                     isOverlayRunning = { FloatingDesktopOverlayService.isRunning },
                     getSavedDisplayScale = { loadSavedDisplayScale() },
                     onSaveDisplayScale = { scale -> saveDisplayScale(scale) },
+                    getSavedSystemBarsMode = { loadSavedSystemBarsMode() },
+                    onSaveSystemBarsMode = { mode -> saveSystemBarsMode(mode) },
                     getRuntimeDeviceReportProvider = { buildRuntimeDeviceReportJson() },
                     getRuntimeSnapshotProvider = {
                         val raw = appContainer?.runtimeBootstrapper?.snapshot?.value?.toJsonString() ?: "{}"
@@ -1528,7 +1534,13 @@ class MainActivity : ComponentActivity() {
                         browserEngine?.setDefaultDesktopConfig(mode, forceUa, widthPx, zoomPct) ?: false
                     },
                     onBrowserSetCookiesEnabled = { enabled -> browserEngine?.setCookiesEnabled(enabled) ?: false },
+                    onBrowserSetYouTubeCompatCookies = { enabled -> browserEngine?.setYouTubeCompatCookies(enabled) ?: false },
                     onBrowserClearData = { cache, cookies, history -> browserEngine?.clearBrowsingData(cache, cookies, history) ?: false },
+                    onBrowserClearCacheOnly = { browserEngine?.clearCacheOnly() ?: false },
+                    onBrowserGetDiagnosticsJson = { browserEngine?.getDiagnosticsJson() ?: "{}" },
+                    onBrowserDiagnose = { browserEngine?.diagnoseBrowser() ?: "{}" },
+                    onBrowserRepair = { tabId -> browserEngine?.repairBrowser(tabId) ?: false },
+                    onBrowserOpenWebViewUpdates = { browserEngine?.openWebViewUpdates() ?: false },
                     onBrowserGetDownloadsJson = { browserEngine?.getDownloadsJson() ?: "[]" },
                     onBrowserStartDownload = { url, fileName, mime -> browserEngine?.startDownload(url, fileName, mime) ?: false },
                     onBrowserOpenDownload = { id -> browserEngine?.openDownload(id) ?: false },
@@ -2086,6 +2098,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        configureDisplayCutoutAndBars()
         webView?.apply {
             onResume()
             resumeTimers()
@@ -2156,13 +2169,48 @@ class MainActivity : ComponentActivity() {
         return true
     }
 
+    private fun loadSavedSystemBarsMode(): String {
+        val prefs = getSharedPreferences(PREFS_DISPLAY, MODE_PRIVATE)
+        val raw = prefs.getString(KEY_SYSTEM_BARS_MODE, DEFAULT_SYSTEM_BARS_MODE)
+            ?.lowercase(Locale.US)
+            ?.replace("-", "_")
+        return when (raw) {
+            MODE_FULLSCREEN -> MODE_FULLSCREEN
+            MODE_SHOW_BARS -> MODE_SHOW_BARS
+            MODE_AUTO_HIDE_NAV -> MODE_AUTO_HIDE_NAV
+            else -> DEFAULT_SYSTEM_BARS_MODE
+        }
+    }
+
+    private fun saveSystemBarsMode(rawMode: String): Boolean {
+        val normalized = when (rawMode.lowercase(Locale.US).replace("-", "_")) {
+            MODE_FULLSCREEN -> MODE_FULLSCREEN
+            MODE_SHOW_BARS -> MODE_SHOW_BARS
+            MODE_AUTO_HIDE_NAV -> MODE_AUTO_HIDE_NAV
+            else -> return false
+        }
+        getSharedPreferences(PREFS_DISPLAY, MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SYSTEM_BARS_MODE, normalized)
+            .apply()
+        runOnUiThread {
+            configureDisplayCutoutAndBars()
+            rootContainer?.let { ViewCompat.requestApplyInsets(it) }
+            injectSafeAreaInsets()
+            notifyWindowStateChanged(isInMultiWindowMode)
+        }
+        return true
+    }
+
     private fun notifyWindowStateChanged(multiWindow: Boolean = isInMultiWindowMode) {
         val view = webView ?: return
         val canOverlay = android.provider.Settings.canDrawOverlays(this)
         val overlayActive = FloatingDesktopOverlayService.isRunning
         val savedScale = loadSavedDisplayScale()
+        val systemBarsMode = loadSavedSystemBarsMode()
+        val navBarHidden = systemBarsMode != MODE_SHOW_BARS
         val script = "(function(){window.dispatchEvent(new CustomEvent('nexora:android-window-state',{detail:{" +
-            "multiWindow:$multiWindow,canDrawOverlays:$canOverlay,overlayRunning:$overlayActive,orientation:'landscape',displayScale:$savedScale" +
+            "multiWindow:$multiWindow,canDrawOverlays:$canOverlay,overlayRunning:$overlayActive,orientation:'landscape',displayScale:$savedScale,systemBarsMode:'$systemBarsMode',navBarHidden:$navBarHidden" +
             "}}));window.dispatchEvent(new CustomEvent('nexora:android-sessions'));})();"
         view.evaluateJavascript(script, null)
     }
@@ -3701,10 +3749,16 @@ class MainActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             configureDisplayCutoutAndBars()
+            rootContainer?.let { ViewCompat.requestApplyInsets(it) }
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun configureDisplayCutoutAndBars() {
+        val mode = loadSavedSystemBarsMode()
+        val hideNavBar = mode != MODE_SHOW_BARS
+        val hideStatusBar = mode != MODE_SHOW_BARS
+
         runCatching {
             val lp = window.attributes
             lp.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -3722,11 +3776,55 @@ class MainActivity : ComponentActivity() {
             window.isNavigationBarContrastEnforced = false
         }
 
-        runCatching {
-            val controller = WindowCompat.getInsetsController(window, window.decorView)
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.statusBars())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val platformController = window.insetsController
+                if (platformController != null) {
+                    platformController.systemBarsBehavior =
+                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    if (hideNavBar) {
+                        platformController.hide(android.view.WindowInsets.Type.navigationBars())
+                    } else {
+                        platformController.show(android.view.WindowInsets.Type.navigationBars())
+                    }
+                    if (hideStatusBar) {
+                        platformController.hide(android.view.WindowInsets.Type.statusBars())
+                    } else {
+                        platformController.show(android.view.WindowInsets.Type.statusBars())
+                    }
+                }
+            }
+            runCatching {
+                val compatController = WindowCompat.getInsetsController(window, window.decorView)
+                compatController.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (hideNavBar) {
+                    compatController.hide(WindowInsetsCompat.Type.navigationBars())
+                } else {
+                    compatController.show(WindowInsetsCompat.Type.navigationBars())
+                }
+                if (hideStatusBar) {
+                    compatController.hide(WindowInsetsCompat.Type.statusBars())
+                } else {
+                    compatController.show(WindowInsetsCompat.Type.statusBars())
+                }
+            }
+        } else {
+            // Android 10 (API 29) legacy Immersive Sticky fallback
+            runCatching {
+                val baseFlags =
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                window.decorView.systemUiVisibility = if (hideNavBar || hideStatusBar) {
+                    baseFlags or
+                        (if (hideNavBar) View.SYSTEM_UI_FLAG_HIDE_NAVIGATION else 0) or
+                        (if (hideStatusBar) View.SYSTEM_UI_FLAG_FULLSCREEN else 0) or
+                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                } else {
+                    baseFlags
+                }
+            }
         }
     }
 
@@ -3736,6 +3834,11 @@ class MainActivity : ComponentActivity() {
         private const val KEY_LAST_VERSION_CODE = "last_loaded_version_code"
         private const val PREFS_DISPLAY = "nexora_display_prefs"
         private const val KEY_DISPLAY_SCALE = "display_scale"
+        private const val KEY_SYSTEM_BARS_MODE = "system_bars_mode"
+        private const val MODE_AUTO_HIDE_NAV = "auto_hide_nav"
+        private const val MODE_FULLSCREEN = "fullscreen"
+        private const val MODE_SHOW_BARS = "show_bars"
+        private const val DEFAULT_SYSTEM_BARS_MODE = MODE_AUTO_HIDE_NAV
         private const val DEFAULT_DISPLAY_SCALE = 0.75f
         private val BACKGROUND_COLOR = AndroidColor.parseColor("#050A1F")
     }

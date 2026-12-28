@@ -22,6 +22,12 @@ import {
   type BootStepState,
 } from './utils/bootSequence';
 import {
+  applyWebFullscreenPreference,
+  DEFAULT_SYSTEM_BARS_DISPLAY_MODE,
+  normalizeSystemBarsDisplayMode,
+  SYSTEM_BARS_MODE_STORAGE_KEY,
+} from './utils/displayMode';
+import {
   isRuntimeSnapshotReady,
   loadFirstLaunchMemory,
   saveFirstLaunchMemory,
@@ -261,6 +267,7 @@ const DEFAULT_SETTINGS: DesktopSettings = {
   desktopIconSize: 'md',
   desktopIconShape: 'squircle',
   desktopScale: DEFAULT_DISPLAY_SCALE,
+  systemBarsDisplayMode: DEFAULT_SYSTEM_BARS_DISPLAY_MODE,
   hiddenDesktopAppIds: [],
   pinnedTaskbarAppIds: DEFAULT_PINNED_TASKBAR_IDS,
   showDynamicIsland: true,
@@ -393,6 +400,22 @@ function loadInitialSettings(): DesktopSettings {
           // ignore storage error
         }
         return normalizeDisplayScale(parsed.desktopScale);
+      })(),
+      systemBarsDisplayMode: (() => {
+        const bridgeMode =
+          typeof window !== 'undefined' ? window.NexoraAndroidBridge?.getSystemBarsMode?.() : undefined;
+        if (bridgeMode) {
+          return normalizeSystemBarsDisplayMode(bridgeMode);
+        }
+        try {
+          const savedRaw = localStorage.getItem(SYSTEM_BARS_MODE_STORAGE_KEY);
+          if (savedRaw !== null) {
+            return normalizeSystemBarsDisplayMode(savedRaw);
+          }
+        } catch {
+          // ignore storage error
+        }
+        return normalizeSystemBarsDisplayMode(parsed.systemBarsDisplayMode);
       })(),
       hiddenDesktopAppIds: validHidden,
       pinnedTaskbarAppIds: validPinned.length > 0 ? validPinned : DEFAULT_PINNED_TASKBAR_IDS,
@@ -1089,10 +1112,12 @@ export default function App() {
     try {
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
       localStorage.setItem(DISPLAY_SCALE_STORAGE_KEY, String(displayScale));
+      localStorage.setItem(SYSTEM_BARS_MODE_STORAGE_KEY, settings.systemBarsDisplayMode);
     } catch {
       // storage quota ignored
     }
     window.NexoraAndroidBridge?.setDisplayScale?.(displayScale);
+    applyWebFullscreenPreference(settings.systemBarsDisplayMode);
   }, [settings, displayScale]);
 
   useEffect(() => {
@@ -1113,11 +1138,13 @@ export default function App() {
     window.addEventListener('orientationchange', onResize);
     window.visualViewport?.addEventListener('resize', onResize);
     window.addEventListener('nexora:android-window-state', onAndroidWindowState);
+    document.addEventListener('fullscreenchange', onResize);
     return () => {
       window.removeEventListener('resize', onResize);
       window.removeEventListener('orientationchange', onResize);
       window.visualViewport?.removeEventListener('resize', onResize);
       window.removeEventListener('nexora:android-window-state', onAndroidWindowState);
+      document.removeEventListener('fullscreenchange', onResize);
     };
   }, []);
 

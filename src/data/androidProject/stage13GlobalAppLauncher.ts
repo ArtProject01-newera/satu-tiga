@@ -285,6 +285,8 @@ class NexoraWebViewBridge(
     private val isOverlayRunning: () -> Boolean = { false },
     private val getSavedDisplayScale: () -> Float = { 0.75f },
     private val onSaveDisplayScale: (Float) -> Boolean = { false },
+    private val getSavedSystemBarsMode: () -> String = { "auto_hide_nav" },
+    private val onSaveSystemBarsMode: (String) -> Boolean = { false },
     private val getRuntimeDeviceReportProvider: () -> String = { "{}" },
     private val getRuntimeSnapshotProvider: () -> String = { "{}" },
     private val onInstallBuiltInRuntime: () -> Boolean = { false },
@@ -329,7 +331,13 @@ class NexoraWebViewBridge(
     private val onBrowserSetDesktopViewportWidth: (String, Int) -> Boolean = { _, _ -> false },
     private val onBrowserSetDefaultDesktopConfig: (Boolean, Boolean, Int, Int) -> Boolean = { _, _, _, _ -> false },
     private val onBrowserSetCookiesEnabled: (Boolean) -> Boolean = { false },
+    private val onBrowserSetYouTubeCompatCookies: (Boolean) -> Boolean = { false },
     private val onBrowserClearData: (Boolean, Boolean, Boolean) -> Boolean = { _, _, _ -> false },
+    private val onBrowserClearCacheOnly: () -> Boolean = { false },
+    private val onBrowserGetDiagnosticsJson: () -> String = { "{}" },
+    private val onBrowserDiagnose: () -> String = { "{}" },
+    private val onBrowserRepair: (String) -> Boolean = { false },
+    private val onBrowserOpenWebViewUpdates: () -> Boolean = { false },
     private val onBrowserGetDownloadsJson: () -> String = { "[]" },
     private val onBrowserStartDownload: (String, String, String) -> Boolean = { _, _, _ -> false },
     private val onBrowserOpenDownload: (Long) -> Boolean = { false },
@@ -513,6 +521,14 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun setDisplayScale(scale: Float): Boolean =
         onSaveDisplayScale(scale)
+
+    @JavascriptInterface
+    fun getSystemBarsMode(): String =
+        getSavedSystemBarsMode()
+
+    @JavascriptInterface
+    fun setSystemBarsMode(mode: String): Boolean =
+        onSaveSystemBarsMode(mode)
 
     @JavascriptInterface
     fun getWindowCapabilitiesJson(): String =
@@ -827,8 +843,32 @@ class NexoraWebViewBridge(
         onBrowserSetCookiesEnabled(enabled)
 
     @JavascriptInterface
+    fun browserSetYouTubeCompatCookies(enabled: Boolean): Boolean =
+        onBrowserSetYouTubeCompatCookies(enabled)
+
+    @JavascriptInterface
     fun browserClearData(clearCache: Boolean, clearCookies: Boolean, clearHistory: Boolean): Boolean =
         onBrowserClearData(clearCache, clearCookies, clearHistory)
+
+    @JavascriptInterface
+    fun browserClearCacheOnly(): Boolean =
+        onBrowserClearCacheOnly()
+
+    @JavascriptInterface
+    fun browserGetDiagnosticsJson(): String =
+        onBrowserGetDiagnosticsJson()
+
+    @JavascriptInterface
+    fun browserDiagnose(): String =
+        onBrowserDiagnose()
+
+    @JavascriptInterface
+    fun browserRepair(tabId: String): Boolean =
+        onBrowserRepair(tabId)
+
+    @JavascriptInterface
+    fun browserOpenWebViewUpdates(): Boolean =
+        onBrowserOpenWebViewUpdates()
 
     @JavascriptInterface
     fun browserGetDownloadsJson(): String =

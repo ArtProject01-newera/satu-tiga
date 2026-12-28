@@ -69,6 +69,12 @@ import {
   type BrowserHistoryEntry,
   type BrowserPreferences,
 } from '../../utils/browserUtils';
+import {
+  buildWebPreviewDiagnosticsReport,
+  formatCodecSummary,
+  type BrowserDiagnosticsReport,
+  type PlaybackErrorCategory,
+} from '../../utils/youtubeCompat';
 
 interface BrowserAppProps {
   onOpenSourceFile: (path: string) => void;
@@ -111,7 +117,9 @@ interface NativeBrowserEventDetail {
     | 'loadFinished'
     | 'loadError'
     | 'downloadsChanged'
-    | 'fullscreenChanged';
+    | 'fullscreenChanged'
+    | 'diagnosticsUpdated'
+    | 'recoveryAttempt';
   tabId?: string;
   fromTabId?: string;
   url?: string;
@@ -121,7 +129,14 @@ interface NativeBrowserEventDetail {
   canGoBack?: boolean;
   canGoForward?: boolean;
   errorCode?: number;
+  errorCategory?: PlaybackErrorCategory;
+  category?: string;
+  suggestion?: string;
   isSslError?: boolean;
+  fullscreen?: boolean;
+  attempt?: number;
+  maxAttempts?: number;
+  report?: BrowserDiagnosticsReport;
   description?: string;
   failingUrl?: string;
   downloads?: BrowserDownloadEntry[];
@@ -232,8 +247,13 @@ export function BrowserApp({
   const [historyFilter, setHistoryFilter] = useState('');
   const [manualDownloadUrl, setManualDownloadUrl] = useState('');
   const [clearCacheOpt, setClearCacheOpt] = useState(true);
-  const [clearCookiesOpt, setClearCookiesOpt] = useState(true);
-  const [clearHistoryOpt, setClearHistoryOpt] = useState(true);
+  const [clearCookiesOpt, setClearCookiesOpt] = useState(false);
+  const [clearHistoryOpt, setClearHistoryOpt] = useState(false);
+  const [youtubeCompatCookies, setYoutubeCompatCookies] = useState(true);
+  const [diagnosticsReport, setDiagnosticsReport] = useState<BrowserDiagnosticsReport | null>(null);
+  const [lastPlaybackError, setLastPlaybackError] = useState<string | null>(null);
+  const [lastPlaybackErrorCategory, setLastPlaybackErrorCategory] =
+    useState<PlaybackErrorCategory | null>(null);
   const [lastUploadFileName, setLastUploadFileName] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
@@ -411,6 +431,23 @@ export function BrowserApp({
         return;
       }
 
+      if (detail.type === 'fullscreenChanged' && typeof detail.fullscreen === 'boolean') {
+        setIsFullscreen(detail.fullscreen);
+        return;
+      }
+
+      if (detail.type === 'diagnosticsUpdated' && detail.report) {
+        setDiagnosticsReport(detail.report);
+        return;
+      }
+
+      if (detail.type === 'recoveryAttempt') {
+        showNotice(
+          `Memulihkan pemutaran otomatis (${detail.attempt ?? 1}/${detail.maxAttempts ?? 3}) · ${detail.category ?? 'RECOVERY'}...`
+        );
+        return;
+      }
+
       if (detail.type === 'newTabRequested' && detail.url) {
         const safeUrl = normalizeExternalUrl(detail.url);
         if (!safeUrl) return;
@@ -490,13 +527,16 @@ export function BrowserApp({
               };
             }
             case 'loadError': {
+              const errMsg = detail.description || 'Halaman gagal dimuat.';
+              setLastPlaybackError(errMsg);
+              setLastPlaybackErrorCategory(detail.errorCategory ?? null);
               return {
                 ...tab,
                 isLoading: false,
                 progress: 0,
                 loadError: {
                   code: detail.errorCode,
-                  description: detail.description || 'Halaman gagal dimuat.',
+                  description: detail.suggestion ? `${errMsg} ${detail.suggestion}` : errMsg,
                   failingUrl: detail.failingUrl || tab.url,
                   isSslError: Boolean(detail.isSslError),
                 },
@@ -929,6 +969,69 @@ export function BrowserApp({
     setPrefs((prev) => ({ ...prev, cookiesEnabled: enabled }));
     window.NexoraAndroidBridge?.browserSetCookiesEnabled?.(enabled);
     showNotice(enabled ? 'Cookies diaktifkan.' : 'Cookies dinonaktifkan.');
+  };
+
+  const handleToggleYouTubeCompatCookies = (enabled: boolean) => {
+    setYoutubeCompatCookies(enabled);
+    window.NexoraAndroidBridge?.browserSetYouTubeCompatCookies?.(enabled);
+    showNotice(
+      enabled
+        ? 'Kompatibilitas cookie YouTube & Google diaktifkan (khusus domain tepercaya).'
+        : 'Kompatibilitas cookie pihak ketiga YouTube dinonaktifkan.'
+    );
+  };
+
+  const handleDiagnoseBrowser = useCallback(() => {
+    const raw = window.NexoraAndroidBridge?.browserDiagnose?.()
+      ?? window.NexoraAndroidBridge?.browserGetDiagnosticsJson?.();
+    if (raw && raw !== '{}') {
+      try {
+        const parsed = JSON.parse(raw) as BrowserDiagnosticsReport;
+        setDiagnosticsReport(parsed);
+        showNotice(`Diagnostik selesai · Status: ${parsed.browserEngineStatus}.`);
+        return;
+      } catch {
+        // Fallback to web preview probe below
+      }
+    }
+    const report = buildWebPreviewDiagnosticsReport({
+      cookiesEnabled: prefs.cookiesEnabled,
+      youtubeCompatCookiesEnabled: youtubeCompatCookies,
+      lastPlaybackError,
+      lastPlaybackErrorCategory,
+    });
+    setDiagnosticsReport(report);
+    showNotice(`Diagnostik Web Preview selesai · Status: ${report.browserEngineStatus}.`);
+  }, [lastPlaybackError, lastPlaybackErrorCategory, prefs.cookiesEnabled, showNotice, youtubeCompatCookies]);
+
+  const handleRepairBrowser = () => {
+    setLastPlaybackError(null);
+    setLastPlaybackErrorCategory(null);
+    if (isNativeSupported && activeTab) {
+      window.NexoraAndroidBridge?.browserRepair?.(activeTab.id);
+      showNotice('Memperbaiki konfigurasi WebView, layer hardware, dan sesi tanpa menghapus login...');
+    } else {
+      handleDiagnoseBrowser();
+      showNotice('Pemeriksaan & pemulihan browser dijalankan (cookie & login tetap aman).');
+    }
+  };
+
+  const handleClearCacheOnly = () => {
+    if (isNativeSupported && window.NexoraAndroidBridge?.browserClearCacheOnly) {
+      window.NexoraAndroidBridge.browserClearCacheOnly();
+    } else {
+      window.NexoraAndroidBridge?.browserClearData?.(true, false, false);
+    }
+    showNotice('Cache halaman dibersihkan. Cookies, sesi login, dan riwayat tetap aman.');
+  };
+
+  const handleCheckWebViewUpdates = () => {
+    const opened = window.NexoraAndroidBridge?.browserOpenWebViewUpdates?.();
+    if (opened) {
+      showNotice('Membuka pembaruan Android System WebView di Play Store.');
+      return;
+    }
+    showNotice('Pembaruan Android System WebView hanya tersedia langsung pada perangkat Android.');
   };
 
   const handleClearBrowsingData = () => {
@@ -1593,6 +1696,171 @@ export function BrowserApp({
                   <div className="text-[10px] text-slate-400 truncate mt-0.5">{site.note}</div>
                 </button>
               ))}
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl bg-slate-900/60 border border-white/10 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                <div>
+                  <h3 className="text-xs font-semibold text-white">
+                    YouTube &amp; Media Playback Diagnostics
+                  </h3>
+                  <p className="text-[10px] text-slate-400">
+                    Memeriksa Android System WebView, codec media nyata, jaringan, dan pemulihan otomatis
+                  </p>
+                </div>
+              </div>
+              {diagnosticsReport && (
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                    diagnosticsReport.browserEngineStatus === 'OK'
+                      ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                      : diagnosticsReport.browserEngineStatus === 'WARNING'
+                        ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                        : 'bg-rose-500/20 border-rose-400/40 text-rose-200'
+                  }`}
+                >
+                  {diagnosticsReport.browserEngineStatus}
+                </span>
+              )}
+            </div>
+
+            {/* Scoped YouTube/Google Cookie Toggle */}
+            <div className="p-3 rounded-lg bg-slate-950/60 border border-white/10 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[11.5px] font-medium text-white">
+                  YouTube &amp; Google Playback Cookies
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  Hanya mengizinkan cookie pihak ketiga pada domain resmi YouTube/Google; situs lain tetap diblokir.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleToggleYouTubeCompatCookies(!youtubeCompatCookies)}
+                className={`px-3 py-1 rounded-full text-[11px] font-medium border transition shrink-0 ${
+                  youtubeCompatCookies
+                    ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-200'
+                    : 'bg-slate-800 border-white/10 text-slate-300'
+                }`}
+              >
+                {youtubeCompatCookies ? 'ON' : 'OFF'}
+              </button>
+            </div>
+
+            {(() => {
+              const report =
+                diagnosticsReport ??
+                buildWebPreviewDiagnosticsReport({
+                  cookiesEnabled: prefs.cookiesEnabled,
+                  youtubeCompatCookiesEnabled: youtubeCompatCookies,
+                  lastPlaybackError,
+                  lastPlaybackErrorCategory,
+                });
+              return (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                    <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-white/10 flex justify-between gap-2">
+                      <span className="text-slate-400">Android Version</span>
+                      <span className="text-slate-100 font-medium text-right">{report.androidVersion}</span>
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-white/10 flex justify-between gap-2">
+                      <span className="text-slate-400">WebView Version</span>
+                      <span
+                        className={`font-mono text-right ${report.webViewOutdated ? 'text-amber-300' : 'text-sky-200'}`}
+                      >
+                        {report.webViewVersion}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-white/10 flex justify-between gap-2">
+                      <span className="text-slate-400">WebView Provider</span>
+                      <span className="text-slate-100 font-mono truncate text-right">{report.webViewProvider}</span>
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-white/10 flex justify-between gap-2">
+                      <span className="text-slate-400">Browser Engine Status</span>
+                      <span className="text-emerald-300 font-semibold">{report.browserEngineStatus}</span>
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-white/10 flex justify-between gap-2">
+                      <span className="text-slate-400">JavaScript Status</span>
+                      <span className="text-emerald-300">{report.javascriptEnabled ? 'Enabled' : 'Disabled'}</span>
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-white/10 flex justify-between gap-2">
+                      <span className="text-slate-400">Cookie Status</span>
+                      <span className="text-slate-100">
+                        {report.cookiesEnabled ? 'Enabled' : 'Disabled'}
+                        {report.hasYouTubeSessionCookie ? ' (YouTube Active)' : ''}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-white/10 flex justify-between gap-2 sm:col-span-2">
+                      <span className="text-slate-400 shrink-0">Media Codec Status</span>
+                      <span className="text-sky-200 font-mono text-right">{formatCodecSummary(report.codecs)}</span>
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-white/10 flex justify-between gap-2">
+                      <span className="text-slate-400">Hardware Acceleration</span>
+                      <span className={report.hardwareAcceleration ? 'text-emerald-300' : 'text-amber-300'}>
+                        {report.hardwareAcceleration ? 'Active' : 'Software Fallback'}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-white/10 flex justify-between gap-2">
+                      <span className="text-slate-400">Network Status</span>
+                      <span className={report.networkStatus === 'ONLINE' ? 'text-emerald-300' : 'text-amber-300'}>
+                        {report.networkStatus}
+                      </span>
+                    </div>
+                    <div className="px-3 py-2 rounded-lg bg-slate-950/60 border border-white/10 sm:col-span-2">
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-400">Last Playback Error</span>
+                        <span className="text-slate-300 font-mono text-[10px]">
+                          Retry {report.recoveryAttempts}/{report.maxRecoveryAttempts}
+                        </span>
+                      </div>
+                      <div className="text-slate-200 mt-0.5 break-words">
+                        {report.lastPlaybackError || 'None'}
+                      </div>
+                    </div>
+                  </div>
+                  {report.recommendations.length > 0 && (
+                    <div className="rounded-lg bg-sky-500/10 border border-sky-400/25 px-3 py-2 text-[10.5px] text-sky-100 space-y-1">
+                      {report.recommendations.map((rec, i) => (
+                        <div key={i}>• {rec}</div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleDiagnoseBrowser}
+                className="px-3 py-1.5 rounded-lg bg-sky-500/25 hover:bg-sky-500/35 border border-sky-400/45 text-[11px] font-medium text-sky-100 transition"
+              >
+                Diagnose Browser
+              </button>
+              <button
+                type="button"
+                onClick={handleRepairBrowser}
+                className="px-3 py-1.5 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-400/45 text-[11px] font-medium text-emerald-100 transition"
+              >
+                Repair Browser
+              </button>
+              <button
+                type="button"
+                onClick={handleClearCacheOnly}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 text-[11px] font-medium text-slate-100 transition"
+              >
+                Clear Cache
+              </button>
+              <button
+                type="button"
+                onClick={handleCheckWebViewUpdates}
+                className="px-3 py-1.5 rounded-lg bg-indigo-500/25 hover:bg-indigo-500/35 border border-indigo-400/45 text-[11px] font-medium text-indigo-100 transition"
+              >
+                Check WebView Updates
+              </button>
             </div>
           </div>
 

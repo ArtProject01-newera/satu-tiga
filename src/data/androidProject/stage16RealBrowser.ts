@@ -28,9 +28,11 @@ import android.os.Message
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -44,8 +46,12 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.nexora.system.logging.NexoraLogger
 import org.json.JSONArray
@@ -81,12 +87,19 @@ class NexoraBrowserEngine(
 
     private var activeTabId: String? = null
     private var cookiesEnabled: Boolean = true
+    private var youtubeCompatCookiesEnabled: Boolean = true
     private var defaultDesktopMode: Boolean = true
     private var defaultForceDesktopUserAgent: Boolean = true
     private var defaultDesktopViewportWidth: Int = DEFAULT_DESKTOP_VIEWPORT_WIDTH
     private var defaultZoomPercent: Int = 100
     private var customVideoView: View? = null
     private var customVideoCallback: WebChromeClient.CustomViewCallback? = null
+    private var wasBrowserContainerVisibleBeforeFs: Boolean = false
+    private var wasKeepScreenOnBeforeFs: Boolean = false
+    private val compatManager = YouTubeCompatibilityManager(activity)
+    private var lastPlaybackError: String? = null
+    private var lastPlaybackErrorCategory: String? = null
+    private val pendingRecoveries = HashMap<String, Runnable>()
 
     private data class TabSession(
         val id: String,
@@ -96,9 +109,11 @@ class NexoraBrowserEngine(
         var desktopViewportWidth: Int = DEFAULT_DESKTOP_VIEWPORT_WIDTH,
         var zoomPercent: Int = 100,
         var lastAppliedInitialScale: Int = -1,
+        var lastViewportWidthPx: Int = 0,
         var requestedUrl: String = "",
         var currentUrl: String = "",
         var hasLoadedInitialUrl: Boolean = false,
+        var recoveryAttempts: Int = 0,
     )
 
     private data class TrackedDownload(
@@ -150,11 +165,53 @@ class NexoraBrowserEngine(
 
     fun isFullscreenVideoActive(): Boolean = customVideoView != null
 
+    @Suppress("DEPRECATION")
+    private fun setVideoFullscreenSystemBars(entering: Boolean) {
+        val window = activity.window ?: return
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            runCatching {
+                window.insetsController?.apply {
+                    systemBarsBehavior =
+                        android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    if (entering) {
+                        hide(android.view.WindowInsets.Type.systemBars())
+                    } else {
+                        hide(android.view.WindowInsets.Type.navigationBars() or android.view.WindowInsets.Type.statusBars())
+                    }
+                }
+            }
+            runCatching {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    hide(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        } else {
+            runCatching {
+                window.decorView.systemUiVisibility =
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+            }
+        }
+    }
+
     fun exitFullscreenVideo(): Boolean {
         val view = customVideoView ?: return false
         fullscreenContainer.removeView(view)
         fullscreenContainer.visibility = View.GONE
         customVideoView = null
+        if (wasBrowserContainerVisibleBeforeFs) {
+            browserContainer.visibility = View.VISIBLE
+        }
+        if (!wasKeepScreenOnBeforeFs) {
+            activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        setVideoFullscreenSystemBars(entering = false)
         val cb = customVideoCallback
         customVideoCallback = null
         cb?.onCustomViewHidden()
@@ -196,7 +253,7 @@ class NexoraBrowserEngine(
             val uaChanged = prevUseDesktopUa != nextUseDesktopUa
             applyUserAgent(session)
             applyZoom(session, zoomPercent)
-            applyCookiePolicy(session.webView, cookiesAllowed)
+            applyScopedCookiePolicy(session.webView, session.currentUrl.ifEmpty { url })
 
             val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
             val rootW = (browserContainer.parent as? View)?.width ?: activity.resources.displayMetrics.widthPixels
@@ -235,8 +292,9 @@ class NexoraBrowserEngine(
                 session.requestedUrl = rewritten
                 session.currentUrl = rewritten
                 loadWithDesktopAwareHeaders(session, rewritten)
-            } else if (desktopMode && session.hasLoadedInitialUrl) {
-                injectDesktopViewportScript(session)
+            } else if (desktopMode && session.hasLoadedInitialUrl && session.lastViewportWidthPx != targetW) {
+                session.lastViewportWidthPx = targetW
+                injectDesktopViewportScript(session, dispatchResize = true)
             }
         }
         return true
@@ -394,7 +452,17 @@ class NexoraBrowserEngine(
             cookiesEnabled = enabled
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(enabled)
-            tabs.values.forEach { applyCookiePolicy(it.webView, enabled) }
+            tabs.values.forEach { applyScopedCookiePolicy(it.webView, it.currentUrl) }
+            cm.flush()
+        }
+        return true
+    }
+
+    fun setYouTubeCompatCookies(enabled: Boolean): Boolean {
+        mainHandler.post {
+            youtubeCompatCookiesEnabled = enabled
+            val cm = CookieManager.getInstance()
+            tabs.values.forEach { applyScopedCookiePolicy(it.webView, it.currentUrl) }
             cm.flush()
         }
         return true
@@ -415,6 +483,55 @@ class NexoraBrowserEngine(
         }
         return true
     }
+
+    /** Clears HTTP cache only — NEVER deletes login cookies, sessions, or user storage. */
+    fun clearCacheOnly(): Boolean = clearBrowsingData(clearCache = true, clearCookies = false, clearHistory = false)
+
+    fun getDiagnosticsJson(): String {
+        val activeSession = activeTabId?.let { tabs[it] }
+        return compatManager.buildDiagnosticsJson(
+            webView = activeSession?.webView,
+            cookiesEnabled = cookiesEnabled,
+            youtubeCompatCookiesEnabled = youtubeCompatCookiesEnabled,
+            lastError = lastPlaybackError,
+            lastErrorCategory = lastPlaybackErrorCategory,
+            recoveryAttempts = activeSession?.recoveryAttempts ?: 0,
+        ).toString()
+    }
+
+    fun diagnoseBrowser(): String {
+        val json = getDiagnosticsJson()
+        emitEvent(
+            JSONObject()
+                .put("type", "diagnosticsUpdated")
+                .put("report", JSONObject(json))
+        )
+        return json
+    }
+
+    fun repairBrowser(tabId: String): Boolean {
+        mainHandler.post {
+            val session = tabs[tabId] ?: activeTabId?.let { tabs[it] } ?: return@post
+            pendingRecoveries.remove(session.id)?.let { mainHandler.removeCallbacks(it) }
+            session.recoveryAttempts = 0
+            lastPlaybackError = null
+            lastPlaybackErrorCategory = null
+            applyHardwareLayerIfSupported(session.webView)
+            applyUserAgent(session)
+            applyScopedCookiePolicy(session.webView, session.currentUrl)
+            runCatching { CookieManager.getInstance().flush() }
+            val current = session.webView.url?.takeIf { isAllowedWebUrl(it) } ?: session.currentUrl
+            if (current.isNotEmpty()) {
+                capturePlaybackTimeAndReload(session, current)
+            } else {
+                session.webView.reload()
+            }
+            diagnoseBrowser()
+        }
+        return true
+    }
+
+    fun openWebViewUpdates(): Boolean = compatManager.openWebViewUpdatesInStore()
 
     fun closeTab(tabId: String): Boolean {
         mainHandler.post {
@@ -515,7 +632,12 @@ class NexoraBrowserEngine(
     fun pauseAll() {
         mainHandler.post {
             runCatching { CookieManager.getInstance().flush() }
-            tabs.values.forEach { it.webView.onPause() }
+            tabs.values.forEach { session ->
+                // Preserve active fullscreen video surface during transient focus shifts
+                if (customVideoView == null || session.id != activeTabId) {
+                    session.webView.onPause()
+                }
+            }
         }
     }
 
@@ -536,6 +658,8 @@ class NexoraBrowserEngine(
     }
 
     fun destroyAll() {
+        pendingRecoveries.values.forEach { mainHandler.removeCallbacks(it) }
+        pendingRecoveries.clear()
         exitFullscreenVideo()
         runCatching { CookieManager.getInstance().flush() }
         tabs.values.forEach { session ->
@@ -681,7 +805,7 @@ class NexoraBrowserEngine(
         }
     }
 
-    private fun injectDesktopViewportScript(session: TabSession) {
+    private fun injectDesktopViewportScript(session: TabSession, dispatchResize: Boolean = false) {
         if (!session.desktopMode) return
         val desktopW = session.desktopViewportWidth.coerceIn(MIN_DESKTOP_VIEWPORT_WIDTH, MAX_DESKTOP_VIEWPORT_WIDTH)
         val viewW = session.webView.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels
@@ -691,6 +815,7 @@ class NexoraBrowserEngine(
         val useDesktopUa = shouldUseDesktopUa(session)
         val majorVer = desktopChromeMajorVersion
         val fullVer = desktopChromeFullVersion
+        val emitResizeJs = if (dispatchResize) "window.dispatchEvent(new Event('resize'));" else ""
 
         val js = """
             (function() {
@@ -712,8 +837,13 @@ class NexoraBrowserEngine(
                 }
                 enforceMeta();
                 if (!window.__nexoraDesktopVpObserver && document.head) {
+                  var pendingRaf = 0;
                   window.__nexoraDesktopVpObserver = new MutationObserver(function() {
-                    enforceMeta();
+                    if (pendingRaf) return;
+                    pendingRaf = requestAnimationFrame(function() {
+                      pendingRaf = 0;
+                      enforceMeta();
+                    });
                   });
                   window.__nexoraDesktopVpObserver.observe(document.head, {
                     childList: true,
@@ -764,7 +894,7 @@ class NexoraBrowserEngine(
                     }
                   } catch (_) {}
                 }
-                window.dispatchEvent(new Event('resize'));
+                $emitResizeJs
               } catch (_) {}
             })();
         """.trimIndent()
@@ -777,10 +907,77 @@ class NexoraBrowserEngine(
         session.webView.settings.textZoom = clamped
     }
 
+    private fun applyHardwareLayerIfSupported(webView: WebView) {
+        runCatching {
+            val flags = activity.window?.attributes?.flags ?: 0
+            if ((flags and WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED) != 0) {
+                webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            }
+        }
+    }
+
     private fun applyCookiePolicy(webView: WebView, enabled: Boolean) {
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(enabled)
         cm.setAcceptThirdPartyCookies(webView, false)
+    }
+
+    private fun applyScopedCookiePolicy(webView: WebView, url: String) {
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(cookiesEnabled)
+        val allowThirdParty =
+            cookiesEnabled &&
+            youtubeCompatCookiesEnabled &&
+            compatManager.isYouTubeCompatOrigin(url)
+        cm.setAcceptThirdPartyCookies(webView, allowThirdParty)
+    }
+
+    private fun capturePlaybackTimeAndReload(session: TabSession, fallbackUrl: String) {
+        val js = "(function(){var v=document.querySelector('video');return v&&isFinite(v.currentTime)?Math.floor(v.currentTime):0;})();"
+        runCatching {
+            session.webView.evaluateJavascript(js) { raw ->
+                val sec = raw?.trim()?.toIntOrNull() ?: 0
+                val targetUrl = compatManager.appendTimestampIfYouTubeWatch(fallbackUrl, sec)
+                session.currentUrl = targetUrl
+                session.requestedUrl = targetUrl
+                loadWithDesktopAwareHeaders(session, targetUrl)
+            }
+        }.onFailure {
+            loadWithDesktopAwareHeaders(session, fallbackUrl)
+        }
+    }
+
+    private fun scheduleAutoRecovery(
+        session: TabSession,
+        failingUrl: String,
+        category: String,
+        userMessage: String,
+    ) {
+        lastPlaybackError = userMessage
+        lastPlaybackErrorCategory = category
+        if (!compatManager.canAutoRecover(session.recoveryAttempts, category)) {
+            return
+        }
+        val attempt = session.recoveryAttempts
+        session.recoveryAttempts = attempt + 1
+        val delayMs = compatManager.computeBackoffMs(attempt)
+        pendingRecoveries.remove(session.id)?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            pendingRecoveries.remove(session.id)
+            if (tabs[session.id] == null) return@Runnable
+            emitEvent(
+                JSONObject()
+                    .put("type", "recoveryAttempt")
+                    .put("tabId", session.id)
+                    .put("attempt", attempt + 1)
+                    .put("maxAttempts", YouTubeCompatibilityManager.MAX_RETRIES)
+                    .put("category", category)
+            )
+            applyScopedCookiePolicy(session.webView, failingUrl)
+            capturePlaybackTimeAndReload(session, failingUrl)
+        }
+        pendingRecoveries[session.id] = task
+        mainHandler.postDelayed(task, delayMs)
     }
 
     private fun hasAndroidPermission(permission: String): Boolean {
@@ -1009,7 +1206,7 @@ class NexoraBrowserEngine(
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                databaseEnabled = false
+                databaseEnabled = true
                 allowFileAccess = false
                 allowContentAccess = false
                 @Suppress("DEPRECATION")
@@ -1035,6 +1232,7 @@ class NexoraBrowserEngine(
             }
 
             // Strictly ZERO JS bridge interfaces on untrusted guest web pages!
+            applyHardwareLayerIfSupported(this)
             applyCookiePolicy(this, cookiesEnabled)
 
             setDownloadListener { downloadUrl, _, contentDisposition, mimeType, _ ->
@@ -1107,8 +1305,12 @@ class NexoraBrowserEngine(
                         callback?.onCustomViewHidden()
                         return
                     }
+                    wasBrowserContainerVisibleBeforeFs = browserContainer.visibility == View.VISIBLE
+                    wasKeepScreenOnBeforeFs =
+                        ((activity.window?.attributes?.flags ?: 0) and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
                     customVideoView = view
                     customVideoCallback = callback
+                    browserContainer.visibility = View.GONE
                     fullscreenContainer.removeAllViews()
                     fullscreenContainer.addView(
                         view,
@@ -1118,6 +1320,8 @@ class NexoraBrowserEngine(
                         )
                     )
                     fullscreenContainer.visibility = View.VISIBLE
+                    activity.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    setVideoFullscreenSystemBars(entering = true)
                     emitEvent(
                         JSONObject()
                             .put("type", "fullscreenChanged")
@@ -1158,6 +1362,7 @@ class NexoraBrowserEngine(
                     tabs[tabId]?.let { session ->
                         session.currentUrl = safeUrl
                         session.hasLoadedInitialUrl = true
+                        applyScopedCookiePolicy(view, safeUrl)
                         if (session.desktopMode) {
                             applyDesktopViewportSettings(session)
                             injectDesktopViewportScript(session)
@@ -1202,6 +1407,9 @@ class NexoraBrowserEngine(
                     val safeUrl = url.orEmpty()
                     tabs[tabId]?.let { session ->
                         session.currentUrl = safeUrl
+                        session.recoveryAttempts = 0
+                        pendingRecoveries.remove(session.id)?.let { mainHandler.removeCallbacks(it) }
+                        applyScopedCookiePolicy(view, safeUrl)
                         if (session.desktopMode) {
                             applyDesktopViewportSettings(session)
                             injectDesktopViewportScript(session)
@@ -1225,14 +1433,26 @@ class NexoraBrowserEngine(
                 ) {
                     super.onReceivedError(view, request, error)
                     if (!request.isForMainFrame) return
+                    val desc = error.description?.toString().orEmpty()
+                    val failUrl = request.url?.toString().orEmpty()
+                    val info = compatManager.classifyError(error.errorCode, desc, false, false)
+                    lastPlaybackError = info.userMessage
+                    lastPlaybackErrorCategory = info.category
                     emitEvent(
                         JSONObject()
                             .put("type", "loadError")
                             .put("tabId", tabId)
                             .put("errorCode", error.errorCode)
-                            .put("description", error.description?.toString().orEmpty())
-                            .put("failingUrl", request.url?.toString().orEmpty())
+                            .put("errorCategory", info.category)
+                            .put("description", info.userMessage)
+                            .put("suggestion", info.suggestion)
+                            .put("failingUrl", failUrl)
                     )
+                    tabs[tabId]?.let { session ->
+                        if (isAllowedWebUrl(failUrl)) {
+                            scheduleAutoRecovery(session, failUrl, info.category, info.userMessage)
+                        }
+                    }
                 }
 
                 override fun onReceivedHttpError(
@@ -1243,13 +1463,20 @@ class NexoraBrowserEngine(
                     super.onReceivedHttpError(view, request, errorResponse)
                     if (!request.isForMainFrame) return
                     if (errorResponse.statusCode >= 500) {
+                        val failUrl = request.url?.toString().orEmpty()
+                        val msg = "Server mengembalikan HTTP \${errorResponse.statusCode}"
+                        val info = compatManager.classifyError(errorResponse.statusCode, msg, false, false)
+                        lastPlaybackError = info.userMessage
+                        lastPlaybackErrorCategory = info.category
                         emitEvent(
                             JSONObject()
                                 .put("type", "loadError")
                                 .put("tabId", tabId)
                                 .put("errorCode", errorResponse.statusCode)
-                                .put("description", "Server mengembalikan HTTP \${errorResponse.statusCode}")
-                                .put("failingUrl", request.url?.toString().orEmpty())
+                                .put("errorCategory", info.category)
+                                .put("description", info.userMessage)
+                                .put("suggestion", info.suggestion)
+                                .put("failingUrl", failUrl)
                         )
                     }
                 }
@@ -1260,15 +1487,55 @@ class NexoraBrowserEngine(
                     error: SslError
                 ) {
                     handler.cancel()
+                    val msg = mapSslErrorMessage(error.primaryError)
+                    lastPlaybackError = msg
+                    lastPlaybackErrorCategory = "SSL_ERROR"
                     emitEvent(
                         JSONObject()
                             .put("type", "loadError")
                             .put("tabId", tabId)
                             .put("errorCode", error.primaryError)
+                            .put("errorCategory", "SSL_ERROR")
                             .put("isSslError", true)
-                            .put("description", mapSslErrorMessage(error.primaryError))
+                            .put("description", msg)
                             .put("failingUrl", error.url.orEmpty())
                     )
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView,
+                    detail: RenderProcessGoneDetail
+                ): Boolean {
+                    val crashed = runCatching { detail.didCrash() }.getOrDefault(false)
+                    NexoraLogger.error("Browser", "Tab renderer gone (tab=$tabId, crashed=$crashed)")
+                    val info = compatManager.classifyError(0, "Renderer stopped", false, true)
+                    lastPlaybackError = info.userMessage
+                    lastPlaybackErrorCategory = info.category
+                    val savedUrl = tabs[tabId]?.currentUrl.orEmpty()
+                    val savedDesktopMode = tabs[tabId]?.desktopMode ?: defaultDesktopMode
+                    val savedZoom = tabs[tabId]?.zoomPercent ?: defaultZoomPercent
+                    pendingRecoveries.remove(tabId)?.let { mainHandler.removeCallbacks(it) }
+                    runCatching {
+                        browserContainer.removeView(view)
+                        view.destroy()
+                    }
+                    tabs.remove(tabId)
+                    emitEvent(
+                        JSONObject()
+                            .put("type", "loadError")
+                            .put("tabId", tabId)
+                            .put("errorCategory", info.category)
+                            .put("description", info.userMessage)
+                            .put("suggestion", info.suggestion)
+                            .put("failingUrl", savedUrl)
+                    )
+                    if (isAllowedWebUrl(savedUrl)) {
+                        val recreated = getOrCreateTab(tabId, savedDesktopMode, savedZoom)
+                        recreated.currentUrl = savedUrl
+                        recreated.hasLoadedInitialUrl = true
+                        loadWithDesktopAwareHeaders(recreated, savedUrl)
+                    }
+                    return true
                 }
             }
         }
@@ -1359,4 +1626,300 @@ class NexoraBrowserEngine(
 }
 `,
   },
+  {
+    path: 'app/src/main/java/com/nexora/desktop/browser/YouTubeCompatibilityManager.kt',
+    module: ':app',
+    language: 'kotlin',
+    description:
+      'Modul diagnostik kompatibilitas YouTube jangka panjang: memeriksa versi & provider Android System WebView, ketersediaan codec perangkat keras/lunak nyata via MediaCodecList, status jaringan ConnectivityManager, sesi cookie aman, klasifikasi error playback, dan pemulihan otomatis exponential backoff tanpa menghapus sesi login atau memodifikasi DRM/respons YouTube.',
+    content: `package com.nexora.desktop.browser
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.media.MediaCodecList
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Build
+import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.WebView
+import androidx.webkit.WebViewCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+import kotlin.math.min
+import kotlin.math.pow
+
+class YouTubeCompatibilityManager(private val activity: Activity) {
+
+    data class ErrorInfo(
+        val category: String,
+        val userMessage: String,
+        val suggestion: String,
+    )
+
+    fun isYouTubeCompatOrigin(rawUrl: String): Boolean {
+        if (rawUrl.isBlank()) return false
+        val parsed = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase(Locale.US) ?: return false
+        if (scheme != "https" && scheme != "http") return false
+        val host = parsed.host?.lowercase(Locale.US) ?: return false
+        return TRUSTED_HOSTS.any { allowed -> host == allowed || host.endsWith(".\$allowed") }
+    }
+
+    fun appendTimestampIfYouTubeWatch(rawUrl: String, seconds: Int): String {
+        if (seconds < 2 || !isYouTubeCompatOrigin(rawUrl)) return rawUrl
+        val parsed = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
+        val path = parsed.path.orEmpty()
+        if (!path.startsWith("/watch") || parsed.getQueryParameter("v").isNullOrBlank()) return rawUrl
+        return parsed.buildUpon()
+            .clearQuery()
+            .apply {
+                for (name in parsed.queryParameterNames) {
+                    if (name == "t") continue
+                    parsed.getQueryParameter(name)?.let { appendQueryParameter(name, it) }
+                }
+                appendQueryParameter("t", "\${seconds}s")
+            }
+            .build()
+            .toString()
+    }
+
+    fun canAutoRecover(attemptCount: Int, category: String): Boolean {
+        if (attemptCount >= MAX_RETRIES) return false
+        return category != "SSL_ERROR" &&
+            category != "CODEC_UNSUPPORTED" &&
+            category != "WEBVIEW_OUTDATED"
+    }
+
+    fun computeBackoffMs(attemptIndex: Int): Long {
+        val safeAttempt = attemptIndex.coerceIn(0, MAX_RETRIES)
+        return (BASE_BACKOFF_MS * 2.0.pow(safeAttempt.toDouble())).toLong()
+    }
+
+    fun getNetworkStatus(): String {
+        val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return "UNKNOWN"
+        val network = cm.activeNetwork ?: return "OFFLINE"
+        val caps = cm.getNetworkCapabilities(network) ?: return "OFFLINE"
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return "OFFLINE"
+        return if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) "ONLINE" else "UNVALIDATED"
+    }
+
+    fun classifyError(
+        errorCode: Int,
+        rawDescription: String,
+        isSslError: Boolean,
+        isRendererCrash: Boolean,
+    ): ErrorInfo {
+        if (isSslError) {
+            return ErrorInfo(
+                category = "SSL_ERROR",
+                userMessage = "Sertifikat SSL/TLS tidak valid — koneksi diblokir demi keamanan.",
+                suggestion = "Periksa tanggal perangkat dan jaringan Wi-Fi Anda.",
+            )
+        }
+        if (isRendererCrash) {
+            return ErrorInfo(
+                category = "RENDERER_CRASH",
+                userMessage = "Renderer Android System WebView berhenti karena memori rendah.",
+                suggestion = "NEXORA memulihkan tab secara otomatis tanpa menghapus login Anda.",
+            )
+        }
+        val desc = rawDescription.lowercase(Locale.US)
+        val net = getNetworkStatus()
+        if (net == "OFFLINE" || desc.contains("err_internet_disconnected")) {
+            return ErrorInfo(
+                category = "NETWORK_OFFLINE",
+                userMessage = "Perangkat sedang offline atau jaringan terputus.",
+                suggestion = "Periksa Wi-Fi/data seluler lalu ulangi pemutaran.",
+            )
+        }
+        if (desc.contains("host_lookup") || desc.contains("name_not_resolved") || errorCode == -2) {
+            return ErrorInfo(
+                category = "DNS_OR_HOST",
+                userMessage = "Server tidak dapat ditemukan (DNS/Host Lookup gagal).",
+                suggestion = "Tunggu jaringan stabil lalu coba Repair Browser.",
+            )
+        }
+        if (desc.contains("timeout") || desc.contains("timed_out") || errorCode == -8) {
+            return ErrorInfo(
+                category = "TIMEOUT",
+                userMessage = "Waktu tunggu koneksi habis saat memuat video.",
+                suggestion = "Pemulihan otomatis akan mencoba ulang dengan backoff.",
+            )
+        }
+        if (errorCode in 500..599) {
+            return ErrorInfo(
+                category = "HTTP_SERVER_ERROR",
+                userMessage = "Server mengalami gangguan (HTTP \$errorCode).",
+                suggestion = "Coba muat ulang kembali beberapa saat lagi.",
+            )
+        }
+        return ErrorInfo(
+            category = "UNKNOWN_PLAYBACK_ERROR",
+            userMessage = rawDescription.ifBlank { "Gagal memuat halaman video." },
+            suggestion = "Jalankan Diagnose Browser untuk memeriksa WebView, codec, dan jaringan.",
+        )
+    }
+
+    fun probeCodecs(): JSONObject {
+        var h264 = false
+        var vp9 = false
+        var av1 = false
+        var hevc = false
+        var aac = false
+        var opus = false
+        val hwCodecs = LinkedHashSet<String>()
+        runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            for (info in list.codecInfos) {
+                if (info.isEncoder) continue
+                val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isHardwareAccelerated
+                } else {
+                    !info.name.lowercase(Locale.US).startsWith("omx.google.")
+                }
+                for (type in info.supportedTypes) {
+                    when (type.lowercase(Locale.US)) {
+                        "video/avc" -> {
+                            h264 = true
+                            if (isHw) hwCodecs.add("H.264")
+                        }
+                        "video/x-vnd.on2.vp9" -> {
+                            vp9 = true
+                            if (isHw) hwCodecs.add("VP9")
+                        }
+                        "video/av01" -> {
+                            av1 = true
+                            if (isHw) hwCodecs.add("AV1")
+                        }
+                        "video/hevc" -> {
+                            hevc = true
+                            if (isHw) hwCodecs.add("HEVC")
+                        }
+                        "audio/mp4a-latm" -> aac = true
+                        "audio/opus" -> opus = true
+                    }
+                }
+            }
+        }
+        return JSONObject()
+            .put("h264", h264)
+            .put("vp9", vp9)
+            .put("av1", av1)
+            .put("hevc", hevc)
+            .put("aac", aac)
+            .put("opus", opus)
+            .put("hardwareAcceleratedCodecs", JSONArray(hwCodecs.toList()))
+    }
+
+    fun buildDiagnosticsJson(
+        webView: WebView?,
+        cookiesEnabled: Boolean,
+        youtubeCompatCookiesEnabled: Boolean,
+        lastError: String?,
+        lastErrorCategory: String?,
+        recoveryAttempts: Int,
+    ): JSONObject {
+        val pkg = runCatching { WebViewCompat.getCurrentWebViewPackage(activity) }.getOrNull()
+        val provider = pkg?.packageName ?: "com.google.android.webview"
+        val versionName = pkg?.versionName ?: "Unknown"
+        val major = Regex("^(\\\\d+)").find(versionName)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        val outdated = major in 1 until MIN_RECOMMENDED_WEBVIEW_MAJOR
+        val net = getNetworkStatus()
+        val codecs = probeCodecs()
+        val hwAccel = (activity.window?.attributes?.flags ?: 0) and
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED != 0
+        val hasYtCookie = runCatching {
+            val raw = CookieManager.getInstance().getCookie("https://www.youtube.com")
+            !raw.isNullOrBlank()
+        }.getOrDefault(false)
+
+        val recommendations = JSONArray()
+        if (outdated) {
+            recommendations.put("Perbarui Android System WebView (versi saat ini \$versionName) melalui Play Store.")
+        }
+        if (net == "OFFLINE") {
+            recommendations.put("Perangkat offline — periksa koneksi internet sebelum memutar video.")
+        }
+        if (!cookiesEnabled) {
+            recommendations.put("Cookies sedang mati — aktifkan agar login & pemutaran YouTube berjalan stabil.")
+        }
+        if (!codecs.optBoolean("h264") && !codecs.optBoolean("vp9")) {
+            recommendations.put("Decoder H.264/VP9 tidak terdeteksi — pemutaran video mungkin terbatas.")
+        }
+
+        val status = when {
+            outdated || !cookiesEnabled || net == "OFFLINE" -> "WARNING"
+            else -> "OK"
+        }
+
+        return JSONObject()
+            .put("source", "android_native")
+            .put("checkedAtIso", java.time.Instant.now().toString())
+            .put("androidVersion", "Android \${Build.VERSION.RELEASE} (API \${Build.VERSION.SDK_INT})")
+            .put("sdkInt", Build.VERSION.SDK_INT)
+            .put("webViewVersion", versionName)
+            .put("webViewProvider", provider)
+            .put("webViewOutdated", outdated)
+            .put("browserEngineStatus", status)
+            .put("javascriptEnabled", webView?.settings?.javaScriptEnabled ?: true)
+            .put("cookiesEnabled", cookiesEnabled)
+            .put("youtubeCompatCookiesEnabled", youtubeCompatCookiesEnabled)
+            .put("hasYouTubeSessionCookie", hasYtCookie)
+            .put("hardwareAcceleration", hwAccel && (webView?.isHardwareAccelerated ?: hwAccel))
+            .put("networkStatus", net)
+            .put("codecs", codecs)
+            .put("lastPlaybackError", lastError ?: JSONObject.NULL)
+            .put("lastPlaybackErrorCategory", lastErrorCategory ?: JSONObject.NULL)
+            .put("recoveryAttempts", min(recoveryAttempts, MAX_RETRIES))
+            .put("maxRecoveryAttempts", MAX_RETRIES)
+            .put("recommendations", recommendations)
+    }
+
+    fun openWebViewUpdatesInStore(): Boolean {
+        val pkg = runCatching { WebViewCompat.getCurrentWebViewPackage(activity)?.packageName }.getOrNull()
+            ?: "com.google.android.webview"
+        return runCatching {
+            val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=\$pkg")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (market.resolveActivity(activity.packageManager) != null) {
+                activity.startActivity(market)
+                true
+            } else {
+                val web = Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://play.google.com/store/apps/details?id=\$pkg")
+                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                activity.startActivity(web)
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    companion object {
+        const val MAX_RETRIES = 3
+        const val BASE_BACKOFF_MS = 1500L
+        const val MIN_RECOMMENDED_WEBVIEW_MAJOR = 105
+        private val TRUSTED_HOSTS = listOf(
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            "music.youtube.com",
+            "youtu.be",
+            "youtube-nocookie.com",
+            "www.youtube-nocookie.com",
+            "accounts.google.com",
+            "consent.youtube.com",
+            "myaccount.google.com",
+        )
+    }
+}
+`,
+  },
 ];
+

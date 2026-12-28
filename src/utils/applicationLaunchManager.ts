@@ -31,6 +31,8 @@ export interface NexoraAndroidBridge {
   isInMultiWindowMode?: () => boolean;
   getDisplayScale?: () => number;
   setDisplayScale?: (scale: number) => boolean;
+  getSystemBarsMode?: () => string;
+  setSystemBarsMode?: (mode: string) => boolean;
   getWindowCapabilitiesJson?: () => string;
   getRuntimeDeviceReportJson?: () => string;
   getRuntimeSnapshotJson?: () => string;
@@ -137,7 +139,13 @@ export interface NexoraAndroidBridge {
     zoomPercent: number
   ) => boolean;
   browserSetCookiesEnabled?: (enabled: boolean) => boolean;
+  browserSetYouTubeCompatCookies?: (enabled: boolean) => boolean;
   browserClearData?: (clearCache: boolean, clearCookies: boolean, clearHistory: boolean) => boolean;
+  browserClearCacheOnly?: () => boolean;
+  browserGetDiagnosticsJson?: () => string;
+  browserDiagnose?: () => string;
+  browserRepair?: (tabId: string) => boolean;
+  browserOpenWebViewUpdates?: () => boolean;
   browserGetDownloadsJson?: () => string;
   browserStartDownload?: (url: string, fileName: string, mimeType: string) => boolean;
   browserOpenDownload?: (downloadId: number) => boolean;

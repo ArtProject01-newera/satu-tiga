@@ -31,6 +31,11 @@ import {
   DEFAULT_DISPLAY_SCALE,
   DISPLAY_SCALE_PRESETS,
 } from '../../../utils/windowManager';
+import {
+  DISPLAY_MODE_OPTIONS,
+  requestBrowserFullscreenSafe,
+  type SystemBarsDisplayMode,
+} from '../../../utils/displayMode';
 import type { SettingsUserProfile } from '../../../utils/settingsProfile';
 import {
   DeviceMonitorArt,
@@ -492,6 +497,51 @@ export function SystemSettingsPanel({
                       }`}
                     >
                       {pct}%{preset === DEFAULT_DISPLAY_SCALE ? ' *' : ''}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-2 py-3 border-t border-slate-200/70 dark:border-blue-400/15">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                    {isId ? 'Display Mode (Android System Bars)' : 'Display Mode (Android System Bars)'}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {isId
+                      ? 'Sembunyikan tombol navigasi Android otomatis (Immersive Sticky Mode). Geser dari tepi layar untuk menampilkan sementara.'
+                      : 'Automatically hide Android navigation buttons (Immersive Sticky Mode). Swipe from screen edge to reveal temporarily.'}
+                  </div>
+                </div>
+              </div>
+              <div
+                className="flex flex-wrap gap-1.5"
+                role="group"
+                aria-label="Display Mode"
+              >
+                {DISPLAY_MODE_OPTIONS.map((opt) => {
+                  const active = settings.systemBarsDisplayMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => {
+                        const mode: SystemBarsDisplayMode = opt.id;
+                        onUpdateSettings({ systemBarsDisplayMode: mode });
+                        if (mode === 'fullscreen') {
+                          void requestBrowserFullscreenSafe();
+                        }
+                      }}
+                      className={`h-8 px-2.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
+                        active
+                          ? 'bg-blue-600 text-white border-sky-300/70 shadow-sm'
+                          : 'bg-white/65 dark:bg-[#081234]/80 text-slate-700 dark:text-slate-200 border-slate-300/80 dark:border-blue-400/25 hover:border-sky-400/60'
+                      }`}
+                    >
+                      {isId ? opt.labelId : opt.labelEn}
                     </button>
                   );
                 })}

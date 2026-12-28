@@ -40,6 +40,10 @@ import {
   DEFAULT_DISPLAY_SCALE,
   DISPLAY_SCALE_PRESETS,
 } from '../../../utils/windowManager';
+import {
+  DISPLAY_MODE_OPTIONS,
+  requestBrowserFullscreenSafe,
+} from '../../../utils/displayMode';
 import { AppIcon } from '../../AppIcon';
 import {
   SettingsCard,
@@ -600,6 +604,48 @@ export function DesktopPanel({
                     {isId ? 'Reset ke 75%' : 'Reset to 75%'}
                   </button>
                 )}
+              </div>
+            </div>
+
+            <div className="space-y-2 py-3 border-t border-slate-200/70 dark:border-blue-400/15">
+              <div>
+                <span className="text-xs font-medium text-slate-800 dark:text-slate-100">
+                  {isId ? 'Display Mode (Navigasi Android)' : 'Display Mode (Android Navigation)'}
+                </span>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {DISPLAY_MODE_OPTIONS.find((o) => o.id === settings.systemBarsDisplayMode)?.[
+                    isId ? 'descId' : 'descEn'
+                  ] ?? ''}
+                </div>
+              </div>
+              <div
+                className="flex flex-wrap gap-1.5"
+                role="group"
+                aria-label="Display Mode"
+              >
+                {DISPLAY_MODE_OPTIONS.map((opt) => {
+                  const active = settings.systemBarsDisplayMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => {
+                        onUpdateSettings({ systemBarsDisplayMode: opt.id });
+                        if (opt.id === 'fullscreen') {
+                          void requestBrowserFullscreenSafe();
+                        }
+                      }}
+                      className={`h-8 px-2.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                        active
+                          ? 'bg-blue-600 text-white border-sky-300/70 shadow-sm'
+                          : 'bg-white/75 dark:bg-[#081234]/80 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-blue-400/25 hover:border-sky-400/60'
+                      }`}
+                    >
+                      {isId ? opt.labelId : opt.labelEn}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           </div>

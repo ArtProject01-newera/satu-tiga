@@ -321,6 +321,20 @@
   --nexora-safe-left: env(safe-area-inset-left, 0px);
 }
 
+html[data-nexora-display-mode='auto-hide-nav'],
+html[data-nexora-display-mode='fullscreen'] {
+  --nexora-safe-bottom: 0px;
+}
+
+html[data-nexora-display-mode='auto-hide-nav'] body,
+html[data-nexora-display-mode='fullscreen'] body {
+  width: 100vw;
+  height: 100dvh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
 .nexora-settings-window {
   background: linear-gradient(
     145deg,

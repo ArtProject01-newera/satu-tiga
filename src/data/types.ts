@@ -1,3 +1,5 @@
+import type { SystemBarsDisplayMode } from '../utils/displayMode';
+
 export type AppId =
   // 10 Default Windows 11 PC Desktop Applications (all internal)
   | 'thispc'
@@ -139,6 +141,7 @@ export interface DesktopSettings {
   desktopIconSize: DesktopIconSize;
   desktopIconShape: DesktopIconShape;
   desktopScale: number;
+  systemBarsDisplayMode: SystemBarsDisplayMode;
   hiddenDesktopAppIds: AppId[];
   pinnedTaskbarAppIds: AppId[];
   showDynamicIsland: boolean;
