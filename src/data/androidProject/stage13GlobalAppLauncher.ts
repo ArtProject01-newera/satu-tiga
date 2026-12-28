@@ -295,6 +295,7 @@ class NexoraWebViewBridge(
     private val onUninstallBuiltInRuntime: () -> Boolean = { false },
     private val onValidateBuiltInRuntime: () -> Boolean = { false },
     private val onDownloadComponentRuntime: (String) -> Boolean = { false },
+    private val onCancelRuntimeOperation: () -> Boolean = { false },
     private val onRunComponentTestsJson: () -> String = {
         """{"environment":"android_native","passedCount":0,"failedCount":0,"unsupportedCount":0,"allPassed":false,"results":[]}"""
     },
@@ -581,6 +582,10 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun downloadComponentRuntime(componentId: String): Boolean =
         onDownloadComponentRuntime(componentId)
+
+    @JavascriptInterface
+    fun cancelRuntimeOperation(): Boolean =
+        onCancelRuntimeOperation()
 
     @JavascriptInterface
     fun runComponentTestsJson(): String =

@@ -115,8 +115,15 @@ for (const fileName of files) {
     throw new Error(`Artifact kosong ditolak: ${fileName}`);
   }
   const artifactAbi = detectAbiForArtifact(fileName, targetAbi);
-  if (explicitAbi === 'armeabi-v7a' && artifactAbi === 'arm64-v8a') {
-    throw new Error(`Kontaminasi ARM64 ditolak pada manifest armeabi-v7a: ${fileName}`);
+  const lowerName = fileName.toLowerCase();
+  if (
+    explicitAbi === 'armeabi-v7a' &&
+    (artifactAbi === 'arm64-v8a' ||
+      lowerName.includes('box64') ||
+      lowerName.includes('wine-arm64') ||
+      lowerName.includes('x86_64'))
+  ) {
+    throw new Error(`Kontaminasi ARM64/x86_64 ditolak pada manifest armeabi-v7a: ${fileName}`);
   }
   if (explicitAbi === 'arm64-v8a' && artifactAbi === 'armeabi-v7a') {
     throw new Error(`Kontaminasi ARMv7 ditolak pada manifest arm64-v8a: ${fileName}`);
@@ -162,7 +169,11 @@ if (requiredIds.length > 0) {
 const manifest = {
   schemaVersion: 2,
   manifestId: `nexora-${targetAbi === 'armeabi-v7a' ? 'armv7' : 'arm64'}-${new Date().toISOString().slice(0, 10)}`,
+  manifestFile: targetAbi === 'armeabi-v7a' ? 'runtime-armv7.json' : 'runtime-arm64.json',
+  repository: 'ArtProject01-newera/satu-tiga',
+  minSdk: 29,
   publishedAt: new Date().toISOString(),
+  architecture: targetAbi,
   targetAbi,
   components,
 };

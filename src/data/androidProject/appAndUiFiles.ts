@@ -1473,6 +1473,12 @@ class MainActivity : ComponentActivity() {
                     onUninstallBuiltInRuntime = { scheduleRuntimeOperation("uninstall") },
                     onValidateBuiltInRuntime = { scheduleRuntimeOperation("validate") },
                     onDownloadComponentRuntime = { componentId -> scheduleRuntimeComponentRepair(componentId) },
+                    onCancelRuntimeOperation = {
+                        runCatching {
+                            safeContainer()?.runtimeBootstrapper?.cancelActiveOperation()
+                            true
+                        }.getOrDefault(false)
+                    },
                     onRunComponentTestsJson = {
                         runCatching {
                             appContainer?.runtimeComponentTester?.runAll(buildDeviceRuntimeProfile())?.toJsonString()
@@ -3063,8 +3069,16 @@ class MainActivity : ComponentActivity() {
         return runCatching {
             val obj = JSONObject(rawJson)
             val profile = buildDeviceRuntimeProfile()
+            val nativeCompiledAbi = runCatching { NativeEngineProbe.checkCompiledAbi() }.getOrDefault("")
+            val nativePointerBytes = runCatching { NativeEngineProbe.checkPointerSizeBytes() }.getOrDefault(0)
+            val effectiveProcessIs64 = profile.appProcessIs64Bit &&
+                !nativeCompiledAbi.equals("armeabi-v7a", ignoreCase = true) &&
+                nativePointerBytes != 4
+            val isArmv7Stack = !effectiveProcessIs64 ||
+                !profile.osIs64Bit ||
+                !profile.supported64BitAbis.contains("arm64-v8a")
             val probe = appContainer.windowsExeLauncher.probeMsiexec(
-                isArmv7Stack = profile.primaryAbi == "armeabi-v7a",
+                isArmv7Stack = isArmv7Stack,
                 guestArch = null,
             )
             obj.put("msiexecAvailable", probe.available)

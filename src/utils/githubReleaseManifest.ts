@@ -52,6 +52,9 @@ export interface GitHubReleaseManifest {
   repository: string | null;
   releaseTag: string | null;
   publishedAt: string | null;
+  prerelease?: boolean;
+  minAndroidApi?: number | null;
+  manifestFile?: string | null;
   sourceUrl: string;
   components: ManifestComponentEntry[];
 }
@@ -78,7 +81,10 @@ export interface ArchiveDownloadProgress {
   downloadedBytes: number;
   totalBytes: number;
   speedBytesPerSec: number;
-  phase: 'downloading' | 'verifying';
+  phase: 'downloading' | 'retrying' | 'resuming' | 'verifying';
+  attempt?: number;
+  maxAttempts?: number;
+  resumedFromBytes?: number;
 }
 
 export interface ArchiveDownloadResult {
@@ -86,8 +92,15 @@ export interface ArchiveDownloadResult {
   componentId: string;
   downloadedBytes: number;
   computedSha256?: string;
+  retriesUsed?: number;
+  resumed?: boolean;
   errorCode?: 'DOWNLOAD_FAILED' | 'CHECKSUM_FAILED' | 'INVALID_URL' | 'ABORTED';
   errorMessage?: string;
+}
+
+export interface ArchiveDownloadOptions {
+  maxRetries?: number;
+  retryDelayMs?: number;
 }
 
 export function loadSavedManifestUrl(): string {
@@ -352,6 +365,17 @@ export function parseAndValidateReleaseManifest(
     });
   }
 
+  const rawMinApi =
+    typeof obj.minSdk === 'number'
+      ? obj.minSdk
+      : typeof obj.minAndroidApi === 'number'
+        ? obj.minAndroidApi
+        : obj.compatibilityRequirements &&
+            typeof obj.compatibilityRequirements === 'object' &&
+            typeof (obj.compatibilityRequirements as Record<string, unknown>).minAndroidApi === 'number'
+          ? Number((obj.compatibilityRequirements as Record<string, unknown>).minAndroidApi)
+          : null;
+
   return {
     ok: true,
     validationStatus: 'VALID',
@@ -360,6 +384,8 @@ export function parseAndValidateReleaseManifest(
       repository: typeof obj.repository === 'string' ? obj.repository : null,
       releaseTag: typeof obj.releaseTag === 'string' ? obj.releaseTag : null,
       publishedAt: typeof obj.publishedAt === 'string' ? obj.publishedAt : null,
+      minAndroidApi: rawMinApi !== null && Number.isFinite(rawMinApi) ? rawMinApi : null,
+      manifestFile: typeof obj.manifestFile === 'string' ? obj.manifestFile : null,
       sourceUrl,
       components,
     },
@@ -375,23 +401,22 @@ function getPreferredManifestAssetNames(targetAbi?: 'arm64-v8a' | 'armeabi-v7a')
 function findManifestAssetInRelease(
   release: Record<string, unknown>,
   targetAbi?: 'arm64-v8a' | 'armeabi-v7a'
-): { assetUrl: string; tagName: string | null } | null {
+): { assetUrl: string; tagName: string | null; prerelease: boolean } | null {
   if (release.draft === true) return null;
   if (!Array.isArray(release.assets)) return null;
   const assets = release.assets as Array<Record<string, unknown>>;
   const preferredNames = getPreferredManifestAssetNames(targetAbi);
   for (const name of preferredNames) {
-    const manifestAsset = assets.find(
-      (a) =>
-        typeof a.name === 'string' &&
-        a.name.toLowerCase() === name &&
-        typeof a.browser_download_url === 'string' &&
-        a.browser_download_url.trim().length > 0
-    );
+    const manifestAsset = assets.find((a) => {
+      if (typeof a.name !== 'string' || a.name.toLowerCase() !== name) return false;
+      if (typeof a.browser_download_url !== 'string') return false;
+      return validateManifestHttpsUrl(a.browser_download_url.trim()).valid;
+    });
     if (manifestAsset) {
       return {
         assetUrl: String(manifestAsset.browser_download_url).trim(),
         tagName: typeof release.tag_name === 'string' ? release.tag_name : null,
+        prerelease: release.prerelease === true,
       };
     }
   }
@@ -486,10 +511,12 @@ export async function fetchGitHubReleaseManifest(
 
   const fetchAndValidateAsset = async (
     assetUrl: string,
-    resolvedTag: string | null
+    resolvedTag: string | null,
+    isPrerelease = false
   ): Promise<ManifestFetchResult> => {
+    const channelLabel = isPrerelease ? ' [prerelease — tidak muncul di /releases/latest]' : '';
     diagnostics.push(
-      `Asset ${expectedAssetLabel} ditemukan${resolvedTag ? ` (release ${resolvedTag})` : ''}: GET ${assetUrl}`
+      `Asset ${expectedAssetLabel} ditemukan${resolvedTag ? ` (release ${resolvedTag}${channelLabel})` : ''}: GET ${assetUrl}`
     );
     const assetCheck = validateManifestHttpsUrl(assetUrl);
     if (!assetCheck.valid) {
@@ -557,6 +584,7 @@ export async function fetchGitHubReleaseManifest(
       if (!result.manifest.releaseTag && resolvedTag) {
         result.manifest.releaseTag = resolvedTag;
       }
+      result.manifest.prerelease = isPrerelease;
       diagnostics.push(
         `Validasi OK: [${result.manifest.components.map((c) => `${c.id}@${c.version}`).join(', ')}]`
       );
@@ -603,6 +631,9 @@ export async function fetchGitHubReleaseManifest(
       };
     }
     if (res.status === 404) {
+      const prereleaseHint = targetPathLower.endsWith('/releases/latest')
+        ? ' Catatan: endpoint /releases/latest mengabaikan rilis prerelease; gunakan /releases?per_page=20.'
+        : '';
       return {
         ok: false,
         manifest: null,
@@ -611,7 +642,7 @@ export async function fetchGitHubReleaseManifest(
         validationStatus: 'UNAVAILABLE',
         diagnostics,
         errorCode: 'NOT_FOUND',
-        errorMessage: `File ${expectedAssetLabel} belum ditemukan (HTTP 404). Pastikan ada rilis GitHub (non-draft) dengan asset ${expectedAssetLabel} pada repositori ${RUNTIME_MANIFEST_CONFIG.repository} dan repositori bersifat Public (bukan Private).`,
+        errorMessage: `File ${expectedAssetLabel} belum ditemukan (HTTP 404). Pastikan ada rilis GitHub (non-draft) dengan asset ${expectedAssetLabel} pada repositori ${RUNTIME_MANIFEST_CONFIG.repository} dan repositori bersifat Public (bukan Private).${prereleaseHint}`,
       };
     }
     if (!res.ok) {
@@ -660,7 +691,7 @@ export async function fetchGitHubReleaseManifest(
         }
         const found = findManifestAssetInRelease(releaseObj, targetAbi);
         if (found) {
-          return await fetchAndValidateAsset(found.assetUrl, found.tagName);
+          return await fetchAndValidateAsset(found.assetUrl, found.tagName, found.prerelease);
         }
         skippedWithoutManifest += 1;
         const assetNames = Array.isArray(releaseObj.assets)
@@ -727,7 +758,7 @@ export async function fetchGitHubReleaseManifest(
             `Rilis GitHub ditemukan, tetapi tidak menyertakan asset ${expectedAssetLabel} (atau masih berstatus draft).`,
         };
       }
-      return await fetchAndValidateAsset(found.assetUrl, found.tagName);
+      return await fetchAndValidateAsset(found.assetUrl, found.tagName, found.prerelease);
     }
 
     const result = parseAndValidateReleaseManifest(payload, targetUrl, targetAbi);
@@ -764,11 +795,39 @@ export async function fetchGitHubReleaseManifest(
  * Streams an HTTPS archive download with real progress and verifies SHA-256 via Web Crypto.
  * Never claims success when digest mismatches or transfer is interrupted.
  */
+function isAbortError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') {
+    return true;
+  }
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function downloadAndVerifyArchiveWeb(
   component: ManifestComponentEntry,
   onProgress?: (progress: ArchiveDownloadProgress) => void,
   signal?: AbortSignal,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  options: ArchiveDownloadOptions = {}
 ): Promise<ArchiveDownloadResult> {
   const urlCheck = validateManifestHttpsUrl(component.downloadUrl);
   if (!urlCheck.valid) {
@@ -781,123 +840,260 @@ export async function downloadAndVerifyArchiveWeb(
     };
   }
 
-  try {
-    const res = await fetchImpl(component.downloadUrl, { method: 'GET', signal });
-    if (!res.ok) {
-      return {
-        ok: false,
-        componentId: component.id,
-        downloadedBytes: 0,
-        errorCode: 'DOWNLOAD_FAILED',
-        errorMessage: `DOWNLOAD_FAILED: HTTP ${res.status} saat mengunduh ${component.fileName}.`,
-      };
-    }
+  const maxRetries = Math.max(0, options.maxRetries ?? 2);
+  const maxAttempts = maxRetries + 1;
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 450);
 
-    const headerTotal = Number(res.headers.get('content-length') || 0);
-    const totalBytes = headerTotal > 0 ? headerTotal : component.fileSizeBytes;
-    const startedMs = Date.now();
-    const chunks: Uint8Array[] = [];
-    let downloadedBytes = 0;
+  let chunks: Uint8Array[] = [];
+  let downloadedBytes = 0;
+  let resumed = false;
+  let lastErrorMessage = '';
+  let attempt = 1;
 
-    if (res.body && typeof res.body.getReader === 'function') {
-      const reader = res.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          downloadedBytes += value.byteLength;
-          const elapsedSec = Math.max(0.1, (Date.now() - startedMs) / 1000);
-          onProgress?.({
-            componentId: component.id,
-            downloadedBytes,
-            totalBytes: Math.max(totalBytes, downloadedBytes),
-            speedBytesPerSec: downloadedBytes / elapsedSec,
-            phase: 'downloading',
-          });
-        }
-      }
-    } else {
-      const buf = new Uint8Array(await res.arrayBuffer());
-      chunks.push(buf);
-      downloadedBytes = buf.byteLength;
-    }
-
-    if (downloadedBytes <= 0) {
-      return {
-        ok: false,
-        componentId: component.id,
-        downloadedBytes: 0,
-        errorCode: 'DOWNLOAD_FAILED',
-        errorMessage: `DOWNLOAD_FAILED: File ${component.fileName} kosong (0 byte).`,
-      };
-    }
-
-    onProgress?.({
-      componentId: component.id,
-      downloadedBytes,
-      totalBytes: Math.max(totalBytes, downloadedBytes),
-      speedBytesPerSec: 0,
-      phase: 'verifying',
-    });
-
-    const combined = new Uint8Array(downloadedBytes);
-    let offset = 0;
-    for (const chunk of chunks) {
-      combined.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-
-    const digestBuffer = await crypto.subtle.digest('SHA-256', combined.buffer);
-    const computedSha256 = Array.from(new Uint8Array(digestBuffer))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-
-    if (computedSha256 !== component.sha256.toLowerCase()) {
+  while (attempt <= maxAttempts) {
+    if (signal?.aborted) {
       return {
         ok: false,
         componentId: component.id,
         downloadedBytes,
-        computedSha256,
-        errorCode: 'CHECKSUM_FAILED',
-        errorMessage: `CHECKSUM_FAILED: SHA-256 tidak cocok untuk ${component.fileName} (harapan=${component.sha256.slice(0, 12)}..., terukur=${computedSha256.slice(0, 12)}...).`,
-      };
-    }
-
-    if (component.fileSizeBytes > 0 && downloadedBytes !== component.fileSizeBytes) {
-      return {
-        ok: false,
-        componentId: component.id,
-        downloadedBytes,
-        computedSha256,
-        errorCode: 'DOWNLOAD_FAILED',
-        errorMessage: `DOWNLOAD_FAILED: Ukuran ${component.fileName} tidak cocok dengan manifest (harapan=${component.fileSizeBytes} B, terukur=${downloadedBytes} B).`,
-      };
-    }
-
-    return {
-      ok: true,
-      componentId: component.id,
-      downloadedBytes,
-      computedSha256,
-    };
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      return {
-        ok: false,
-        componentId: component.id,
-        downloadedBytes: 0,
+        retriesUsed: attempt - 1,
+        resumed,
         errorCode: 'ABORTED',
         errorMessage: `Unduhan ${component.fileName} dibatalkan.`,
       };
     }
-    const detail = err instanceof Error ? err.message : 'Kesalahan jaringan';
+
+    const canAttemptResume =
+      downloadedBytes > 0 &&
+      (component.fileSizeBytes <= 0 || downloadedBytes < component.fileSizeBytes);
+    const resumeOffset = canAttemptResume ? downloadedBytes : 0;
+    if (!canAttemptResume && downloadedBytes > 0) {
+      chunks = [];
+      downloadedBytes = 0;
+    }
+
+    try {
+      const headers: Record<string, string> = {};
+      if (resumeOffset > 0) {
+        headers.Range = `bytes=${resumeOffset}-`;
+      }
+      const res = await fetchImpl(component.downloadUrl, {
+        method: 'GET',
+        headers: resumeOffset > 0 ? headers : undefined,
+        signal,
+      });
+
+      if (!res.ok) {
+        const retryableHttp = res.status >= 500 || res.status === 429 || res.status === 408;
+        lastErrorMessage = `DOWNLOAD_FAILED: HTTP ${res.status} saat mengunduh ${component.fileName}.`;
+        if (!retryableHttp || attempt >= maxAttempts) {
+          return {
+            ok: false,
+            componentId: component.id,
+            downloadedBytes,
+            retriesUsed: attempt - 1,
+            resumed,
+            errorCode: 'DOWNLOAD_FAILED',
+            errorMessage: lastErrorMessage,
+          };
+        }
+        onProgress?.({
+          componentId: component.id,
+          downloadedBytes,
+          totalBytes: Math.max(component.fileSizeBytes, downloadedBytes),
+          speedBytesPerSec: 0,
+          phase: 'retrying',
+          attempt: attempt + 1,
+          maxAttempts,
+          resumedFromBytes: resumeOffset,
+        });
+        await waitWithAbort(retryDelayMs * attempt, signal);
+        attempt += 1;
+        continue;
+      }
+
+      const contentRange = res.headers.get('content-range') || '';
+      const expectedRangePrefix = `bytes ${resumeOffset}-`;
+      const isValidResume =
+        resumeOffset > 0 &&
+        res.status === 206 &&
+        contentRange.toLowerCase().startsWith(expectedRangePrefix.toLowerCase());
+
+      if (resumeOffset > 0 && !isValidResume) {
+        // Server ignored Range or returned an unexpected offset; restart cleanly from 0 to prevent corruption.
+        chunks = [];
+        downloadedBytes = 0;
+      } else if (isValidResume) {
+        resumed = true;
+      }
+
+      const headerTotal = Number(res.headers.get('content-length') || 0);
+      const totalBytes = isValidResume
+        ? resumeOffset + (headerTotal > 0 ? headerTotal : 0)
+        : headerTotal > 0
+          ? headerTotal
+          : component.fileSizeBytes;
+      const effectiveTotal = Math.max(totalBytes, component.fileSizeBytes, downloadedBytes);
+      const attemptStartBytes = downloadedBytes;
+      const startedMs = Date.now();
+
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            chunks.push(value);
+            downloadedBytes += value.byteLength;
+            const elapsedSec = Math.max(0.1, (Date.now() - startedMs) / 1000);
+            onProgress?.({
+              componentId: component.id,
+              downloadedBytes,
+              totalBytes: Math.max(effectiveTotal, downloadedBytes),
+              speedBytesPerSec: Math.max(0, downloadedBytes - attemptStartBytes) / elapsedSec,
+              phase: isValidResume ? 'resuming' : 'downloading',
+              attempt,
+              maxAttempts,
+              resumedFromBytes: isValidResume ? resumeOffset : 0,
+            });
+          }
+        }
+      } else {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        chunks.push(buf);
+        downloadedBytes += buf.byteLength;
+        onProgress?.({
+          componentId: component.id,
+          downloadedBytes,
+          totalBytes: Math.max(effectiveTotal, downloadedBytes),
+          speedBytesPerSec: 0,
+          phase: isValidResume ? 'resuming' : 'downloading',
+          attempt,
+          maxAttempts,
+          resumedFromBytes: isValidResume ? resumeOffset : 0,
+        });
+      }
+
+      // Break out of retry loop once transfer completed cleanly
+      break;
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) {
+        return {
+          ok: false,
+          componentId: component.id,
+          downloadedBytes,
+          retriesUsed: attempt - 1,
+          resumed,
+          errorCode: 'ABORTED',
+          errorMessage: `Unduhan ${component.fileName} dibatalkan.`,
+        };
+      }
+      const detail = err instanceof Error ? err.message : 'Kesalahan jaringan';
+      lastErrorMessage = `DOWNLOAD_FAILED: ${detail}`;
+      if (attempt >= maxAttempts) {
+        return {
+          ok: false,
+          componentId: component.id,
+          downloadedBytes,
+          retriesUsed: attempt - 1,
+          resumed,
+          errorCode: 'DOWNLOAD_FAILED',
+          errorMessage: lastErrorMessage,
+        };
+      }
+      onProgress?.({
+        componentId: component.id,
+        downloadedBytes,
+        totalBytes: Math.max(component.fileSizeBytes, downloadedBytes),
+        speedBytesPerSec: 0,
+        phase: 'retrying',
+        attempt: attempt + 1,
+        maxAttempts,
+        resumedFromBytes: downloadedBytes,
+      });
+      try {
+        await waitWithAbort(retryDelayMs * attempt, signal);
+      } catch {
+        return {
+          ok: false,
+          componentId: component.id,
+          downloadedBytes,
+          retriesUsed: attempt - 1,
+          resumed,
+          errorCode: 'ABORTED',
+          errorMessage: `Unduhan ${component.fileName} dibatalkan.`,
+        };
+      }
+      attempt += 1;
+    }
+  }
+
+  if (downloadedBytes <= 0) {
     return {
       ok: false,
       componentId: component.id,
       downloadedBytes: 0,
+      retriesUsed: attempt - 1,
+      resumed,
       errorCode: 'DOWNLOAD_FAILED',
-      errorMessage: `DOWNLOAD_FAILED: ${detail}`,
+      errorMessage: `DOWNLOAD_FAILED: File ${component.fileName} kosong (0 byte).`,
     };
   }
+
+  onProgress?.({
+    componentId: component.id,
+    downloadedBytes,
+    totalBytes: Math.max(component.fileSizeBytes, downloadedBytes),
+    speedBytesPerSec: 0,
+    phase: 'verifying',
+    attempt,
+    maxAttempts,
+  });
+
+  const combined = new Uint8Array(downloadedBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  const digestBuffer = await crypto.subtle.digest('SHA-256', combined.buffer);
+  const computedSha256 = Array.from(new Uint8Array(digestBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  if (computedSha256 !== component.sha256.toLowerCase()) {
+    return {
+      ok: false,
+      componentId: component.id,
+      downloadedBytes,
+      computedSha256,
+      retriesUsed: attempt - 1,
+      resumed,
+      errorCode: 'CHECKSUM_FAILED',
+      errorMessage: `CHECKSUM_FAILED: SHA-256 tidak cocok untuk ${component.fileName} (harapan=${component.sha256.slice(0, 12)}..., terukur=${computedSha256.slice(0, 12)}...).`,
+    };
+  }
+
+  if (component.fileSizeBytes > 0 && downloadedBytes !== component.fileSizeBytes) {
+    return {
+      ok: false,
+      componentId: component.id,
+      downloadedBytes,
+      computedSha256,
+      retriesUsed: attempt - 1,
+      resumed,
+      errorCode: 'DOWNLOAD_FAILED',
+      errorMessage: `DOWNLOAD_FAILED: Ukuran ${component.fileName} tidak cocok dengan manifest (harapan=${component.fileSizeBytes} B, terukur=${downloadedBytes} B).`,
+    };
+  }
+
+  return {
+    ok: true,
+    componentId: component.id,
+    downloadedBytes,
+    computedSha256,
+    retriesUsed: attempt - 1,
+    resumed,
+  };
 }

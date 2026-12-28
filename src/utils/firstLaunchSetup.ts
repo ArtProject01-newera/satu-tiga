@@ -457,6 +457,9 @@ export function mapNativeStateToFirstLaunchStatus(
       return 'INSTALLATION_FAILED';
     case 'RUNTIME_DEPENDENCY_MISSING':
       return 'RUNTIME_MISSING';
+    case 'CANCELLED':
+    case 'CANCELED':
+      return verifiedCount > 0 ? 'INSTALLED' : 'RUNTIME_MISSING';
     case 'ERROR':
     case 'FAILED':
       return 'FAILED';

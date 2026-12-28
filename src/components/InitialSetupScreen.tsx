@@ -55,6 +55,7 @@ import {
   evaluateArchitectureBreakdown,
   formatDownloadSpeed,
   getSetupStagesForAbi,
+  isRuntimeSnapshotReady,
   mapNativeStateToFirstLaunchStatus,
   resolveAutomaticRuntimeProfile,
   saveFirstLaunchMemory,
@@ -127,42 +128,42 @@ const STATUS_BADGE: Record<FirstLaunchStatus, { label: string; cls: string; icon
     icon: 'err',
   },
   RUNTIME_MISSING: {
-    label: 'Runtime Belum Rilis',
+    label: 'Runtime Missing',
     cls: 'bg-amber-500/20 text-amber-100 border-amber-400/45',
     icon: 'warn',
   },
   DOWNLOADING: {
-    label: 'Mengunduh...',
+    label: 'Downloading',
     cls: 'bg-cyan-500/20 text-cyan-100 border-cyan-300/50',
     icon: 'busy',
   },
   DOWNLOAD_FAILED: {
-    label: 'Unduhan Gagal',
+    label: 'Installation Failed',
     cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
   INSTALLING: {
-    label: 'Memasang...',
+    label: 'Installing',
     cls: 'bg-indigo-500/25 text-indigo-100 border-indigo-300/50',
     icon: 'busy',
   },
   INSTALLATION_FAILED: {
-    label: 'Instalasi Gagal',
+    label: 'Installation Failed',
     cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
   VERIFYING: {
-    label: 'Memverifikasi...',
+    label: 'Verifying',
     cls: 'bg-violet-500/24 text-violet-100 border-violet-300/50',
     icon: 'busy',
   },
   CHECKSUM_FAILED: {
-    label: 'Checksum Gagal',
+    label: 'Installation Failed',
     cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
   INSTALLED: {
-    label: 'Terpasang',
+    label: 'Runtime Ready',
     cls: 'bg-emerald-500/22 text-emerald-100 border-emerald-300/50 shadow-[0_0_16px_rgba(16,185,129,0.28)]',
     icon: 'ok',
   },
@@ -413,8 +414,12 @@ export function InitialSetupScreen({
   const [manifestVerifiedIds, setManifestVerifiedIds] = useState<string[]>([]);
   const [notifExpanded, setNotifExpanded] = useState(false);
 
+  const [localDownloadedBytes, setLocalDownloadedBytes] = useState(0);
+  const [localTotalBytes, setLocalTotalBytes] = useState(0);
   const memoryRef = useRef(memory);
   memoryRef.current = memory;
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const activeAbiRef = useRef<'arm64-v8a' | 'armeabi-v7a'>('arm64-v8a');
 
   const isNativeAndroid =
     typeof window !== 'undefined' &&
@@ -511,9 +516,11 @@ export function InitialSetupScreen({
         setErrorInfo(null);
         setFailedIds([]);
         setStages(
-          getSetupStagesForAbi(
-            snap.detectedAbis?.includes('arm64-v8a') ? 'arm64-v8a' : 'armeabi-v7a'
-          ).map((s) => ({ ...s, status: 'completed', detail: 'Terverifikasi' }))
+          getSetupStagesForAbi(activeAbiRef.current).map((s) => ({
+            ...s,
+            status: 'completed',
+            detail: 'Terverifikasi',
+          }))
         );
         commitMemory({
           status: 'INSTALLED',
@@ -666,13 +673,13 @@ export function InitialSetupScreen({
           ? `Ubah visibility repositori ArtProject01-newera/satu-tiga menjadi Public di GitHub Settings agar aplikasi dapat mengunduh ${manifestLabel} dan arsip rilis tanpa token.`
           : res.errorCode === 'NOT_FOUND'
             ? isArmv7
-              ? 'Build runtime 32-bit ARMv7 (Wine 32-bit / Box86 opsional, ELF32 EM_ARM=40) belum tersedia di rilis GitHub. Box64 & Wine ARM64 tidak pernah digunakan sebagai fallback.'
-              : 'Pastikan workflow build-runtime.yml sudah menerbitkan rilis GitHub (non-draft) beserta asset runtime-arm64.json / manifest.json, dan pastikan repositori bersifat Public.'
+              ? 'Aset resmi ARMv7 belum diterbitkan di GitHub Releases. Untuk mengaktifkan runtime ARMv7 secara sah, publikasikan rilis non-draft di ArtProject01-newera/satu-tiga yang menyertakan: wine-arm32 (.tar.xz, ELF32 EM_ARM=40), box86-dynarec (.tar.xz, opsional), mesa-fallback-armv7, dan runtime-armv7.json (atau manifest-armv7.json) dengan URL HTTPS serta checksum SHA-256 terverifikasi. Box64 & Wine ARM64 tidak pernah dipakai sebagai fallback.'
+              : 'Pastikan workflow build-runtime.yml sudah menerbitkan rilis GitHub (non-draft) beserta asset runtime-arm64.json / manifest.json, dan repositori bersifat Public. Gunakan endpoint /releases?per_page=20 (bukan /releases/latest) jika rilis berstatus prerelease.'
             : res.errorCode === 'INVALID_MANIFEST'
               ? 'Periksa tab Logs untuk melihat detail error parsing JSON dan validasi arsitektur.'
               : res.errorCode === 'NETWORK_ERROR'
-                ? 'Periksa koneksi internet Anda. Jika menguji lewat browser, pastikan GitHub Releases tidak terblokir CORS/firewall lalu tekan Repair untuk mencoba ulang.'
-                : `Periksa URL HTTPS ${manifestLabel} atau tekan Repair untuk mencoba ulang.`;
+                ? 'Periksa koneksi internet Anda. Jika menguji lewat browser, pastikan GitHub Releases tidak terblokir CORS/firewall lalu tekan Perbaiki untuk mencoba ulang.'
+                : `Periksa URL HTTPS ${manifestLabel} atau tekan Perbaiki untuk mencoba ulang.`;
       const info: SetupErrorInfo = {
         code,
         title,
@@ -696,9 +703,10 @@ export function InitialSetupScreen({
     const fmtVer = (v: string) => (/^[vV]/.test(v) ? v : `v${v}`);
     const tagLabel = res.manifest.releaseTag ? ` (${res.manifest.releaseTag})` : '';
     const httpLabel = typeof res.httpStatus === 'number' ? ` [HTTP ${res.httpStatus}]` : '';
+    const prereleaseTag = res.manifest.prerelease ? ' [prerelease]' : '';
     appendLog(
       'INFO',
-      `${manifestLabel} valid${tagLabel}${httpLabel}: ${res.manifest.components.length} komponen siap unduh (${res.manifest.components.map((c) => c.id).join(', ')}).`
+      `${manifestLabel} valid${tagLabel}${prereleaseTag}${httpLabel}: ${res.manifest.components.length} komponen siap unduh (${res.manifest.components.map((c) => c.id).join(', ')}).`
     );
 
     const wine = res.manifest.components.find((c) =>
@@ -734,20 +742,57 @@ export function InitialSetupScreen({
     return res.manifest;
   };
 
-  const handleDownloadAndInstall = async (mode: 'install' | 'repair' | 'update' = 'install') => {
+  const handleCancelInstall = () => {
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge?.cancelRuntimeOperation) {
+      try {
+        bridge.cancelRuntimeOperation();
+      } catch {
+        // ignore bridge error
+      }
+    }
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+      activeAbortRef.current = null;
+    }
+    setBusy(false);
+    setDownloadSpeedBps(0);
+    setLocalActiveLabel(null);
+    appendLog('WARN', 'Operasi unduhan/instalasi dibatalkan oleh pengguna. Data terverifikasi sebelumnya tetap aman.');
+    commitMemory({
+      status: manifestVerifiedIds.length > 0 && isRuntimeSnapshotReady(snapshot) ? 'INSTALLED' : 'RUNTIME_MISSING',
+      setupCompleted: false,
+    });
+  };
+
+  const handleDownloadAndInstall = async (
+    mode: 'install' | 'repair' | 'update' = 'install',
+    onlyComponentId?: string
+  ) => {
     setErrorInfo(null);
     setDownloadSpeedBps(0);
+    setLocalDownloadedBytes(0);
+    setLocalTotalBytes(0);
     if (mode === 'repair') {
+      // Non-destructive repair: preserve already-verified healthy components.
       setFailedIds([]);
-      setManifestVerifiedIds([]);
-      setLocalProgressPercent(0);
+      if (onlyComponentId) {
+        setManifestVerifiedIds((prev) => prev.filter((id) => id !== onlyComponentId));
+      }
     }
     setStages(getSetupStagesForAbi(activeAbi));
     setBusy(true);
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+    }
+    const abortController = new AbortController();
+    activeAbortRef.current = abortController;
     appendLog(
       'INFO',
       mode === 'repair'
-        ? `Memulai pemeriksaan & perbaikan runtime (${activeAbi})...`
+        ? onlyComponentId
+          ? `Memperbaiki hanya komponen "${onlyComponentId}" (${activeAbi}) tanpa menghapus data sehat...`
+          : `Memulai pemeriksaan & perbaikan runtime (${activeAbi}) tanpa menghapus data sehat...`
         : mode === 'update'
           ? `Memeriksa pembaruan runtime resmi (${activeAbi})...`
           : `Memulai deteksi & instalasi runtime NEXORA (${activeAbi})...`
@@ -833,39 +878,84 @@ export function InitialSetupScreen({
         return;
       }
 
-      // Step 3: Stream-download every archive in manifest and verify real SHA-256.
-      const totalManifestBytes = manifest.components.reduce((acc, c) => acc + c.fileSizeBytes, 0);
+      // Step 3: Stream-download missing/selected archives with auto-retry, HTTP Range resume & SHA-256 verification.
+      const existingVerifiedSet = new Set(mode === 'repair' ? manifestVerifiedIds : []);
+      if (onlyComponentId) existingVerifiedSet.delete(onlyComponentId);
+      const targetComponents = onlyComponentId
+        ? manifest.components.filter((c) => c.id === onlyComponentId)
+        : mode === 'repair'
+          ? manifest.components.filter((c) => !existingVerifiedSet.has(c.id))
+          : manifest.components;
+      const totalManifestBytes = targetComponents.reduce((acc, c) => acc + c.fileSizeBytes, 0);
+      setLocalTotalBytes(totalManifestBytes);
       let completedBytes = 0;
       const newFailed: string[] = [];
-      const newVerified: string[] = [];
+      const newVerified: string[] = Array.from(existingVerifiedSet);
+
+      if (targetComponents.length === 0 && mode === 'repair') {
+        appendLog('INFO', 'Seluruh komponen manifest sudah terverifikasi sebelumnya — tidak ada file yang perlu diunduh ulang.');
+      }
 
       const isWineId = (id: string) => (isArmv7 ? id === 'wine-arm32' : id === 'wine-arm64');
       const isBoxId = (id: string) => (isArmv7 ? id === 'box86-dynarec' : id === 'box64-dynarec');
 
-      for (const comp of manifest.components) {
+      for (const comp of targetComponents) {
+        if (abortController.signal.aborted) {
+          appendLog('WARN', 'Instalasi dibatalkan sebelum memproses komponen berikutnya.');
+          return;
+        }
         appendLog(
           'INFO',
           `[Download] ${comp.id} (${comp.version}, ${formatBytes(comp.fileSizeBytes)}) -> GET ${comp.downloadUrl} (SHA-256: ${comp.sha256.slice(0, 12)}…)`
         );
-        setLocalActiveLabel(`Mengunduh ${comp.name} (${comp.version})…`);
-        if (isWineId(comp.id)) setStage(2, 'running', `Mengunduh ${comp.fileName}…`);
-        if (isBoxId(comp.id)) setStage(3, 'running', `Mengunduh ${comp.fileName}…`);
+        setLocalActiveLabel(`Downloading ${comp.name} (${comp.version})…`);
+        if (isWineId(comp.id)) setStage(2, 'running', `Downloading ${comp.fileName}…`);
+        if (isBoxId(comp.id)) setStage(3, 'running', `Downloading ${comp.fileName}…`);
+        commitMemory({ status: 'DOWNLOADING', setupCompleted: false, lastError: null, activeStageIndex: 2 });
 
-        const result = await downloadAndVerifyArchiveWeb(comp, (prog) => {
-          const aggregate = completedBytes + prog.downloadedBytes;
-          const pct = totalManifestBytes > 0
-            ? Math.min(99, Math.round((aggregate / totalManifestBytes) * 100))
-            : 0;
-          setLocalProgressPercent(pct);
-          setDownloadSpeedBps(prog.speedBytesPerSec);
-          setLocalActiveLabel(
-            prog.phase === 'verifying'
-              ? `Memverifikasi SHA-256: ${comp.fileName}`
-              : `Mengunduh ${comp.name}: ${formatBytes(prog.downloadedBytes)} / ${formatBytes(prog.totalBytes)}`
-          );
-        });
+        const result = await downloadAndVerifyArchiveWeb(
+          comp,
+          (prog) => {
+            const aggregate = completedBytes + prog.downloadedBytes;
+            const pct = totalManifestBytes > 0
+              ? Math.min(99, Math.round((aggregate / totalManifestBytes) * 100))
+              : 0;
+            setLocalProgressPercent(pct);
+            setLocalDownloadedBytes(aggregate);
+            setDownloadSpeedBps(prog.speedBytesPerSec);
+            if (prog.phase === 'verifying') {
+              setLocalActiveLabel(`Verifying SHA-256: ${comp.fileName}`);
+              commitMemory({ status: 'VERIFYING', setupCompleted: false, lastError: null, activeStageIndex: 6 });
+            } else if (prog.phase === 'retrying') {
+              setLocalActiveLabel(
+                `Mencoba ulang (${prog.attempt ?? 2}/${prog.maxAttempts ?? 3}): ${comp.name}…`
+              );
+            } else if (prog.phase === 'resuming') {
+              setLocalActiveLabel(
+                `Melanjutkan ${comp.name}: ${formatBytes(prog.downloadedBytes)} / ${formatBytes(prog.totalBytes)}`
+              );
+            } else {
+              setLocalActiveLabel(
+                `Downloading ${comp.name}: ${formatBytes(prog.downloadedBytes)} / ${formatBytes(prog.totalBytes)}`
+              );
+            }
+          },
+          abortController.signal,
+          fetch,
+          { maxRetries: 2, retryDelayMs: 600 }
+        );
 
         if (!result.ok) {
+          if (result.errorCode === 'ABORTED') {
+            appendLog('WARN', result.errorMessage || `Unduhan ${comp.id} dibatalkan.`);
+            setLocalActiveLabel(null);
+            setDownloadSpeedBps(0);
+            commitMemory({
+              status: 'RUNTIME_MISSING',
+              setupCompleted: false,
+            });
+            return;
+          }
           newFailed.push(comp.id);
           setFailedIds([...newFailed]);
           const categorized = categorizeSetupError(
@@ -878,7 +968,7 @@ export function InitialSetupScreen({
           if (result.errorCode === 'CHECKSUM_FAILED') setStage(6, 'failed', 'SHA-256 tidak cocok — file ditolak.');
           appendLog('ERROR', result.errorMessage || `Gagal: ${comp.id}`);
           commitMemory({
-            status: result.errorCode === 'CHECKSUM_FAILED' ? 'CHECKSUM_FAILED' : 'DOWNLOAD_FAILED',
+            status: result.errorCode === 'CHECKSUM_FAILED' ? 'CHECKSUM_FAILED' : 'INSTALLATION_FAILED',
             setupCompleted: false,
             lastError: categorized,
           });
@@ -887,11 +977,14 @@ export function InitialSetupScreen({
         }
 
         completedBytes += comp.fileSizeBytes;
-        newVerified.push(comp.id);
+        setLocalDownloadedBytes(completedBytes);
+        if (!newVerified.includes(comp.id)) newVerified.push(comp.id);
         setManifestVerifiedIds([...newVerified]);
+        const resumeNote = result.resumed ? ' [resumed]' : '';
+        const retryNote = (result.retriesUsed ?? 0) > 0 ? ` [retry ${result.retriesUsed}x]` : '';
         if (isWineId(comp.id)) setStage(2, 'completed', `Terunduh & SHA-256 valid (${formatBytes(result.downloadedBytes)})`);
         if (isBoxId(comp.id)) setStage(3, 'completed', `Terunduh & SHA-256 valid (${formatBytes(result.downloadedBytes)})`);
-        appendLog('INFO', `SHA-256 terverifikasi untuk ${comp.fileName} (${formatBytes(result.downloadedBytes)}).`);
+        appendLog('INFO', `SHA-256 terverifikasi untuk ${comp.fileName} (${formatBytes(result.downloadedBytes)})${resumeNote}${retryNote}.`);
       }
 
       setLocalProgressPercent(100);
@@ -919,6 +1012,7 @@ export function InitialSetupScreen({
       appendLog('ERROR', msg);
       commitMemory({ status: 'FAILED', setupCompleted: false, lastError: categorized });
     } finally {
+      activeAbortRef.current = null;
       setLocalActiveLabel(null);
       setDownloadSpeedBps(0);
       setBusy(false);
@@ -941,6 +1035,7 @@ export function InitialSetupScreen({
     [deviceReport, preflight]
   );
   const activeAbi = archBreakdown.activeAbi;
+  activeAbiRef.current = activeAbi;
   const isArmv7 = activeAbi === 'armeabi-v7a';
   const archShortLabel = isArmv7 ? 'ARMv7 32-bit' : 'ARM64 64-bit';
   const memoryPlan = useMemo(
@@ -1049,7 +1144,13 @@ export function InitialSetupScreen({
       return { label: 'Runtime Ready', cls: 'text-emerald-300', icon: 'ok' as const };
     }
     if (busy) {
-      return { label: 'Memasang...', cls: 'text-cyan-300', icon: 'busy' as const };
+      const busyLabel =
+        effectiveStatus === 'VERIFYING'
+          ? 'Verifying'
+          : effectiveStatus === 'INSTALLING'
+            ? 'Installing'
+            : 'Downloading';
+      return { label: busyLabel, cls: 'text-cyan-300', icon: 'busy' as const };
     }
     if (effectiveStatus === 'DEVICE_UNSUPPORTED') {
       return { label: 'Tidak Kompatibel', cls: 'text-rose-300', icon: 'err' as const };
@@ -1063,7 +1164,7 @@ export function InitialSetupScreen({
       effectiveStatus === 'CHECKSUM_FAILED' ||
       effectiveStatus === 'INSTALLATION_FAILED'
     ) {
-      return { label: 'Perlu Perbaikan', cls: 'text-rose-300', icon: 'err' as const };
+      return { label: 'Installation Failed', cls: 'text-rose-300', icon: 'err' as const };
     }
     return {
       label: runtimeProfile.compatibilityKind === 'compatible' ? 'Siap Install' : 'Perlu Verifikasi',
@@ -1722,10 +1823,25 @@ export function InitialSetupScreen({
                           <div className="flex items-center justify-between text-[11px] font-mono text-sky-100/85 tabular-nums">
                             <span className="truncate">{localActiveLabel || snapshot?.activePhase || 'Memproses komponen...'}</span>
                             <span className="flex items-center gap-2 shrink-0">
+                              {busy && (snapshot?.totalBytes ?? localTotalBytes) > 0 && (
+                                <span className="hidden sm:inline text-slate-300/85">
+                                  {formatBytes(snapshot?.downloadedBytes ?? localDownloadedBytes)} / {formatBytes(snapshot?.totalBytes ?? localTotalBytes)}
+                                </span>
+                              )}
                               {busy && downloadSpeedBps > 0 && (
                                 <span className="text-cyan-300">{formatDownloadSpeed(downloadSpeedBps)}</span>
                               )}
                               <span className="text-white font-semibold">{progressPercent}%</span>
+                              {busy && (
+                                <button
+                                  type="button"
+                                  onClick={handleCancelInstall}
+                                  className="ml-1 px-2 py-0.5 rounded-md bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-rose-100 text-[10.5px] font-semibold cursor-pointer inline-flex items-center gap-1"
+                                >
+                                  <X className="w-3 h-3" />
+                                  Cancel
+                                </button>
+                              )}
                             </span>
                           </div>
                           <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
@@ -1982,19 +2098,25 @@ export function InitialSetupScreen({
                                   failedIds.includes(comp.id) ||
                                   snapshot?.missingRequired?.includes(comp.id)) &&
                                 !snapshot?.verifiedComponentIds?.includes(comp.id) &&
-                                typeof window !== 'undefined' &&
-                                typeof window.NexoraAndroidBridge?.downloadComponentRuntime === 'function' && (
+                                !manifestVerifiedIds.includes(comp.id) &&
+                                (typeof window !== 'undefined' &&
+                                typeof window.NexoraAndroidBridge?.downloadComponentRuntime === 'function' ||
+                                  Boolean(comp.downloadUrl)) && (
                                   <button
                                     type="button"
                                     disabled={busy}
                                     onClick={() => {
-                                      setErrorInfo(null);
-                                      setBusy(true);
-                                      appendLog('INFO', `Memperbaiki hanya komponen '${comp.id}' (komponen sehat dipertahankan)...`);
-                                      const ok = window.NexoraAndroidBridge?.downloadComponentRuntime?.(comp.id);
-                                      if (!ok) {
-                                        setBusy(false);
-                                        appendLog('ERROR', `Gagal menjadwalkan perbaikan komponen '${comp.id}'.`);
+                                      if (typeof window !== 'undefined' && typeof window.NexoraAndroidBridge?.downloadComponentRuntime === 'function') {
+                                        setErrorInfo(null);
+                                        setBusy(true);
+                                        appendLog('INFO', `Memperbaiki hanya komponen '${comp.id}' (komponen sehat dipertahankan)...`);
+                                        const ok = window.NexoraAndroidBridge.downloadComponentRuntime(comp.id);
+                                        if (!ok) {
+                                          setBusy(false);
+                                          appendLog('ERROR', `Gagal menjadwalkan perbaikan komponen '${comp.id}'.`);
+                                        }
+                                      } else {
+                                        void handleDownloadAndInstall('repair', comp.id);
                                       }
                                     }}
                                     className="px-2.5 py-0.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-300/40 text-amber-100 text-[10.5px] font-semibold cursor-pointer disabled:opacity-50"
@@ -2234,6 +2356,17 @@ export function InitialSetupScreen({
                   <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                   Cek Update
                 </button>
+
+                {busy && (
+                  <button
+                    type="button"
+                    onClick={handleCancelInstall}
+                    className="min-h-[42px] px-4 rounded-xl bg-rose-500/22 hover:bg-rose-500/35 border border-rose-400/45 text-rose-100 text-xs sm:text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5 shrink-0" />
+                    Cancel
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center justify-between md:justify-end gap-x-3 gap-y-1 w-full md:w-auto text-[11px] text-sky-100/82 tabular-nums">

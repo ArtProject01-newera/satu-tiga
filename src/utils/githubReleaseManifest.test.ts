@@ -557,3 +557,161 @@ test('fetchGitHubReleaseManifest resolves ARMv7 runtime-armv7.json and falls bac
   assert.equal(rateLimited.httpStatus, 403);
   assert.match(rateLimited.errorMessage ?? '', /rate limit/i);
 });
+
+
+test('fetchGitHubReleaseManifest discovers non-draft prerelease and reports prerelease flag', async () => {
+  const apiUrl = 'https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=20';
+  const manifestUrl =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v1.0.0-runtime/manifest.json';
+  const res = await fetchGitHubReleaseManifest(
+    apiUrl,
+    async (url) => {
+      if (String(url) === apiUrl) {
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: 'v1.0.0-runtime',
+              draft: false,
+              prerelease: true,
+              assets: [{ name: 'manifest.json', browser_download_url: manifestUrl }],
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ ...SAMPLE_MANIFEST, releaseTag: 'v1.0.0-runtime' }), {
+        status: 200,
+      });
+    },
+    'arm64-v8a'
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.manifest?.prerelease, true);
+  assert.equal(res.manifest?.releaseTag, 'v1.0.0-runtime');
+  assert.ok(res.diagnostics?.some((d) => d.includes('prerelease')));
+});
+
+test('downloadAndVerifyArchiveWeb retries transient 503, resumes via HTTP Range, aborts cleanly, and rejects corrupt SHA-256', async () => {
+  const payload = new TextEncoder().encode('nexora-verified-runtime-payload');
+  const hashBuf = await crypto.subtle.digest('SHA-256', payload);
+  const sha256 = Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  const comp = {
+    id: 'wine-arm32',
+    name: 'Wine 32-bit',
+    version: '9.22',
+    architecture: 'armeabi-v7a',
+    androidAbi: 'armeabi-v7a',
+    target: 'android-bionic-api29',
+    license: 'LGPL-2.1',
+    fileName: 'wine-arm32.tar.xz',
+    fileSizeBytes: payload.byteLength,
+    downloadUrl: 'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v1.0.0-armv7/wine-arm32.tar.xz',
+    sha256,
+    dependencies: [],
+    verificationStatus: 'VERIFIED' as const,
+  };
+
+  // 1. Auto-retry on transient HTTP 503
+  let retryCalls = 0;
+  const retryResult = await downloadAndVerifyArchiveWeb(
+    comp,
+    undefined,
+    undefined,
+    async () => {
+      retryCalls += 1;
+      if (retryCalls === 1) return new Response('busy', { status: 503 });
+      return new Response(payload, {
+        status: 200,
+        headers: { 'content-length': String(payload.byteLength) },
+      });
+    },
+    { maxRetries: 2, retryDelayMs: 0 }
+  );
+  assert.equal(retryResult.ok, true);
+  assert.equal(retryCalls, 2);
+  assert.equal(retryResult.retriesUsed, 1);
+
+  // 2. HTTP Range resume after mid-stream disconnect
+  let rangeHeaderSeen: string | null = null;
+  let rangeCalls = 0;
+  const firstHalf = payload.slice(0, 10);
+  const secondHalf = payload.slice(10);
+  const resumeResult = await downloadAndVerifyArchiveWeb(
+    comp,
+    undefined,
+    undefined,
+    async (_url, init) => {
+      rangeCalls += 1;
+      if (rangeCalls === 1) {
+        let sentFirst = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sentFirst) {
+              sentFirst = true;
+              controller.enqueue(firstHalf);
+            } else {
+              controller.error(new Error('connection reset'));
+            }
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-length': String(payload.byteLength) } });
+      }
+      rangeHeaderSeen = new Headers(init?.headers).get('Range');
+      return new Response(secondHalf, {
+        status: 206,
+        headers: {
+          'content-length': String(secondHalf.byteLength),
+          'content-range': `bytes 10-${payload.byteLength - 1}/${payload.byteLength}`,
+        },
+      });
+    },
+    { maxRetries: 2, retryDelayMs: 0 }
+  );
+  assert.equal(resumeResult.ok, true);
+  assert.equal(rangeHeaderSeen, 'bytes=10-');
+  assert.equal(resumeResult.resumed, true);
+  assert.equal(resumeResult.computedSha256, sha256);
+
+  // 3. Cancel via AbortSignal does NOT retry
+  const ac = new AbortController();
+  ac.abort();
+  let abortCalls = 0;
+  const abortResult = await downloadAndVerifyArchiveWeb(
+    comp,
+    undefined,
+    ac.signal,
+    async () => {
+      abortCalls += 1;
+      return new Response(payload, { status: 200 });
+    },
+    { maxRetries: 2, retryDelayMs: 0 }
+  );
+  assert.equal(abortResult.ok, false);
+  assert.equal(abortResult.errorCode, 'ABORTED');
+  assert.equal(abortCalls, 0);
+
+  // 4. Corrupt SHA-256 fails without retrying
+  let corruptCalls = 0;
+  const corruptResult = await downloadAndVerifyArchiveWeb(
+    { ...comp, sha256: 'a'.repeat(63) + 'b' },
+    undefined,
+    undefined,
+    async () => {
+      corruptCalls += 1;
+      return new Response(payload, { status: 200 });
+    },
+    { maxRetries: 2, retryDelayMs: 0 }
+  );
+  assert.equal(corruptResult.ok, false);
+  assert.equal(corruptResult.errorCode, 'CHECKSUM_FAILED');
+  assert.equal(corruptCalls, 1);
+});
+
+test('mapNativeStateToFirstLaunchStatus handles CANCELLED honestly', async () => {
+  const { mapNativeStateToFirstLaunchStatus } = await import('./firstLaunchSetup.ts');
+  assert.equal(mapNativeStateToFirstLaunchStatus('CANCELLED', 0), 'RUNTIME_MISSING');
+  assert.equal(mapNativeStateToFirstLaunchStatus('CANCELLED', 2), 'INSTALLED');
+});

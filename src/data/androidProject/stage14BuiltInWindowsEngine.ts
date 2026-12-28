@@ -2034,6 +2034,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface PackageAcquireResult {
     data class Ready(
@@ -2072,6 +2073,18 @@ class RuntimePackageManager(
     private val maxDownloadAttempts: Int = 3,
     private val retryBackoffMs: Long = 400L,
 ) {
+    private val cancelled = AtomicBoolean(false)
+
+    fun cancelActiveOperation() {
+        cancelled.set(true)
+    }
+
+    fun resetCancellation() {
+        cancelled.set(false)
+    }
+
+    fun isCancelled(): Boolean = cancelled.get()
+
     fun acquireComponent(
         spec: RuntimeComponentSpec,
         onProgress: ((downloadedBytes: Long, totalBytes: Long, phase: String) -> Unit)? = null,
@@ -2105,6 +2118,10 @@ class RuntimePackageManager(
 
         try {
             while (attempt <= totalAttempts) {
+                if (cancelled.get()) {
+                    stagingArchive.delete()
+                    return PackageAcquireResult.Failed(spec.id, "CANCELLED: Unduhan dibatalkan oleh pengguna.")
+                }
                 // Only clear stagingArchive on the first attempt so transient IO retries can use HTTP Range resume.
                 if (attempt == 1) {
                     stagingArchive.delete()
@@ -2167,7 +2184,11 @@ class RuntimePackageManager(
                                     redirects++
                                     continue
                                 }
-                                val resumed = code == HttpURLConnection.HTTP_PARTIAL && resumeOffset > 0L
+                                val contentRangeHeader = conn.getHeaderField("Content-Range").orEmpty()
+                                val expectedPrefix = "bytes $resumeOffset-"
+                                val resumed = code == HttpURLConnection.HTTP_PARTIAL &&
+                                    resumeOffset > 0L &&
+                                    contentRangeHeader.startsWith(expectedPrefix, ignoreCase = true)
                                 if (code !in 200..299) {
                                     throw IllegalStateException("HTTP $code saat mengunduh \${spec.id}")
                                 }
@@ -2268,8 +2289,9 @@ class RuntimePackageManager(
                 }
                 stagingExtractDir.deleteRecursively()
 
-                // Never retry on integrity/security failures (SHA-256 mismatch, Zip Slip, invalid ELF64).
-                val isRetryable = !fromBundle && (err is java.io.IOException || (err is IllegalStateException && err.message?.contains("HTTP 5") == true))
+                // Never retry on cancellation or integrity/security failures (SHA-256 mismatch, Zip Slip, invalid ELF).
+                val isCancelledErr = cancelled.get() || err?.message?.contains("CANCELLED") == true
+                val isRetryable = !isCancelledErr && !fromBundle && (err is java.io.IOException || (err is IllegalStateException && err.message?.contains("HTTP 5") == true))
                 if (!isRetryable || attempt >= totalAttempts) {
                     acquired = attemptResult
                     break
@@ -2328,6 +2350,9 @@ class RuntimePackageManager(
         val startedMs = System.currentTimeMillis()
         java.io.FileOutputStream(dest, append).buffered().use { out ->
             while (true) {
+                if (cancelled.get()) {
+                    throw java.io.InterruptedIOException("CANCELLED: Unduhan dibatalkan oleh pengguna.")
+                }
                 val read = input.read(buffer)
                 if (read <= 0) break
                 out.write(buffer, 0, read)
@@ -2513,12 +2538,33 @@ class RuntimePackageManager(
             targetAbi.equals("arm64-v8a", ignoreCase = true) -> "runtime-arm64.json"
             else -> "manifest.json"
         }
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            setRequestProperty("Accept", "application/json")
-            instanceFollowRedirects = true
+        var currentUrl = url
+        var redirects = 0
+        val conn = run {
+            while (true) {
+                val c = (currentUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("User-Agent", "NEXORA-Runtime-Manager/1.0")
+                    instanceFollowRedirects = false
+                }
+                val code = c.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = c.getHeaderField("Location").orEmpty()
+                    c.disconnect()
+                    if (redirects >= 4 || loc.isBlank()) {
+                        throw SecurityException("Redirect tidak valid saat mengunduh \$manifestLabel.")
+                    }
+                    currentUrl = validateOfficialHttpsUrl(URL(currentUrl, loc).toString()).getOrThrow()
+                    redirects++
+                    continue
+                }
+                return@run c
+            }
+            @Suppress("UNREACHABLE_CODE")
+            error("unreachable")
         }
         val rawJson = try {
             val code = conn.responseCode
@@ -2620,12 +2666,34 @@ class RuntimePackageManager(
         if (candidateNames.any { url.path.endsWith("/\$it", ignoreCase = true) }) {
             return@runCatching fetchOfficialManifest(url.toString(), targetAbi).getOrThrow()
         }
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            setRequestProperty("Accept", "application/vnd.github+json")
-            instanceFollowRedirects = true
+        var currentUrl = url
+        var redirects = 0
+        val conn = run {
+            while (true) {
+                val c = (currentUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15_000
+                    readTimeout = 30_000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                    setRequestProperty("User-Agent", "NEXORA-Runtime-Manager/1.0")
+                    instanceFollowRedirects = false
+                }
+                val code = c.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = c.getHeaderField("Location").orEmpty()
+                    c.disconnect()
+                    if (redirects >= 4 || loc.isBlank()) {
+                        throw SecurityException("Redirect tidak valid saat memeriksa GitHub Releases.")
+                    }
+                    currentUrl = validateOfficialHttpsUrl(URL(currentUrl, loc).toString()).getOrThrow()
+                    redirects++
+                    continue
+                }
+                return@run c
+            }
+            @Suppress("UNREACHABLE_CODE")
+            error("unreachable")
         }
         val body = try {
             if (conn.responseCode == 401 || conn.responseCode == 403) {
@@ -3597,14 +3665,18 @@ class RuntimeBootstrapper(
                 deviceStatus = DeviceCompatibilityStatus.DEVICE_SUPPORTED,
                 catalogComponents = localCatalog.components,
             )
+        packageManager.resetCancellation()
         val preHealth = healthChecker.runChecks(requiredLocal)
         val result = packageManager.repairComponent(targetSpec) { dl, total, phase ->
             val pct = if (total > 0L) ((dl * 85L) / total).toInt().coerceIn(0, 85) else 25
             emit(
-                state = if (phase.startsWith("Mengunduh", ignoreCase = true)) {
-                    BuiltInEngineState.DOWNLOADING
-                } else {
-                    BuiltInEngineState.VERIFYING
+                state = when {
+                    phase.startsWith("Mengunduh", ignoreCase = true) ||
+                        phase.startsWith("Melanjutkan", ignoreCase = true) ||
+                        phase.startsWith("Mencoba ulang", ignoreCase = true) -> BuiltInEngineState.DOWNLOADING
+                    phase.startsWith("Mengekstrak", ignoreCase = true) ||
+                        phase.startsWith("Menyiapkan", ignoreCase = true) -> BuiltInEngineState.INSTALLING
+                    else -> BuiltInEngineState.VERIFYING
                 },
                 step = 7,
                 progressPercent = pct,
@@ -3669,10 +3741,16 @@ class RuntimeBootstrapper(
         return restoreOnStartup(profile)
     }
 
+    fun cancelActiveOperation() {
+        packageManager.cancelActiveOperation()
+        recordLog("WARN", 7, "Pembatalan operasi runtime diminta oleh pengguna.")
+    }
+
     fun installOrRepairWithProfile(
         profile: DeviceRuntimeProfile,
         mode: BootstrapOperationMode = BootstrapOperationMode.INSTALL,
     ): BootstrapSnapshot {
+        packageManager.resetCancellation()
         emit(
             state = BuiltInEngineState.INSTALLING,
             step = 1,
@@ -3831,10 +3909,13 @@ class RuntimeBootstrapper(
                 } else {
                     ((idx * 85) / totalRequired.coerceAtLeast(1)).coerceIn(0, 85)
                 }
-                val phaseState = if (phase.startsWith("Mengunduh", ignoreCase = true)) {
-                    BuiltInEngineState.DOWNLOADING
-                } else {
-                    BuiltInEngineState.VERIFYING
+                val phaseState = when {
+                    phase.startsWith("Mengunduh", ignoreCase = true) ||
+                        phase.startsWith("Melanjutkan", ignoreCase = true) ||
+                        phase.startsWith("Mencoba ulang", ignoreCase = true) -> BuiltInEngineState.DOWNLOADING
+                    phase.startsWith("Mengekstrak", ignoreCase = true) ||
+                        phase.startsWith("Menyiapkan", ignoreCase = true) -> BuiltInEngineState.INSTALLING
+                    else -> BuiltInEngineState.VERIFYING
                 }
                 emit(
                     state = phaseState,
@@ -3887,7 +3968,9 @@ class RuntimeBootstrapper(
                         lowerReason.contains("cross-abi") ||
                             lowerReason.contains("bukan elf32") ||
                             lowerReason.contains("bukan elf64")
+                    val isCancelled = lowerReason.contains("cancelled") || lowerReason.contains("dibatalkan")
                     val mappedFailure = when {
+                        isCancelled -> BuiltInEngineState.RUNTIME_MISSING
                         isArchMismatch -> BuiltInEngineState.RUNTIME_ARCH_MISMATCH
                         isExtractionFailure -> BuiltInEngineState.INSTALLATION_FAILED
                         !passedSha256 && (lowerReason.contains("sha-256") || lowerReason.contains("checksum") || lowerReason.contains("ukuran file")) -> BuiltInEngineState.CHECKSUM_FAILED
