@@ -65,6 +65,38 @@ export default defineConfig(() => {
       target: 'es2022',
       cssMinify: true,
       chunkSizeWarningLimit: 700,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'react-vendor',
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              },
+              {
+                name: 'lucide-icons',
+                test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              },
+              {
+                name: 'android-proj-core',
+                test: /[\\/]src[\\/]data[\\/]androidProject[\\/](appAndUiFiles|buildAndCiFiles|dataAndSystemFiles|nativeAndRuntimeFiles)\.ts$/,
+              },
+              {
+                name: 'android-proj-win-engine',
+                test: /[\\/]src[\\/]data[\\/]androidProject[\\/]stage(1[1-4])(?![0-9])[^/]*\.ts$/,
+              },
+              {
+                name: 'android-proj-stages-early',
+                test: /[\\/]src[\\/]data[\\/]androidProject[\\/]stage([1-9]|10)(?![0-9])[^/]*\.ts$/,
+              },
+              {
+                name: 'android-proj-stages-gaming',
+                test: /[\\/]src[\\/]data[\\/]androidProject[\\/]stage(1[5-9]|2[0-4])(?![0-9])[^/]*\.ts$/,
+              },
+            ],
+          },
+        },
+      },
     },
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.

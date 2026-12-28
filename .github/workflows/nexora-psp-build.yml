@@ -184,22 +184,22 @@ jobs:
           PY
 
       - name: Cache official PPSSPP source & submodules (v2 clean source only)
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: /tmp/nexora-ppsspp-src
-          key: ppsspp-src-v2-${{ inputs.ppsspp_ref || 'v1.18.1' }}-submodules
+          key: ppsspp-src-v3-${{ inputs.ppsspp_ref || 'v1.18.1' }}-submodules
 
       - name: Cache FFmpeg PIC static archives — ARM64 (arm64-v8a)
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: /tmp/nexora-ppsspp-ffmpeg-cache/arm64-v8a
-          key: ppsspp-ffmpeg-pic-v3-${{ inputs.ppsspp_ref || 'v1.18.1' }}-ndk27.2.12479018-api29-arm64-v8a-${{ hashFiles('scripts/build_ppsspp_android.sh', 'src/data/androidProject/stage23PlaystationHub.ts') }}
+          key: ppsspp-ffmpeg-pic-v4-${{ inputs.ppsspp_ref || 'v1.18.1' }}-ndk27.2.12479018-api29-arm64-v8a-${{ hashFiles('scripts/build_ppsspp_android.sh', 'src/data/androidProject/stage23PlaystationHub.ts') }}
 
       - name: Cache FFmpeg PIC static archives — ARMv7 (armeabi-v7a)
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: /tmp/nexora-ppsspp-ffmpeg-cache/armeabi-v7a
-          key: ppsspp-ffmpeg-pic-v3-${{ inputs.ppsspp_ref || 'v1.18.1' }}-ndk27.2.12479018-api29-armeabi-v7a-${{ hashFiles('scripts/build_ppsspp_android.sh', 'src/data/androidProject/stage23PlaystationHub.ts') }}
+          key: ppsspp-ffmpeg-pic-v4-${{ inputs.ppsspp_ref || 'v1.18.1' }}-ndk27.2.12479018-api29-armeabi-v7a-${{ hashFiles('scripts/build_ppsspp_android.sh', 'src/data/androidProject/stage23PlaystationHub.ts') }}
 
       - name: Checkout & verify pinned PPSSPP source and submodules
         id: prepare_ppsspp

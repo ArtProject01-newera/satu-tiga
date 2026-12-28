@@ -4488,13 +4488,14 @@ prepare_ppsspp_source() {
   if [ ! -d "$WORK_DIR/.git" ]; then
     rm -rf "$WORK_DIR"
     mkdir -p "$WORK_DIR"
-    if ! git clone --branch "$PPSSPP_REF" --depth 1 "$PPSSPP_REPO" "$WORK_DIR"; then
-      echo "INFO: Clone shallow tag/branch gagal untuk $PPSSPP_REF, melakukan init + fetch terarah..."
-      rm -rf "$WORK_DIR"
-      mkdir -p "$WORK_DIR"
-      git -C "$WORK_DIR" init
-      git -C "$WORK_DIR" remote add origin "$PPSSPP_REPO"
-      git -C "$WORK_DIR" fetch --force --tags origin "$PPSSPP_REF" || git -C "$WORK_DIR" fetch --force --tags origin
+    git -C "$WORK_DIR" init -q
+    git -C "$WORK_DIR" remote add origin "$PPSSPP_REPO"
+    if [[ "$PPSSPP_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+      git -C "$WORK_DIR" fetch --force --depth 1 origin "$PPSSPP_REF" || git -C "$WORK_DIR" fetch --force --tags origin
+    else
+      if ! git -C "$WORK_DIR" fetch --force --depth 1 origin "refs/tags/\${PPSSPP_REF}:refs/tags/\${PPSSPP_REF}"; then
+        git -C "$WORK_DIR" fetch --force --depth 1 origin "$PPSSPP_REF" || git -C "$WORK_DIR" fetch --force --tags origin
+      fi
     fi
   else
     echo "==> Refreshing cached PPSSPP source to ref=$PPSSPP_REF..."
@@ -4533,7 +4534,7 @@ prepare_ppsspp_source() {
     exit 1
   fi
 
-  git -C "$WORK_DIR" checkout --detach --force "$RESOLVED_COMMIT"
+  git -c advice.detachedHead=false -C "$WORK_DIR" checkout --detach --force "$RESOLVED_COMMIT"
 
   # Bersihkan sisa build out-of-date di dalam source tree (jika ada dari cache v1 lama)
   rm -rf "$WORK_DIR"/build-nexora-* "$WORK_DIR"/ffmpeg-build-*
@@ -4779,10 +4780,30 @@ probe_ffmpeg_pic_with_lld() {
     return 1
   fi
 
-  if grep -iE "R_AARCH64_ADR_PREL_PG_HI21|recompile with -fPIC|can't create dynamic relocation|text relocation" "$PROBE_LOG"; then
-    echo "FAIL: Ditemukan error/warning relokasi non-PIC pada probe FFmpeg ($ABI)!" >&2
+  if grep -iE "R_AARCH64_CONDBR19|R_AARCH64_ADR_PREL_PG_HI21|out of range|relocation truncated|recompile with -fPIC|can't create dynamic relocation|text relocation" "$PROBE_LOG"; then
+    echo "FAIL: Ditemukan error/warning relokasi non-PIC atau far-branch pada probe FFmpeg ($ABI)!" >&2
     rm -f "$PROBE_SO"
     return 1
+  fi
+
+  # Audit relokasi R_AARCH64_CONDBR19 lintas-simbol pada static archives ARM64
+  # (mencegah bug FFmpeg 3.0 seperti swri_oldapi_conv_fltp_to_s16_nch_neon di libswresample.a saat di-link ke binary besar)
+  if [ "$ABI" = "arm64-v8a" ]; then
+    for lib_name in "\${REQUIRED_FFMPEG_LIBS[@]}"; do
+      local LIB_PATH="\${LIB_DIR}/\${lib_name}"
+      local BAD_CONDBR
+      BAD_CONDBR="$("$READELF" -r "$LIB_PATH" 2>/dev/null | awk '
+        /R_AARCH64_CONDBR19/ {
+          sym=$5
+          if (sym != "" && sym !~ /^\./) print $0
+        }' || true)"
+      if [ -n "$BAD_CONDBR" ]; then
+        echo "FAIL: Relokasi R_AARCH64_CONDBR19 ke simbol non-lokal terdeteksi di $lib_name (rawan out-of-range saat di-link ke libppsspp_jni.so):" | tee -a "$PROBE_LOG" >&2
+        printf '%s\n' "$BAD_CONDBR" | head -n 20 | tee -a "$PROBE_LOG" >&2
+        rm -f "$PROBE_SO"
+        return 1
+      fi
+    done
   fi
 
   local DYN_DUMP
@@ -5011,7 +5032,7 @@ build_ffmpeg_pic_for_abi() {
   if build_ffmpeg_once "$ABI" "asm"; then
     ASM_MODE_USED="asm"
   else
-    echo "WARN: FFmpeg PIC ($ABI) dengan hand-written asm gagal pada toolchain/probe NDK r27c."
+    echo "WARN: FFmpeg PIC ($ABI) dengan hand-written asm gagal pada toolchain/relokasi (PIC/CONDBR19) NDK r27c."
     echo "WARN: Membangun ulang FFmpeg PIC ($ABI) dengan --enable-pic --disable-asm (seluruh codec multimedia tetap aktif, TANPA -Wl,-z,notext)."
     if build_ffmpeg_once "$ABI" "no-asm"; then
       ASM_MODE_USED="no-asm"
@@ -5107,6 +5128,9 @@ build_ppsspp_for_abi() {
     -DUSING_QT_UI=OFF \\
     -DUSING_FBDEV=OFF \\
     -DUSING_X11_VULKAN=OFF \\
+    -DUSE_DISCORD=OFF \\
+    -DUSE_MINIUPNP=OFF \\
+    -DUSING_WIN_UI=OFF \\
     -DUSING_EGL=ON \\
     -DBUILD_TESTING=OFF \\
     -DVULKAN=ON \\
@@ -5140,7 +5164,47 @@ build_ppsspp_for_abi() {
   fi
 
   echo "==> Compiling ppsspp_jni for ABI=$ABI..."
+  set +e
   "$CMAKE_BIN" --build "$BUILD_DIR" --target ppsspp_jni --parallel "$(nproc)" 2>&1 | tee "$BLD_LOG"
+  local CMAKE_RC="\${PIPESTATUS[0]}"
+  set -e
+
+  if [ "$CMAKE_RC" -ne 0 ]; then
+    if grep -iE "R_AARCH64_CONDBR19|R_AARCH64_ADR_PREL_PG_HI21|out of range|relocation truncated|recompile with -fPIC|text relocation" "$BLD_LOG"; then
+      local STAMP_FILE="\${FFMPEG_CACHE_DIR}/\${ABI}/.nexora-ffmpeg-pic-stamp"
+      local CUR_ASM="asm"
+      if [ -f "$STAMP_FILE" ]; then
+        CUR_ASM="$(grep -m1 '^ASM_MODE=' "$STAMP_FILE" | cut -d= -f2- || echo "asm")"
+      fi
+      if [ "$CUR_ASM" != "no-asm" ]; then
+        echo "WARN: Linker mendeteksi error relokasi FFmpeg ($ABI, asm=$CUR_ASM). Membangun ulang FFmpeg PIC dengan --disable-asm (seluruh codec multimedia tetap aktif)..." >&2
+        if ! build_ffmpeg_once "$ABI" "no-asm"; then
+          echo "ERROR: Rebuild FFmpeg PIC no-asm gagal untuk ABI $ABI!" >&2
+          return 1
+        fi
+        (cd "\${FFMPEG_CACHE_DIR}/\${ABI}/lib" && sha256sum "\${REQUIRED_FFMPEG_LIBS[@]}" > "\${FFMPEG_CACHE_DIR}/\${ABI}/.sha256sums")
+        cat > "$STAMP_FILE" <<STAMP
+ABI=\${ABI}
+PIC=1
+ASM_MODE=no-asm
+NDK_VERSION=\${NDK_VERSION}
+ANDROID_API=\${ANDROID_API}
+PPSSPP_COMMIT=\${PPSSPP_COMMIT}
+FFMPEG_COMMIT=\${FFMPEG_COMMIT}
+BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+STAMP
+        cp "$STAMP_FILE" "\${OUT_REPORT_DIR}/ffmpeg-stamp-\${ABI}.txt"
+        install_ffmpeg_into_ppsspp_tree "$ABI" >/dev/null
+        echo "==> Re-linking ppsspp_jni for ABI=$ABI with FFmpeg PIC (no-asm)..."
+        "$CMAKE_BIN" --build "$BUILD_DIR" --target ppsspp_jni --parallel "$(nproc)" 2>&1 | tee -a "$BLD_LOG"
+      else
+        echo "ERROR: Linker error relokasi terjadi meski FFmpeg ($ABI) sudah mode no-asm!" >&2
+        return 1
+      fi
+    else
+      return "$CMAKE_RC"
+    fi
+  fi
 
   local SO_FILE
   SO_FILE="$(find "$BUILD_DIR" -name "libppsspp_jni.so" -type f | head -n1 || true)"
