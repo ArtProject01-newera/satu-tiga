@@ -1284,6 +1284,130 @@ html[data-nexora-display-mode='fullscreen'] body {
   animation: nexora-lock-enter 550ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+/* ============================================================
+   NEXORA PPSSPP Game Booster UI Theme Tokens
+   Palette: #050B25, #101A42, #168BFF, #7928FF, #00D9FF, #00E69A
+   Compositor-only (transform, opacity, filter)
+   ============================================================ */
+
+.nexora-ps-shell {
+  background:
+    radial-gradient(56% 52% at 80% 18%, rgba(121, 40, 255, 0.24), transparent 62%),
+    radial-gradient(50% 48% at 14% 12%, rgba(22, 139, 255, 0.22), transparent 62%),
+    radial-gradient(45% 42% at 52% 96%, rgba(0, 217, 255, 0.12), transparent 65%),
+    linear-gradient(155deg, #050B25 0%, #091338 52%, #070A28 100%);
+  color: #FFFFFF;
+}
+
+.nexora-ps-sidebar {
+  background: linear-gradient(180deg, rgba(10, 18, 52, 0.92) 0%, rgba(5, 11, 37, 0.96) 100%);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border-color: rgba(22, 139, 255, 0.18);
+}
+
+.nexora-ps-glass {
+  background: linear-gradient(150deg, rgba(16, 26, 66, 0.78) 0%, rgba(9, 16, 46, 0.88) 100%);
+  backdrop-filter: blur(16px) saturate(135%);
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  border: 1px solid rgba(22, 139, 255, 0.24);
+  box-shadow:
+    0 14px 36px rgba(2, 6, 23, 0.48),
+    inset 0 1px 0 rgba(168, 181, 216, 0.12);
+}
+
+.nexora-ps-nav-active {
+  background: linear-gradient(95deg, #7928FF 0%, #3E5BFF 62%, #168BFF 100%);
+  border: 1px solid rgba(196, 181, 253, 0.45);
+  box-shadow:
+    0 8px 24px rgba(121, 40, 255, 0.38),
+    0 0 16px rgba(22, 139, 255, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.nexora-ps-cta {
+  background: linear-gradient(95deg, #7928FF 0%, #4C4DFF 50%, #168BFF 100%);
+  border: 1px solid rgba(196, 181, 253, 0.45);
+  box-shadow:
+    0 10px 28px rgba(121, 40, 255, 0.45),
+    0 0 22px rgba(22, 139, 255, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), filter 150ms ease;
+}
+
+.nexora-ps-cta:hover:not(:disabled) {
+  filter: brightness(1.09);
+}
+
+.nexora-ps-cta:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.nexora-ps-card-interactive {
+  transition: transform 170ms cubic-bezier(0.16, 1, 0.3, 1), border-color 170ms ease, filter 170ms ease;
+}
+
+.nexora-ps-card-interactive:hover {
+  transform: translate3d(0, -2px, 0);
+  border-color: rgba(0, 217, 255, 0.5);
+}
+
+.nexora-ps-card-interactive:active {
+  transform: scale(0.975);
+}
+
+.nexora-ps-promo {
+  background:
+    radial-gradient(90% 110% at 15% 10%, rgba(121, 40, 255, 0.48), transparent 62%),
+    radial-gradient(85% 95% at 88% 90%, rgba(22, 139, 255, 0.38), transparent 62%),
+    linear-gradient(155deg, rgba(16, 26, 66, 0.94), rgba(14, 16, 54, 0.96));
+  border: 1px solid rgba(121, 40, 255, 0.45);
+  box-shadow: 0 10px 26px rgba(121, 40, 255, 0.22);
+}
+
+@keyframes nexora-ps-drift {
+  0%, 100% {
+    opacity: 0.18;
+    transform: translate3d(0, 0, 0) scale(0.9);
+  }
+  50% {
+    opacity: 0.65;
+    transform: translate3d(0, -10px, 0) scale(1.12);
+  }
+}
+
+.nexora-ps-particle {
+  animation: nexora-ps-drift var(--ps-dur, 6s) ease-in-out var(--ps-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes nexora-ps-page-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-nexora-ps-page {
+  animation: nexora-ps-page-in 210ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.nexora-power-saver .nexora-ps-glass,
+.nexora-power-saver .nexora-ps-sidebar,
+.nexora-no-transparency .nexora-ps-glass,
+.nexora-no-transparency .nexora-ps-sidebar {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.nexora-power-saver .nexora-ps-particle {
+  animation: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

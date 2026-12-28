@@ -3,8 +3,10 @@ import test from 'node:test';
 import {
   DEFAULT_CONTROLLER_PROFILE,
   DEFAULT_PPSSPP_SETTINGS,
+  derivePspCoreMonitorState,
   evaluatePspCoreSummaryMatrix,
   evaluatePspNinePointDiagnostics,
+  generatePpssppIniSnippet,
   getPspCoreRemediationHint,
   loadPpssppSettings,
   loadPsControllerProfile,
@@ -12,6 +14,7 @@ import {
   parsePspJniVerifyJson,
   parsePspLaunchTestJson,
   parsePpssppStatusJson,
+  PSP_BOOSTER_MODES,
   REQUIRED_PPSSPP_ASSETS,
   savePpssppSettings,
   savePsControllerProfile,
@@ -612,5 +615,82 @@ test('evaluatePspCoreSummaryMatrix returns honest 7-row statuses across preview,
   assert.equal(readyRows.length, 7);
   assert.ok(readyRows.every((r) => r.status === 'OK'), `Expected all OK, got ${JSON.stringify(readyRows)}`);
 });
+
+test('Game Booster modes, HardwareTransform INI output, and derivePspCoreMonitorState work honestly', () => {
+  assert.equal(DEFAULT_PPSSPP_SETTINGS.hardwareTransform, true);
+  assert.deepEqual(
+    PSP_BOOSTER_MODES.map((m) => m.id),
+    ['balanced', 'performance', 'max_performance']
+  );
+
+  const iniOn = generatePpssppIniSnippet({ ...DEFAULT_PPSSPP_SETTINGS, hardwareTransform: true });
+  assert.ok(iniOn.includes('HardwareTransform = True'));
+  const iniOff = generatePpssppIniSnippet({ ...DEFAULT_PPSSPP_SETTINGS, hardwareTransform: false });
+  assert.ok(iniOff.includes('HardwareTransform = False'));
+
+  const maxPerf = PSP_BOOSTER_MODES.find((m) => m.id === 'max_performance')!;
+  const maxPerfIni = generatePpssppIniSnippet({ ...DEFAULT_PPSSPP_SETTINGS, ...maxPerf.settingsPatch });
+  assert.ok(maxPerfIni.includes('InternalResolution = 1'));
+  assert.ok(maxPerfIni.includes('RenderingMode = 0'));
+  assert.ok(maxPerfIni.includes('VSyncInterval = False'));
+  assert.ok(maxPerfIni.includes('HardwareTransform = True'));
+
+  const cfgKt = stage23PlaystationHubFiles.find(
+    (f) => f.path === 'core/system/src/main/java/com/nexora/system/pshub/PspEmulatorConfig.kt'
+  )!;
+  assert.ok(cfgKt.content.includes('hardwareTransform: Boolean = true'));
+  assert.ok(cfgKt.content.includes('HardwareTransform = '));
+
+  const untested = parsePpssppStatusJson('{}');
+  assert.equal(derivePspCoreMonitorState(untested, false), 'Not Tested');
+  assert.equal(derivePspCoreMonitorState(untested, true), 'Not Tested');
+
+  const installed = parsePpssppStatusJson(
+    JSON.stringify({
+      checkedAtMs: 1700000000000,
+      installed: true,
+      coreAvailable: true,
+      coreState: 'CORE READY',
+      loadedAbi: 'arm64-v8a',
+      deviceAbi: 'arm64-v8a',
+      abiMatched: true,
+      nativeLibLoaded: true,
+      nativeBridgeLoaded: true,
+      jniFunctionsReady: true,
+      nativeBindingPresent: true,
+      runtimeAssetsPresent: true,
+      assetsExtracted: true,
+      coreInitialized: true,
+      rendererReady: true,
+    })
+  );
+  assert.equal(derivePspCoreMonitorState(installed, true), 'Installed');
+
+  const missing = parsePpssppStatusJson(
+    JSON.stringify({
+      checkedAtMs: 1700000000000,
+      installed: false,
+      coreAvailable: false,
+      nativeLibLoaded: false,
+      errorCode: 'library_missing',
+    })
+  );
+  assert.equal(derivePspCoreMonitorState(missing, true), 'Missing');
+
+  const failed = parsePpssppStatusJson(
+    JSON.stringify({
+      checkedAtMs: 1700000000000,
+      installed: true,
+      coreAvailable: false,
+      nativeLibLoaded: true,
+      runtimeAssetsPresent: true,
+      assetsExtracted: true,
+      jniFunctionsReady: false,
+      errorCode: 'jni_failed',
+    })
+  );
+  assert.equal(derivePspCoreMonitorState(failed, true), 'Failed');
+});
+
 
 

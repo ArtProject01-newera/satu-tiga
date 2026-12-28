@@ -240,6 +240,7 @@ export interface PpssppSettingsConfig {
   renderingBackend: PpssppBackend;
   displayScaling: PpssppDisplayScale;
   bufferedRendering: boolean;
+  hardwareTransform: boolean;
   softwareSkinning: boolean;
   lazyTextureCaching: boolean;
   splineBezierQuality: 0 | 1 | 2;
@@ -315,6 +316,7 @@ export const DEFAULT_PPSSPP_SETTINGS: PpssppSettingsConfig = {
   renderingBackend: 'Vulkan',
   displayScaling: 'Fit',
   bufferedRendering: true,
+  hardwareTransform: true,
   softwareSkinning: true,
   lazyTextureCaching: false,
   splineBezierQuality: 1,
@@ -370,6 +372,7 @@ export const PPSSPP_PRESETS: Record<
       deposterize: false,
       vsyncEnabled: true,
       bufferedRendering: true,
+      hardwareTransform: true,
       softwareSkinning: true,
       lazyTextureCaching: true,
       splineBezierQuality: 0,
@@ -389,6 +392,7 @@ export const PPSSPP_PRESETS: Record<
       deposterize: false,
       vsyncEnabled: true,
       bufferedRendering: true,
+      hardwareTransform: true,
       softwareSkinning: true,
       lazyTextureCaching: false,
       splineBezierQuality: 1,
@@ -408,6 +412,7 @@ export const PPSSPP_PRESETS: Record<
       deposterize: false,
       vsyncEnabled: false,
       bufferedRendering: false,
+      hardwareTransform: true,
       softwareSkinning: true,
       lazyTextureCaching: true,
       splineBezierQuality: 0,
@@ -428,12 +433,94 @@ export const PPSSPP_PRESETS: Record<
       deposterize: true,
       vsyncEnabled: true,
       bufferedRendering: true,
+      hardwareTransform: true,
       softwareSkinning: true,
       lazyTextureCaching: false,
       splineBezierQuality: 2,
     },
   },
 };
+
+export type PspBoosterModeId = 'balanced' | 'performance' | 'max_performance';
+
+export interface PspBoosterModeMeta {
+  id: PspBoosterModeId;
+  label: string;
+  badge: string;
+  subtitle: string;
+  presetId: PpssppPresetId;
+  settingsPatch: Partial<PpssppSettingsConfig>;
+}
+
+export const PSP_BOOSTER_MODES: PspBoosterModeMeta[] = [
+  {
+    id: 'balanced',
+    label: 'Balanced',
+    badge: 'BALANCED',
+    subtitle: 'Visual 2x PSP seimbang dengan VSync & suhu stabil.',
+    presetId: 'balanced',
+    settingsPatch: {
+      ...PPSSPP_PRESETS.balanced.patch,
+      hardwareTransform: true,
+    },
+  },
+  {
+    id: 'performance',
+    label: 'Performance',
+    badge: 'PERFORMANCE',
+    subtitle: '1x PSP, Auto Frameskip, AF Off & Lazy Texture Caching.',
+    presetId: 'performance',
+    settingsPatch: {
+      ...PPSSPP_PRESETS.performance.patch,
+      hardwareTransform: true,
+    },
+  },
+  {
+    id: 'max_performance',
+    label: 'Max Performance',
+    badge: 'MAX PERFORMANCE',
+    subtitle: '1x PSP, Skip Buffer, Hardware Transform & VSync Off untuk FPS maksimal (tanpa overclock).',
+    presetId: 'performance',
+    settingsPatch: {
+      preset: 'performance',
+      renderingResolution: 1,
+      frameskipping: 1,
+      autoFrameskip: true,
+      textureFiltering: 'Nearest',
+      anisotropicFiltering: 0,
+      textureScalingLevel: 1,
+      deposterize: false,
+      vsyncEnabled: false,
+      bufferedRendering: false,
+      hardwareTransform: true,
+      softwareSkinning: true,
+      lazyTextureCaching: true,
+      splineBezierQuality: 0,
+    },
+  },
+];
+
+export type PspCoreMonitorState = 'Installed' | 'Missing' | 'Failed' | 'Not Tested';
+
+export function derivePspCoreMonitorState(
+  status: PpssppStatus,
+  isNativeBridgeAvailable: boolean
+): PspCoreMonitorState {
+  if (!isNativeBridgeAvailable || status.checkedAtMs === null) {
+    return 'Not Tested';
+  }
+  if (status.coreAvailable) {
+    return 'Installed';
+  }
+  if (
+    status.errorCode === 'library_missing' ||
+    status.errorCode === 'assets_missing' ||
+    !status.nativeLibLoaded
+  ) {
+    return 'Missing';
+  }
+  return 'Failed';
+}
 
 export function normalizePspGameTitle(fileName: string): string {
   const withoutExt = fileName.replace(/\.(iso|cso|pbp|elf|prx)$/i, '');
@@ -628,6 +715,7 @@ export function generatePpssppIniSnippet(
     `TexScalingType = ${texScaleTypeCode}`,
     `TexDeposterize = ${cfg.deposterize ? 'True' : 'False'}`,
     `VSyncInterval = ${cfg.vsyncEnabled ? 'True' : 'False'}`,
+    `HardwareTransform = ${cfg.hardwareTransform ? 'True' : 'False'}`,
     `SoftwareSkinning = ${cfg.softwareSkinning ? 'True' : 'False'}`,
     `LazyTextureCaching = ${cfg.lazyTextureCaching ? 'True' : 'False'}`,
     `SplineBezierQuality = ${cfg.splineBezierQuality}`,

@@ -2804,6 +2804,7 @@ object PspEmulatorConfig {
         val renderingBackend: String = "Vulkan",
         val displayScaling: String = "Fit",
         val bufferedRendering: Boolean = true,
+        val hardwareTransform: Boolean = true,
         val softwareSkinning: Boolean = true,
         val lazyTextureCaching: Boolean = false,
         val splineBezierQuality: Int = 2,
@@ -2844,6 +2845,7 @@ object PspEmulatorConfig {
             renderingBackend = safeBackend,
             displayScaling = obj.optString("displayScaling", "Fit"),
             bufferedRendering = obj.optBoolean("bufferedRendering", true),
+            hardwareTransform = obj.optBoolean("hardwareTransform", true),
             softwareSkinning = obj.optBoolean("softwareSkinning", true),
             lazyTextureCaching = obj.optBoolean("lazyTextureCaching", false),
             splineBezierQuality = obj.optInt("splineBezierQuality", 2).coerceIn(0, 2),
@@ -2895,6 +2897,7 @@ object PspEmulatorConfig {
                 .put("deposterize", false)
                 .put("vsyncEnabled", false)
                 .put("bufferedRendering", false)
+                .put("hardwareTransform", true)
                 .put("softwareSkinning", true)
                 .put("lazyTextureCaching", true)
                 .put("splineBezierQuality", 0)
@@ -2982,6 +2985,7 @@ object PspEmulatorConfig {
             appendLine("TexScalingType = $texScaleTypeCode")
             appendLine("TexDeposterize = \${if (cfg.deposterize) "True" else "False"}")
             appendLine("VSyncInterval = \${if (cfg.vsyncEnabled) "True" else "False"}")
+            appendLine("HardwareTransform = \${if (cfg.hardwareTransform) "True" else "False"}")
             appendLine("SoftwareSkinning = \${if (cfg.softwareSkinning) "True" else "False"}")
             appendLine("LazyTextureCaching = \${if (cfg.lazyTextureCaching) "True" else "False"}")
             appendLine("SplineBezierQuality = \${cfg.splineBezierQuality}")

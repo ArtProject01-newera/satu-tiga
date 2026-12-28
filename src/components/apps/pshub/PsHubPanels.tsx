@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -10,6 +10,7 @@ import {
   Gamepad2,
   HardDrive,
   Keyboard,
+  Maximize2,
   Plus,
   RefreshCw,
   Save,
@@ -336,6 +337,7 @@ export function PsHubSettingsPanel({
   settings,
   controllerProfile,
   retryingCore = false,
+  initialSection = 'emulator',
   onRetryCoreInit,
   onChangeSettings,
   onApplyPreset,
@@ -348,6 +350,7 @@ export function PsHubSettingsPanel({
   settings: PpssppSettingsConfig;
   controllerProfile: PsControllerProfile;
   retryingCore?: boolean;
+  initialSection?: 'emulator' | 'graphics' | 'display' | 'audio';
   onRetryCoreInit?: () => void;
   onChangeSettings: (patch: Partial<PpssppSettingsConfig>) => void;
   onApplyPreset: (preset: PpssppPresetId) => void;
@@ -356,7 +359,10 @@ export function PsHubSettingsPanel({
   onOpenDiagnostics?: () => void;
   onNotify?: (title: string, msg: string) => void;
 }) {
-  const [section, setSection] = useState<'emulator' | 'graphics' | 'audio'>('emulator');
+  const [section, setSection] = useState<'emulator' | 'graphics' | 'display' | 'audio'>(initialSection);
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
   const [copied, setCopied] = useState(false);
   const iniContent = generatePpssppIniSnippet(settings, controllerProfile);
 
@@ -586,23 +592,24 @@ export function PsHubSettingsPanel({
           )}
       </div>
 
-      {/* Sub-navigation: Emulator Settings | Graphics Settings | Audio Settings */}
-      <div className="flex flex-wrap gap-1.5 rounded-xl border border-white/10 bg-[#04091e]/80 p-1 w-fit">
+      {/* Sub-navigation: Emulator | Grafis | Layar | Audio */}
+      <div className="flex flex-wrap gap-1.5 rounded-2xl border border-[#168BFF]/25 bg-[#050B25]/80 p-1.5 w-fit">
         {(
           [
-            ['emulator', 'Emulator Settings', ShieldCheck],
-            ['graphics', 'Graphics Settings', Sliders],
-            ['audio', 'Audio Settings', Volume2],
+            ['emulator', 'Umum & Preset', ShieldCheck],
+            ['graphics', 'Pengaturan Grafis', Sliders],
+            ['display', 'Pengaturan Layar', Maximize2],
+            ['audio', 'Audio', Volume2],
           ] as const
         ).map(([id, label, Icon]) => (
           <button
             key={id}
             type="button"
             onClick={() => setSection(id)}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2.5 min-h-[40px] text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
               section === id
-                ? 'bg-blue-600 text-white shadow-[0_0_12px_rgba(56,189,248,0.35)]'
-                : 'text-slate-300 hover:text-white hover:bg-white/5'
+                ? 'nexora-ps-nav-active text-white'
+                : 'text-[#A8B5D8] hover:text-white hover:bg-white/5'
             }`}
           >
             <Icon className="w-3.5 h-3.5" />
@@ -689,20 +696,33 @@ export function PsHubSettingsPanel({
       )}
 
       {section === 'graphics' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
-          <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-3">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs animate-nexora-ps-page">
+          <div className="nexora-ps-glass rounded-2xl p-4 space-y-3">
             <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
-              <Sliders className="w-4 h-4 text-sky-400" /> Rendering &amp; Tekstur
+              <Sliders className="w-4 h-4 text-[#00D9FF]" /> Backend, Resolusi &amp; Tekstur
             </h3>
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="space-y-1 text-slate-300">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="space-y-1 text-[#A8B5D8]">
+                <span>Backend Vulkan / OpenGL</span>
+                <select
+                  value={settings.renderingBackend}
+                  onChange={(e) =>
+                    onChangeSettings({ renderingBackend: e.target.value as PpssppBackend })
+                  }
+                  className="w-full rounded-xl bg-[#050B25] border border-[#168BFF]/35 px-2.5 py-2 min-h-[40px] text-white"
+                >
+                  <option value="Vulkan">Vulkan {ppssppStatus.vulkanSupported ? '(Didukung)' : '(Auto-fallback GLES)'}</option>
+                  <option value="OpenGL">OpenGL ES 3.0</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-[#A8B5D8]">
                 <span>Rendering Resolution</span>
                 <select
                   value={settings.renderingResolution}
                   onChange={(e) =>
                     onChangeSettings({ renderingResolution: Number(e.target.value) as 1 | 2 | 3 | 4 })
                   }
-                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                  className="w-full rounded-xl bg-[#050B25] border border-[#168BFF]/35 px-2.5 py-2 min-h-[40px] text-white"
                 >
                   <option value={1}>1x PSP (480×272)</option>
                   <option value={2}>2x PSP (960×544)</option>
@@ -710,87 +730,20 @@ export function PsHubSettingsPanel({
                   <option value={4}>4x PSP (1920×1088)</option>
                 </select>
               </label>
-              <label className="space-y-1 text-slate-300">
-                <span>Graphics Backend</span>
+              <label className="space-y-1 text-[#A8B5D8]">
+                <span>Rendering Mode</span>
                 <select
-                  value={settings.renderingBackend}
+                  value={settings.bufferedRendering ? 'buffered' : 'skip'}
                   onChange={(e) =>
-                    onChangeSettings({ renderingBackend: e.target.value as PpssppBackend })
+                    onChangeSettings({ bufferedRendering: e.target.value === 'buffered' })
                   }
-                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                  className="w-full rounded-xl bg-[#050B25] border border-[#168BFF]/35 px-2.5 py-2 min-h-[40px] text-white"
                 >
-                  <option value="Vulkan">Vulkan {ppssppStatus.vulkanSupported ? '(Supported)' : '(Auto-fallback GLES)'}</option>
-                  <option value="OpenGL">OpenGL ES 3.0</option>
+                  <option value="buffered">Buffered Rendering</option>
+                  <option value="skip">Skip Buffer Effects (Cepat)</option>
                 </select>
               </label>
-              <label className="space-y-1 text-slate-300">
-                <span>Texture Filtering</span>
-                <select
-                  value={settings.textureFiltering}
-                  onChange={(e) =>
-                    onChangeSettings({ textureFiltering: e.target.value as PpssppTextureFilter })
-                  }
-                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-                >
-                  <option value="Auto">Auto</option>
-                  <option value="Nearest">Nearest</option>
-                  <option value="Linear">Linear</option>
-                </select>
-              </label>
-              <label className="space-y-1 text-slate-300">
-                <span>Anisotropic Filtering</span>
-                <select
-                  value={settings.anisotropicFiltering}
-                  onChange={(e) =>
-                    onChangeSettings({
-                      anisotropicFiltering: Number(e.target.value) as 0 | 2 | 4 | 8 | 16,
-                    })
-                  }
-                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-                >
-                  <option value={0}>Off</option>
-                  <option value={2}>2x</option>
-                  <option value={4}>4x</option>
-                  <option value={8}>8x</option>
-                  <option value={16}>16x</option>
-                </select>
-              </label>
-              <label className="space-y-1 text-slate-300">
-                <span>Texture Scaling</span>
-                <select
-                  value={settings.textureScalingLevel}
-                  onChange={(e) =>
-                    onChangeSettings({
-                      textureScalingLevel: Number(e.target.value) as 1 | 2 | 3 | 4 | 5,
-                    })
-                  }
-                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-                >
-                  <option value={1}>Off (1x)</option>
-                  <option value={2}>2x</option>
-                  <option value={3}>3x</option>
-                  <option value={4}>4x</option>
-                  <option value={5}>5x</option>
-                </select>
-              </label>
-              <label className="space-y-1 text-slate-300">
-                <span>Scaling Algorithm</span>
-                <select
-                  value={settings.textureScalingType}
-                  onChange={(e) =>
-                    onChangeSettings({
-                      textureScalingType: e.target.value as PpssppTextureScalingType,
-                    })
-                  }
-                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-                >
-                  <option value="xBRZ">xBRZ</option>
-                  <option value="Hybrid">Hybrid</option>
-                  <option value="Bicubic">Bicubic</option>
-                  <option value="HybridBicubic">Hybrid + Bicubic</option>
-                </select>
-              </label>
-              <label className="space-y-1 text-slate-300">
+              <label className="space-y-1 text-[#A8B5D8]">
                 <span>Frame Skipping</span>
                 <select
                   value={settings.frameskipping}
@@ -799,7 +752,7 @@ export function PsHubSettingsPanel({
                       frameskipping: Number(e.target.value) as 0 | 1 | 2 | 3 | 4 | 5,
                     })
                   }
-                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                  className="w-full rounded-xl bg-[#050B25] border border-[#168BFF]/35 px-2.5 py-2 min-h-[40px] text-white"
                 >
                   <option value={0}>Off</option>
                   <option value={1}>1</option>
@@ -809,35 +762,95 @@ export function PsHubSettingsPanel({
                   <option value={5}>5</option>
                 </select>
               </label>
-              <label className="space-y-1 text-slate-300">
-                <span>Display Scaling</span>
+              <label className="space-y-1 text-[#A8B5D8]">
+                <span>Texture Filtering</span>
                 <select
-                  value={settings.displayScaling}
+                  value={settings.textureFiltering}
                   onChange={(e) =>
-                    onChangeSettings({ displayScaling: e.target.value as PpssppDisplayScale })
+                    onChangeSettings({ textureFiltering: e.target.value as PpssppTextureFilter })
                   }
-                  className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
+                  className="w-full rounded-xl bg-[#050B25] border border-[#168BFF]/35 px-2.5 py-2 min-h-[40px] text-white"
                 >
-                  <option value="Fit">Fit</option>
-                  <option value="16:9">16:9</option>
-                  <option value="4:3">4:3</option>
-                  <option value="Stretch">Stretch</option>
+                  <option value="Auto">Auto</option>
+                  <option value="Nearest">Nearest</option>
+                  <option value="Linear">Linear</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-[#A8B5D8]">
+                <span>Anisotropic Filtering</span>
+                <select
+                  value={settings.anisotropicFiltering}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      anisotropicFiltering: Number(e.target.value) as 0 | 2 | 4 | 8 | 16,
+                    })
+                  }
+                  className="w-full rounded-xl bg-[#050B25] border border-[#168BFF]/35 px-2.5 py-2 min-h-[40px] text-white"
+                >
+                  <option value={0}>Off</option>
+                  <option value={2}>2x</option>
+                  <option value={4}>4x</option>
+                  <option value={8}>8x</option>
+                  <option value={16}>16x</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-[#A8B5D8]">
+                <span>Texture Scaling</span>
+                <select
+                  value={settings.textureScalingLevel}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      textureScalingLevel: Number(e.target.value) as 1 | 2 | 3 | 4 | 5,
+                    })
+                  }
+                  className="w-full rounded-xl bg-[#050B25] border border-[#168BFF]/35 px-2.5 py-2 min-h-[40px] text-white"
+                >
+                  <option value={1}>Off (1x)</option>
+                  <option value={2}>2x</option>
+                  <option value={3}>3x</option>
+                  <option value={4}>4x</option>
+                  <option value={5}>5x</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-[#A8B5D8]">
+                <span>Scaling Algorithm</span>
+                <select
+                  value={settings.textureScalingType}
+                  onChange={(e) =>
+                    onChangeSettings({
+                      textureScalingType: e.target.value as PpssppTextureScalingType,
+                    })
+                  }
+                  className="w-full rounded-xl bg-[#050B25] border border-[#168BFF]/35 px-2.5 py-2 min-h-[40px] text-white"
+                >
+                  <option value="xBRZ">xBRZ</option>
+                  <option value="Hybrid">Hybrid</option>
+                  <option value="Bicubic">Bicubic</option>
+                  <option value="HybridBicubic">Hybrid + Bicubic</option>
                 </select>
               </label>
             </div>
           </div>
 
-          <div className="rounded-2xl border border-sky-400/20 bg-[#081230]/75 p-4 space-y-2.5">
-            <h3 className="text-sm font-bold text-white">Rendering Compatibility &amp; Display</h3>
-            <div className="flex items-center justify-between text-slate-200">
-              <span>Buffered Rendering (Matikan = Skip Buffer Effects)</span>
+          <div className="nexora-ps-glass rounded-2xl p-4 space-y-3">
+            <h3 className="text-sm font-bold text-white">Hardware Transform &amp; Kompatibilitas</h3>
+            <div className="flex items-center justify-between text-slate-100 min-h-[36px]">
+              <span>Buffered Rendering</span>
               <NeonToggle
                 checked={settings.bufferedRendering}
                 onChange={(next) => onChangeSettings({ bufferedRendering: next })}
                 label="Buffered Rendering"
               />
             </div>
-            <div className="flex items-center justify-between text-slate-200">
+            <div className="flex items-center justify-between text-slate-100 min-h-[36px]">
+              <span>Hardware Transform</span>
+              <NeonToggle
+                checked={settings.hardwareTransform}
+                onChange={(next) => onChangeSettings({ hardwareTransform: next })}
+                label="Hardware Transform"
+              />
+            </div>
+            <div className="flex items-center justify-between text-slate-100 min-h-[36px]">
               <span>Software Skinning</span>
               <NeonToggle
                 checked={settings.softwareSkinning}
@@ -845,15 +858,15 @@ export function PsHubSettingsPanel({
                 label="Software Skinning"
               />
             </div>
-            <div className="flex items-center justify-between text-slate-200">
-              <span>Lazy Texture Caching (Hemat CPU)</span>
+            <div className="flex items-center justify-between text-slate-100 min-h-[36px]">
+              <span>Lazy Texture Caching</span>
               <NeonToggle
                 checked={settings.lazyTextureCaching}
                 onChange={(next) => onChangeSettings({ lazyTextureCaching: next })}
                 label="Lazy Texture Caching"
               />
             </div>
-            <div className="flex items-center justify-between text-slate-200">
+            <div className="flex items-center justify-between text-slate-100 min-h-[36px]">
               <span>Deposterize Texture</span>
               <NeonToggle
                 checked={settings.deposterize}
@@ -861,7 +874,7 @@ export function PsHubSettingsPanel({
                 label="Deposterize"
               />
             </div>
-            <div className="flex items-center justify-between text-slate-200">
+            <div className="flex items-center justify-between text-slate-100 min-h-[36px]">
               <span>Auto Frameskip</span>
               <NeonToggle
                 checked={settings.autoFrameskip}
@@ -869,7 +882,7 @@ export function PsHubSettingsPanel({
                 label="Auto Frameskip"
               />
             </div>
-            <div className="flex items-center justify-between text-slate-200">
+            <div className="flex items-center justify-between text-slate-100 min-h-[36px]">
               <span>VSync</span>
               <NeonToggle
                 checked={settings.vsyncEnabled}
@@ -877,7 +890,59 @@ export function PsHubSettingsPanel({
                 label="VSync"
               />
             </div>
-            <div className="flex items-center justify-between text-slate-200">
+            <p className="text-[10.5px] text-[#A8B5D8] leading-relaxed pt-1 border-t border-white/10">
+              Seluruh opsi ini langsung ditulis ke file konfigurasi nyata <code>ppsspp.ini</code> sesuai dukungan PPSSPP {PPSSPP_PINNED_VERSION}. Pengaturan default tidak diubah tanpa persetujuan Anda.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {section === 'display' && (
+        <div className="nexora-ps-glass rounded-2xl p-4 space-y-3.5 text-xs max-w-2xl animate-nexora-ps-page">
+          <h3 className="text-sm font-bold text-white flex items-center gap-1.5">
+            <Maximize2 className="w-4 h-4 text-[#00E69A]" /> Pengaturan Layar &amp; Tampilan
+          </h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="space-y-1 text-[#A8B5D8]">
+              <span>Display Scaling</span>
+              <select
+                value={settings.displayScaling}
+                onChange={(e) =>
+                  onChangeSettings({ displayScaling: e.target.value as PpssppDisplayScale })
+                }
+                className="w-full rounded-xl bg-[#050B25] border border-[#168BFF]/35 px-2.5 py-2 min-h-[40px] text-white"
+              >
+                <option value="Fit">Fit (Proporsional)</option>
+                <option value="16:9">16:9</option>
+                <option value="4:3">4:3</option>
+                <option value="Stretch">Stretch (Layar Penuh)</option>
+              </select>
+            </label>
+            <label className="space-y-1 text-[#A8B5D8]">
+              <span>Spline / Bezier Curves Quality</span>
+              <select
+                value={settings.splineBezierQuality}
+                onChange={(e) =>
+                  onChangeSettings({ splineBezierQuality: Number(e.target.value) as 0 | 1 | 2 })
+                }
+                className="w-full rounded-xl bg-[#050B25] border border-[#168BFF]/35 px-2.5 py-2 min-h-[40px] text-white"
+              >
+                <option value={0}>Low (Cepat)</option>
+                <option value={1}>Medium (Seimbang)</option>
+                <option value={2}>High (Detail)</option>
+              </select>
+            </label>
+          </div>
+          <div className="space-y-2.5 pt-2 border-t border-white/10">
+            <div className="flex items-center justify-between text-slate-100 min-h-[36px]">
+              <span>VSync (Sinkronisasi Vertikal)</span>
+              <NeonToggle
+                checked={settings.vsyncEnabled}
+                onChange={(next) => onChangeSettings({ vsyncEnabled: next })}
+                label="VSync"
+              />
+            </div>
+            <div className="flex items-center justify-between text-slate-100 min-h-[36px]">
               <span>FPS Display (Core Native)</span>
               <NeonToggle
                 checked={settings.showFpsCounter}
@@ -885,20 +950,14 @@ export function PsHubSettingsPanel({
                 label="FPS Display"
               />
             </div>
-            <label className="block space-y-1 text-slate-300 pt-1">
-              <span>Spline / Bezier Curves Quality</span>
-              <select
-                value={settings.splineBezierQuality}
-                onChange={(e) =>
-                  onChangeSettings({ splineBezierQuality: Number(e.target.value) as 0 | 1 | 2 })
-                }
-                className="w-full rounded-lg bg-[#040818] border border-sky-400/30 px-2 py-1.5 text-white"
-              >
-                <option value={0}>Low (Cepat)</option>
-                <option value={1}>Medium (Seimbang)</option>
-                <option value={2}>High (Detail)</option>
-              </select>
-            </label>
+            <div className="flex items-center justify-between text-slate-100 min-h-[36px]">
+              <span>Buffered Rendering</span>
+              <NeonToggle
+                checked={settings.bufferedRendering}
+                onChange={(next) => onChangeSettings({ bufferedRendering: next })}
+                label="Buffered Rendering"
+              />
+            </div>
           </div>
         </div>
       )}
