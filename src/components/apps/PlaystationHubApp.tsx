@@ -39,6 +39,7 @@ import {
   loadPsHubLibrary,
   parsePspAssetsVerifyJson,
   parsePspJniVerifyJson,
+  parsePspLaunchTestJson,
   parsePspSaveOverviewJson,
   parsePpssppStatusJson,
   parsePsHubScanEventJson,
@@ -56,6 +57,7 @@ import {
   type PspDiagnosticLogEntry,
   type PspGameEntry,
   type PspJniVerifyResult,
+  type PspLaunchTestResult,
   type PspGameFormat,
   type PspSaveOverview,
 } from '../../utils/psHubEngine';
@@ -155,11 +157,12 @@ export function PlaystationHubApp({
 
   const [retryingCore, setRetryingCore] = useState(false);
   const [diagBusyAction, setDiagBusyAction] = useState<
-    'scan' | 'repair' | 'verify_jni' | 'verify_assets' | 'restart' | null
+    'scan' | 'repair' | 'verify_jni' | 'verify_assets' | 'restart' | 'validate' | null
   >(null);
   const [repairProgress, setRepairProgress] = useState(0);
   const [repairStageLabel, setRepairStageLabel] = useState<string | null>(null);
   const [lastJniVerify, setLastJniVerify] = useState<PspJniVerifyResult | null>(null);
+  const [lastLaunchTest, setLastLaunchTest] = useState<PspLaunchTestResult | null>(null);
   const [diagLogs, setDiagLogs] = useState<PspDiagnosticLogEntry[]>([]);
 
   const appendDiagLog = useCallback(
@@ -433,6 +436,110 @@ export function PlaystationHubApp({
       window.setTimeout(() => setDiagBusyAction(null), 300);
     }
   }, [appendDiagLog, handleRetryCoreInit]);
+
+  const handleRetryAndClearUi = useCallback(() => {
+    setDiagLogs([]);
+    setLastJniVerify(null);
+    setLastLaunchTest(null);
+    setRepairProgress(15);
+    setRepairStageLabel('Membersihkan state error UI & memeriksa ulang core...');
+    handleRestartPspCore();
+  }, [handleRestartPspCore]);
+
+  const handleInstallPpssppCore = useCallback(() => {
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge && typeof bridge.pshubRepairAssetsJson === 'function') {
+      handleRepairMissingFiles();
+      if (!ppssppStatus.nativeLibLoaded) {
+        appendDiagLog(
+          'warning',
+          'InstallCore',
+          'libppsspp_jni.so belum dikemas pada APK ini — tidak ada unduhan biner tidak resmi. Jalankan GitHub Actions "nexora-psp-build.yml" untuk membangun APK ARM64 & ARMv7.'
+        );
+        handleOpenOfficialInstall(false);
+      }
+      return;
+    }
+    setRepairProgress(100);
+    setRepairStageLabel('NOT INSTALLED — jalankan nexora-psp-build.yml untuk memasang core native');
+    appendDiagLog(
+      'warning',
+      'InstallCore',
+      'Mode Web Preview tidak dapat memasang libppsspp_jni.so. Kompilasi APK resmi dengan workflow .github/workflows/nexora-psp-build.yml.'
+    );
+    notify(
+      'Install PPSSPP Core',
+      'Core native (libppsspp_jni.so) harus dikompilasi melalui workflow GitHub Actions nexora-psp-build.yml.'
+    );
+  }, [appendDiagLog, handleRepairMissingFiles, notify, ppssppStatus.nativeLibLoaded]);
+
+  const handleValidateCore = useCallback(() => {
+    setDiagBusyAction('validate');
+    setRepairProgress(30);
+    setRepairStageLabel('Menjalankan validasi menyeluruh (JNI + Assets + Launch Test)...');
+    try {
+      const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+      if (bridge && typeof bridge.pshubValidateCoreJson === 'function') {
+        const raw = bridge.pshubValidateCoreJson();
+        const parsed = JSON.parse(raw) as {
+          ok?: boolean;
+          jni?: Record<string, unknown>;
+          assets?: Record<string, unknown>;
+          status?: Record<string, unknown>;
+          launchTest?: Record<string, unknown>;
+        };
+        if (parsed.status) {
+          setPpssppStatus(parsePpssppStatusJson(JSON.stringify(parsed.status)));
+        }
+        if (parsed.jni) {
+          setLastJniVerify(parsePspJniVerifyJson(JSON.stringify(parsed.jni)));
+        }
+        if (parsed.launchTest) {
+          const lt = parsePspLaunchTestJson(JSON.stringify(parsed.launchTest));
+          setLastLaunchTest(lt);
+          appendDiagLog(lt.launchTestPassed ? 'ok' : 'error', 'LaunchTest', lt.detail);
+        }
+        setRepairProgress(100);
+        setRepairStageLabel(parsed.ok ? 'Validate Core PASS' : 'Validate Core FAIL');
+        appendDiagLog(
+          parsed.ok ? 'ok' : 'error',
+          'ValidateCore',
+          parsed.ok
+            ? 'Seluruh pemeriksaan core PPSSPP lulus.'
+            : 'Satu atau lebih pemeriksaan core gagal — cek panel 9-Point Verification.'
+        );
+      } else if (bridge && typeof bridge.pshubRunLaunchTestJson === 'function') {
+        const lt = parsePspLaunchTestJson(bridge.pshubRunLaunchTestJson());
+        setLastLaunchTest(lt);
+        setRepairProgress(100);
+        setRepairStageLabel(lt.launchTestPassed ? 'Launch Test PASS' : 'Launch Test FAIL');
+        appendDiagLog(lt.launchTestPassed ? 'ok' : 'error', 'LaunchTest', lt.detail);
+      } else {
+        refreshPpssppStatus();
+        setLastLaunchTest({
+          ok: false,
+          launchTestPassed: false,
+          gameLoaded: false,
+          detail: 'NOT INSTALLED — mode Web Preview tidak memiliki libppsspp_jni.so.',
+          missingJniSymbols: [],
+          checkedAtMs: Date.now(),
+        });
+        setRepairProgress(100);
+        setRepairStageLabel('Validate Core — NOT INSTALLED (Web Preview)');
+        appendDiagLog(
+          'warning',
+          'ValidateCore',
+          'Validasi penuh membutuhkan APK Android hasil nexora-psp-build.yml.'
+        );
+      }
+    } catch {
+      setRepairProgress(100);
+      setRepairStageLabel('Validate Core gagal');
+      appendDiagLog('error', 'ValidateCore', 'Kesalahan saat memvalidasi core PPSSPP.');
+    } finally {
+      window.setTimeout(() => setDiagBusyAction(null), 250);
+    }
+  }, [appendDiagLog, refreshPpssppStatus]);
 
   const refreshSaveOverview = useCallback(() => {
     const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
@@ -1397,9 +1504,14 @@ export function PlaystationHubApp({
               repairProgress={repairProgress}
               repairStageLabel={repairStageLabel}
               lastJniVerify={lastJniVerify}
+              lastLaunchTest={lastLaunchTest}
+              libraryGameCount={games.length}
               logs={diagLogs}
               onScanFiles={handleScanPpssppFiles}
+              onRetryAndClearUi={handleRetryAndClearUi}
+              onInstallCore={handleInstallPpssppCore}
               onRepairMissingFiles={handleRepairMissingFiles}
+              onValidateCore={handleValidateCore}
               onVerifyJniLibrary={handleVerifyJniLibrary}
               onVerifyAssets={handleVerifyAssets}
               onRestartCore={handleRestartPspCore}

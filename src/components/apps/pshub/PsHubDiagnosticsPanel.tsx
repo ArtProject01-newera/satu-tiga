@@ -1,15 +1,16 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
   ClipboardCopy,
   Cpu,
+  Download,
   FileCheck2,
-  FolderSearch,
   HardDrive,
   RefreshCw,
   RotateCcw,
+  ScrollText,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -17,14 +18,17 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  evaluatePspNinePointDiagnostics,
   formatFileSizeBytes,
   getPspCoreRemediationHint,
   PPSSPP_LICENSE,
   PPSSPP_PINNED_VERSION,
   REQUIRED_PPSSPP_ASSETS,
   type PspAssetFileReport,
+  type PspDiagCheckStatus,
   type PspDiagnosticLogEntry,
   type PspJniVerifyResult,
+  type PspLaunchTestResult,
   type PpssppStatus,
 } from '../../../utils/psHubEngine';
 
@@ -34,13 +38,18 @@ interface PsHubDiagnosticsPanelProps {
   ppssppStatus: PpssppStatus;
   activeBackend: string;
   isNativeBridgeAvailable: boolean;
-  busyAction: 'scan' | 'repair' | 'verify_jni' | 'verify_assets' | 'restart' | null;
+  busyAction: 'scan' | 'repair' | 'verify_jni' | 'verify_assets' | 'restart' | 'validate' | null;
   repairProgress: number;
   repairStageLabel: string | null;
   lastJniVerify: PspJniVerifyResult | null;
+  lastLaunchTest?: PspLaunchTestResult | null;
+  libraryGameCount?: number;
   logs: PspDiagnosticLogEntry[];
   onScanFiles: () => void;
+  onRetryAndClearUi: () => void;
+  onInstallCore: () => void;
   onRepairMissingFiles: () => void;
+  onValidateCore: () => void;
   onVerifyJniLibrary: () => void;
   onVerifyAssets: () => void;
   onRestartCore: () => void;
@@ -73,6 +82,12 @@ function cardBorderClass(level: HealthLevel): string {
   return 'border-rose-400/35 bg-[#1a1026]/85';
 }
 
+function diagStatusToLevel(status: PspDiagCheckStatus): HealthLevel {
+  if (status === 'PASS') return 'ok';
+  if (status === 'FAIL') return 'error';
+  return 'warning';
+}
+
 export function PsHubDiagnosticsPanel({
   ppssppStatus,
   activeBackend,
@@ -81,9 +96,14 @@ export function PsHubDiagnosticsPanel({
   repairProgress,
   repairStageLabel,
   lastJniVerify,
+  lastLaunchTest = null,
+  libraryGameCount = 0,
   logs,
   onScanFiles,
+  onRetryAndClearUi,
+  onInstallCore,
   onRepairMissingFiles,
+  onValidateCore,
   onVerifyJniLibrary,
   onVerifyAssets,
   onRestartCore,
@@ -91,6 +111,13 @@ export function PsHubDiagnosticsPanel({
   onNotify,
 }: PsHubDiagnosticsPanelProps) {
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const logsSectionRef = useRef<HTMLDivElement | null>(null);
+  const nineChecks = evaluatePspNinePointDiagnostics(
+    ppssppStatus,
+    isNativeBridgeAvailable,
+    lastLaunchTest,
+    libraryGameCount
+  );
 
   const assetRows: PspAssetFileReport[] =
     ppssppStatus.assetFiles && ppssppStatus.assetFiles.length > 0
@@ -221,7 +248,7 @@ export function PsHubDiagnosticsPanel({
           )}
         </div>
 
-        {/* 5 Real Diagnostic Action Buttons */}
+        {/* 6 Required Real Diagnostic Action Buttons */}
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
@@ -229,8 +256,26 @@ export function PsHubDiagnosticsPanel({
             onClick={onScanFiles}
             className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-sky-100 transition-colors"
           >
-            <FolderSearch className={`w-3.5 h-3.5 ${busyAction === 'scan' ? 'animate-pulse' : ''}`} />
-            Scan PPSSPP Files
+            <Activity className={`w-3.5 h-3.5 ${busyAction === 'scan' ? 'animate-pulse' : ''}`} />
+            System Diagnostics
+          </button>
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onRetryAndClearUi}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/40 bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-cyan-100 transition-colors"
+          >
+            <RotateCcw className={`w-3.5 h-3.5 ${busyAction === 'restart' ? 'animate-spin' : ''}`} />
+            Retry &amp; Clear UI
+          </button>
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onInstallCore}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-55 px-3 py-2 text-xs font-bold text-white transition-colors"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Install PPSSPP Core
           </button>
           <button
             type="button"
@@ -239,34 +284,55 @@ export function PsHubDiagnosticsPanel({
             className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-amber-100 transition-colors"
           >
             <Wrench className={`w-3.5 h-3.5 ${busyAction === 'repair' ? 'animate-spin' : ''}`} />
-            Repair Missing Files
+            Repair PPSSPP
           </button>
           <button
             type="button"
             disabled={isBusy}
-            onClick={onVerifyJniLibrary}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/40 bg-indigo-500/15 hover:bg-indigo-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-indigo-100 transition-colors"
+            onClick={onValidateCore}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-emerald-100 transition-colors"
           >
-            <FileCheck2 className={`w-3.5 h-3.5 ${busyAction === 'verify_jni' ? 'animate-pulse' : ''}`} />
-            Verify JNI Library
+            <ShieldCheck className={`w-3.5 h-3.5 ${busyAction === 'validate' ? 'animate-pulse' : ''}`} />
+            Validate Core
+          </button>
+          <button
+            type="button"
+            onClick={() => logsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/40 bg-indigo-500/15 hover:bg-indigo-500/25 px-3 py-2 text-xs font-semibold text-indigo-100 transition-colors"
+          >
+            <ScrollText className="w-3.5 h-3.5" />
+            View Detailed Logs
+          </button>
+        </div>
+
+        {/* Targeted sub-checks */}
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onVerifyJniLibrary}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 disabled:opacity-55 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 transition-colors"
+          >
+            <FileCheck2 className={`w-3 h-3 ${busyAction === 'verify_jni' ? 'animate-pulse' : ''}`} />
+            Verify JNI Symbols
           </button>
           <button
             type="button"
             disabled={isBusy}
             onClick={onVerifyAssets}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-emerald-100 transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 disabled:opacity-55 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 transition-colors"
           >
-            <ShieldCheck className={`w-3.5 h-3.5 ${busyAction === 'verify_assets' ? 'animate-pulse' : ''}`} />
-            Verify Assets
+            <ShieldCheck className={`w-3 h-3 ${busyAction === 'verify_assets' ? 'animate-pulse' : ''}`} />
+            Verify Assets SHA-256
           </button>
           <button
             type="button"
             disabled={isBusy}
             onClick={onRestartCore}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-55 px-3.5 py-2 text-xs font-bold text-white transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 disabled:opacity-55 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 transition-colors"
           >
-            <RotateCcw className={`w-3.5 h-3.5 ${busyAction === 'restart' ? 'animate-spin' : ''}`} />
-            Restart PSP Core
+            <RotateCcw className={`w-3 h-3 ${busyAction === 'restart' ? 'animate-spin' : ''}`} />
+            Restart Core
           </button>
         </div>
 
@@ -315,7 +381,41 @@ export function PsHubDiagnosticsPanel({
         )}
       </div>
 
-      {/* 5 Status Cards Grid */}
+      {/* 9-Point Required Real Diagnostic Checklist */}
+      <div className="rounded-2xl border border-sky-400/25 bg-[#081230]/85 backdrop-blur-md p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs sm:text-sm font-bold text-white flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-sky-300" />
+            Core Emulator PSP Terintegrasi — 9-Point Verification
+          </h3>
+          <span className="text-[10.5px] font-mono text-slate-300">
+            {nineChecks.filter((c) => c.status === 'PASS').length}/9 PASS
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {nineChecks.map((item, idx) => {
+            const level = diagStatusToLevel(item.status);
+            return (
+              <div
+                key={item.id}
+                className={`rounded-xl border px-3 py-2.5 space-y-1 ${cardBorderClass(level)}`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-white">
+                    {idx + 1}. {item.label}
+                  </span>
+                  <StatusBadge level={level} label={item.status} />
+                </div>
+                <p className="text-[10px] font-mono text-slate-300/85 break-words">
+                  {item.detail}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Detailed Hardware & Core Status Cards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
         {/* 1. JNI Library Status */}
         <div className={`rounded-2xl border backdrop-blur-md p-4 space-y-2.5 ${cardBorderClass(jniLevel)}`}>
@@ -570,7 +670,10 @@ export function PsHubDiagnosticsPanel({
       </div>
 
       {/* Detailed Error Logs */}
-      <div className="rounded-2xl border border-white/15 bg-[#050b1f]/90 backdrop-blur-md p-4 space-y-2.5">
+      <div
+        ref={logsSectionRef}
+        className="rounded-2xl border border-white/15 bg-[#050b1f]/90 backdrop-blur-md p-4 space-y-2.5"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs sm:text-sm font-bold text-white">Detailed Error Logs</h3>
           <div className="flex items-center gap-2">

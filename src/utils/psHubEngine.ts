@@ -47,12 +47,45 @@ export interface PspCoreInitStep {
   detail: string;
 }
 
+export type PspDiagCheckStatus =
+  | 'PASS'
+  | 'FAIL'
+  | 'MISSING'
+  | 'NOT INSTALLED'
+  | 'UNSUPPORTED';
+
+export interface PspNineCheckItem {
+  id:
+    | 'ppsspp_jni'
+    | 'abi_match'
+    | 'jni_bridge'
+    | 'ppsspp_assets'
+    | 'renderer'
+    | 'audio_backend'
+    | 'core_init'
+    | 'game_loading'
+    | 'launch_test';
+  label: string;
+  status: PspDiagCheckStatus;
+  detail: string;
+}
+
+export interface PspLaunchTestResult {
+  ok: boolean;
+  launchTestPassed: boolean;
+  gameLoaded: boolean;
+  detail: string;
+  missingJniSymbols: string[];
+  checkedAtMs: number;
+}
+
 export interface PspAssetFileReport {
   name: string;
   inApk: boolean;
   extracted: boolean;
   readable: boolean;
   sizeBytes: number;
+  sha256Match?: boolean;
   status: 'ok' | 'warning' | 'error';
   note: string;
 }
@@ -64,6 +97,7 @@ export interface PspJniVerifyResult {
   nativeBindingPresent: boolean;
   jniOnLoadFound: boolean;
   jniNativeAppSymbols: number;
+  missingJniSymbols?: string[];
   loadedAbi: string | null;
   deviceAbi: string | null;
   loadedLibPath: string | null;
@@ -80,6 +114,7 @@ export interface PspAssetsVerifyResult {
   manifestVersion: string | null;
   missingFiles: string[];
   repaired: boolean;
+  userDataPreserved?: boolean;
   error: string | null;
   files: PspAssetFileReport[];
   checkedAtMs: number;
@@ -119,11 +154,15 @@ export interface PpssppStatus {
   vulkanFallbackActive?: boolean;
   jniOnLoadFound?: boolean;
   jniNativeAppSymbols?: number;
+  missingJniSymbols?: string[];
   loadedLibPath?: string | null;
   is64BitProcess?: boolean;
   coreInitialized: boolean;
   rendererReady: boolean;
   audioBackend: string;
+  audioReady?: boolean;
+  gameLoaded?: boolean;
+  launchTestPassed?: boolean;
   errorCode: PspCoreErrorCode;
   technicalError: string | null;
   nativeLibDir: string | null;
@@ -828,6 +867,9 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
         typeof obj.jniNativeAppSymbols === 'number' && Number.isFinite(obj.jniNativeAppSymbols)
           ? obj.jniNativeAppSymbols
           : 0,
+      missingJniSymbols: Array.isArray(obj.missingJniSymbols)
+        ? obj.missingJniSymbols.filter((s): s is string => typeof s === 'string')
+        : [],
       loadedLibPath:
         typeof obj.loadedLibPath === 'string' && obj.loadedLibPath.trim()
           ? obj.loadedLibPath
@@ -836,6 +878,15 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
       coreInitialized: coreInitialized && nativeLibLoaded,
       rendererReady,
       audioBackend: typeof obj.audioBackend === 'string' ? obj.audioBackend : 'Auto',
+      audioReady:
+        typeof obj.audioReady === 'boolean'
+          ? obj.audioReady
+          : typeof obj.audioBackend === 'string' &&
+            obj.audioBackend !== 'Unavailable' &&
+            obj.audioBackend !== 'None' &&
+            nativeLibLoaded,
+      gameLoaded: obj.gameLoaded === true,
+      launchTestPassed: obj.launchTestPassed === true,
       errorCode: coreAvailable ? null : errorCode,
       technicalError: coreAvailable ? null : techErr,
       nativeLibDir:
@@ -1012,6 +1063,250 @@ export function parsePspAssetsVerifyJson(rawJson: string): PspAssetsVerifyResult
   } catch {
     return fallback;
   }
+}
+
+export function parsePspLaunchTestJson(rawJson: string): PspLaunchTestResult {
+  const now = Date.now();
+  try {
+    const obj = JSON.parse(rawJson) as Record<string, unknown>;
+    const launchTestPassed = obj.launchTestPassed === true && obj.ok === true;
+    return {
+      ok: launchTestPassed,
+      launchTestPassed,
+      gameLoaded: obj.gameLoaded === true,
+      detail:
+        typeof obj.detail === 'string' && obj.detail.trim()
+          ? obj.detail
+          : launchTestPassed
+            ? 'Launch self-test PASS.'
+            : 'Launch self-test FAIL.',
+      missingJniSymbols: Array.isArray(obj.missingJniSymbols)
+        ? obj.missingJniSymbols.filter((s): s is string => typeof s === 'string')
+        : [],
+      checkedAtMs:
+        typeof obj.checkedAtMs === 'number' && Number.isFinite(obj.checkedAtMs)
+          ? obj.checkedAtMs
+          : now,
+    };
+  } catch {
+    return {
+      ok: false,
+      launchTestPassed: false,
+      gameLoaded: false,
+      detail: 'Gagal membaca hasil Emulator Launch Test.',
+      missingJniSymbols: [],
+      checkedAtMs: now,
+    };
+  }
+}
+
+export function evaluatePspNinePointDiagnostics(
+  status: PpssppStatus,
+  isNativeBridgeAvailable: boolean,
+  launchTest?: PspLaunchTestResult | null,
+  libraryGameCount = 0
+): PspNineCheckItem[] {
+  const unsupportedAbi =
+    Boolean(status.deviceAbi) &&
+    status.deviceAbi !== 'arm64-v8a' &&
+    status.deviceAbi !== 'armeabi-v7a';
+
+  const jniLibStatus: PspDiagCheckStatus = !isNativeBridgeAvailable
+    ? 'NOT INSTALLED'
+    : status.nativeLibLoaded
+      ? 'PASS'
+      : status.errorCode === 'abi_mismatch'
+        ? 'FAIL'
+        : 'MISSING';
+
+  const abiStatus: PspDiagCheckStatus = !isNativeBridgeAvailable
+    ? 'UNSUPPORTED'
+    : unsupportedAbi
+      ? 'UNSUPPORTED'
+      : !status.nativeLibLoaded
+        ? 'MISSING'
+        : status.abiMatched
+          ? 'PASS'
+          : 'FAIL';
+
+  const jniBridgeStatus: PspDiagCheckStatus = !isNativeBridgeAvailable
+    ? 'NOT INSTALLED'
+    : status.nativeBridgeLoaded &&
+        status.nativeBindingPresent &&
+        status.jniFunctionsReady
+      ? 'PASS'
+      : status.nativeLibLoaded || status.nativeBridgeLoaded
+        ? 'FAIL'
+        : 'MISSING';
+
+  const assetsStatus: PspDiagCheckStatus = !isNativeBridgeAvailable
+    ? 'NOT INSTALLED'
+    : status.runtimeAssetsPresent &&
+        status.assetsExtracted &&
+        status.missingAssets.length === 0
+      ? 'PASS'
+      : status.runtimeAssetsPresent && !status.assetsExtracted
+        ? 'FAIL'
+        : 'MISSING';
+
+  const rendererStatus: PspDiagCheckStatus =
+    status.rendererReady && (status.vulkanSupported || status.gles3Supported)
+      ? 'PASS'
+      : !isNativeBridgeAvailable
+        ? 'UNSUPPORTED'
+        : 'FAIL';
+
+  const audioAvailable =
+    status.audioReady === true ||
+    (isNativeBridgeAvailable &&
+      status.audioBackend !== 'Unavailable' &&
+      status.audioBackend !== 'None' &&
+      status.nativeLibLoaded);
+  const audioStatus: PspDiagCheckStatus = !isNativeBridgeAvailable
+    ? 'UNSUPPORTED'
+    : audioAvailable
+      ? 'PASS'
+      : status.nativeLibLoaded
+        ? 'FAIL'
+        : 'MISSING';
+
+  const coreInitStatus: PspDiagCheckStatus = !isNativeBridgeAvailable
+    ? 'NOT INSTALLED'
+    : status.coreInitialized && status.coreAvailable
+      ? 'PASS'
+      : status.nativeLibLoaded
+        ? 'FAIL'
+        : 'MISSING';
+
+  const gameLoadedFlag = Boolean(status.gameLoaded || launchTest?.gameLoaded);
+  const gameLoadingStatus: PspDiagCheckStatus = !isNativeBridgeAvailable
+    ? 'NOT INSTALLED'
+    : !status.coreAvailable
+      ? 'MISSING'
+      : gameLoadedFlag || libraryGameCount > 0
+        ? 'PASS'
+        : 'MISSING';
+
+  const launchPassed = Boolean(status.launchTestPassed || launchTest?.launchTestPassed);
+  const launchTestStatus: PspDiagCheckStatus = !isNativeBridgeAvailable
+    ? 'NOT INSTALLED'
+    : launchPassed
+      ? 'PASS'
+      : launchTest && !launchTest.launchTestPassed
+        ? 'FAIL'
+        : status.coreAvailable
+          ? 'MISSING'
+          : 'FAIL';
+
+  return [
+    {
+      id: 'ppsspp_jni',
+      label: 'PPSSPP JNI Library',
+      status: jniLibStatus,
+      detail: status.nativeLibLoaded
+        ? `libppsspp_jni.so dimuat (${status.loadedAbi ?? status.deviceAbi ?? 'ARM'})`
+        : !isNativeBridgeAvailable
+          ? 'Web Preview — libppsspp_jni.so hanya ada di APK hasil nexora-psp-build.yml'
+          : status.technicalError ?? 'libppsspp_jni.so tidak ditemukan di APK',
+    },
+    {
+      id: 'abi_match',
+      label: 'ABI Match',
+      status: abiStatus,
+      detail:
+        abiStatus === 'PASS'
+          ? `${status.deviceAbi ?? 'ARM'} cocok (${status.is64BitProcess ? '64-bit' : '32-bit'})`
+          : abiStatus === 'UNSUPPORTED'
+            ? isNativeBridgeAvailable
+              ? `ABI ${status.deviceAbi ?? 'unknown'} tidak didukung (target: arm64-v8a / armeabi-v7a)`
+              : 'Runtime browser tidak memiliki ABI Android native'
+            : `Proses: ${status.deviceAbi ?? 'unknown'} · Library: ${status.loadedAbi ?? 'none'}`,
+    },
+    {
+      id: 'jni_bridge',
+      label: 'JNI Bridge',
+      status: jniBridgeStatus,
+      detail:
+        jniBridgeStatus === 'PASS'
+          ? `JNI_OnLoad + NativeApp (${status.jniNativeAppSymbols ?? 0} simbol) siap`
+          : status.missingJniSymbols && status.missingJniSymbols.length > 0
+            ? `Simbol hilang: ${status.missingJniSymbols.join(', ')}`
+            : !isNativeBridgeAvailable
+              ? 'Bridge JNI Android tidak aktif di browser preview'
+              : 'libnexora_native.so / NativeApp / simbol PPSSPP belum lengkap',
+    },
+    {
+      id: 'ppsspp_assets',
+      label: 'PPSSPP Assets',
+      status: assetsStatus,
+      detail:
+        assetsStatus === 'PASS'
+          ? `Seluruh aset resmi ${status.coreVersion} valid & SHA-256 cocok`
+          : status.missingAssets.length > 0
+            ? `Hilang/rusak: ${status.missingAssets.join(', ')}`
+            : !isNativeBridgeAvailable
+              ? 'Assets resmi (LICENSE.TXT, ppge_atlas.zim, ui_atlas.zim, compat.ini) belum terpasang'
+              : 'Direktori assets/ppsspp/ belum diekstrak atau belum dikemas',
+    },
+    {
+      id: 'renderer',
+      label: 'Renderer',
+      status: rendererStatus,
+      detail:
+        rendererStatus === 'PASS'
+          ? `Vulkan=${status.vulkanSupported ? 'OK' : 'Fallback'} · GLES3=${status.gles3Supported ? 'OK' : 'Tidak'}`
+          : !isNativeBridgeAvailable
+            ? 'Probe Vulkan/OpenGL ES membutuhkan perangkat Android'
+            : 'Vulkan dan OpenGL ES 3.0 tidak tersedia',
+    },
+    {
+      id: 'audio_backend',
+      label: 'Audio Backend',
+      status: audioStatus,
+      detail:
+        audioStatus === 'PASS'
+          ? `Backend aktif: ${status.audioBackend}`
+          : !isNativeBridgeAvailable
+            ? 'AAudio / OpenSL ES hanya tersedia di runtime Android'
+            : `Audio backend belum siap (${status.audioBackend})`,
+    },
+    {
+      id: 'core_init',
+      label: 'Core Initialization',
+      status: coreInitStatus,
+      detail:
+        coreInitStatus === 'PASS'
+          ? `PPSSPP ${status.coreVersion} (NativeApp.init) terinisialisasi`
+          : !isNativeBridgeAvailable
+            ? 'Core belum terpasang di lingkungan web preview'
+            : status.technicalError ?? 'Inisialisasi core PPSSPP belum berhasil',
+    },
+    {
+      id: 'game_loading',
+      label: 'Game Loading',
+      status: gameLoadingStatus,
+      detail:
+        gameLoadedFlag
+          ? 'File game PSP telah dimuat ke native core'
+          : gameLoadingStatus === 'PASS'
+            ? `${libraryGameCount} game siap di koleksi — pilih game untuk memuat ke core`
+            : !status.coreAvailable
+              ? 'Menunggu PPSSPP Core tersedia sebelum memuat ISO/CSO/PBP'
+              : 'Belum ada file ISO/CSO/PBP di koleksi',
+    },
+    {
+      id: 'launch_test',
+      label: 'Emulator Launch Test',
+      status: launchTestStatus,
+      detail: launchTest
+        ? launchTest.detail
+        : launchTestStatus === 'PASS'
+          ? 'Self-test peluncuran emulator berhasil'
+          : !isNativeBridgeAvailable
+            ? 'Uji peluncuran emulator membutuhkan APK hasil nexora-psp-build.yml'
+            : 'Jalankan Validate Core untuk menguji kesiapan peluncuran',
+    },
+  ];
 }
 
 export function getPspCoreRemediationHint(errorCode: PspCoreErrorCode): string {

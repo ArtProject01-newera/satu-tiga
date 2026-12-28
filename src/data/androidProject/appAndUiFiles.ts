@@ -160,6 +160,11 @@ android {
         }
     }
 
+    androidResources {
+        // Keep PPSSPP v1.18.1 .zim atlases uncompressed for fast extraction & integrity verification.
+        noCompress += listOf("zim")
+    }
+
     lint {
         disable += "InvalidPackage"
     }
@@ -1710,6 +1715,8 @@ class MainActivity : ComponentActivity() {
                     onPshubVerifyAssetsJson = { ppssppManager?.verifyAssetsJson() ?: """{"ok":false,"apkAssetsPresent":false,"extracted":false,"files":[],"error":"PpssppIntegrationManager belum diinisialisasi."}""" },
                     onPshubRepairAssetsJson = { ppssppManager?.repairMissingAssetsJson() ?: """{"ok":false,"repaired":false,"apkAssetsPresent":false,"extracted":false,"files":[],"error":"PpssppIntegrationManager belum diinisialisasi."}""" },
                     onPshubRestartCoreJson = { ppssppManager?.restartCoreJson() ?: """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE","coreMode":"integrated","errorCode":"core_init_failed","technicalError":"PpssppIntegrationManager belum diinisialisasi."}""" },
+                    onPshubValidateCoreJson = { ppssppManager?.validateCoreJson() ?: """{"ok":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE","error":"PpssppIntegrationManager belum diinisialisasi."}""" },
+                    onPshubRunLaunchTestJson = { ppssppManager?.runLaunchTestJson() ?: """{"ok":false,"launchTestPassed":false,"gameLoaded":false,"error":"PpssppIntegrationManager belum diinisialisasi."}""" },
                     onPshubLaunchGameUriJson = { uri, titleOrPkg ->
                         val settingsJson = psHubStore?.getSettingsJson()
                         ppssppManager?.launchGameUri(

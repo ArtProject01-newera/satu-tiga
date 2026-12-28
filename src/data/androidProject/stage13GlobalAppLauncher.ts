@@ -461,6 +461,8 @@ class NexoraWebViewBridge(
     private val onPshubVerifyAssetsJson: () -> String = { """{"ok":false,"apkAssetsPresent":false,"extracted":false,"files":[]}""" },
     private val onPshubRepairAssetsJson: () -> String = { """{"ok":false,"repaired":false,"apkAssetsPresent":false,"extracted":false,"files":[]}""" },
     private val onPshubRestartCoreJson: () -> String = { """{"installed":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE"}""" },
+    private val onPshubValidateCoreJson: () -> String = { """{"ok":false,"coreAvailable":false,"coreState":"CORE NOT AVAILABLE","error":"Bridge belum diinisialisasi."}""" },
+    private val onPshubRunLaunchTestJson: () -> String = { """{"ok":false,"launchTestPassed":false,"gameLoaded":false,"error":"Bridge belum diinisialisasi."}""" },
     private val onPshubLaunchGameUriJson: (String, String?) -> String = { _, _ -> """{"ok":false,"reason":"unavailable"}""" },
     private val onPshubOpenOfficialInstall: (Boolean) -> Boolean = { false },
     private val onPshubOpenPpssppSettings: () -> Boolean = { false },
@@ -1175,6 +1177,14 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun pshubRestartCoreJson(): String =
         onPshubRestartCoreJson()
+
+    @JavascriptInterface
+    fun pshubValidateCoreJson(): String =
+        onPshubValidateCoreJson()
+
+    @JavascriptInterface
+    fun pshubRunLaunchTestJson(): String =
+        onPshubRunLaunchTestJson()
 
     @JavascriptInterface
     fun pshubLaunchGameUriJson(uri: String, preferredPackage: String): String =

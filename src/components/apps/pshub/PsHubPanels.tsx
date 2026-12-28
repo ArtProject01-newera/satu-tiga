@@ -25,6 +25,7 @@ import {
   PPSSPP_PINNED_VERSION,
   PPSSPP_PRESETS,
   PPSSPP_UPSTREAM_REPO,
+  evaluatePspNinePointDiagnostics,
   formatFileSizeBytes,
   generatePpssppIniSnippet,
   type PpssppAudioBackend,
@@ -442,34 +443,26 @@ export function PsHubSettingsPanel({
           </div>
         </div>
 
-        {/* Runtime Validation Matrix */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-white/10 text-[10.5px]">
-          {[
-            ['PPSSPP JNI', ppssppStatus.nativeLibLoaded],
-            ['ABI Match', ppssppStatus.abiMatched],
-            [
-              'JNI Bridge',
-              ppssppStatus.nativeBridgeLoaded &&
-                ppssppStatus.jniFunctionsReady &&
-                ppssppStatus.nativeBindingPresent,
-            ],
-            ['Renderer', ppssppStatus.rendererReady],
-            [
-              'Assets PPSSPP',
-              ppssppStatus.runtimeAssetsPresent && ppssppStatus.assetsExtracted,
-            ],
-            ['Core Init', ppssppStatus.coreInitialized && ppssppStatus.coreAvailable],
-          ].map(([label, ok]) => (
+        {/* Runtime 9-Point Validation Matrix */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2 border-t border-white/10 text-[10.5px]">
+          {evaluatePspNinePointDiagnostics(
+            ppssppStatus,
+            typeof window !== 'undefined' &&
+              Boolean(window.NexoraAndroidBridge?.pshubGetPpssppStatusJson)
+          ).map((check) => (
             <div
-              key={String(label)}
+              key={check.id}
               className={`rounded-lg border px-2.5 py-1.5 ${
-                ok
+                check.status === 'PASS'
                   ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
-                  : 'border-amber-400/30 bg-amber-500/10 text-amber-200'
+                  : check.status === 'FAIL'
+                    ? 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                    : 'border-amber-400/30 bg-amber-500/10 text-amber-200'
               }`}
+              title={check.detail}
             >
-              <div className="text-[10px] opacity-80">{label}</div>
-              <div className="font-bold">{ok ? 'OK' : 'MISSING'}</div>
+              <div className="text-[10px] opacity-80 truncate">{check.label}</div>
+              <div className="font-bold">{check.status}</div>
             </div>
           ))}
         </div>

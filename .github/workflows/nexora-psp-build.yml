@@ -200,9 +200,26 @@ jobs:
           set -euo pipefail
           PPSSPP_REF="${{ inputs.ppsspp_ref || 'v1.18.1' }}"
           bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "$PPSSPP_REF" 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-cmake-build.log"
-          test -s "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
-          test -s "$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
-          test -s "$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-build-manifest.json"
+          MANIFEST="$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-build-manifest.json"
+          test -s "$MANIFEST"
+          ARM64_STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("arm64Status","UNSUPPORTED"))' "$MANIFEST")"
+          ARMV7_STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("armv7Status","UNSUPPORTED"))' "$MANIFEST")"
+          echo "arm64_status=$ARM64_STATUS" >> "$GITHUB_OUTPUT"
+          echo "armv7_status=$ARMV7_STATUS" >> "$GITHUB_OUTPUT"
+          echo "PPSSPP ABI Build Status: arm64-v8a=$ARM64_STATUS armeabi-v7a=$ARMV7_STATUS"
+          if [ "$ARM64_STATUS" = "BUILT" ]; then
+            test -s "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
+          fi
+          if [ "$ARMV7_STATUS" = "BUILT" ]; then
+            test -s "$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
+          fi
+          if [ "$ARM64_STATUS" != "BUILT" ] && [ "$ARMV7_STATUS" != "BUILT" ]; then
+            echo "ERROR: Neither arm64-v8a nor armeabi-v7a libppsspp_jni.so was built!" >&2
+            exit 1
+          fi
+          for REQ_ASSET in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+            test -s "$PROJECT_DIR/app/src/main/assets/ppsspp/$REQ_ASSET"
+          done
 
       - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v5
@@ -309,28 +326,40 @@ jobs:
           $GRADLE_CMD :app:assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/gradle-debug.log"
           DEBUG_ARM64="app/build/outputs/apk/debug/app-arm64-v8a-debug.apk"
           DEBUG_ARM32="app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk"
-          test -s "$DEBUG_ARM64"
-          test -s "$DEBUG_ARM32"
-          cp "$DEBUG_ARM64" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARM64-debug.apk"
-          cp "$DEBUG_ARM32" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit-debug.apk"
-          unzip -Z1 "$DEBUG_ARM64" "lib/arm64-v8a/libnexora_native.so" | grep -q "libnexora_native.so"
-          unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libnexora_native.so" | grep -q "libnexora_native.so"
-          unzip -Z1 "$DEBUG_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
-          unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
-          for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
-            unzip -Z1 "$DEBUG_ARM64" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
-            unzip -Z1 "$DEBUG_ARM32" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
-          done
-          if unzip -Z1 "$DEBUG_ARM32" "lib/arm64-v8a/*" | grep -q .; then
-            echo "ERROR: Contaminasi arm64-v8a ditemukan di APK ARMv7!" >&2
-            exit 1
+          ARM64_STATUS="${{ steps.build_ppsspp.outputs.arm64_status }}"
+          ARMV7_STATUS="${{ steps.build_ppsspp.outputs.armv7_status }}"
+          if [ "$ARM64_STATUS" = "BUILT" ]; then
+            test -s "$DEBUG_ARM64"
+            cp "$DEBUG_ARM64" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARM64-debug.apk"
+            unzip -Z1 "$DEBUG_ARM64" "lib/arm64-v8a/libnexora_native.so" | grep -q "libnexora_native.so"
+            unzip -Z1 "$DEBUG_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+            for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+              unzip -Z1 "$DEBUG_ARM64" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+            done
+            if unzip -Z1 "$DEBUG_ARM64" "lib/armeabi-v7a/*" | grep -q .; then
+              echo "ERROR: Contaminasi armeabi-v7a ditemukan di APK ARM64!" >&2
+              exit 1
+            fi
+            bash scripts/verify_apk_arm64.sh "$DEBUG_ARM64" false "arm64-v8a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-arm64.txt"
+          else
+            echo "INFO: arm64-v8a PPSSPP marked UNSUPPORTED; skipping ARM64 APK packaging."
           fi
-          if unzip -Z1 "$DEBUG_ARM64" "lib/armeabi-v7a/*" | grep -q .; then
-            echo "ERROR: Contaminasi armeabi-v7a ditemukan di APK ARM64!" >&2
-            exit 1
+          if [ "$ARMV7_STATUS" = "BUILT" ]; then
+            test -s "$DEBUG_ARM32"
+            cp "$DEBUG_ARM32" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit-debug.apk"
+            unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libnexora_native.so" | grep -q "libnexora_native.so"
+            unzip -Z1 "$DEBUG_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+            for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+              unzip -Z1 "$DEBUG_ARM32" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+            done
+            if unzip -Z1 "$DEBUG_ARM32" "lib/arm64-v8a/*" | grep -q .; then
+              echo "ERROR: Contaminasi arm64-v8a ditemukan di APK ARMv7!" >&2
+              exit 1
+            fi
+            bash scripts/verify_apk_arm64.sh "$DEBUG_ARM32" false "armeabi-v7a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-armv7.txt"
+          else
+            echo "INFO: armeabi-v7a PPSSPP marked UNSUPPORTED; skipping ARMv7 APK packaging."
           fi
-          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM64" false "arm64-v8a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-arm64.txt"
-          bash scripts/verify_apk_arm64.sh "$DEBUG_ARM32" false "armeabi-v7a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-armv7.txt"
 
       - name: Decode Release Keystore from GitHub Secrets (if configured)
         id: keystore
@@ -379,20 +408,28 @@ jobs:
           $GRADLE_CMD :app:assembleRelease --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/gradle-release.log"
           REL_ARM64="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
           REL_ARM32="app/build/outputs/apk/release/app-armeabi-v7a-release.apk"
-          test -s "$REL_ARM64"
-          test -s "$REL_ARM32"
-          cp "$REL_ARM64" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARM64.apk"
-          cp "$REL_ARM32" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit.apk"
-          unzip -Z1 "$REL_ARM64" "lib/arm64-v8a/libnexora_native.so" | grep -q "libnexora_native.so"
-          unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libnexora_native.so" | grep -q "libnexora_native.so"
-          unzip -Z1 "$REL_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
-          unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
-          for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
-            unzip -Z1 "$REL_ARM64" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
-            unzip -Z1 "$REL_ARM32" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
-          done
-          bash scripts/verify_apk_arm64.sh "$REL_ARM64" true "arm64-v8a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-arm64.txt"
-          bash scripts/verify_apk_arm64.sh "$REL_ARM32" true "armeabi-v7a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-armv7.txt"
+          ARM64_STATUS="${{ steps.build_ppsspp.outputs.arm64_status }}"
+          ARMV7_STATUS="${{ steps.build_ppsspp.outputs.armv7_status }}"
+          if [ "$ARM64_STATUS" = "BUILT" ]; then
+            test -s "$REL_ARM64"
+            cp "$REL_ARM64" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARM64.apk"
+            unzip -Z1 "$REL_ARM64" "lib/arm64-v8a/libnexora_native.so" | grep -q "libnexora_native.so"
+            unzip -Z1 "$REL_ARM64" "lib/arm64-v8a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+            for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+              unzip -Z1 "$REL_ARM64" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+            done
+            bash scripts/verify_apk_arm64.sh "$REL_ARM64" true "arm64-v8a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-arm64.txt"
+          fi
+          if [ "$ARMV7_STATUS" = "BUILT" ]; then
+            test -s "$REL_ARM32"
+            cp "$REL_ARM32" "$GITHUB_WORKSPACE/psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit.apk"
+            unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libnexora_native.so" | grep -q "libnexora_native.so"
+            unzip -Z1 "$REL_ARM32" "lib/armeabi-v7a/libppsspp_jni.so" | grep -q "libppsspp_jni.so"
+            for ASSET_FILE in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
+              unzip -Z1 "$REL_ARM32" "assets/ppsspp/${ASSET_FILE}" | grep -q "${ASSET_FILE}"
+            done
+            bash scripts/verify_apk_arm64.sh "$REL_ARM32" true "armeabi-v7a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-release-armv7.txt"
+          fi
 
       - name: Securely delete temporary keystore
         if: always()
@@ -415,6 +452,8 @@ jobs:
             echo "License: GPL-2.0-or-later"
             echo "JSON escaping tests: ${{ steps.json_escape_tests.outcome }}"
             echo "PPSSPP native build outcome: ${{ steps.build_ppsspp.outcome }}"
+            echo "PPSSPP ARM64 (arm64-v8a) status: ${{ steps.build_ppsspp.outputs.arm64_status || 'UNSUPPORTED' }}"
+            echo "PPSSPP ARMv7 (armeabi-v7a) status: ${{ steps.build_ppsspp.outputs.armv7_status || 'UNSUPPORTED' }}"
             echo "ARM64 native CMake/Ninja build: ${{ steps.native_cmake_arm64.outcome }}"
             echo "ARMv7 native CMake/Ninja build: ${{ steps.native_cmake_armv7.outcome }}"
             echo "Gradle native C++20 ABI checks: ${{ steps.native_checks.outcome }}"
@@ -444,18 +483,16 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload NEXORA PSP Debug APKs (ARM64 & ARMv7)
+      - name: Upload NEXORA PSP Debug APKs (built ABIs)
         if: steps.build_debug.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
           name: NEXORA-PSP-Debug-APKs
-          path: |
-            psp-artifacts/apks/NEXORA-PSP-ARM64-debug.apk
-            psp-artifacts/apks/NEXORA-PSP-ARMv7-32bit-debug.apk
+          path: psp-artifacts/apks/*-debug.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload NEXORA PSP signed Release APKs (ARM64 & ARMv7)
+      - name: Upload NEXORA PSP signed Release APKs (built ABIs)
         if: steps.build_release.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:

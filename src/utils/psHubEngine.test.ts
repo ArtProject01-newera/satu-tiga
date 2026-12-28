@@ -3,11 +3,13 @@ import test from 'node:test';
 import {
   DEFAULT_CONTROLLER_PROFILE,
   DEFAULT_PPSSPP_SETTINGS,
+  evaluatePspNinePointDiagnostics,
   getPspCoreRemediationHint,
   loadPpssppSettings,
   loadPsControllerProfile,
   parsePspAssetsVerifyJson,
   parsePspJniVerifyJson,
+  parsePspLaunchTestJson,
   parsePpssppStatusJson,
   REQUIRED_PPSSPP_ASSETS,
   savePpssppSettings,
@@ -348,4 +350,70 @@ test('native PPSSPP sources enforce all-required assets, APK dlopen fallback, an
   assert.ok(bridge.content.includes('fun verifyJniLibraryJson('));
   assert.ok(bridge.content.includes('fun repairMissingAssetsJson('));
   assert.ok(bridge.content.includes('fun restartCoreJson('));
+  assert.ok(bridge.content.includes('fun resetEmulation('));
+  assert.ok(bridge.content.includes('fun sendTouchInput('));
+  assert.ok(bridge.content.includes('fun runLaunchTestJson('));
+  assert.ok(bridge.content.includes('fun validateCoreJson('));
+
+  assert.ok(jni.content.includes('Java_com_nexora_system_pshub_PspNativeCore_resetEmulator'));
+  assert.ok(jni.content.includes('Java_com_nexora_system_pshub_PspNativeCore_sendTouchInput'));
+  assert.ok(jni.content.includes('Java_com_nexora_system_pshub_PspNativeCore_runLaunchTestJson'));
+  assert.ok(jni.content.includes('collectMissingSymbolsJsonLocked'));
+  assert.ok(jni.content.includes('hasRequiredJniBridgeLocked'));
+
+  assert.ok(assetsMgr.content.includes('sha256Hex('));
+  assert.ok(assetsMgr.content.includes('readExpectedSha256Map'));
+
+  const buildSh = stage23PlaystationHubFiles.find((f) => f.path === 'scripts/build_ppsspp_android.sh')!;
+  assert.ok(buildSh.content.includes('ARM64_STATUS="UNSUPPORTED"'));
+  assert.ok(buildSh.content.includes('ARMV7_STATUS="UNSUPPORTED"'));
+  assert.ok(buildSh.content.includes('-DUSING_EGL=ON'));
 });
+
+test('evaluatePspNinePointDiagnostics returns all 9 checks with honest statuses', () => {
+  const missingStatus = parsePpssppStatusJson('{}');
+  const previewChecks = evaluatePspNinePointDiagnostics(missingStatus, false, null, 0);
+  assert.equal(previewChecks.length, 9);
+  for (const item of previewChecks) {
+    assert.ok(
+      ['PASS', 'FAIL', 'MISSING', 'NOT INSTALLED', 'UNSUPPORTED'].includes(item.status),
+      `Unexpected status ${item.status} for ${item.id}`
+    );
+    assert.notEqual(item.status, 'PASS', `Web Preview must not report PASS for ${item.id}`);
+  }
+
+  const readyStatus = parsePpssppStatusJson(
+    JSON.stringify({
+      installed: true,
+      coreAvailable: true,
+      coreState: 'CORE READY',
+      loadedAbi: 'arm64-v8a',
+      deviceAbi: 'arm64-v8a',
+      abiMatched: true,
+      nativeLibLoaded: true,
+      nativeBridgeLoaded: true,
+      jniFunctionsReady: true,
+      nativeBindingPresent: true,
+      jniOnLoadFound: true,
+      jniNativeAppSymbols: 15,
+      runtimeAssetsPresent: true,
+      assetsExtracted: true,
+      coreInitialized: true,
+      rendererReady: true,
+      vulkanSupported: true,
+      gles3Supported: true,
+      audioBackend: 'AAudio',
+      audioReady: true,
+      gameLoaded: true,
+      launchTestPassed: true,
+    })
+  );
+  const lt = parsePspLaunchTestJson(
+    JSON.stringify({ ok: true, launchTestPassed: true, gameLoaded: true, detail: 'Self-test OK' })
+  );
+  assert.equal(lt.launchTestPassed, true);
+  const readyChecks = evaluatePspNinePointDiagnostics(readyStatus, true, lt, 1);
+  assert.equal(readyChecks.length, 9);
+  assert.ok(readyChecks.every((c) => c.status === 'PASS'));
+});
+

@@ -201,6 +201,8 @@ export interface NexoraAndroidBridge {
   pshubVerifyAssetsJson?: () => string;
   pshubRepairAssetsJson?: () => string;
   pshubRestartCoreJson?: () => string;
+  pshubValidateCoreJson?: () => string;
+  pshubRunLaunchTestJson?: () => string;
   pshubLaunchGameUriJson?: (uri: string, preferredPackage: string) => string;
   pshubOpenOfficialInstall?: (preferPlayStore: boolean) => boolean;
   pshubOpenPpssppSettings?: () => boolean;
