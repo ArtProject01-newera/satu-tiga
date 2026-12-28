@@ -287,3 +287,60 @@ test('RuntimeComponentTester orders Box64 before Wine, avoids chmod 777, support
   assert.ok(bridge?.content.includes('fun verifyRuntimeFilesJson()'));
 });
 
+test('buildDependencyTree resolves mesa-turnip-adreno alias, reads componentStates versions, and keeps unvalidated/missing components honest', () => {
+  const manifest = getEmbeddedManifestForAbi('arm64-v8a');
+  const tree = buildDependencyTree(manifest, {
+    verifiedIds: ['box64-dynarec', 'wine-arm64', 'mesa-turnip-adreno'],
+    failedIds: [],
+    componentStates: {
+      'wine-arm64': { version: 'wine-9.22', status: 'INSTALLED', validationStatus: 'VALIDATED' },
+      'mesa-turnip-adreno': { version: 'mesa-24.3.4', status: 'INSTALLED', validationStatus: 'VALIDATED' },
+      'dxvk-vulkan': { version: 'v2.5.1', status: 'INSTALLED', validationStatus: 'NEEDS_VALIDATION' },
+    },
+  });
+
+  const turnipNode = tree.nodes.find((n) => n.id === 'mesa-turnip');
+  assert.equal(turnipNode?.status, 'INSTALLED');
+  assert.equal(turnipNode?.matchedId, 'mesa-turnip-adreno');
+  assert.equal(turnipNode?.installedVersion, 'mesa-24.3.4');
+
+  const wineNode = tree.nodes.find((n) => n.id === 'wine-arm64');
+  assert.equal(wineNode?.status, 'INSTALLED');
+  assert.equal(wineNode?.installedVersion, 'wine-9.22');
+
+  // Unvalidated componentStates must NEVER fake INSTALLED
+  const dxvkNode = tree.nodes.find((n) => n.id === 'dxvk-vulkan');
+  assert.equal(dxvkNode?.status, 'NOT INSTALLED');
+  assert.equal(dxvkNode?.isOptional, true);
+  assert.ok(dxvkNode?.reasonNote?.includes('Opsional'));
+
+  const vkd3dNode = tree.nodes.find((n) => n.id === 'vkd3d-proton');
+  assert.equal(vkd3dNode?.status, 'NOT INSTALLED');
+  assert.equal(vkd3dNode?.isOptional, true);
+  assert.ok(vkd3dNode?.reasonNote?.includes('CI'));
+
+  const fallbackNode = tree.nodes.find((n) => n.id === 'mesa-fallback');
+  assert.equal(fallbackNode?.status, 'NOT INSTALLED');
+  assert.equal(fallbackNode?.isSystemBackend, true);
+  assert.ok(fallbackNode?.reasonNote?.includes('Backend sistem'));
+
+  // Native Kotlin fixes
+  const bootstrapper = findSourceFileByPath(
+    'runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeBootstrapper.kt'
+  );
+  assert.ok(
+    bootstrapper?.content.includes('comp.androidAbi.equals("x64+x32-pe-dll", ignoreCase = true)'),
+    'RuntimeBootstrapper must not drop x64+x32-pe-dll (dxvk-vulkan) on ARM64'
+  );
+
+  const repo = findSourceFileByPath(
+    'runtime/builtin/src/main/java/com/nexora/runtime/builtin/BuiltInRuntimeRepository.kt'
+  );
+  assert.ok(repo?.content.includes('add("mesa-turnip-adreno")'));
+
+  const tester = findSourceFileByPath(
+    'runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeComponentTester.kt'
+  );
+  assert.ok(tester?.content.includes('listOf("mesa-turnip-adreno", "mesa-turnip")'));
+  assert.ok(tester?.content.includes('repository.componentDir("mesa-turnip-adreno")'));
+});

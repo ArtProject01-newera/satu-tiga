@@ -64,6 +64,10 @@ function extractComponentVersionFromLogs(
   nativeSnapshot: NativeRuntimeSnapshot | null,
   componentId: string
 ): string | null {
+  const fromState = nativeSnapshot?.componentStates?.[componentId]?.version;
+  if (typeof fromState === 'string' && fromState.trim().length > 0) {
+    return fromState.trim();
+  }
   const logs = nativeSnapshot?.logs;
   if (!Array.isArray(logs)) return null;
   const pattern = new RegExp(`${componentId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}@([A-Za-z0-9._+-]+)`, 'i');
@@ -310,30 +314,40 @@ export function buildManagedRuntimeComponents(input: {
       name: 'Mesa Turnip Driver',
       roleLabel: 'Freedreno Vulkan Graphics Driver',
       version:
+        extractComponentVersionFromLogs(snap, 'mesa-turnip-adreno') ||
         extractComponentVersionFromLogs(snap, 'mesa-turnip') ||
         extractComponentVersionFromLogs(snap, 'mesa-fallback'),
       architecture: 'arm64-v8a (Adreno / Vulkan)',
       license: 'MIT',
-      installStatus: verified.has('mesa-turnip')
-        ? 'INSTALLED'
-        : verified.has('mesa-fallback')
+      installStatus:
+        verified.has('mesa-turnip') || verified.has('mesa-turnip-adreno')
           ? 'INSTALLED'
-          : failed.has('mesa-turnip') || failed.has('mesa-fallback')
-            ? 'ERROR'
-            : isDownloading && (activeId === 'mesa-turnip' || activeId === 'mesa-fallback')
-              ? 'DOWNLOADING'
-              : 'MISSING',
+          : verified.has('mesa-fallback')
+            ? 'INSTALLED'
+            : failed.has('mesa-turnip') ||
+                failed.has('mesa-turnip-adreno') ||
+                failed.has('mesa-fallback')
+              ? 'ERROR'
+              : isDownloading &&
+                  (activeId === 'mesa-turnip' ||
+                    activeId === 'mesa-turnip-adreno' ||
+                    activeId === 'mesa-fallback')
+                ? 'DOWNLOADING'
+                : 'MISSING',
       validationStatus:
-        verified.has('mesa-turnip') && snap?.state === 'READY'
+        (verified.has('mesa-turnip') || verified.has('mesa-turnip-adreno')) &&
+        snap?.state === 'READY'
           ? 'VALIDATED'
           : verified.has('mesa-fallback') && snap?.state === 'READY'
             ? 'VALIDATED'
-            : failed.has('mesa-turnip') || failed.has('mesa-fallback')
+            : failed.has('mesa-turnip') ||
+                failed.has('mesa-turnip-adreno') ||
+                failed.has('mesa-fallback')
               ? 'INVALID'
               : 'NEEDS_VALIDATION',
-      sourceNote: 'Driver Vulkan Adreno (Turnip) dengan fallback Mesa/GLES untuk GPU non-Adreno.',
+      sourceNote: 'Driver Vulkan Adreno (Turnip / mesa-turnip-adreno) dengan fallback Mesa/GLES untuk GPU non-Adreno.',
       canDownloadIndividually: true,
-      componentIdForBridge: 'mesa-turnip',
+      componentIdForBridge: verified.has('mesa-turnip-adreno') ? 'mesa-turnip-adreno' : 'mesa-turnip',
     },
     {
       id: 'cpu-arch-arm64',

@@ -599,7 +599,9 @@ export function evaluateBox64Validation(
   const box64Failed = failedIds.includes('box64-dynarec');
   const hasWineVerified = verifiedIds.includes('wine-arm64');
   const hasMesaVerified =
-    verifiedIds.includes('mesa-fallback') || verifiedIds.includes('mesa-turnip');
+    verifiedIds.includes('mesa-fallback') ||
+    verifiedIds.includes('mesa-turnip') ||
+    verifiedIds.includes('mesa-turnip-adreno');
 
   const priorChecks: Box64ValidationCheckItem[] = [];
 

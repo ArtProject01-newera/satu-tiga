@@ -704,6 +704,7 @@ class BuiltInRuntimeRepository(
                 add("wine-arm64")
                 add("box64-dynarec")
                 if (includeMesa) {
+                    add("mesa-turnip-adreno")
                     add("mesa-turnip")
                     add("mesa-fallback")
                 }
@@ -3728,7 +3729,8 @@ class RuntimeBootstrapper(
                     !comp.id.contains("box64", ignoreCase = true) &&
                     !comp.id.contains("wine-arm64", ignoreCase = true)
             } else {
-                comp.androidAbi.equals("arm64-v8a", ignoreCase = true)
+                comp.androidAbi.equals("arm64-v8a", ignoreCase = true) ||
+                    comp.androidAbi.equals("x64+x32-pe-dll", ignoreCase = true)
             }
         }
         val catalog = rawCatalog.copy(components = filteredComponents)
@@ -8505,13 +8507,20 @@ class RuntimeComponentTester(
 
     private fun testMesaDriverInit(decision: CompatibilityDecision): ComponentTestResult {
         val start = System.currentTimeMillis()
-        val targetId = if (decision.turnipAllowed) "mesa-turnip" else "mesa-fallback"
-        val dir = repository.componentDir(targetId)
-        val libs = if (dir.exists()) {
-            dir.walkTopDown().filter { it.isFile && it.name.endsWith(".so") }.toList()
+        val candidateIds = if (decision.turnipAllowed) {
+            listOf("mesa-turnip-adreno", "mesa-turnip")
         } else {
-            emptyList()
+            listOf("mesa-fallback")
         }
+        val (targetId, libs) = candidateIds.firstNotNullOfOrNull { cid ->
+            val dir = repository.componentDir(cid)
+            val found = if (dir.exists()) {
+                dir.walkTopDown().filter { it.isFile && it.name.endsWith(".so") }.toList()
+            } else {
+                emptyList()
+            }
+            if (found.isNotEmpty()) cid to found else null
+        } ?: (candidateIds.first() to emptyList())
         if (libs.isEmpty()) {
             return ComponentTestResult(
                 id = "mesa_driver_init",
@@ -8889,14 +8898,16 @@ class RuntimeComponentTester(
         val (wineBinFile, _) = repository.resolveExecutableCandidate("wine-arm64", "bin/wine", "libwine.so")
         val hasWine = wineBinFile.exists() && wineBinFile.isFile && wineBinFile.length() > 0L
         val turnipDir = repository.componentDir("mesa-turnip")
+        val turnipAdrenoDir = repository.componentDir("mesa-turnip-adreno")
         val fallbackDir = repository.componentDir("mesa-fallback")
         val hasTurnipFiles = turnipDir.exists() && turnipDir.walkTopDown().any { it.isFile && it.name.endsWith(".so") && it.length() > 0L }
+        val hasTurnipAdrenoFiles = turnipAdrenoDir.exists() && turnipAdrenoDir.walkTopDown().any { it.isFile && it.name.endsWith(".so") && it.length() > 0L }
         val hasFallbackFiles = fallbackDir.exists() && fallbackDir.walkTopDown().any { it.isFile && it.name.endsWith(".so") && it.length() > 0L }
-        val hasMesa = hasTurnipFiles || hasFallbackFiles
+        val hasMesa = hasTurnipFiles || hasTurnipAdrenoFiles || hasFallbackFiles
         val (_, missingDtNeeded) = resolveNeededLibraries(elfReport?.neededLibraries.orEmpty(), isArmv7 = false)
         val missingDeps = buildList {
             if (!hasWine) add("wine-arm64 (bin/wine)")
-            if (!hasMesa) add("mesa-turnip/mesa-fallback (.so)")
+            if (!hasMesa) add("mesa-turnip/mesa-turnip-adreno/mesa-fallback (.so)")
             missingDtNeeded.forEach { add("DT_NEEDED:\$it") }
         }
         val nonBionic = elfReport?.usesNonBionicLinker == true

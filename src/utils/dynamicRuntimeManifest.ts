@@ -1131,6 +1131,25 @@ export function validateComponentBeforeInstall(params: {
   };
 }
 
+export const RUNTIME_COMPONENT_ALIASES: Record<string, readonly string[]> = {
+  'mesa-turnip': ['mesa-turnip-adreno'],
+  'mesa-turnip-adreno': ['mesa-turnip'],
+};
+
+/** Components with no standalone CI tarball published by .github/workflows/build-runtime.yml. */
+const SYSTEM_BACKEND_COMPONENT_IDS = new Set(['mesa-fallback', 'mesa-fallback-armv7']);
+const CI_NOT_BUILT_COMPONENT_IDS = new Set(['vkd3d-proton']);
+
+export function getComponentAliases(componentId: string): readonly string[] {
+  return RUNTIME_COMPONENT_ALIASES[componentId] ?? [];
+}
+
+export interface DependencyTreeComponentState {
+  version?: string | null;
+  status?: string;
+  validationStatus?: string;
+}
+
 export interface DependencyTreeNode {
   id: string;
   name: string;
@@ -1144,6 +1163,10 @@ export interface DependencyTreeNode {
   children: DependencyTreeNode[];
   isCycle?: boolean;
   isMissing?: boolean;
+  isOptional?: boolean;
+  isSystemBackend?: boolean;
+  matchedId?: string | null;
+  reasonNote?: string | null;
 }
 
 export interface DependencyTreeReport {
@@ -1161,6 +1184,8 @@ export interface DependencyTreeReport {
 /**
  * Builds a recursive dependency tree and deterministic topological install order
  * directly from a runtime manifest and actual verified/failed component IDs.
+ * Supports canonical CI alias matching (e.g. mesa-turnip <-> mesa-turnip-adreno)
+ * without ever faking INSTALLED for unverified or missing binaries.
  */
 export function buildDependencyTree(
   manifest: DynamicRuntimeManifest,
@@ -1168,11 +1193,13 @@ export function buildDependencyTree(
     verifiedIds?: readonly string[];
     failedIds?: readonly string[];
     installedVersions?: Record<string, string | null | undefined>;
+    componentStates?: Record<string, DependencyTreeComponentState | undefined>;
   }
 ): DependencyTreeReport {
   const verified = new Set(options?.verifiedIds ?? []);
   const failed = new Set(options?.failedIds ?? []);
   const installedVersions = options?.installedVersions ?? {};
+  const componentStates = options?.componentStates ?? {};
   const resolution = resolveManifestDependencies(manifest);
   const byId = new Map<string, DynamicRuntimeComponent>();
   for (const c of manifest.components) byId.set(c.id, c);
@@ -1181,6 +1208,68 @@ export function buildDependencyTree(
   for (const c of manifest.components) {
     for (const d of c.dependencies) referenced.add(d);
   }
+
+  const findCandidateMatch = (
+    compId: string,
+    predicate: (candidateId: string) => boolean
+  ): string | null => {
+    const candidates = [compId, ...getComponentAliases(compId)];
+    return candidates.find((cid) => predicate(cid)) ?? null;
+  };
+
+  const resolveInstalledVersion = (compId: string, matchedId: string | null): string | null => {
+    const candidates = [
+      ...(matchedId ? [matchedId] : []),
+      compId,
+      ...getComponentAliases(compId),
+    ];
+    for (const cid of candidates) {
+      const explicit = installedVersions[cid];
+      if (typeof explicit === 'string' && explicit.trim().length > 0) return explicit.trim();
+      const fromState = componentStates[cid]?.version;
+      if (typeof fromState === 'string' && fromState.trim().length > 0) return fromState.trim();
+    }
+    return null;
+  };
+
+  const buildReasonNote = (
+    comp: DynamicRuntimeComponent,
+    status: DependencyTreeNode['status'],
+    matchedId: string | null,
+    hasOfficialArtifact: boolean
+  ): string | null => {
+    if (status === 'INSTALLED') {
+      if (matchedId && matchedId !== comp.id) {
+        return `Terdeteksi lewat ID rilis CI: ${matchedId}`;
+      }
+      return null;
+    }
+    if (status === 'FAILED') {
+      return 'Verifikasi atau instalasi komponen gagal.';
+    }
+    if (SYSTEM_BACKEND_COMPONENT_IDS.has(comp.id)) {
+      return 'Backend sistem Android (Vulkan / GLES 3.0+); tidak ada arsip CI terpisah.';
+    }
+    if (CI_NOT_BUILT_COMPONENT_IDS.has(comp.id)) {
+      return 'Opsional (D3D12→Vulkan); belum dibangun di workflow CI.';
+    }
+    if (comp.id === 'dxvk-vulkan') {
+      return 'Opsional (D3D9/10/11→Vulkan); tidak diunduh otomatis saat install wajib.';
+    }
+    if (comp.id === 'mesa-turnip') {
+      return 'Opsional (khusus GPU Qualcomm Adreno / alias mesa-turnip-adreno).';
+    }
+    if (!comp.required && !hasOfficialArtifact) {
+      return 'Opsional; belum ada rilis artifact di manifest.';
+    }
+    if (!comp.required) {
+      return 'Opsional; hanya dipasang saat dibutuhkan.';
+    }
+    if (!hasOfficialArtifact) {
+      return 'Belum ada artifact CI pada manifest lokal.';
+    }
+    return null;
+  };
 
   const buildNode = (id: string, stack: Set<string>): DependencyTreeNode => {
     const comp = byId.get(id);
@@ -1199,28 +1288,43 @@ export function buildDependencyTree(
         isMissing: true,
       };
     }
+    const isSystemBackend = SYSTEM_BACKEND_COMPONENT_IDS.has(comp.id);
+    const hasOfficialArtifact = Boolean(
+      comp.downloadUrl && comp.sha256 && (comp.fileSizeBytes ?? 0) > 0
+    );
     if (stack.has(id)) {
       return {
         id: comp.id,
         name: comp.name,
         architecture: comp.architecture,
         required: comp.required,
-        installedVersion: installedVersions[comp.id] ?? null,
+        installedVersion: resolveInstalledVersion(comp.id, null),
         availableVersion: comp.version,
-        hasOfficialArtifact: Boolean(comp.downloadUrl && comp.sha256 && (comp.fileSizeBytes ?? 0) > 0),
+        hasOfficialArtifact,
         status: 'FAILED',
         missingDependencies: [],
         children: [],
         isCycle: true,
+        isOptional: !comp.required,
+        isSystemBackend,
       };
     }
     const nextStack = new Set(stack);
     nextStack.add(id);
     const children = comp.dependencies.map((depId) => buildNode(depId, nextStack));
     const missingDependencies = comp.dependencies.filter((depId) => !byId.has(depId));
-    const status: DependencyTreeNode['status'] = failed.has(comp.id)
+
+    const failedMatch = findCandidateMatch(comp.id, (cid) => failed.has(cid));
+    const verifiedMatch = findCandidateMatch(comp.id, (cid) => verified.has(cid));
+    const validatedStateMatch = findCandidateMatch(comp.id, (cid) => {
+      const rec = componentStates[cid];
+      return rec?.status === 'INSTALLED' && rec?.validationStatus === 'VALIDATED';
+    });
+    const matchedId = failedMatch ?? verifiedMatch ?? validatedStateMatch;
+
+    const status: DependencyTreeNode['status'] = failedMatch
       ? 'FAILED'
-      : verified.has(comp.id)
+      : verifiedMatch || validatedStateMatch
         ? 'INSTALLED'
         : 'NOT INSTALLED';
 
@@ -1229,12 +1333,16 @@ export function buildDependencyTree(
       name: comp.name,
       architecture: comp.architecture,
       required: comp.required,
-      installedVersion: installedVersions[comp.id] ?? null,
+      installedVersion: resolveInstalledVersion(comp.id, matchedId),
       availableVersion: comp.version,
-      hasOfficialArtifact: Boolean(comp.downloadUrl && comp.sha256 && (comp.fileSizeBytes ?? 0) > 0),
+      hasOfficialArtifact,
       status,
       missingDependencies,
       children,
+      isOptional: !comp.required,
+      isSystemBackend,
+      matchedId: matchedId && matchedId !== comp.id ? matchedId : null,
+      reasonNote: buildReasonNote(comp, status, matchedId, hasOfficialArtifact),
     };
   };
 

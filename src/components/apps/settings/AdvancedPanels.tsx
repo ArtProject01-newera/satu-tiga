@@ -83,29 +83,60 @@ interface AdvancedProps {
 }
 
 function DependencyTreeRow({ node, depth }: { node: DependencyTreeNode; depth: number }) {
+  const isOptionalMissing = node.status === 'NOT INSTALLED' && !node.required;
   const statusCls =
     node.status === 'INSTALLED'
       ? 'text-emerald-600 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/10'
       : node.status === 'FAILED'
         ? 'text-rose-600 dark:text-rose-300 border-rose-500/30 bg-rose-500/10'
-        : 'text-amber-600 dark:text-amber-300 border-amber-500/30 bg-amber-500/10';
+        : isOptionalMissing
+          ? 'text-slate-600 dark:text-slate-300 border-slate-400/30 bg-slate-500/10'
+          : 'text-amber-600 dark:text-amber-300 border-amber-500/30 bg-amber-500/10';
+  const availableLabel =
+    node.availableVersion ||
+    (node.status === 'INSTALLED'
+      ? 'terpasang'
+      : node.isSystemBackend
+        ? 'system'
+        : 'CI pending');
+  const statusLabel = isOptionalMissing ? 'OPTIONAL · NOT INSTALLED' : node.status;
   return (
     <div className="space-y-1">
       <div
         className="flex flex-wrap items-center justify-between gap-2 py-0.5"
         style={{ paddingLeft: `${depth * 14}px` }}
       >
-        <div className="min-w-0 flex items-center gap-1.5">
-          {depth > 0 && <span className="text-slate-400">└─</span>}
-          <span className="text-slate-900 dark:text-slate-100 font-semibold">{node.id}</span>
-          <span className="text-[10px] text-slate-500 dark:text-slate-400">
-            ({node.installedVersion || 'none'} / {node.availableVersion || 'CI pending'})
-          </span>
-          {node.isCycle && <span className="text-[10px] text-rose-500 font-semibold">CYCLE</span>}
-          {node.isMissing && <span className="text-[10px] text-rose-500 font-semibold">MISSING</span>}
+        <div className="min-w-0 flex flex-col">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {depth > 0 && <span className="text-slate-400">└─</span>}
+            <span className="text-slate-900 dark:text-slate-100 font-semibold">{node.id}</span>
+            <span className="text-[10px] text-slate-500 dark:text-slate-400">
+              ({node.installedVersion || 'none'} / {availableLabel})
+            </span>
+            {node.isSystemBackend && (
+              <span className="text-[9.5px] px-1 rounded border border-sky-400/30 bg-sky-500/10 text-sky-600 dark:text-sky-300">
+                SYSTEM
+              </span>
+            )}
+            {node.matchedId && (
+              <span className="text-[9.5px] px-1 rounded border border-emerald-400/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300">
+                ={node.matchedId}
+              </span>
+            )}
+            {node.isCycle && <span className="text-[10px] text-rose-500 font-semibold">CYCLE</span>}
+            {node.isMissing && <span className="text-[10px] text-rose-500 font-semibold">MISSING</span>}
+          </div>
+          {node.reasonNote && (
+            <span
+              className="text-[9.5px] font-sans text-slate-500 dark:text-slate-400 leading-tight"
+              style={{ paddingLeft: depth > 0 ? '18px' : '0px' }}
+            >
+              {node.reasonNote}
+            </span>
+          )}
         </div>
         <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold shrink-0 ${statusCls}`}>
-          {node.status}
+          {statusLabel}
         </span>
       </div>
       {node.children.map((child, idx) => (
@@ -290,13 +321,24 @@ export function RuntimePanel({
       buildDependencyTree(activeManifest, {
         verifiedIds,
         failedIds,
+        componentStates: nativeSnapshot?.componentStates,
         installedVersions: {
-          'box64-dynarec': box64Version,
+          'box64-dynarec':
+            box64Version || nativeSnapshot?.componentStates?.['box64-dynarec']?.version || null,
           [wineComponentId]:
-            managedComponents.find((c) => c.componentIdForBridge === wineComponentId)?.version ?? null,
+            nativeSnapshot?.componentStates?.[wineComponentId]?.version ??
+            managedComponents.find((c) => c.componentIdForBridge === wineComponentId)?.version ??
+            null,
+          'mesa-turnip':
+            nativeSnapshot?.componentStates?.['mesa-turnip-adreno']?.version ??
+            nativeSnapshot?.componentStates?.['mesa-turnip']?.version ??
+            null,
+          'dxvk-vulkan': nativeSnapshot?.componentStates?.['dxvk-vulkan']?.version ?? null,
+          'vkd3d-proton': nativeSnapshot?.componentStates?.['vkd3d-proton']?.version ?? null,
+          'mesa-fallback': nativeSnapshot?.componentStates?.['mesa-fallback']?.version ?? null,
         },
       }),
-    [activeManifest, verifiedIds, failedIds, box64Version, wineComponentId, managedComponents]
+    [activeManifest, verifiedIds, failedIds, nativeSnapshot, box64Version, wineComponentId, managedComponents]
   );
 
   const validationSuite = useMemo(() => {
@@ -852,6 +894,11 @@ export function RuntimePanel({
               <DependencyTreeRow key={root.id} node={root} depth={0} />
             ))}
           </div>
+          <p className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-relaxed">
+            {isId
+              ? 'Catatan: mesa-fallback memakai backend Vulkan/OpenGL ES sistem Android (tanpa arsip CI terpisah). Komponen bertanda OPTIONAL (mesa-turnip/mesa-turnip-adreno, dxvk-vulkan, vkd3d-proton) tidak otomatis dipasang atau belum dibangun di CI.'
+              : 'Note: mesa-fallback uses the Android system Vulkan/OpenGL ES backend (no separate CI archive). OPTIONAL components (mesa-turnip/mesa-turnip-adreno, dxvk-vulkan, vkd3d-proton) are not auto-installed or not yet built in CI.'}
+          </p>
         </div>
       </SettingsCard>
 
