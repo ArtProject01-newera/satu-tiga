@@ -1555,6 +1555,8 @@ class MainActivity : ComponentActivity() {
                         browserEngine?.syncViewport(tabId, url, xCss, yCss, wCss, hCss, visible, desktopMode, zoomPct, cookies) ?: false
                     },
                     onBrowserNavigate = { tabId, url -> browserEngine?.navigate(tabId, url) ?: false },
+                    onFloatingWebNavigate = { tabId, url -> browserEngine?.floatingWebNavigate(tabId, url) ?: false },
+                    onBrowserOpenInChrome = { url -> browserEngine?.openInChrome(url) ?: false },
                     onBrowserBack = { tabId -> browserEngine?.goBack(tabId) ?: false },
                     onBrowserForward = { tabId -> browserEngine?.goForward(tabId) ?: false },
                     onBrowserReload = { tabId -> browserEngine?.reload(tabId) ?: false },

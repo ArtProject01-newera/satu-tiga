@@ -7,6 +7,7 @@ export type PlaybackErrorCategory =
   | 'RENDERER_CRASH'
   | 'WEBVIEW_OUTDATED'
   | 'CODEC_UNSUPPORTED'
+  | 'STREAM_FORBIDDEN_403'
   | 'COOKIE_OR_SESSION'
   | 'UNKNOWN_PLAYBACK_ERROR';
 
@@ -148,12 +149,29 @@ export function classifyPlaybackError(params: {
     };
   }
 
-  if (desc.includes('codec') || desc.includes('decode') || desc.includes('media_err_decode')) {
+  if (code === 403 || desc.includes('403') || desc.includes('forbidden')) {
+    return {
+      category: 'STREAM_FORBIDDEN_403',
+      recoverable: false,
+      userMessage: 'Stream video ditolak server (HTTP 403) atau sesi token stream sudah habis.',
+      suggestion: 'Coba muat ulang dari detik terakhir atau buka video ini langsung di Chrome.',
+    };
+  }
+
+  if (
+    desc.includes('codec') ||
+    desc.includes('decode') ||
+    desc.includes('media_err_decode') ||
+    desc.includes('media_err_src_not_supported') ||
+    desc.includes('av01') ||
+    desc.includes('vp09.02') ||
+    desc.includes('10-bit')
+  ) {
     return {
       category: 'CODEC_UNSUPPORTED',
       recoverable: false,
-      userMessage: 'Format atau codec video tidak didukung oleh decoder perangkat ini.',
-      suggestion: 'Coba turunkan resolusi video atau perbarui Android System WebView.',
+      userMessage: 'Format atau codec video (AV1/VP9 10-bit) gagal didekode oleh perangkat ini.',
+      suggestion: 'Mencoba fallback H.264/VP9 8-bit satu kali dari detik terakhir, atau buka di Chrome jika tetap gagal.',
     };
   }
 
@@ -200,8 +218,32 @@ export function canAttemptAutoRecovery(
   return (
     category !== 'SSL_ERROR' &&
     category !== 'CODEC_UNSUPPORTED' &&
+    category !== 'STREAM_FORBIDDEN_403' &&
     category !== 'WEBVIEW_OUTDATED'
   );
+}
+
+export function shouldTriggerOneShotCodecFallback(
+  category: PlaybackErrorCategory,
+  alreadyAttempted: boolean
+): boolean {
+  return category === 'CODEC_UNSUPPORTED' && !alreadyAttempted;
+}
+
+export function isSameYouTubeVideoUrl(a: string, b: string): boolean {
+  if (a === b) return true;
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    if (!isYouTubeCompatHost(a) || !isYouTubeCompatHost(b)) return false;
+    return (
+      ua.pathname === ub.pathname &&
+      ua.searchParams.get('v') === ub.searchParams.get('v') &&
+      ua.searchParams.get('list') === ub.searchParams.get('list')
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -8,9 +8,11 @@ import {
   classifyPlaybackError,
   computeRecoveryBackoffMs,
   formatCodecSummary,
+  isSameYouTubeVideoUrl,
   isYouTubeCompatHost,
   MAX_RECOVERY_RETRIES,
   parseWebViewMajorVersion,
+  shouldTriggerOneShotCodecFallback,
 } from './youtubeCompat';
 
 test('isYouTubeCompatHost allows official YouTube/Google domains and rejects untrusted origins', () => {
@@ -131,7 +133,43 @@ test('Android YouTubeCompatibilityManager, NexoraBrowserEngine, and Bridge enfor
     'browserClearCacheOnly',
     'browserOpenWebViewUpdates',
     'browserSetYouTubeCompatCookies',
+    'floatingWebNavigate',
+    'browserOpenInChrome',
   ]) {
     assert.ok(bridge.content.includes(`fun ${fn}(`), `Missing bridge method ${fn}`);
   }
 });
+
+test('mid-video recovery guards handle HTTP 403, AV1/VP9 10-bit one-shot fallback, and SPA video URLs', () => {
+  assert.equal(
+    classifyPlaybackError({ errorCode: 403, description: 'HTTP 403 Forbidden' }).category,
+    'STREAM_FORBIDDEN_403'
+  );
+  assert.equal(canAttemptAutoRecovery(0, 'STREAM_FORBIDDEN_403'), false);
+  assert.equal(
+    classifyPlaybackError({ description: 'vp09.02 10-bit decode failure' }).category,
+    'CODEC_UNSUPPORTED'
+  );
+  assert.equal(
+    classifyPlaybackError({ description: 'av01 decoder unavailable' }).category,
+    'CODEC_UNSUPPORTED'
+  );
+  assert.equal(shouldTriggerOneShotCodecFallback('CODEC_UNSUPPORTED', false), true);
+  assert.equal(shouldTriggerOneShotCodecFallback('CODEC_UNSUPPORTED', true), false);
+  assert.equal(shouldTriggerOneShotCodecFallback('STREAM_FORBIDDEN_403', false), false);
+  assert.equal(
+    isSameYouTubeVideoUrl(
+      'https://www.youtube.com/watch?v=abc123&t=10s',
+      'https://www.youtube.com/watch?v=abc123&t=95s'
+    ),
+    true
+  );
+  assert.equal(
+    isSameYouTubeVideoUrl(
+      'https://www.youtube.com/watch?v=abc123',
+      'https://www.youtube.com/watch?v=xyz789'
+    ),
+    false
+  );
+});
+

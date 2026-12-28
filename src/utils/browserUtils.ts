@@ -61,7 +61,17 @@ const STORAGE_DOWNLOADS_KEY = 'nexora.browser.downloads.v2';
 const STORAGE_PREFS_KEY = 'nexora.browser.prefs.v2';
 
 export const DEFAULT_DESKTOP_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export function buildLinuxDesktopUserAgent(rawUserAgent?: string): string {
+  const match = rawUserAgent ? /Chrome\/([0-9.]+)/.exec(rawUserAgent) : null;
+  const fullVersion = match?.[1];
+  const major = fullVersion ? Number(fullVersion.split('.')[0]) : 0;
+  if (fullVersion && Number.isFinite(major) && major >= 100) {
+    return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${fullVersion} Safari/537.36`;
+  }
+  return DEFAULT_DESKTOP_USER_AGENT;
+}
 
 export const DEFAULT_DESKTOP_VIEWPORT_WIDTH = 1280;
 export const MIN_DESKTOP_VIEWPORT_WIDTH = 1280;

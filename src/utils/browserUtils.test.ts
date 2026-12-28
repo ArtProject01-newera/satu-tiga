@@ -115,16 +115,16 @@ test('domain labels, favicons, and download byte formatting work cleanly', () =>
   assert.equal(formatDownloadBytes(1048576 * 5.5), '5.5 MB');
 });
 
-test('desktop mode defaults use Chrome Windows 11 UA and >=1280px viewport width', () => {
+test('desktop mode defaults use Chrome Linux x86_64 UA and >=1280px viewport width', () => {
   assert.equal(DEFAULT_BROWSER_PREFS.desktopMode, true);
   assert.equal(DEFAULT_BROWSER_PREFS.forceDesktopUserAgent, true);
   assert.equal(DEFAULT_BROWSER_PREFS.desktopViewportWidth, 1280);
   assert.equal(DEFAULT_BROWSER_PREFS.defaultZoomPercent, 100);
   assert.equal(DEFAULT_DESKTOP_VIEWPORT_WIDTH, 1280);
 
-  assert.ok(DEFAULT_DESKTOP_USER_AGENT.includes('Windows NT 10.0; Win64; x64'));
+  assert.ok(DEFAULT_DESKTOP_USER_AGENT.includes('X11; Linux x86_64'));
   assert.ok(DEFAULT_DESKTOP_USER_AGENT.includes('Chrome/131.0.0.0'));
-  assert.ok(!/Android|Mobile/i.test(DEFAULT_DESKTOP_USER_AGENT));
+  assert.ok(!/Android|Mobile|Windows NT/i.test(DEFAULT_DESKTOP_USER_AGENT));
 
   assert.equal(clampDesktopViewportWidth(360), 1280);
   assert.equal(clampDesktopViewportWidth(1440), 1440);

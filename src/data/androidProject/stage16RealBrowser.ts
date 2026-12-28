@@ -112,7 +112,13 @@ class NexoraBrowserEngine(
         var lastViewportWidthPx: Int = 0,
         var requestedUrl: String = "",
         var currentUrl: String = "",
+        var lastSyncedSpaUrl: String = "",
         var hasLoadedInitialUrl: Boolean = false,
+        var isMediaPlaying: Boolean = false,
+        var lastPlaybackPositionSec: Int = 0,
+        var codecFallbackAttempted: Boolean = false,
+        var codecFallbackMode: String = "native",
+        var stream403Count: Int = 0,
         var recoveryAttempts: Int = 0,
     )
 
@@ -135,13 +141,13 @@ class NexoraBrowserEngine(
     }
 
     private val effectiveDesktopUserAgent: String by lazy {
-        // Use Chrome Windows 11 desktop User-Agent (never Android/Mobile UA in Desktop Mode).
+        // Use Linux x86_64 desktop identity matching Android's Linux kernel and actual Chromium version.
         val chromeFullVersion = Regex("Chrome/([0-9.]+)").find(rawSystemUserAgent)?.groupValues?.getOrNull(1)
         val major = chromeFullVersion?.substringBefore(".")?.toIntOrNull() ?: 0
-        if (major >= 131 && chromeFullVersion != null) {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/\${chromeFullVersion} Safari/537.36"
+        if (major >= 100 && chromeFullVersion != null) {
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/\${chromeFullVersion} Safari/537.36"
         } else {
-            DESKTOP_CHROME_WIN11_UA
+            DESKTOP_CHROME_LINUX_UA
         }
     }
 
@@ -157,8 +163,8 @@ class NexoraBrowserEngine(
         mapOf(
             "Sec-CH-UA" to "\\"Chromium\\";v=\\"\$desktopChromeMajorVersion\\", \\"Google Chrome\\";v=\\"\$desktopChromeMajorVersion\\", \\"Not?A_Brand\\";v=\\"99\\"",
             "Sec-CH-UA-Mobile" to "?0",
-            "Sec-CH-UA-Platform" to "\\"Windows\\"",
-            "Sec-CH-UA-Platform-Version" to "\\"15.0.0\\"",
+            "Sec-CH-UA-Platform" to "\\"Linux\\"",
+            "Sec-CH-UA-Platform-Version" to "\\"6.1.0\\"",
             "Sec-CH-UA-Model" to "\\"\\"",
         )
     }
@@ -275,24 +281,28 @@ class NexoraBrowserEngine(
             }
 
             applyDesktopViewportSettings(session, targetW)
+            applyRendererPriority(session, important = true)
             showOnlyTab(session)
             browserContainer.visibility = View.VISIBLE
 
-            // Only trigger loadUrl from syncViewport when this tab has never loaded its initial URL.
-            // Subsequent navigations happen explicitly via navigate() to avoid redirect reload loops.
+            // Protect active video sessions: syncViewport is strictly for layout geometry.
+            // Manual URL navigations go through floatingWebNavigate() / navigate() so layout
+            // syncs, resizes, and fullscreen toggles NEVER reload an active video.
             val sanitized = sanitizeWebUrl(url)
             val effectiveUrl = sanitized?.let { rewriteUrlForDesktopMode(it, desktopMode) }
+            val mediaActive = isFullscreenVideoActive() || session.isMediaPlaying
             if (effectiveUrl != null && !session.hasLoadedInitialUrl) {
                 session.hasLoadedInitialUrl = true
                 session.requestedUrl = effectiveUrl
                 session.currentUrl = effectiveUrl
+                session.lastSyncedSpaUrl = effectiveUrl
                 loadWithDesktopAwareHeaders(session, effectiveUrl)
-            } else if ((uaChanged || modeChanged) && session.currentUrl.isNotEmpty()) {
+            } else if ((uaChanged || modeChanged) && session.currentUrl.isNotEmpty() && !mediaActive) {
                 val rewritten = rewriteUrlForDesktopMode(session.currentUrl, desktopMode)
                 session.requestedUrl = rewritten
                 session.currentUrl = rewritten
                 loadWithDesktopAwareHeaders(session, rewritten)
-            } else if (desktopMode && session.hasLoadedInitialUrl && session.lastViewportWidthPx != targetW) {
+            } else if (desktopMode && session.hasLoadedInitialUrl && session.lastViewportWidthPx != targetW && !mediaActive) {
                 session.lastViewportWidthPx = targetW
                 injectDesktopViewportScript(session, dispatchResize = true)
             }
@@ -300,19 +310,59 @@ class NexoraBrowserEngine(
         return true
     }
 
-    fun navigate(tabId: String, rawUrl: String): Boolean {
+    /**
+     * Explicit manual navigation entry point separated from automatic viewport layout syncs.
+     * Prevents layout changes, window drags, or fullscreen toggles from reloading active video.
+     */
+    fun floatingWebNavigate(tabId: String, rawUrl: String): Boolean {
         val sanitized = sanitizeWebUrl(rawUrl) ?: return false
         mainHandler.post {
             val session = getOrCreateTab(tabId, desktopMode = defaultDesktopMode, zoomPercent = defaultZoomPercent)
             val effectiveUrl = rewriteUrlForDesktopMode(sanitized, session.desktopMode)
+            val videoChanged = !isSameVideoUrl(session.currentUrl, effectiveUrl)
+            if (videoChanged) {
+                session.codecFallbackAttempted = false
+                session.codecFallbackMode = "native"
+                session.stream403Count = 0
+                session.recoveryAttempts = 0
+                session.lastPlaybackPositionSec = 0
+            }
             applyUserAgent(session)
             applyDesktopViewportSettings(session)
+            applyRendererPriority(session, important = true)
             session.hasLoadedInitialUrl = true
             session.requestedUrl = effectiveUrl
             session.currentUrl = effectiveUrl
+            session.lastSyncedSpaUrl = effectiveUrl
             loadWithDesktopAwareHeaders(session, effectiveUrl)
         }
         return true
+    }
+
+    fun navigate(tabId: String, rawUrl: String): Boolean = floatingWebNavigate(tabId, rawUrl)
+
+    fun openInChrome(rawUrl: String): Boolean {
+        val validUrl = sanitizeWebUrl(rawUrl) ?: return false
+        return runCatching {
+            val chromeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(validUrl)).apply {
+                setPackage("com.android.chrome")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (chromeIntent.resolveActivity(activity.packageManager) != null) {
+                activity.startActivity(chromeIntent)
+                true
+            } else {
+                val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(validUrl)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (fallback.resolveActivity(activity.packageManager) != null) {
+                    activity.startActivity(fallback)
+                    true
+                } else {
+                    false
+                }
+            }
+        }.getOrDefault(false)
     }
 
     fun goBack(tabId: String): Boolean {
@@ -743,6 +793,29 @@ class NexoraBrowserEngine(
     private fun shouldUseDesktopUa(session: TabSession): Boolean =
         session.desktopMode || session.forceDesktopUserAgent
 
+    private fun applyRendererPriority(session: TabSession, important: Boolean) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            runCatching {
+                val policy = if (important || session.isMediaPlaying || isFullscreenVideoActive()) {
+                    WebView.RENDERER_PRIORITY_IMPORTANT
+                } else {
+                    WebView.RENDERER_PRIORITY_BOUND
+                }
+                session.webView.setRendererPriorityPolicy(policy, false)
+            }
+        }
+    }
+
+    private fun isSameVideoUrl(a: String, b: String): Boolean {
+        if (a == b) return true
+        val ua = runCatching { Uri.parse(a) }.getOrNull() ?: return false
+        val ub = runCatching { Uri.parse(b) }.getOrNull() ?: return false
+        if (!compatManager.isYouTubeCompatOrigin(a) || !compatManager.isYouTubeCompatOrigin(b)) return false
+        return ua.path == ub.path &&
+            ua.getQueryParameter("v") == ub.getQueryParameter("v") &&
+            ua.getQueryParameter("list") == ub.getQueryParameter("list")
+    }
+
     private fun applyUserAgent(session: TabSession) {
         val useDesktop = shouldUseDesktopUa(session)
         session.webView.settings.userAgentString = if (useDesktop) {
@@ -755,8 +828,8 @@ class NexoraBrowserEngine(
                 val metadata: UserAgentMetadata = if (useDesktop) {
                     UserAgentMetadata.Builder()
                         .setMobile(false)
-                        .setPlatform("Windows")
-                        .setPlatformVersion("15.0.0")
+                        .setPlatform("Linux")
+                        .setPlatformVersion("6.1.0")
                         .setArchitecture("x86")
                         .setBitness(64)
                         .setModel("")
@@ -779,6 +852,8 @@ class NexoraBrowserEngine(
         settings.loadWithOverviewMode = true
         settings.layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
         if (session.desktopMode) {
+            // Never alter initialScale while video playback or fullscreen is active.
+            if (session.isMediaPlaying || isFullscreenVideoActive()) return
             val viewW = containerWidthPx
                 .takeIf { it > 0 }
                 ?: session.webView.width.takeIf { it > 0 }
@@ -791,7 +866,7 @@ class NexoraBrowserEngine(
                 session.lastAppliedInitialScale = finalScale
                 session.webView.setInitialScale(finalScale)
             }
-        } else if (session.lastAppliedInitialScale != 0) {
+        } else if (session.lastAppliedInitialScale != 0 && !session.isMediaPlaying && !isFullscreenVideoActive()) {
             session.lastAppliedInitialScale = 0
             session.webView.setInitialScale(0)
         }
@@ -815,8 +890,11 @@ class NexoraBrowserEngine(
         val useDesktopUa = shouldUseDesktopUa(session)
         val majorVer = desktopChromeMajorVersion
         val fullVer = desktopChromeFullVersion
-        val emitResizeJs = if (dispatchResize) "window.dispatchEvent(new Event('resize'));" else ""
+        val preferCompatCodec = session.codecFallbackMode == "h264_vp9_8bit"
+        val allowResize = dispatchResize && !session.isMediaPlaying && !isFullscreenVideoActive()
+        val emitResizeJs = if (allowResize) "window.dispatchEvent(new Event('resize'));" else ""
 
+        // Keep YouTube player 100% native: ZERO hooks on MediaSource or MSE APIs.
         val js = """
             (function() {
               try {
@@ -855,7 +933,7 @@ class NexoraBrowserEngine(
                 if ($useDesktopUa && !window.__nexoraDesktopUaPatched) {
                   window.__nexoraDesktopUaPatched = true;
                   try {
-                    Object.defineProperty(navigator, 'platform', { get: function() { return 'Win32'; }, configurable: true });
+                    Object.defineProperty(navigator, 'platform', { get: function() { return 'Linux x86_64'; }, configurable: true });
                   } catch (_) {}
                   try {
                     if (navigator.userAgentData) {
@@ -869,7 +947,7 @@ class NexoraBrowserEngine(
                           return {
                             brands: brands,
                             mobile: false,
-                            platform: 'Windows',
+                            platform: 'Linux',
                             getHighEntropyValues: function() {
                               return Promise.resolve({
                                 architecture: 'x86',
@@ -878,14 +956,14 @@ class NexoraBrowserEngine(
                                 fullVersionList: brands.map(function(b){ return { brand: b.brand, version: '$fullVer' }; }),
                                 mobile: false,
                                 model: '',
-                                platform: 'Windows',
-                                platformVersion: '15.0.0',
+                                platform: 'Linux',
+                                platformVersion: '6.1.0',
                                 uaFullVersion: '$fullVer',
                                 wow64: false
                               });
                             },
                             toJSON: function() {
-                              return { brands: brands, mobile: false, platform: 'Windows' };
+                              return { brands: brands, mobile: false, platform: 'Linux' };
                             }
                           };
                         },
@@ -894,11 +972,167 @@ class NexoraBrowserEngine(
                     }
                   } catch (_) {}
                 }
+                window.__nexoraCompatCodecMode = $preferCompatCodec ? 'h264_vp9_8bit' : 'native';
+                if (!window.__nexoraYtMonitorAttached) {
+                  window.__nexoraYtMonitorAttached = true;
+                  var lastReportedUrl = '';
+                  var lastReportedSec = -1;
+                  function emitMedia(payload) {
+                    try {
+                      console.info('__NEXORA_MEDIA__:' + JSON.stringify(payload));
+                    } catch (_) {}
+                  }
+                  function reportSpaUrl() {
+                    var href = String(location.href || '');
+                    if (href && href !== lastReportedUrl) {
+                      lastReportedUrl = href;
+                      emitMedia({ kind: 'spaUrl', url: href });
+                    }
+                  }
+                  function bindVideo(v) {
+                    if (!v || v.__nexoraBound) return;
+                    v.__nexoraBound = true;
+                    v.addEventListener('playing', function() {
+                      emitMedia({ kind: 'state', playing: true, time: Math.floor(v.currentTime || 0), url: String(location.href || '') });
+                    }, { passive: true });
+                    v.addEventListener('pause', function() {
+                      emitMedia({ kind: 'state', playing: false, time: Math.floor(v.currentTime || 0), url: String(location.href || '') });
+                    }, { passive: true });
+                    v.addEventListener('ended', function() {
+                      emitMedia({ kind: 'state', playing: false, time: Math.floor(v.currentTime || 0), url: String(location.href || '') });
+                    }, { passive: true });
+                    v.addEventListener('timeupdate', function() {
+                      var t = Math.floor(v.currentTime || 0);
+                      if (Math.abs(t - lastReportedSec) >= 5) {
+                        lastReportedSec = t;
+                        emitMedia({ kind: 'time', playing: !v.paused && !v.ended, time: t, url: String(location.href || '') });
+                      }
+                    }, { passive: true });
+                    v.addEventListener('error', function() {
+                      var err = v.error;
+                      var code = err ? err.code : 0;
+                      var msg = err && err.message ? String(err.message) : '';
+                      emitMedia({ kind: 'videoError', code: code, message: msg, time: Math.floor(v.currentTime || 0), url: String(location.href || '') });
+                    }, { passive: true });
+                  }
+                  document.querySelectorAll('video').forEach(bindVideo);
+                  var mo = new MutationObserver(function() {
+                    document.querySelectorAll('video').forEach(bindVideo);
+                    reportSpaUrl();
+                  });
+                  if (document.documentElement) {
+                    mo.observe(document.documentElement, { childList: true, subtree: true });
+                  }
+                  window.addEventListener('yt-navigate-finish', reportSpaUrl, { passive: true });
+                  window.addEventListener('popstate', reportSpaUrl, { passive: true });
+                  reportSpaUrl();
+                }
                 $emitResizeJs
               } catch (_) {}
             })();
         """.trimIndent()
         runCatching { session.webView.evaluateJavascript(js, null) }
+    }
+
+    private fun handleConsoleMediaMessage(session: TabSession, message: String): Boolean {
+        val prefix = "__NEXORA_MEDIA__:"
+        if (!message.startsWith(prefix)) return false
+        val jsonStr = message.removePrefix(prefix)
+        runCatching {
+            val obj = JSONObject(jsonStr)
+            val kind = obj.optString("kind")
+            val reportedUrl = obj.optString("url")
+            if (reportedUrl.isNotBlank() && isAllowedWebUrl(reportedUrl) && reportedUrl != session.lastSyncedSpaUrl) {
+                session.lastSyncedSpaUrl = reportedUrl
+                session.currentUrl = reportedUrl
+                emitEvent(
+                    JSONObject()
+                        .put("type", "urlChanged")
+                        .put("tabId", session.id)
+                        .put("url", reportedUrl)
+                        .put("canGoBack", session.webView.canGoBack())
+                        .put("canGoForward", session.webView.canGoForward())
+                )
+            }
+            when (kind) {
+                "state", "time" -> {
+                    val playing = obj.optBoolean("playing", session.isMediaPlaying)
+                    val sec = obj.optInt("time", session.lastPlaybackPositionSec).coerceAtLeast(0)
+                    session.isMediaPlaying = playing
+                    if (sec > 0) session.lastPlaybackPositionSec = sec
+                    applyRendererPriority(session, important = playing || session.id == activeTabId)
+                    if (kind == "state") {
+                        emitEvent(
+                            JSONObject()
+                                .put("type", "mediaPlaybackChanged")
+                                .put("tabId", session.id)
+                                .put("playing", playing)
+                                .put("positionSec", session.lastPlaybackPositionSec)
+                        )
+                    }
+                }
+                "videoError" -> {
+                    val code = obj.optInt("code", 0)
+                    val errMsg = obj.optString("message")
+                    val sec = obj.optInt("time", session.lastPlaybackPositionSec).coerceAtLeast(0)
+                    if (sec > 0) session.lastPlaybackPositionSec = sec
+                    session.isMediaPlaying = false
+                    val isCodecOrDecode = code == 3 || code == 4 ||
+                        errMsg.contains("decode", ignoreCase = true) ||
+                        errMsg.contains("codec", ignoreCase = true) ||
+                        errMsg.contains("av01", ignoreCase = true) ||
+                        errMsg.contains("vp09", ignoreCase = true)
+                    val failingUrl = reportedUrl.takeIf { isAllowedWebUrl(it) } ?: session.currentUrl
+                    if (isCodecOrDecode && !session.codecFallbackAttempted && isAllowedWebUrl(failingUrl)) {
+                        session.codecFallbackAttempted = true
+                        session.codecFallbackMode = "h264_vp9_8bit"
+                        val resumeUrl = compatManager.appendTimestampIfYouTubeWatch(failingUrl, session.lastPlaybackPositionSec)
+                        emitEvent(
+                            JSONObject()
+                                .put("type", "codecFallbackAttempt")
+                                .put("tabId", session.id)
+                                .put("mode", "h264_vp9_8bit")
+                                .put("positionSec", session.lastPlaybackPositionSec)
+                                .put("url", resumeUrl)
+                        )
+                        session.currentUrl = resumeUrl
+                        session.requestedUrl = resumeUrl
+                        loadWithDesktopAwareHeaders(session, resumeUrl)
+                    } else if (session.stream403Count > 0) {
+                        val info = compatManager.classifyError(403, "HTTP 403 Forbidden stream error", false, false)
+                        lastPlaybackError = info.userMessage
+                        lastPlaybackErrorCategory = info.category
+                        emitEvent(
+                            JSONObject()
+                                .put("type", "loadError")
+                                .put("tabId", session.id)
+                                .put("errorCode", 403)
+                                .put("errorCategory", info.category)
+                                .put("description", info.userMessage)
+                                .put("suggestion", info.suggestion)
+                                .put("failingUrl", compatManager.appendTimestampIfYouTubeWatch(failingUrl, session.lastPlaybackPositionSec))
+                                .put("openInChromeSuggested", true)
+                        )
+                    } else {
+                        val info = compatManager.classifyError(code, "MEDIA_ERR_DECODE $errMsg", false, false)
+                        lastPlaybackError = info.userMessage
+                        lastPlaybackErrorCategory = info.category
+                        emitEvent(
+                            JSONObject()
+                                .put("type", "loadError")
+                                .put("tabId", session.id)
+                                .put("errorCode", code)
+                                .put("errorCategory", info.category)
+                                .put("description", info.userMessage)
+                                .put("suggestion", info.suggestion)
+                                .put("failingUrl", compatManager.appendTimestampIfYouTubeWatch(failingUrl, session.lastPlaybackPositionSec))
+                                .put("openInChromeSuggested", true)
+                        )
+                    }
+                }
+            }
+        }
+        return true
     }
 
     private fun applyZoom(session: TabSession, zoomPercent: Int) {
@@ -1243,6 +1477,15 @@ class NexoraBrowserEngine(
             }
 
             webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(consoleMessage: android.webkit.ConsoleMessage?): Boolean {
+                    val msg = consoleMessage?.message().orEmpty()
+                    val session = tabs[tabId]
+                    if (session != null && msg.startsWith("__NEXORA_MEDIA__:")) {
+                        return handleConsoleMediaMessage(session, msg)
+                    }
+                    return super.onConsoleMessage(consoleMessage)
+                }
+
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     emitEvent(
                         JSONObject()
@@ -1391,7 +1634,11 @@ class NexoraBrowserEngine(
                     super.doUpdateVisitedHistory(view, url, isReload)
                     val safeUrl = url.orEmpty()
                     if (!isAllowedWebUrl(safeUrl)) return
-                    tabs[tabId]?.currentUrl = safeUrl
+                    tabs[tabId]?.let { session ->
+                        if (safeUrl == session.lastSyncedSpaUrl && !isReload) return
+                        session.lastSyncedSpaUrl = safeUrl
+                        session.currentUrl = safeUrl
+                    }
                     emitEvent(
                         JSONObject()
                             .put("type", "urlChanged")
@@ -1461,18 +1708,46 @@ class NexoraBrowserEngine(
                     errorResponse: WebResourceResponse
                 ) {
                     super.onReceivedHttpError(view, request, errorResponse)
+                    val failUrl = request.url?.toString().orEmpty()
+                    val statusCode = errorResponse.statusCode
+                    val isVideoStream403 = statusCode == 403 && (
+                        request.isForMainFrame ||
+                        failUrl.contains("googlevideo.com", ignoreCase = true) ||
+                        failUrl.contains("videoplayback", ignoreCase = true)
+                    )
+                    if (isVideoStream403) {
+                        tabs[tabId]?.let { session ->
+                            session.stream403Count += 1
+                            if (request.isForMainFrame) {
+                                val info = compatManager.classifyError(403, "HTTP 403 Forbidden stream", false, false)
+                                lastPlaybackError = info.userMessage
+                                lastPlaybackErrorCategory = info.category
+                                emitEvent(
+                                    JSONObject()
+                                        .put("type", "loadError")
+                                        .put("tabId", tabId)
+                                        .put("errorCode", 403)
+                                        .put("errorCategory", info.category)
+                                        .put("description", info.userMessage)
+                                        .put("suggestion", info.suggestion)
+                                        .put("failingUrl", compatManager.appendTimestampIfYouTubeWatch(session.currentUrl.ifBlank { failUrl }, session.lastPlaybackPositionSec))
+                                        .put("openInChromeSuggested", true)
+                                )
+                            }
+                        }
+                        return
+                    }
                     if (!request.isForMainFrame) return
-                    if (errorResponse.statusCode >= 500) {
-                        val failUrl = request.url?.toString().orEmpty()
-                        val msg = "Server mengembalikan HTTP \${errorResponse.statusCode}"
-                        val info = compatManager.classifyError(errorResponse.statusCode, msg, false, false)
+                    if (statusCode >= 500) {
+                        val msg = "Server mengembalikan HTTP \$statusCode"
+                        val info = compatManager.classifyError(statusCode, msg, false, false)
                         lastPlaybackError = info.userMessage
                         lastPlaybackErrorCategory = info.category
                         emitEvent(
                             JSONObject()
                                 .put("type", "loadError")
                                 .put("tabId", tabId)
-                                .put("errorCode", errorResponse.statusCode)
+                                .put("errorCode", statusCode)
                                 .put("errorCategory", info.category)
                                 .put("description", info.userMessage)
                                 .put("suggestion", info.suggestion)
@@ -1565,8 +1840,8 @@ class NexoraBrowserEngine(
         const val DEFAULT_DESKTOP_VIEWPORT_WIDTH = 1280
         const val MIN_DESKTOP_VIEWPORT_WIDTH = 1280
         const val MAX_DESKTOP_VIEWPORT_WIDTH = 2560
-        const val DESKTOP_CHROME_WIN11_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        const val DESKTOP_CHROME_LINUX_UA =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val FALLBACK_MOBILE_UA =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
@@ -1691,6 +1966,7 @@ class YouTubeCompatibilityManager(private val activity: Activity) {
         if (attemptCount >= MAX_RETRIES) return false
         return category != "SSL_ERROR" &&
             category != "CODEC_UNSUPPORTED" &&
+            category != "STREAM_FORBIDDEN_403" &&
             category != "WEBVIEW_OUTDATED"
     }
 
@@ -1749,6 +2025,27 @@ class YouTubeCompatibilityManager(private val activity: Activity) {
                 category = "TIMEOUT",
                 userMessage = "Waktu tunggu koneksi habis saat memuat video.",
                 suggestion = "Pemulihan otomatis akan mencoba ulang dengan backoff.",
+            )
+        }
+        if (errorCode == 403 || desc.contains("403") || desc.contains("forbidden")) {
+            return ErrorInfo(
+                category = "STREAM_FORBIDDEN_403",
+                userMessage = "Stream video ditolak server (HTTP 403) atau token stream habis.",
+                suggestion = "Coba muat ulang dari detik terakhir atau buka di Chrome.",
+            )
+        }
+        if (
+            desc.contains("codec") ||
+            desc.contains("decode") ||
+            desc.contains("media_err_decode") ||
+            desc.contains("av01") ||
+            desc.contains("vp09.02") ||
+            desc.contains("10-bit")
+        ) {
+            return ErrorInfo(
+                category = "CODEC_UNSUPPORTED",
+                userMessage = "Format atau codec video (AV1/VP9 10-bit) gagal didekode.",
+                suggestion = "Mencoba fallback H.264/VP9 8-bit satu kali dari detik terakhir, atau buka di Chrome.",
             )
         }
         if (errorCode in 500..599) {

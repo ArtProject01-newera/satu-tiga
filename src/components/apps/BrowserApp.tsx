@@ -89,6 +89,7 @@ interface BrowserTabError {
   description: string;
   failingUrl: string;
   isSslError?: boolean;
+  openInChromeSuggested?: boolean;
 }
 
 interface BrowserTab {
@@ -119,7 +120,9 @@ interface NativeBrowserEventDetail {
     | 'downloadsChanged'
     | 'fullscreenChanged'
     | 'diagnosticsUpdated'
-    | 'recoveryAttempt';
+    | 'recoveryAttempt'
+    | 'codecFallbackAttempt'
+    | 'mediaPlaybackChanged';
   tabId?: string;
   fromTabId?: string;
   url?: string;
@@ -133,9 +136,13 @@ interface NativeBrowserEventDetail {
   category?: string;
   suggestion?: string;
   isSslError?: boolean;
+  openInChromeSuggested?: boolean;
   fullscreen?: boolean;
   attempt?: number;
   maxAttempts?: number;
+  positionSec?: number;
+  playing?: boolean;
+  mode?: string;
   report?: BrowserDiagnosticsReport;
   description?: string;
   failingUrl?: string;
@@ -398,7 +405,10 @@ export function BrowserApp({
       if (resolved.kind === 'web') {
         recordHistory(nextUrl);
         if (isNativeSupported) {
-          window.NexoraAndroidBridge?.browserNavigate?.(targetTabId, nextUrl);
+          const navFn =
+            window.NexoraAndroidBridge?.floatingWebNavigate ??
+            window.NexoraAndroidBridge?.browserNavigate;
+          navFn?.(targetTabId, nextUrl);
         }
       } else if (isNativeSupported) {
         window.NexoraAndroidBridge?.browserHideAll?.();
@@ -448,6 +458,17 @@ export function BrowserApp({
         return;
       }
 
+      if (detail.type === 'codecFallbackAttempt') {
+        showNotice(
+          `Error decode/codec terdeteksi — mencoba fallback H.264/VP9 8-bit satu kali dari detik ${detail.positionSec ?? 0}...`
+        );
+        return;
+      }
+
+      if (detail.type === 'mediaPlaybackChanged') {
+        return;
+      }
+
       if (detail.type === 'newTabRequested' && detail.url) {
         const safeUrl = normalizeExternalUrl(detail.url);
         if (!safeUrl) return;
@@ -460,7 +481,10 @@ export function BrowserApp({
         setAddressInput(safeUrl);
         recordHistory(safeUrl);
         if (isNativeSupported) {
-          window.NexoraAndroidBridge?.browserNavigate?.(fresh.id, safeUrl);
+          const navFn =
+            window.NexoraAndroidBridge?.floatingWebNavigate ??
+            window.NexoraAndroidBridge?.browserNavigate;
+          navFn?.(fresh.id, safeUrl);
         }
         return;
       }
@@ -539,6 +563,10 @@ export function BrowserApp({
                   description: detail.suggestion ? `${errMsg} ${detail.suggestion}` : errMsg,
                   failingUrl: detail.failingUrl || tab.url,
                   isSslError: Boolean(detail.isSslError),
+                  openInChromeSuggested:
+                    Boolean(detail.openInChromeSuggested) ||
+                    detail.errorCategory === 'CODEC_UNSUPPORTED' ||
+                    detail.errorCategory === 'STREAM_FORBIDDEN_403',
                 },
               };
             }
@@ -680,7 +708,10 @@ export function BrowserApp({
     setAddressInput(tab.url === BROWSER_NEWTAB_URL ? '' : tab.url);
     setMenuOpen(false);
     if (isNativeSupported && !isInternalBrowserUrl(tab.url)) {
-      window.NexoraAndroidBridge?.browserNavigate?.(tab.id, tab.url);
+      const navFn =
+        window.NexoraAndroidBridge?.floatingWebNavigate ??
+        window.NexoraAndroidBridge?.browserNavigate;
+      navFn?.(tab.id, tab.url);
     }
   };
 
@@ -736,7 +767,10 @@ export function BrowserApp({
       )
     );
     if (isNativeSupported && !isInternalBrowserUrl(nextUrl)) {
-      window.NexoraAndroidBridge?.browserNavigate?.(activeTab.id, nextUrl);
+      const navFn =
+        window.NexoraAndroidBridge?.floatingWebNavigate ??
+        window.NexoraAndroidBridge?.browserNavigate;
+      navFn?.(activeTab.id, nextUrl);
     }
   };
 
@@ -763,7 +797,10 @@ export function BrowserApp({
       )
     );
     if (isNativeSupported && !isInternalBrowserUrl(nextUrl)) {
-      window.NexoraAndroidBridge?.browserNavigate?.(activeTab.id, nextUrl);
+      const navFn =
+        window.NexoraAndroidBridge?.floatingWebNavigate ??
+        window.NexoraAndroidBridge?.browserNavigate;
+      navFn?.(activeTab.id, nextUrl);
     }
   };
 
@@ -799,7 +836,10 @@ export function BrowserApp({
         )
       );
       if (isNativeSupported && !isInternalBrowserUrl(nextUrl)) {
-        window.NexoraAndroidBridge?.browserNavigate?.(activeTab.id, nextUrl);
+        const navFn =
+          window.NexoraAndroidBridge?.floatingWebNavigate ??
+          window.NexoraAndroidBridge?.browserNavigate;
+        navFn?.(activeTab.id, nextUrl);
       }
     };
     window.addEventListener('nexora:back-pressed', onHardwareBack);
@@ -910,11 +950,14 @@ export function BrowserApp({
     );
     window.NexoraAndroidBridge?.browserSetDesktopMode?.(activeTab.id, nextMode);
     if (rewrittenUrl !== activeTab.url && !isInternalBrowserUrl(rewrittenUrl)) {
-      window.NexoraAndroidBridge?.browserNavigate?.(activeTab.id, rewrittenUrl);
+      const navFn =
+        window.NexoraAndroidBridge?.floatingWebNavigate ??
+        window.NexoraAndroidBridge?.browserNavigate;
+      navFn?.(activeTab.id, rewrittenUrl);
     }
     showNotice(
       nextMode
-        ? `Mode Desktop aktif (${prefs.desktopViewportWidth}px · Chrome Windows 11).`
+        ? `Mode Desktop aktif (${prefs.desktopViewportWidth}px · Chrome Linux x86_64).`
         : 'Mode Mobile aktif.'
     );
   };
@@ -931,7 +974,7 @@ export function BrowserApp({
     }
     showNotice(
       nextForce
-        ? 'Force Desktop User Agent (Chrome Windows 11) aktif.'
+        ? 'Force Desktop User Agent (Chrome Linux x86_64) aktif.'
         : 'User Agent mengikuti mode tab aktif.'
     );
   };
@@ -2180,18 +2223,33 @@ export function BrowserApp({
                 <p className="text-[10px] text-slate-500">Kode Error: {activeTab.loadError.code}</p>
               )}
             </div>
-            <div className="flex items-center justify-center gap-2">
+            <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
                 onClick={handleReloadOrStop}
-                className="px-4 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-xs font-medium text-white transition"
+                className="px-4 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-xs font-medium text-white transition cursor-pointer"
               >
                 Coba Lagi
               </button>
+              {!sslError && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = activeTab.loadError?.failingUrl || activeTab.url;
+                    const opened = window.NexoraAndroidBridge?.browserOpenInChrome?.(target);
+                    if (!opened) {
+                      showNotice('Buka di Chrome tersedia pada perangkat Android yang memiliki aplikasi Chrome.');
+                    }
+                  }}
+                  className="px-4 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-xs font-medium text-amber-200 transition cursor-pointer"
+                >
+                  Buka di Chrome
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => navigateTab(BROWSER_NEWTAB_URL)}
-                className="px-4 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/10 text-xs text-slate-200 transition"
+                className="px-4 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/10 text-xs text-slate-200 transition cursor-pointer"
               >
                 Kembali ke New Tab
               </button>

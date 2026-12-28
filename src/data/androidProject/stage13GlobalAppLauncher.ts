@@ -328,6 +328,8 @@ class NexoraWebViewBridge(
     private val isNativeBrowserAvailable: () -> Boolean = { false },
     private val onBrowserSyncViewport: (String, String, Float, Float, Float, Float, Boolean, Boolean, Int, Boolean) -> Boolean = { _, _, _, _, _, _, _, _, _, _ -> false },
     private val onBrowserNavigate: (String, String) -> Boolean = { _, _ -> false },
+    private val onFloatingWebNavigate: (String, String) -> Boolean = { _, _ -> false },
+    private val onBrowserOpenInChrome: (String) -> Boolean = { false },
     private val onBrowserBack: (String) -> Boolean = { false },
     private val onBrowserForward: (String) -> Boolean = { false },
     private val onBrowserReload: (String) -> Boolean = { false },
@@ -812,6 +814,14 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun browserNavigate(tabId: String, url: String): Boolean =
         onBrowserNavigate(tabId, url)
+
+    @JavascriptInterface
+    fun floatingWebNavigate(tabId: String, url: String): Boolean =
+        onFloatingWebNavigate(tabId, url)
+
+    @JavascriptInterface
+    fun browserOpenInChrome(url: String): Boolean =
+        onBrowserOpenInChrome(url)
 
     @JavascriptInterface
     fun browserBack(tabId: String): Boolean =

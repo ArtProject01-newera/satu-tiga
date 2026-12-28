@@ -1849,23 +1849,33 @@ test('all Kotlin source files pass strict comment/string/delimiter lexer audit (
   }
 });
 
-test('NEXORA Browser forces Windows 11 Chrome desktop User-Agent, Client Hints, and >=1280px desktop viewport', async () => {
+test('NEXORA Browser forces Linux x86_64 Chrome desktop User-Agent, Client Hints, native MSE player, and >=1280px desktop viewport', async () => {
   const engine = findSourceFileByPath('app/src/main/java/com/nexora/desktop/browser/NexoraBrowserEngine.kt')!;
   assert.ok(
-    engine.content.includes('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'),
-    'NexoraBrowserEngine.kt must define Chrome Windows 11 desktop User-Agent'
+    engine.content.includes('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'),
+    'NexoraBrowserEngine.kt must define Chrome Linux x86_64 desktop User-Agent'
+  );
+  assert.ok(
+    !engine.content.includes('addSourceBuffer'),
+    'NexoraBrowserEngine.kt must NEVER hook MediaSource.prototype.addSourceBuffer'
   );
   for (const sym of [
     'UserAgentMetadata',
     'WebSettingsCompat.setUserAgentMetadata',
     'Sec-CH-UA-Mobile',
     'Sec-CH-UA-Platform',
+    'setPlatform("Linux")',
     'DEFAULT_DESKTOP_VIEWPORT_WIDTH = 1280',
     'useWideViewPort = true',
     'loadWithOverviewMode = true',
     'setInitialScale',
     'injectDesktopViewportScript',
     'rewriteUrlForDesktopMode',
+    'floatingWebNavigate',
+    'openInChrome',
+    'RENDERER_PRIORITY_IMPORTANT',
+    'setRendererPriorityPolicy',
+    'codecFallbackAttempt',
     'setForceDesktopUserAgent',
     'setDesktopViewportWidth',
     'setDefaultDesktopConfig',
@@ -1886,6 +1896,8 @@ test('NEXORA Browser forces Windows 11 Chrome desktop User-Agent, Client Hints, 
     'browserSetForceDesktopUserAgent',
     'browserSetDesktopViewportWidth',
     'browserSetDefaultDesktopConfig',
+    'floatingWebNavigate',
+    'browserOpenInChrome',
   ]) {
     assert.ok(bridge.content.includes(`fun ${fn}(`), `NexoraWebViewBridge.kt must expose ${fn}`);
   }

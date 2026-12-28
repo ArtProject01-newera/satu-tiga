@@ -125,6 +125,8 @@ export interface NexoraAndroidBridge {
     cookiesEnabled: boolean
   ) => boolean;
   browserNavigate?: (tabId: string, url: string) => boolean;
+  floatingWebNavigate?: (tabId: string, url: string) => boolean;
+  browserOpenInChrome?: (url: string) => boolean;
   browserBack?: (tabId: string) => boolean;
   browserForward?: (tabId: string) => boolean;
   browserReload?: (tabId: string) => boolean;
