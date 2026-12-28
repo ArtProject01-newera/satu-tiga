@@ -1,17 +1,23 @@
 name: Build NEXORA Runtime Components (ARM64 & ARMv7 Android Bionic)
 
-# Trigger otomatis saat ada tag rilis baru (mis. v0.2.0) atau dijalankan manual dari tab Actions.
+# Trigger otomatis saat ada tag rilis baru (v* atau runtime-armv7-v*) atau dijalankan manual dari tab Actions.
 on:
   push:
     tags:
       - "v*"
+      - "runtime-armv7-v*"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag rilis GitHub tujuan (contoh: v0.2.0-runtime). Kosongkan untuk memakai ref saat ini."
+        description: "Tag rilis GitHub ARM64 tujuan (contoh: v1.0.0-runtime). Kosongkan untuk memakai ref tag."
         required: false
         type: string
         default: ""
+      armv7_release_tag:
+        description: "Tag rilis GitHub khusus ARMv7 (contoh: runtime-armv7-v1.0.0). Kosongkan untuk default tag."
+        required: false
+        type: string
+        default: "runtime-armv7-v1.0.0"
       include_arm64:
         description: "Bangun komponen runtime ARM64 (Box64, Wine 64-bit, Mesa Turnip ARM64, DXVK)"
         required: false
@@ -23,10 +29,15 @@ on:
         type: boolean
         default: true
       publish_release:
-        description: "Publikasikan arsip & manifest ARM64 + ARMv7 ke GitHub Releases (selalu otomatis pada push tag v*)"
+        description: "Publikasikan arsip & manifest ke GitHub Releases (Published Release, draft=false)"
         required: false
         type: boolean
         default: true
+      mark_as_prerelease:
+        description: "Tandai rilis sebagai prerelease (false = Published Release stabil agar muncul di /releases/latest)"
+        required: false
+        type: boolean
+        default: false
       box64_ref:
         description: "Tag/branch sumber Box64 (ARM64)"
         required: false
@@ -81,7 +92,7 @@ jobs:
   # 1. BOX64 (ARM64 Android Bionic)
   build-box64:
     name: Build Box64 (ARM64 arm64-v8a)
-    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64 == true
+    if: (github.event_name == 'push' && !startsWith(github.ref_name, 'runtime-armv7-')) || (github.event_name == 'workflow_dispatch' && inputs.include_arm64 == true)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -263,7 +274,7 @@ jobs:
   # 2. WINE RUNTIME (ARM64 / ARM64EC Android Bionic)
   build-wine:
     name: Build Wine Runtime (ARM64 arm64-v8a)
-    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64 == true
+    if: (github.event_name == 'push' && !startsWith(github.ref_name, 'runtime-armv7-')) || (github.event_name == 'workflow_dispatch' && inputs.include_arm64 == true)
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -691,7 +702,7 @@ jobs:
   # 3. MESA / TURNIP VULKAN ICD DRIVER (ARM64 Android Bionic)
   build-mesa-turnip:
     name: Build Mesa/Turnip Driver (ARM64 arm64-v8a)
-    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64 == true
+    if: (github.event_name == 'push' && !startsWith(github.ref_name, 'runtime-armv7-')) || (github.event_name == 'workflow_dispatch' && inputs.include_arm64 == true)
     runs-on: ubuntu-latest
     timeout-minutes: 50
 
@@ -823,7 +834,7 @@ jobs:
   # 4. DXVK DLL BUNDLE (Direct3D -> Vulkan PE DLLs untuk prefix Wine)
   build-dxvk:
     name: Build DXVK DLL Bundle (x64 + x32 PE)
-    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64 == true
+    if: (github.event_name == 'push' && !startsWith(github.ref_name, 'runtime-armv7-')) || (github.event_name == 'workflow_dispatch' && inputs.include_arm64 == true)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -1054,7 +1065,7 @@ jobs:
   # 5. PACKAGE, VALIDATE & PUBLISH ARM64 MANIFEST (tanpa kontaminasi ARMv7)
   publish-release:
     name: Validate & Publish ARM64 Runtime Manifest
-    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64 == true
+    if: (github.event_name == 'push' && !startsWith(github.ref_name, 'runtime-armv7-')) || (github.event_name == 'workflow_dispatch' && inputs.include_arm64 == true)
     runs-on: ubuntu-latest
     needs:
       - build-box64
@@ -1230,7 +1241,7 @@ jobs:
           tag_name: ${{ steps.tag.outputs.value }}
           name: "NEXORA Runtime ${{ steps.tag.outputs.value }}"
           draft: false
-          prerelease: true
+          prerelease: ${{ inputs.mark_as_prerelease == true }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
@@ -2115,19 +2126,39 @@ jobs:
       contents: write
 
     steps:
-      - name: Resolve ARMv7 release tag
+      - name: Resolve ARMv7 release tag (consistent runtime-armv7-v* versioning)
         id: tag_armv7
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ARMV7_TAG: ${{ inputs.armv7_release_tag || '' }}
           INPUT_TAG: ${{ inputs.release_tag || '' }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-$REF_NAME}"
-          if [ -z "$TAG" ]; then
-            echo "ERROR: Tag rilis ARMv7 tidak ditemukan. Isi input release_tag atau dorong tag v*."
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_ARMV7_TAG" ]; then
+            TAG="$INPUT_ARMV7_TAG"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ] && [ -n "$REF_NAME" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="runtime-armv7-v1.0.0"
+          fi
+          case "$TAG" in
+            ""|main|master|HEAD|refs/*)
+              echo "ERROR: Tag rilis ARMv7 tidak valid ('$TAG'). Gunakan format konsisten seperti runtime-armv7-v1.0.0."
+              exit 1
+              ;;
+          esac
+          if ! echo "$TAG" | grep -qE '^(runtime-armv7-v|v)[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "ERROR: Format tag rilis ARMv7 ('$TAG') tidak sesuai semver (contoh: runtime-armv7-v1.0.0)."
             exit 1
           fi
+          echo "Resolved ARMv7 release tag: $TAG"
           echo "value=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Download Box86 ARMv7 artifact
@@ -2270,6 +2301,7 @@ jobs:
               "minSdk": 29,
               "repository": repo,
               "releaseTag": tag,
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{urllib.parse.quote(tag, safe='')}",
               "targetAbi": "armeabi-v7a",
               "publishedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "compatibilityRequirements": {
@@ -2306,14 +2338,39 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload ARMv7 archives & runtime-armv7.json to GitHub Releases
+      - name: Gate check before GitHub Release upload (refuse manifest without verified binaries)
+        if: github.event_name == 'push' || inputs.publish_release == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets-armv7
+          test -s runtime-armv7.json
+          test -s manifest-armv7.json
+          test -s SHA256SUMS.txt
+          cmp -s runtime-armv7.json manifest-armv7.json
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open("runtime-armv7.json", encoding="utf-8"))
+          comps = m.get("components") or []
+          assert len(comps) == 3, f"Expected 3 verified ARMv7 components, got {len(comps)}"
+          for c in comps:
+              fn = c.get("fileName", "")
+              url = c.get("downloadUrl", "")
+              sha = c.get("sha256", "")
+              assert fn and os.path.isfile(fn) and os.path.getsize(fn) > 0, f"Binary missing before publish: {fn}"
+              assert url.startswith("https://github.com/"), f"Non-GitHub HTTPS URL: {url}"
+              assert len(sha) == 64, f"Invalid SHA-256 length for {fn}"
+          print("PASS: Gate pra-publikasi ARMv7 lulus (seluruh 3 binary & manifest siap diunggah).")
+          PY
+
+      - name: Publish ARMv7 runtime release to GitHub Releases (Published, non-draft)
         if: github.event_name == 'push' || inputs.publish_release == true
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag_armv7.outputs.value }}
-          name: "NEXORA Runtime ${{ steps.tag_armv7.outputs.value }}"
+          name: "NEXORA ARMv7 Runtime ${{ steps.tag_armv7.outputs.value }}"
           draft: false
-          prerelease: true
+          prerelease: ${{ inputs.mark_as_prerelease == true }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
@@ -2321,6 +2378,116 @@ jobs:
             release-assets-armv7/runtime-armv7.json
             release-assets-armv7/manifest-armv7.json
             release-assets-armv7/SHA256SUMS.txt
+
+      - name: Verify published GitHub Release assets & generate ARMv7 Release Report
+        if: github.event_name == 'push' || inputs.publish_release == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_SLUG: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.tag_armv7.outputs.value }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.parse, urllib.request
+
+          repo = os.environ["REPO_SLUG"]
+          tag = os.environ["RELEASE_TAG"]
+          token = os.environ["GH_TOKEN"]
+          api_url = f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}"
+          req = urllib.request.Request(api_url, headers={
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "NEXORA-Runtime-CI/1.0",
+          })
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              rel = json.loads(resp.read().decode("utf-8"))
+
+          if rel.get("draft") is True:
+              raise SystemExit(f"ERROR: Release {tag} masih berstatus DRAFT (bukan Published Release)!")
+
+          asset_map = {a["name"]: a for a in rel.get("assets", [])}
+          manifest = json.load(open("release-assets-armv7/runtime-armv7.json", encoding="utf-8"))
+          expected_files = [c["fileName"] for c in manifest["components"]] + [
+              "runtime-armv7.json",
+              "manifest-armv7.json",
+              "SHA256SUMS.txt",
+          ]
+          missing = [name for name in expected_files if name not in asset_map or asset_map[name].get("size", 0) <= 0]
+          if missing:
+              raise SystemExit(f"ERROR: Aset ARMv7 hilang/kosong di GitHub Release {tag}: {missing}")
+
+          for c in manifest["components"]:
+              live_url = asset_map[c["fileName"]]["browser_download_url"]
+              if live_url != c["downloadUrl"]:
+                  raise SystemExit(f"ERROR: URL download mismatch untuk {c['fileName']}: manifest={c['downloadUrl']} vs release={live_url}")
+
+          report = {
+              "repository": repo,
+              "releaseTag": tag,
+              "releaseUrl": rel.get("html_url"),
+              "draft": bool(rel.get("draft")),
+              "prerelease": bool(rel.get("prerelease")),
+              "publishedAt": rel.get("published_at"),
+              "assets": [
+                  {
+                      "name": name,
+                      "sizeBytes": asset_map[name]["size"],
+                      "downloadUrl": asset_map[name]["browser_download_url"],
+                  }
+                  for name in expected_files
+              ],
+              "components": [
+                  {
+                      "id": c["id"],
+                      "version": c["version"],
+                      "required": c.get("required", True),
+                      "onlyWhenNeeded": c.get("onlyWhenNeeded", False),
+                      "sha256": c["sha256"],
+                      "fileName": c["fileName"],
+                      "fileSizeBytes": c["fileSizeBytes"],
+                  }
+                  for c in manifest["components"]
+              ],
+              "verificationStatus": "PUBLISHED_VERIFIED",
+          }
+          with open("release-assets-armv7/runtime-armv7-release-report.json", "w", encoding="utf-8") as f:
+              json.dump(report, f, indent=2)
+              f.write("\n")
+
+          md_lines = [
+              "### NEXORA ARMv7 Published Runtime Release Report",
+              "",
+              f"- **Release Tag:** {tag}",
+              f"- **Release URL:** {report['releaseUrl']}",
+              f"- **Status:** Published Release (draft={report['draft']}, prerelease={report['prerelease']})",
+              "- **Catatan Jujur:** Build CI & checksum terverifikasi; status Runtime Ready pada aplikasi tetap hanya aktif setelah perangkat Android ARMv7 menyelesaikan unduhan, verifikasi SHA-256, ekstraksi, cek dependensi, dan uji runtime.",
+              "",
+              "| Komponen | File | Ukuran (byte) | SHA-256 | Wajib |",
+              "| --- | --- | ---: | --- | --- |",
+          ]
+          for c in report["components"]:
+              wajib = "Opsional (x86/Adreno)" if c["onlyWhenNeeded"] else "Wajib"
+              md_lines.append(f"| {c['id']} | {c['fileName']} | {c['fileSizeBytes']} | {c['sha256'][:16]}... | {wajib} |")
+          md_text = "\n".join(md_lines) + "\n"
+          with open("release-assets-armv7/runtime-armv7-release-report.md", "w", encoding="utf-8") as f:
+              f.write(md_text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
+              sf.write("\n" + md_text)
+          print(md_text)
+          PY
+
+      - name: Upload ARMv7 Release verification report artifact
+        if: github.event_name == 'push' || inputs.publish_release == true
+        uses: actions/upload-artifact@v6
+        with:
+          name: runtime-armv7-release-report
+          path: |
+            release-assets-armv7/runtime-armv7-release-report.json
+            release-assets-armv7/runtime-armv7-release-report.md
+          if-no-files-found: error
+          retention-days: 30
 
   # 10. RINGKASAN STATUS BUILD (JUJUR, TANPA MENYEMBUNYIKAN KEGAGALAN)
   runtime-build-summary:
@@ -2366,7 +2533,7 @@ jobs:
           check_job "build-box86-armv7 (ARMv7 armeabi-v7a)" "${{ needs.build-box86-armv7.result }}" "runtime-box86-armv7 / box86-armv7-diagnostics"
           check_job "build-wine32-armv7 (ARMv7 armeabi-v7a)" "${{ needs.build-wine32-armv7.result }}" "runtime-wine32-armv7 / wine32-armv7-diagnostics"
           check_job "build-mesa-turnip-armv7 (ARMv7 armeabi-v7a)" "${{ needs.build-mesa-turnip-armv7.result }}" "runtime-turnip-armv7 / mesa-turnip-armv7-diagnostics"
-          check_job "publish-armv7-manifest (ARMv7)" "${{ needs.publish-armv7-manifest.result }}" "runtime-armv7-bundle (manifest-armv7.json)"
+          check_job "publish-armv7-manifest (ARMv7)" "${{ needs.publish-armv7-manifest.result }}" "runtime-armv7-bundle / runtime-armv7-release-report (runtime-armv7.json, manifest-armv7.json)"
           cat "$GITHUB_STEP_SUMMARY"
           if [ -n "$SUMMARY_FAILED" ]; then
             echo ""

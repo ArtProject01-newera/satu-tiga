@@ -1,7 +1,7 @@
 import { isValidSha256Hex, normalizeSha256 } from './cryptoAndApk.ts';
 
 export const DEFAULT_GITHUB_MANIFEST_REPO = 'ArtProject01-newera/satu-tiga';
-export const DEFAULT_GITHUB_RELEASES_API_URL = `https://api.github.com/repos/${DEFAULT_GITHUB_MANIFEST_REPO}/releases?per_page=20`;
+export const DEFAULT_GITHUB_RELEASES_API_URL = `https://api.github.com/repos/${DEFAULT_GITHUB_MANIFEST_REPO}/releases?per_page=100`;
 export const DEFAULT_GITHUB_MANIFEST_URL = DEFAULT_GITHUB_RELEASES_API_URL;
 export const MANIFEST_URL_STORAGE_KEY = 'nexora.runtime.manifest.url.v1';
 
@@ -53,6 +53,7 @@ export interface GitHubReleaseManifest {
   releaseTag: string | null;
   publishedAt: string | null;
   prerelease?: boolean;
+  releaseUrl?: string | null;
   minAndroidApi?: number | null;
   manifestFile?: string | null;
   sourceUrl: string;
@@ -107,10 +108,12 @@ export function loadSavedManifestUrl(): string {
   if (typeof localStorage === 'undefined') return RUNTIME_MANIFEST_CONFIG.releasesApiUrl;
   try {
     const saved = localStorage.getItem(RUNTIME_MANIFEST_CONFIG.storageKey)?.trim();
+    const legacyPerPage20 = `https://api.github.com/repos/${DEFAULT_GITHUB_MANIFEST_REPO}/releases?per_page=20`;
     if (
       !saved ||
       saved === LEGACY_SATU_DUA_API_URL ||
-      saved === LEGACY_PINNED_V010_MANIFEST_URL
+      saved === LEGACY_PINNED_V010_MANIFEST_URL ||
+      saved === legacyPerPage20
     ) {
       return RUNTIME_MANIFEST_CONFIG.releasesApiUrl;
     }
@@ -398,25 +401,74 @@ function getPreferredManifestAssetNames(targetAbi?: 'arm64-v8a' | 'armeabi-v7a')
   return [RUNTIME_MANIFEST_CONFIG.manifestAssetName];
 }
 
-function findManifestAssetInRelease(
+export interface ReleaseAssetMatch {
+  assetUrl: string;
+  tagName: string | null;
+  releaseUrl: string | null;
+  prerelease: boolean;
+  assetsByLowerName: Map<string, string>;
+  hasArchiveAssets: boolean;
+}
+
+/**
+ * Checks that every component binary listed in a manifest exists among the actual GitHub Release assets
+ * with a valid HTTPS download URL. Returns any missing archive filenames.
+ */
+export function validateReleaseAssetCompleteness(
+  releaseAssets: Array<Record<string, unknown>>,
+  manifest: GitHubReleaseManifest
+): { complete: boolean; missingFileNames: string[]; matchedUrls: Record<string, string> } {
+  const byName = new Map<string, string>();
+  for (const asset of releaseAssets) {
+    if (typeof asset.name !== 'string' || typeof asset.browser_download_url !== 'string') continue;
+    const url = asset.browser_download_url.trim();
+    if (!validateManifestHttpsUrl(url).valid) continue;
+    byName.set(asset.name.trim().toLowerCase(), url);
+  }
+  const missingFileNames: string[] = [];
+  const matchedUrls: Record<string, string> = {};
+  for (const comp of manifest.components) {
+    const key = comp.fileName.trim().toLowerCase();
+    const matched = byName.get(key);
+    if (!matched) {
+      missingFileNames.push(comp.fileName);
+    } else {
+      matchedUrls[comp.id] = matched;
+    }
+  }
+  return { complete: missingFileNames.length === 0, missingFileNames, matchedUrls };
+}
+
+export function findManifestAssetInRelease(
   release: Record<string, unknown>,
   targetAbi?: 'arm64-v8a' | 'armeabi-v7a'
-): { assetUrl: string; tagName: string | null; prerelease: boolean } | null {
+): ReleaseAssetMatch | null {
   if (release.draft === true) return null;
   if (!Array.isArray(release.assets)) return null;
   const assets = release.assets as Array<Record<string, unknown>>;
+  const assetsByLowerName = new Map<string, string>();
+  let hasArchiveAssets = false;
+  for (const a of assets) {
+    if (typeof a.name !== 'string' || typeof a.browser_download_url !== 'string') continue;
+    const cleanName = a.name.trim().toLowerCase();
+    const cleanUrl = a.browser_download_url.trim();
+    if (!validateManifestHttpsUrl(cleanUrl).valid) continue;
+    assetsByLowerName.set(cleanName, cleanUrl);
+    if (/\.(tar\.xz|tar\.gz|tgz|zip|xz)$/i.test(cleanName)) {
+      hasArchiveAssets = true;
+    }
+  }
   const preferredNames = getPreferredManifestAssetNames(targetAbi);
   for (const name of preferredNames) {
-    const manifestAsset = assets.find((a) => {
-      if (typeof a.name !== 'string' || a.name.toLowerCase() !== name) return false;
-      if (typeof a.browser_download_url !== 'string') return false;
-      return validateManifestHttpsUrl(a.browser_download_url.trim()).valid;
-    });
-    if (manifestAsset) {
+    const assetUrl = assetsByLowerName.get(name);
+    if (assetUrl) {
       return {
-        assetUrl: String(manifestAsset.browser_download_url).trim(),
+        assetUrl,
         tagName: typeof release.tag_name === 'string' ? release.tag_name : null,
+        releaseUrl: typeof release.html_url === 'string' ? release.html_url : null,
         prerelease: release.prerelease === true,
+        assetsByLowerName,
+        hasArchiveAssets,
       };
     }
   }
@@ -512,7 +564,8 @@ export async function fetchGitHubReleaseManifest(
   const fetchAndValidateAsset = async (
     assetUrl: string,
     resolvedTag: string | null,
-    isPrerelease = false
+    isPrerelease = false,
+    releaseMeta?: Pick<ReleaseAssetMatch, 'releaseUrl' | 'assetsByLowerName' | 'hasArchiveAssets'>
   ): Promise<ManifestFetchResult> => {
     const channelLabel = isPrerelease ? ' [prerelease — tidak muncul di /releases/latest]' : '';
     diagnostics.push(
@@ -584,7 +637,36 @@ export async function fetchGitHubReleaseManifest(
       if (!result.manifest.releaseTag && resolvedTag) {
         result.manifest.releaseTag = resolvedTag;
       }
+      if (!result.manifest.releaseUrl && releaseMeta?.releaseUrl) {
+        result.manifest.releaseUrl = releaseMeta.releaseUrl;
+      }
       result.manifest.prerelease = isPrerelease;
+      if (releaseMeta?.hasArchiveAssets) {
+        const missingBins: string[] = [];
+        for (const comp of result.manifest.components) {
+          const liveUrl = releaseMeta.assetsByLowerName.get(comp.fileName.trim().toLowerCase());
+          if (!liveUrl) {
+            missingBins.push(comp.fileName);
+          } else if (comp.downloadUrl !== liveUrl) {
+            diagnostics.push(`URL aset ${comp.fileName} diselaraskan ke URL resmi GitHub Release.`);
+            comp.downloadUrl = liveUrl;
+          }
+        }
+        if (missingBins.length > 0) {
+          const msg = `Rilis ${resolvedTag ?? 'terbaru'} menyertakan ${expectedAssetLabel}, tetapi aset binary berikut tidak ditemukan: ${missingBins.join(', ')}.`;
+          diagnostics.push(msg);
+          return {
+            ok: false,
+            manifest: null,
+            httpStatus: manifestRes.status,
+            lastCheckedAt,
+            validationStatus: 'UNAVAILABLE',
+            diagnostics,
+            errorCode: 'NOT_FOUND',
+            errorMessage: msg,
+          };
+        }
+      }
       diagnostics.push(
         `Validasi OK: [${result.manifest.components.map((c) => `${c.id}@${c.version}`).join(', ')}]`
       );
@@ -632,7 +714,7 @@ export async function fetchGitHubReleaseManifest(
     }
     if (res.status === 404) {
       const prereleaseHint = targetPathLower.endsWith('/releases/latest')
-        ? ' Catatan: endpoint /releases/latest mengabaikan rilis prerelease; gunakan /releases?per_page=20.'
+        ? ' Catatan: endpoint /releases/latest mengabaikan rilis prerelease; gunakan /releases?per_page=100.'
         : '';
       return {
         ok: false,
@@ -675,11 +757,14 @@ export async function fetchGitHubReleaseManifest(
       };
     }
 
-    // Dynamic GitHub Releases list API: pick newest non-draft release containing matching manifest asset
+    // Dynamic GitHub Releases list API: prefer newest stable Published Release (non-draft, non-prerelease),
+    // then fall back to newest non-draft prerelease if no stable release exists yet.
     if (Array.isArray(parsedTop.data)) {
       let skippedDrafts = 0;
       let skippedWithoutManifest = 0;
       const scannedSummaries: string[] = [];
+      const stableCandidates: ReleaseAssetMatch[] = [];
+      const prereleaseCandidates: ReleaseAssetMatch[] = [];
       for (const entry of parsedTop.data) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
         const releaseObj = entry as Record<string, unknown>;
@@ -691,7 +776,12 @@ export async function fetchGitHubReleaseManifest(
         }
         const found = findManifestAssetInRelease(releaseObj, targetAbi);
         if (found) {
-          return await fetchAndValidateAsset(found.assetUrl, found.tagName, found.prerelease);
+          if (found.prerelease) {
+            prereleaseCandidates.push(found);
+          } else {
+            stableCandidates.push(found);
+          }
+          continue;
         }
         skippedWithoutManifest += 1;
         const assetNames = Array.isArray(releaseObj.assets)
@@ -703,6 +793,18 @@ export async function fetchGitHubReleaseManifest(
         if (scannedSummaries.length < 5) {
           scannedSummaries.push(`${tag}[assets:${assetNames.length > 0 ? assetNames.join(',') : 'kosong'}]`);
         }
+      }
+      const orderedCandidates = [...stableCandidates, ...prereleaseCandidates];
+      let lastCandidateResult: ManifestFetchResult | null = null;
+      for (const cand of orderedCandidates) {
+        const result = await fetchAndValidateAsset(cand.assetUrl, cand.tagName, cand.prerelease, cand);
+        if (result.ok) {
+          return result;
+        }
+        lastCandidateResult = result;
+      }
+      if (lastCandidateResult && orderedCandidates.length > 0) {
+        return lastCandidateResult;
       }
       diagnostics.push(
         `Dipindai ${parsedTop.data.length} rilis (draft dilewati: ${skippedDrafts}, tanpa ${expectedAssetLabel}: ${skippedWithoutManifest}).`
@@ -758,7 +860,7 @@ export async function fetchGitHubReleaseManifest(
             `Rilis GitHub ditemukan, tetapi tidak menyertakan asset ${expectedAssetLabel} (atau masih berstatus draft).`,
         };
       }
-      return await fetchAndValidateAsset(found.assetUrl, found.tagName, found.prerelease);
+      return await fetchAndValidateAsset(found.assetUrl, found.tagName, found.prerelease, found);
     }
 
     const result = parseAndValidateReleaseManifest(payload, targetUrl, targetAbi);

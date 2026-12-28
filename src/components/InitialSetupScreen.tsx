@@ -673,8 +673,8 @@ export function InitialSetupScreen({
           ? `Ubah visibility repositori ArtProject01-newera/satu-tiga menjadi Public di GitHub Settings agar aplikasi dapat mengunduh ${manifestLabel} dan arsip rilis tanpa token.`
           : res.errorCode === 'NOT_FOUND'
             ? isArmv7
-              ? 'Aset resmi ARMv7 belum diterbitkan di GitHub Releases. Untuk mengaktifkan runtime ARMv7 secara sah, publikasikan rilis non-draft di ArtProject01-newera/satu-tiga yang menyertakan: wine-arm32 (.tar.xz, ELF32 EM_ARM=40), box86-dynarec (.tar.xz, opsional), mesa-fallback-armv7, dan runtime-armv7.json (atau manifest-armv7.json) dengan URL HTTPS serta checksum SHA-256 terverifikasi. Box64 & Wine ARM64 tidak pernah dipakai sebagai fallback.'
-              : 'Pastikan workflow build-runtime.yml sudah menerbitkan rilis GitHub (non-draft) beserta asset runtime-arm64.json / manifest.json, dan repositori bersifat Public. Gunakan endpoint /releases?per_page=20 (bukan /releases/latest) jika rilis berstatus prerelease.'
+              ? 'Aset resmi ARMv7 belum diterbitkan di GitHub Releases. Jalankan workflow build-runtime.yml (tag seperti runtime-armv7-v1.0.0, Published Release non-draft) di ArtProject01-newera/satu-tiga untuk menerbitkan: wine-arm32 (.tar.xz, ELF32 EM_ARM=40), box86-dynarec (.tar.xz, opsional), mesa-turnip-armv7 (.tar.xz, Adreno opsional), runtime-armv7.json, manifest-armv7.json, dan SHA256SUMS.txt. Box64 & Wine ARM64 tidak pernah dipakai sebagai fallback.'
+              : 'Pastikan workflow build-runtime.yml sudah menerbitkan rilis GitHub (non-draft) beserta asset runtime-arm64.json / manifest.json, dan repositori bersifat Public. Gunakan endpoint /releases?per_page=100 (bukan /releases/latest) agar rilis prerelease & tag terpisah tetap terbaca.'
             : res.errorCode === 'INVALID_MANIFEST'
               ? 'Periksa tab Logs untuk melihat detail error parsing JSON dan validasi arsitektur.'
               : res.errorCode === 'NETWORK_ERROR'

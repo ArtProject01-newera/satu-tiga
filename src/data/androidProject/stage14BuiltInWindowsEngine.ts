@@ -2630,7 +2630,7 @@ class RuntimePackageManager(
 
     companion object {
         const val DEFAULT_RUNTIME_RELEASES_API_URL =
-            "https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=20"
+            "https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=100"
         val ALLOWED_COMPONENT_ABIS = setOf("arm64-v8a", "armeabi-v7a", "x64+x32-pe-dll")
     }
 
@@ -2716,7 +2716,8 @@ class RuntimePackageManager(
         val trimmed = body.trim()
         val releaseObj = if (trimmed.startsWith("[")) {
             val list = org.json.JSONArray(trimmed)
-            var matched: org.json.JSONObject? = null
+            var stableMatch: org.json.JSONObject? = null
+            var prereleaseMatch: org.json.JSONObject? = null
             var skippedDrafts = 0
             val scannedTags = mutableListOf<String>()
             for (i in 0 until list.length()) {
@@ -2742,14 +2743,20 @@ class RuntimePackageManager(
                     }
                 }
                 if (hasManifest) {
-                    matched = candidate
-                    break
+                    if (candidate.optBoolean("prerelease", false)) {
+                        if (prereleaseMatch == null) prereleaseMatch = candidate
+                    } else {
+                        stableMatch = candidate
+                        break
+                    }
+                    continue
                 }
                 if (scannedTags.size < 5) {
                     val count = assets?.length() ?: 0
                     scannedTags.add("\$tag[\${count} asset]")
                 }
             }
+            val matched = stableMatch ?: prereleaseMatch
             val summary = if (scannedTags.isNotEmpty()) " Rilis teratas: \${scannedTags.joinToString(", ")}." else ""
             matched ?: throw IllegalStateException(
                 "Tidak ada rilis GitHub (non-draft) yang menyertakan asset \${candidateNames.joinToString(" / ")} untuk ABI \$targetAbi (draft dilewati: \$skippedDrafts).\$summary"

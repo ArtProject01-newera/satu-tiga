@@ -478,3 +478,148 @@ test('11. ARMv7 Detected is kept strictly distinct from Runtime Ready when runti
   assert.match(stagesText, /Tes Runtime/i);
   assert.match(stagesText, /Selesai/i);
 });
+
+test('12. Release discovery prefers stable Published Release over newer prerelease, validates archive presence, and reconciles asset URLs', async () => {
+  const { DEFAULT_GITHUB_RELEASES_API_URL, loadSavedManifestUrl, validateReleaseAssetCompleteness } =
+    await import('./githubReleaseManifest.ts');
+  assert.ok(DEFAULT_GITHUB_RELEASES_API_URL.includes('per_page=100'));
+
+  const prevLs = (globalThis as { localStorage?: Storage }).localStorage;
+  const store = new Map<string, string>();
+  store.set(
+    'nexora.runtime.manifest.url.v1',
+    'https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=20'
+  );
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, v),
+    removeItem: (k: string) => store.delete(k),
+    clear: () => store.clear(),
+  };
+  try {
+    assert.equal(loadSavedManifestUrl(), DEFAULT_GITHUB_RELEASES_API_URL);
+  } finally {
+    if (prevLs === undefined) delete (globalThis as { localStorage?: unknown }).localStorage;
+    else (globalThis as { localStorage?: unknown }).localStorage = prevLs;
+  }
+
+  const listUrl = DEFAULT_GITHUB_RELEASES_API_URL;
+  const preTagUrl =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/runtime-armv7-v1.1.0-rc1/runtime-armv7.json';
+  const stableTagUrl =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/runtime-armv7-v1.0.0/runtime-armv7.json';
+  const stableWineUrl =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/runtime-armv7-v1.0.0/wine32-wine-9.22-android-armv7-bionic.tar.xz';
+  const incompleteStableUrl =
+    'https://github.com/ArtProject01-newera/satu-tiga/releases/download/runtime-armv7-v1.0.1/runtime-armv7.json';
+
+  const makeManifest = (tag: string, wineUrl: string) => ({
+    schemaVersion: 2,
+    architecture: 'armeabi-v7a',
+    releaseTag: tag,
+    components: [
+      {
+        id: 'wine-arm32',
+        name: 'Wine 32-bit',
+        version: 'wine-9.22',
+        architecture: 'armeabi-v7a',
+        androidAbi: 'armeabi-v7a',
+        fileName: 'wine32-wine-9.22-android-armv7-bionic.tar.xz',
+        downloadUrl: wineUrl,
+        fileSizeBytes: 50_000_000,
+        sha256: VALID_SHA,
+      },
+    ],
+  });
+
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === listUrl) {
+      return new Response(
+        JSON.stringify([
+          {
+            tag_name: 'runtime-armv7-v1.1.0-rc1',
+            html_url: 'https://github.com/ArtProject01-newera/satu-tiga/releases/tag/runtime-armv7-v1.1.0-rc1',
+            draft: false,
+            prerelease: true,
+            assets: [
+              { name: 'runtime-armv7.json', browser_download_url: preTagUrl },
+              {
+                name: 'wine32-wine-9.22-android-armv7-bionic.tar.xz',
+                browser_download_url: 'https://github.com/ArtProject01-newera/satu-tiga/releases/download/runtime-armv7-v1.1.0-rc1/wine32-wine-9.22-android-armv7-bionic.tar.xz',
+              },
+            ],
+          },
+          {
+            // Incomplete stable release (has unrelated .tar.xz, missing wine32 archive) -> must be skipped!
+            tag_name: 'runtime-armv7-v1.0.1',
+            html_url: 'https://github.com/ArtProject01-newera/satu-tiga/releases/tag/runtime-armv7-v1.0.1',
+            draft: false,
+            prerelease: false,
+            assets: [
+              { name: 'runtime-armv7.json', browser_download_url: incompleteStableUrl },
+              {
+                name: 'other.tar.xz',
+                browser_download_url: 'https://github.com/ArtProject01-newera/satu-tiga/releases/download/runtime-armv7-v1.0.1/other.tar.xz',
+              },
+            ],
+          },
+          {
+            tag_name: 'runtime-armv7-v1.0.0',
+            html_url: 'https://github.com/ArtProject01-newera/satu-tiga/releases/tag/runtime-armv7-v1.0.0',
+            draft: false,
+            prerelease: false,
+            assets: [
+              { name: 'runtime-armv7.json', browser_download_url: stableTagUrl },
+              { name: 'wine32-wine-9.22-android-armv7-bionic.tar.xz', browser_download_url: stableWineUrl },
+            ],
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url === incompleteStableUrl) {
+      return new Response(
+        JSON.stringify(makeManifest('runtime-armv7-v1.0.1', stableWineUrl)),
+        { status: 200 }
+      );
+    }
+    if (url === stableTagUrl) {
+      // Deliberately give a slightly outdated manifest URL to confirm reconciliation to live asset URL.
+      return new Response(
+        JSON.stringify(
+          makeManifest(
+            'runtime-armv7-v1.0.0',
+            'https://github.com/ArtProject01-newera/satu-tiga/releases/download/old-tag/wine32-wine-9.22-android-armv7-bionic.tar.xz'
+          )
+        ),
+        { status: 200 }
+      );
+    }
+    return new Response(
+      JSON.stringify(makeManifest('runtime-armv7-v1.1.0-rc1', preTagUrl)),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const res = await fetchGitHubReleaseManifest(listUrl, mockFetch, 'armeabi-v7a');
+  assert.equal(res.ok, true);
+  assert.equal(res.manifest?.releaseTag, 'runtime-armv7-v1.0.0');
+  assert.equal(res.manifest?.prerelease, false);
+  assert.equal(res.manifest?.releaseUrl, 'https://github.com/ArtProject01-newera/satu-tiga/releases/tag/runtime-armv7-v1.0.0');
+  assert.equal(res.manifest?.components[0]?.downloadUrl, stableWineUrl);
+
+  const missingCheck = validateReleaseAssetCompleteness(
+    [{ name: 'runtime-armv7.json', browser_download_url: stableTagUrl }],
+    res.manifest!
+  );
+  assert.equal(missingCheck.complete, false);
+  assert.deepEqual(missingCheck.missingFileNames, ['wine32-wine-9.22-android-armv7-bionic.tar.xz']);
+
+  const wf = fs.readFileSync(path.resolve('.github/workflows/build-runtime.yml'), 'utf8');
+  assert.match(wf, /"runtime-armv7-v\*"/);
+  assert.match(wf, /mark_as_prerelease:/);
+  assert.match(wf, /Gate check before GitHub Release upload/);
+  assert.match(wf, /runtime-armv7-release-report/);
+  assert.match(wf, /draft: false/);
+});
