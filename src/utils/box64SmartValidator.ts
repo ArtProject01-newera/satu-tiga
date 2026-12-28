@@ -52,6 +52,11 @@ export interface Box64NativeReport {
   status: string;
   statusLabel?: string;
   box64Version?: string | null;
+  box64Sha256?: string | null;
+  binaryPath?: string | null;
+  interpreter?: string | null;
+  isGlibc?: boolean;
+  missingDependencies?: string[];
   sourceArch?: string;
   targetArch?: string;
   checkedAtEpochMs?: number;
@@ -78,8 +83,11 @@ export interface Box64ValidationInput {
   deviceReport: NativeRuntimeDeviceReport | null;
   nativeValidationReport?: Box64NativeReport | null;
   box64Version: string | null;
+  box64Sha256?: string | null;
   box64TestStatus: 'PASSED' | 'FAILED' | 'SKIPPED' | 'UNSUPPORTED' | null;
   box64TestDetail?: string | null;
+  wineTestStatus?: 'PASSED' | 'FAILED' | 'SKIPPED' | 'UNSUPPORTED' | null;
+  wineTestDetail?: string | null;
   graphicsPreference: GraphicsPreference;
   runtimeIsolationEnabled: boolean;
   httpsOnlyDownloads: boolean;
@@ -91,6 +99,11 @@ export interface Box64ValidationResult {
   fingerprint: string;
   checkedAtIso: string;
   box64Version: string | null;
+  box64Sha256: string | null;
+  binaryPath: string | null;
+  interpreter: string | null;
+  isGlibc: boolean;
+  missingDependencies: string[];
   sourceArch: string;
   targetArch: string;
   environment: 'android_native' | 'web_preview';
@@ -218,9 +231,13 @@ export function normalizeBox64Status(raw: string | undefined | null): Box64Smart
  * Any change automatically invalidates validation memory.
  */
 export function computeBox64ValidationFingerprint(input: Box64ValidationInput): string {
+  const effectiveSha = (input.box64Sha256 ?? input.nativeValidationReport?.box64Sha256 ?? '')
+    .trim()
+    .toLowerCase();
   const payload = {
     bridge: input.bridgeAvailable,
-    version: input.box64Version?.trim() || 'none',
+    version: input.box64Version?.trim() || input.nativeValidationReport?.box64Version?.trim() || 'none',
+    binarySha256: effectiveSha || 'none',
     runtimeState: input.nativeSnapshot?.state || 'NONE',
     verified: stableSort(input.nativeSnapshot?.verifiedComponentIds),
     missing: stableSort(input.nativeSnapshot?.missingRequired),
@@ -231,6 +248,7 @@ export function computeBox64ValidationFingerprint(input: Box64ValidationInput): 
     nativeArm64Probe: Boolean(input.deviceReport?.nativeArm64Probe),
     hasVulkanLoader: input.deviceReport?.hasVulkanLoader ?? null,
     testStatus: input.box64TestStatus || 'NONE',
+    wineTestStatus: input.wineTestStatus || 'NONE',
     nativeReportStatus: input.nativeValidationReport?.status || 'NONE',
     graphicsPreference: input.graphicsPreference,
     runtimeIsolationEnabled: input.runtimeIsolationEnabled,
@@ -296,6 +314,13 @@ export function parseNativeBox64ReportJson(rawJson: string | null | undefined): 
       status: typeof parsed.status === 'string' ? parsed.status : 'NEEDS_VALIDATION',
       statusLabel: typeof parsed.statusLabel === 'string' ? parsed.statusLabel : undefined,
       box64Version: typeof parsed.box64Version === 'string' ? parsed.box64Version : null,
+      box64Sha256: typeof parsed.box64Sha256 === 'string' ? parsed.box64Sha256.toLowerCase() : null,
+      binaryPath: typeof parsed.binaryPath === 'string' ? parsed.binaryPath : null,
+      interpreter: typeof parsed.interpreter === 'string' ? parsed.interpreter : null,
+      isGlibc: Boolean(parsed.isGlibc),
+      missingDependencies: Array.isArray(parsed.missingDependencies)
+        ? parsed.missingDependencies.map(String)
+        : [],
       sourceArch: typeof parsed.sourceArch === 'string' ? parsed.sourceArch : undefined,
       targetArch: typeof parsed.targetArch === 'string' ? parsed.targetArch : undefined,
       checkedAtEpochMs: typeof parsed.checkedAtEpochMs === 'number' ? parsed.checkedAtEpochMs : undefined,
@@ -428,6 +453,11 @@ function finalizeChecksAndStatus(
     fingerprint,
     checkedAtIso: nowIso,
     box64Version: detectedVersion,
+    box64Sha256: (input.box64Sha256 ?? input.nativeValidationReport?.box64Sha256 ?? null)?.toLowerCase() || null,
+    binaryPath: input.nativeValidationReport?.binaryPath ?? null,
+    interpreter: input.nativeValidationReport?.interpreter ?? null,
+    isGlibc: Boolean(input.nativeValidationReport?.isGlibc),
+    missingDependencies: input.nativeValidationReport?.missingDependencies ?? [],
     sourceArch: 'x86_64 (PE32+)',
     targetArch: 'arm64-v8a (Android Bionic)',
     environment: input.bridgeAvailable ? 'android_native' : 'web_preview',
@@ -1130,6 +1160,7 @@ export function resolveBox64ValidationMemory(
       const curr = JSON.parse(currentFingerprint) as Record<string, unknown>;
       const diffs: string[] = [];
       if (prev.version !== curr.version) diffs.push('versi Box64');
+      if (prev.binarySha256 !== curr.binarySha256) diffs.push('hash binary SHA-256 Box64');
       if (
         JSON.stringify(prev.verified) !== JSON.stringify(curr.verified) ||
         JSON.stringify(prev.failed) !== JSON.stringify(curr.failed)
@@ -1150,7 +1181,11 @@ export function resolveBox64ValidationMemory(
       ) {
         diffs.push('arsitektur host');
       }
-      if (prev.testStatus !== curr.testStatus || prev.nativeReportStatus !== curr.nativeReportStatus) {
+      if (
+        prev.testStatus !== curr.testStatus ||
+        prev.wineTestStatus !== curr.wineTestStatus ||
+        prev.nativeReportStatus !== curr.nativeReportStatus
+      ) {
         diffs.push('hasil uji eksekusi');
       }
       if (diffs.length > 0) {
@@ -1162,4 +1197,218 @@ export function resolveBox64ValidationMemory(
     return { reused: null, invalidationReason: reason };
   }
   return { reused: null, invalidationReason: null };
+}
+
+export interface RuntimeValidationSuiteItem {
+  code: 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G';
+  id:
+    | 'runtime_dependency'
+    | 'file_permission'
+    | 'runtime_environment'
+    | 'box64_execution'
+    | 'box64_translation_adapter'
+    | 'wine_backend'
+    | 'final_validation_result';
+  label: string;
+  status: 'PASS' | 'FAIL' | 'SKIP';
+  badgeLabel: 'PASS' | 'FAIL' | 'SKIP' | 'NOT INSTALLED';
+  detail: string;
+  cause: string | null;
+  remediation: string | null;
+}
+
+/**
+ * Builds the 7 separated runtime validation checks (A-G):
+ * A. Runtime Dependency Check
+ * B. File Permission Check
+ * C. Runtime Environment Check
+ * D. Box64 Execution Test
+ * E. Box64 Translation Adapter Test
+ * F. Wine Backend Test
+ * G. Final Validation Result
+ * Missing components strictly display NOT INSTALLED (never PASS).
+ */
+export function buildRuntimeValidationSuite(
+  input: Box64ValidationInput,
+  box64Result: Box64ValidationResult = evaluateBox64Validation(input)
+): RuntimeValidationSuiteItem[] {
+  const byId = new Map(box64Result.checks.map((c) => [c.id, c]));
+  const verified = new Set(stableSort(input.nativeSnapshot?.verifiedComponentIds));
+  const failed = new Set(stableSort(input.nativeSnapshot?.failedComponentIds));
+  const wineInstalled = verified.has('wine-arm64');
+  const box64Installed = verified.has('box64-dynarec');
+  const wineFailed = failed.has('wine-arm64') || input.wineTestStatus === 'FAILED';
+
+  const mapCheck = (
+    code: RuntimeValidationSuiteItem['code'],
+    id: RuntimeValidationSuiteItem['id'],
+    label: string,
+    srcId: Box64CheckId,
+    missingComponent: boolean
+  ): RuntimeValidationSuiteItem => {
+    const src = byId.get(srcId);
+    const rawState = src?.state ?? 'SKIPPED';
+    const status: 'PASS' | 'FAIL' | 'SKIP' =
+      rawState === 'PASS' ? 'PASS' : rawState === 'FAIL' ? 'FAIL' : 'SKIP';
+    const badgeLabel: RuntimeValidationSuiteItem['badgeLabel'] =
+      missingComponent && status !== 'PASS' ? 'NOT INSTALLED' : status;
+    return {
+      code,
+      id,
+      label,
+      status,
+      badgeLabel,
+      detail: src?.detail ?? 'Belum ada hasil pemeriksaan.',
+      cause: src?.cause ?? null,
+      remediation: src?.remediation ?? null,
+    };
+  };
+
+  const itemA = mapCheck(
+    'A',
+    'runtime_dependency',
+    'Runtime Dependency Check',
+    'runtime_dependency',
+    !wineInstalled && !box64Installed && !failed.has('wine-arm64') && !failed.has('box64-dynarec')
+  );
+  const itemB = mapCheck(
+    'B',
+    'file_permission',
+    'File Permission Check',
+    'file_permission',
+    !box64Installed && !failed.has('box64-dynarec')
+  );
+  const itemC = mapCheck(
+    'C',
+    'runtime_environment',
+    'Runtime Environment Check',
+    'runtime_environment',
+    false
+  );
+  const itemD = mapCheck(
+    'D',
+    'box64_execution',
+    'Box64 Execution Test',
+    'box64_execution',
+    !box64Installed && !failed.has('box64-dynarec')
+  );
+  const itemE = mapCheck(
+    'E',
+    'box64_translation_adapter',
+    'Box64 Translation Adapter Test',
+    'translation_adapter',
+    !box64Installed && !failed.has('box64-dynarec')
+  );
+
+  let itemF: RuntimeValidationSuiteItem;
+  if (!input.bridgeAvailable) {
+    itemF = {
+      code: 'F',
+      id: 'wine_backend',
+      label: 'Wine Backend Test',
+      status: 'SKIP',
+      badgeLabel: 'NOT INSTALLED',
+      detail: 'Binary Wine Android ARM64 belum terpasang / mode Web Preview tidak dapat mengeksekusi Wine.',
+      cause: 'Tidak berjalan di APK Android 10+ atau paket wine-arm64 resmi belum tersedia.',
+      remediation: 'Pasang paket resmi wine-arm64 (HTTPS + SHA-256) pada APK Android 10+ arm64-v8a.',
+    };
+  } else if (wineFailed) {
+    itemF = {
+      code: 'F',
+      id: 'wine_backend',
+      label: 'Wine Backend Test',
+      status: 'FAIL',
+      badgeLabel: 'FAIL',
+      detail: input.wineTestDetail || 'Pemeriksaan backend Wine Android gagal (binary korup, ABI tidak cocok, atau exit non-zero).',
+      cause: 'wine-arm64/bin/wine gagal verifikasi ELF64/SHA-256 atau uji eksekusi.',
+      remediation: 'Jalankan Repair Installation atau Reinstall Components untuk memasang ulang wine-arm64.',
+    };
+  } else if (!wineInstalled) {
+    itemF = {
+      code: 'F',
+      id: 'wine_backend',
+      label: 'Wine Backend Test',
+      status: 'SKIP',
+      badgeLabel: 'NOT INSTALLED',
+      detail: 'Komponen wine-arm64 belum terpasang di penyimpanan privat aplikasi.',
+      cause: 'Paket binary Wine Android ARM64 resmi belum diunduh/diekstrak.',
+      remediation: 'Tunggu publikasi artefak CI resmi lalu pasang melalui Setup Wizard.',
+    };
+  } else if (input.wineTestStatus === 'PASSED') {
+    itemF = {
+      code: 'F',
+      id: 'wine_backend',
+      label: 'Wine Backend Test',
+      status: 'PASS',
+      badgeLabel: 'PASS',
+      detail: input.wineTestDetail || 'Wine Android backend (bin/wine) terverifikasi dan merespons dengan benar.',
+      cause: null,
+      remediation: null,
+    };
+  } else {
+    itemF = {
+      code: 'F',
+      id: 'wine_backend',
+      label: 'Wine Backend Test',
+      status: 'SKIP',
+      badgeLabel: 'SKIP',
+      detail: input.wineTestDetail || 'wine-arm64 terpasang tetapi uji eksekusi wine_executable belum dijalankan.',
+      cause: 'Hasil self-test Wine belum tersedia dari native bridge.',
+      remediation: 'Klik Validate All untuk menjalankan pengujian Wine Android backend.',
+    };
+  }
+
+  const prior = [itemA, itemB, itemC, itemD, itemE, itemF];
+  const anyFail = prior.some((p) => p.status === 'FAIL');
+  const anyNotInstalled = prior.some((p) => p.badgeLabel === 'NOT INSTALLED');
+  const allPass = prior.every((p) => p.status === 'PASS');
+
+  const itemG: RuntimeValidationSuiteItem = {
+    code: 'G',
+    id: 'final_validation_result',
+    label: 'Final Validation Result',
+    status: allPass ? 'PASS' : anyFail ? 'FAIL' : 'SKIP',
+    badgeLabel: allPass ? 'PASS' : anyFail ? 'FAIL' : anyNotInstalled ? 'NOT INSTALLED' : 'SKIP',
+    detail: allPass
+      ? 'Seluruh 6 pengujian runtime (A–F) lulus di perangkat Android 10+ ARM64.'
+      : anyFail
+        ? 'Validasi gagal: terdapat komponen/pengujian yang berstatus FAIL.'
+        : anyNotInstalled
+          ? 'Runtime belum terpasang lengkap (NOT INSTALLED) — eksekusi Windows x64 tetap dinonaktifkan.'
+          : 'Pengujian belum lengkap — status belum dapat dinyatakan PASS.',
+    cause: allPass
+      ? null
+      : anyFail
+        ? 'Minimal satu pemeriksaan A–F gagal.'
+        : 'Wine/Box64 resmi belum terpasang atau belum diuji pada perangkat Android 10+.',
+    remediation: allPass
+      ? null
+      : 'Periksa log diagnostik, selesaikan prasyarat/perbaikan yang disarankan, lalu jalankan Validate All.',
+  };
+
+  return [...prior, itemG];
+}
+
+export function parseWineTestFromBridgeJson(rawJson: string | null | undefined): {
+  status: 'PASSED' | 'FAILED' | 'SKIPPED' | 'UNSUPPORTED' | null;
+  detail: string | null;
+} {
+  if (!rawJson) return { status: null, detail: null };
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      results?: Array<{ id?: string; status?: string; detail?: string; message?: string }>;
+    };
+    const item = parsed.results?.find((r) => r.id === 'wine_executable');
+    if (!item) return { status: null, detail: null };
+    const status = String(item.status || '').toUpperCase();
+    if (status === 'PASSED' || status === 'FAILED' || status === 'SKIPPED' || status === 'UNSUPPORTED') {
+      return {
+        status,
+        detail: item.detail || item.message || null,
+      };
+    }
+    return { status: null, detail: item.detail || item.message || null };
+  } catch {
+    return { status: null, detail: null };
+  }
 }

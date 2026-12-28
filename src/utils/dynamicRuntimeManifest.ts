@@ -1093,9 +1093,14 @@ export function validateComponentBeforeInstall(params: {
   if (component.sha256 || computedSha256) {
     const expected = (component.sha256 ?? '').trim().toLowerCase();
     const actual = (computedSha256 ?? '').trim().toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(expected) || !/^[0-9a-f]{64}$/.test(actual)) {
+    if (
+      !/^[0-9a-f]{64}$/.test(expected) ||
+      !/^[0-9a-f]{64}$/.test(actual) ||
+      /^(.)\1{63}$/.test(expected) ||
+      /^(.)\1{63}$/.test(actual)
+    ) {
       sha256Check = 'FAILED';
-      reasons.push('Verifikasi SHA-256 gagal: format digest tidak valid.');
+      reasons.push('Verifikasi SHA-256 gagal: format digest tidak valid atau placeholder.');
     } else if (!constantTimeHexEquals(expected, actual)) {
       sha256Check = 'FAILED';
       reasons.push('Verifikasi SHA-256 gagal: digest tidak cocok dengan manifest resmi.');
@@ -1123,6 +1128,137 @@ export function validateComponentBeforeInstall(params: {
     elfCheck,
     sha256Check,
     dependencyCheck: depResult.valid ? 'PASSED' : 'FAILED',
+  };
+}
+
+export interface DependencyTreeNode {
+  id: string;
+  name: string;
+  architecture: DynamicRuntimeAbi;
+  required: boolean;
+  installedVersion: string | null;
+  availableVersion: string | null;
+  hasOfficialArtifact: boolean;
+  status: 'INSTALLED' | 'FAILED' | 'NOT INSTALLED';
+  missingDependencies: string[];
+  children: DependencyTreeNode[];
+  isCycle?: boolean;
+  isMissing?: boolean;
+}
+
+export interface DependencyTreeReport {
+  architecture: DynamicRuntimeAbi;
+  manifestFile: 'runtime-arm64.json' | 'runtime-armv7.json';
+  valid: boolean;
+  orderedIds: string[];
+  missingDependencies: Array<{ componentId: string; missingDepId: string }>;
+  crossAbiDependencies: Array<{ componentId: string; depId: string; depAbi: string }>;
+  cycles: string[];
+  roots: DependencyTreeNode[];
+  nodes: DependencyTreeNode[];
+}
+
+/**
+ * Builds a recursive dependency tree and deterministic topological install order
+ * directly from a runtime manifest and actual verified/failed component IDs.
+ */
+export function buildDependencyTree(
+  manifest: DynamicRuntimeManifest,
+  options?: {
+    verifiedIds?: readonly string[];
+    failedIds?: readonly string[];
+    installedVersions?: Record<string, string | null | undefined>;
+  }
+): DependencyTreeReport {
+  const verified = new Set(options?.verifiedIds ?? []);
+  const failed = new Set(options?.failedIds ?? []);
+  const installedVersions = options?.installedVersions ?? {};
+  const resolution = resolveManifestDependencies(manifest);
+  const byId = new Map<string, DynamicRuntimeComponent>();
+  for (const c of manifest.components) byId.set(c.id, c);
+
+  const referenced = new Set<string>();
+  for (const c of manifest.components) {
+    for (const d of c.dependencies) referenced.add(d);
+  }
+
+  const buildNode = (id: string, stack: Set<string>): DependencyTreeNode => {
+    const comp = byId.get(id);
+    if (!comp) {
+      return {
+        id,
+        name: id,
+        architecture: manifest.architecture,
+        required: true,
+        installedVersion: null,
+        availableVersion: null,
+        hasOfficialArtifact: false,
+        status: 'FAILED',
+        missingDependencies: [id],
+        children: [],
+        isMissing: true,
+      };
+    }
+    if (stack.has(id)) {
+      return {
+        id: comp.id,
+        name: comp.name,
+        architecture: comp.architecture,
+        required: comp.required,
+        installedVersion: installedVersions[comp.id] ?? null,
+        availableVersion: comp.version,
+        hasOfficialArtifact: Boolean(comp.downloadUrl && comp.sha256 && (comp.fileSizeBytes ?? 0) > 0),
+        status: 'FAILED',
+        missingDependencies: [],
+        children: [],
+        isCycle: true,
+      };
+    }
+    const nextStack = new Set(stack);
+    nextStack.add(id);
+    const children = comp.dependencies.map((depId) => buildNode(depId, nextStack));
+    const missingDependencies = comp.dependencies.filter((depId) => !byId.has(depId));
+    const status: DependencyTreeNode['status'] = failed.has(comp.id)
+      ? 'FAILED'
+      : verified.has(comp.id)
+        ? 'INSTALLED'
+        : 'NOT INSTALLED';
+
+    return {
+      id: comp.id,
+      name: comp.name,
+      architecture: comp.architecture,
+      required: comp.required,
+      installedVersion: installedVersions[comp.id] ?? null,
+      availableVersion: comp.version,
+      hasOfficialArtifact: Boolean(comp.downloadUrl && comp.sha256 && (comp.fileSizeBytes ?? 0) > 0),
+      status,
+      missingDependencies,
+      children,
+    };
+  };
+
+  const rootIds = manifest.components
+    .map((c) => c.id)
+    .filter((id) => !referenced.has(id));
+  const roots = (rootIds.length > 0 ? rootIds : manifest.components.map((c) => c.id)).map((id) =>
+    buildNode(id, new Set())
+  );
+  const nodes = resolution.orderedIds
+    .map((id) => byId.get(id))
+    .filter((c): c is DynamicRuntimeComponent => Boolean(c))
+    .map((c) => buildNode(c.id, new Set()));
+
+  return {
+    architecture: manifest.architecture,
+    manifestFile: manifest.manifestFile,
+    valid: resolution.valid,
+    orderedIds: resolution.orderedIds,
+    missingDependencies: resolution.missingDependencies,
+    crossAbiDependencies: resolution.crossAbiDependencies,
+    cycles: resolution.cycles,
+    roots,
+    nodes,
   };
 }
 

@@ -301,9 +301,18 @@ export function validateRuntimeManifest(
     };
   }
 
-  const m = raw as Partial<RuntimeManifest>;
-  if (m.schemaVersion !== 1) {
-    errors.push('schemaVersion wajib bernilai 1.');
+  const m = raw as Partial<RuntimeManifest> & {
+    architecture?: string;
+    minSdk?: number;
+    manifestFile?: string;
+  };
+  if (m.schemaVersion !== 1 && m.schemaVersion !== 2) {
+    errors.push('schemaVersion wajib bernilai 1 atau 2.');
+  }
+  if (m.schemaVersion === 2 && m.architecture && m.architecture !== targetAbi) {
+    errors.push(
+      `Arsitektur manifest '${m.architecture}' tidak cocok dengan target ABI '${targetAbi}'.`
+    );
   }
   if (!Array.isArray(m.components)) {
     return {
@@ -326,73 +335,131 @@ export function validateRuntimeManifest(
 
   const byId = new Map<string, RuntimeManifestComponent>();
   for (let i = 0; i < m.components.length; i++) {
-    const c = m.components[i] as Partial<RuntimeManifestComponent>;
-    const label = c.componentId || `components[${i}]`;
+    const rawComp = m.components[i] as unknown as Record<string, unknown>;
+    const componentId =
+      typeof rawComp.componentId === 'string'
+        ? rawComp.componentId
+        : typeof rawComp.id === 'string'
+          ? rawComp.id
+          : '';
+    const componentName =
+      typeof rawComp.componentName === 'string'
+        ? rawComp.componentName
+        : typeof rawComp.name === 'string'
+          ? rawComp.name
+          : '';
+    const officialDownloadUrl =
+      typeof rawComp.officialDownloadUrl === 'string'
+        ? rawComp.officialDownloadUrl
+        : typeof rawComp.downloadUrl === 'string'
+          ? rawComp.downloadUrl
+          : '';
+    const sha256Checksum =
+      typeof rawComp.sha256Checksum === 'string'
+        ? rawComp.sha256Checksum
+        : typeof rawComp.sha256 === 'string'
+          ? rawComp.sha256
+          : '';
+    const compatObj =
+      rawComp.compatibilityRequirements &&
+      typeof rawComp.compatibilityRequirements === 'object' &&
+      !Array.isArray(rawComp.compatibilityRequirements)
+        ? (rawComp.compatibilityRequirements as Record<string, unknown>)
+        : null;
+    const minAndroidApi =
+      typeof rawComp.minAndroidApi === 'number'
+        ? rawComp.minAndroidApi
+        : typeof compatObj?.minAndroidApi === 'number'
+          ? compatObj.minAndroidApi
+          : typeof m.minSdk === 'number'
+            ? m.minSdk
+            : 29;
+    const compatList = Array.isArray(rawComp.compatibilityRequirements)
+      ? rawComp.compatibilityRequirements.map(String)
+      : compatObj
+        ? Object.entries(compatObj).map(([k, v]) => `${k}=${String(v)}`)
+        : [];
+    const involvesBox64 =
+      typeof rawComp.involvesBox64 === 'boolean'
+        ? rawComp.involvesBox64
+        : componentId.toLowerCase().includes('box64') ||
+          String(rawComp.role ?? '').toLowerCase() === 'cpu_translation_x64';
+    const box64Validated = Boolean(rawComp.box64Validated);
+    const version = typeof rawComp.version === 'string' ? rawComp.version : '';
+    const architecture = typeof rawComp.architecture === 'string' ? rawComp.architecture : '';
+    const fileSizeBytes = typeof rawComp.fileSizeBytes === 'number' ? rawComp.fileSizeBytes : 0;
+    const license = typeof rawComp.license === 'string' ? rawComp.license : '';
+    const dependencies = Array.isArray(rawComp.dependencies)
+      ? rawComp.dependencies.map((d) => String(d).trim()).filter(Boolean)
+      : [];
+    const label = componentId || `components[${i}]`;
 
-    if (!c.componentId || !/^[a-z0-9][a-z0-9._-]{0,47}$/.test(c.componentId)) {
+    if (!componentId || !/^[a-z0-9][a-z0-9._-]{0,47}$/.test(componentId)) {
       errors.push(`${label}: componentId tidak valid.`);
       continue;
     }
-    if (byId.has(c.componentId)) {
+    if (byId.has(componentId)) {
       errors.push(`${label}: componentId duplikat.`);
       continue;
     }
-    if (!c.componentName || typeof c.componentName !== 'string') {
+    if (!componentName) {
       errors.push(`${label}: componentName wajib diisi.`);
     }
-    if (!c.version || typeof c.version !== 'string') {
-      errors.push(`${label}: version wajib diisi.`);
+    if (!version) {
+      errors.push(`${label}: version wajib diisi (belum ada rilis artifact terverifikasi).`);
     }
-    if (c.architecture !== targetAbi) {
-      errors.push(`${label}: architecture '${c.architecture}' ditolak (wajib ${targetAbi}).`);
+    if (architecture !== targetAbi) {
+      errors.push(`${label}: architecture '${architecture}' ditolak (wajib ${targetAbi}).`);
     }
     if (
       targetAbi === 'armeabi-v7a' &&
-      ((c.componentId && c.componentId.toLowerCase().includes('box64')) ||
-        (c.componentId && c.componentId.toLowerCase().includes('arm64')) ||
-        c.involvesBox64)
+      (componentId.toLowerCase().includes('box64') ||
+        componentId.toLowerCase().includes('arm64') ||
+        involvesBox64)
     ) {
       errors.push(`${label}: Box64/ARM64 dilarang keras pada profil runtime armeabi-v7a (32-bit).`);
     }
-    const urlRes = validateOfficialRuntimeUrl(c.officialDownloadUrl || '');
-    if (!urlRes.valid) {
-      errors.push(`${label}: URL tidak valid — ${urlRes.reason}`);
+    if (!officialDownloadUrl) {
+      errors.push(`${label}: URL unduhan resmi belum tersedia (null/kosong).`);
+    } else {
+      const urlRes = validateOfficialRuntimeUrl(officialDownloadUrl);
+      if (!urlRes.valid) {
+        errors.push(`${label}: URL tidak valid — ${urlRes.reason}`);
+      }
     }
-    if (typeof c.fileSizeBytes !== 'number' || c.fileSizeBytes <= 0) {
+    if (fileSizeBytes <= 0) {
       errors.push(`${label}: fileSizeBytes wajib lebih dari 0.`);
     }
-    const normalizedSha = normalizeSha256(c.sha256Checksum || '');
-    if (!c.sha256Checksum || !isValidSha256Hex(normalizedSha) || /^(.)\1{63}$/.test(normalizedSha)) {
+    const normalizedSha = normalizeSha256(sha256Checksum);
+    if (!sha256Checksum || !isValidSha256Hex(normalizedSha) || /^(.)\1{63}$/.test(normalizedSha)) {
       errors.push(`${label}: sha256Checksum wajib 64 karakter hex valid (bukan placeholder).`);
     }
-    if (!c.license || typeof c.license !== 'string') {
+    if (!license) {
       errors.push(`${label}: license wajib dicantumkan.`);
     }
-    if (typeof c.minAndroidApi !== 'number' || c.minAndroidApi < 29) {
+    if (minAndroidApi < 29) {
       warnings.push(`${label}: minAndroidApi di bawah 29; NEXORA mensyaratkan Android 10+ (API 29).`);
     }
-    if (c.involvesBox64 && !c.box64Validated) {
+    if (involvesBox64 && !box64Validated) {
       errors.push(
         `${label}: Komponen Box64 belum tervalidasi kompatibel dengan Wine Android (bionic/seccomp/W^X).`
       );
     }
 
-    byId.set(c.componentId, {
-      componentId: c.componentId,
-      componentName: c.componentName || c.componentId,
-      version: c.version || '',
-      architecture: c.architecture || '',
-      officialDownloadUrl: c.officialDownloadUrl || '',
-      fileSizeBytes: typeof c.fileSizeBytes === 'number' ? c.fileSizeBytes : 0,
-      sha256Checksum: normalizeSha256(c.sha256Checksum || ''),
-      license: c.license || '',
-      dependencies: Array.isArray(c.dependencies) ? c.dependencies : [],
-      minAndroidApi: typeof c.minAndroidApi === 'number' ? c.minAndroidApi : 29,
-      compatibilityRequirements: Array.isArray(c.compatibilityRequirements)
-        ? c.compatibilityRequirements
-        : [],
-      involvesBox64: Boolean(c.involvesBox64),
-      box64Validated: Boolean(c.box64Validated),
+    byId.set(componentId, {
+      componentId,
+      componentName: componentName || componentId,
+      version,
+      architecture,
+      officialDownloadUrl,
+      fileSizeBytes,
+      sha256Checksum: normalizedSha,
+      license,
+      dependencies,
+      minAndroidApi,
+      compatibilityRequirements: compatList,
+      involvesBox64,
+      box64Validated,
     });
   }
 

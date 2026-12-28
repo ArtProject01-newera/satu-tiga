@@ -1027,11 +1027,25 @@ class WineAndroidAdapter(private val privateFilesDir: File) : RuntimeBackend {
                 message = "Penanda MANIFEST.verified korup atau ABI/SHA-256 tidak valid. Eksekusi EXE tetap diblokir."
             )
         }
+        val installDir = marker.parentFile
+        val hasRealBinary = installDir?.let { dir ->
+            val wineBin = File(dir, "bin/wine")
+            val hasSo = dir.walkTopDown().any { f -> f.isFile && f.name.endsWith(".so") && f.length() > 0L }
+            (wineBin.exists() && wineBin.isFile && wineBin.length() > 0L) || hasSo
+        } ?: false
+        if (!hasRealBinary) {
+            return RuntimeStatusReport(
+                backendId = backendId,
+                state = RuntimeState.NOT_INTEGRATED,
+                canExecuteWindowsBinaries = false,
+                message = "MANIFEST.verified ditemukan, tetapi binary Wine/library .so tidak ada di disk. Eksekusi EXE tetap diblokir."
+            )
+        }
         return RuntimeStatusReport(
             backendId = backendId,
             state = RuntimeState.VALIDATION_REQUIRED,
             canExecuteWindowsBinaries = false,
-            message = "Manifest terverifikasi (v\${props["version"] ?: "?"}, SHA-256 cocok). Menunggu smoke test perangkat ARM64 sebelum eksekusi EXE diaktifkan."
+            message = "Manifest & file binary terverifikasi (v\${props["version"] ?: "?"}, SHA-256 cocok). Menunggu smoke test perangkat ARM64 sebelum eksekusi EXE diaktifkan."
         )
     }
 
@@ -1358,9 +1372,37 @@ class Box64CompatibilityValidator : CpuTranslationAdapter {
         }
         val escapedDetail = detail.replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"")
         val escapedInterp = interp?.replace("\\\\", "\\\\\\\\")?.replace("\\"", "\\\\\\"")
+        val escapedPath = binaryFile.absolutePath.replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"")
         val interpJson = if (escapedInterp != null) "\\"" + escapedInterp + "\\"" else "null"
         val shaJson = if (sha256 != null) "\\"" + sha256 + "\\"" else "null"
-        return "{\\"exists\\":$exists,\\"sizeBytes\\":$sizeBytes,\\"canRead\\":$canRead,\\"canExecute\\":$canExecute,\\"isElf64Arm64\\":$isElf64Arm64,\\"isGlibc\\":$isGlibc,\\"interpreter\\":$interpJson,\\"sha256\\":$shaJson,\\"detail\\":\\"$escapedDetail\\"}"
+        val glibcNote = if (isGlibc) {
+            "Binary membutuhkan rootfs/container glibc terisolasi; tidak dapat dieksekusi langsung di Android Bionic."
+        } else {
+            "Wajib diuji pada perangkat Android 10+ (seccomp BPF, W^X JIT, dan kompatibilitas page size 4KB/16KB)."
+        }
+        val escapedNote = glibcNote.replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"")
+        return "{\\"exists\\":$exists,\\"binaryPath\\":\\"$escapedPath\\",\\"hostAbi\\":\\"arm64-v8a\\",\\"guestArch\\":\\"x86_64\\",\\"sizeBytes\\":$sizeBytes,\\"canRead\\":$canRead,\\"canExecute\\":$canExecute,\\"isElf64Arm64\\":$isElf64Arm64,\\"isGlibc\\":$isGlibc,\\"glibcRootfsRequired\\":$isGlibc,\\"interpreter\\":$interpJson,\\"sha256\\":$shaJson,\\"runtimeNote\\":\\"$escapedNote\\",\\"detail\\":\\"$escapedDetail\\"}"
+    }
+
+    /**
+     * Kunci memori validasi deterministik yang menggabungkan versi Box64 dan hash SHA-256 binary.
+     * Perubahan versi ATAU hash file otomatis membatalkan status validasi sebelumnya.
+     */
+    fun validationCacheKey(box64Version: String?, binarySha256: String?): String {
+        val ver = box64Version?.trim()?.ifBlank { "unknown" } ?: "unknown"
+        val sha = binarySha256?.trim()?.lowercase()?.ifBlank { "none" } ?: "none"
+        return "$adapterName::$ver::$sha"
+    }
+
+    fun isCachedValidationValid(
+        cachedKey: String?,
+        currentVersion: String?,
+        currentBinarySha256: String?,
+    ): Boolean {
+        if (cachedKey.isNullOrBlank()) return false
+        val sha = currentBinarySha256?.trim()?.lowercase().orEmpty()
+        if (sha.length != 64) return false
+        return cachedKey == validationCacheKey(currentVersion, sha)
     }
 
     private fun readPtInterp(bytes: ByteArray): String? = runCatching {

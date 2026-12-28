@@ -179,7 +179,7 @@ test('ARM64 APK variant detects ARM64 64-bit, loads runtime-arm64.json, and vali
 
   const manifest = getEmbeddedManifestForAbi('arm64-v8a');
   const box64 = manifest.components.find((c) => c.id === 'box64-dynarec')!;
-  const sha = 'a'.repeat(64);
+  const sha = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
   const box64WithDigest = { ...box64, sha256: sha };
 
   // Accepts ELF64 EM_AARCH64 (183) with matching SHA-256
@@ -193,6 +193,18 @@ test('ARM64 APK variant detects ARM64 64-bit, loads runtime-arm64.json, and vali
   assert.equal(ok.allowed, true);
   assert.equal(ok.elfCheck, 'PASSED');
   assert.equal(ok.sha256Check, 'PASSED');
+
+  // Rejects repeating placeholder SHA-256
+  const placeholderSha = 'a'.repeat(64);
+  const badPlaceholder = validateComponentBeforeInstall({
+    component: { ...box64, sha256: placeholderSha },
+    activeArch: arch,
+    manifest,
+    elfHeaderBytes: makeElfHeader(2, 183),
+    computedSha256: placeholderSha,
+  });
+  assert.equal(badPlaceholder.allowed, false);
+  assert.equal(badPlaceholder.sha256Check, 'FAILED');
 
   // Rejects ELF32 EM_ARM (40) inside ARM64 runtime
   const wrongElf = validateComponentBeforeInstall({
@@ -211,7 +223,7 @@ test('ARM64 APK variant detects ARM64 64-bit, loads runtime-arm64.json, and vali
     activeArch: arch,
     manifest,
     elfHeaderBytes: makeElfHeader(2, 183),
-    computedSha256: 'b'.repeat(64),
+    computedSha256: '486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7',
   });
   assert.equal(badSha.allowed, false);
   assert.equal(badSha.sha256Check, 'FAILED');

@@ -40,20 +40,20 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
-      - name: Run TypeScript typecheck & Dual-Architecture test suite
+      - name: Run TypeScript typecheck & Dual-Architecture / Runtime test suite
         shell: bash
         run: |
           set -euo pipefail
           npm run lint
-          npx tsx --test src/utils/dualArchitectureEngine.test.ts src/utils/builtInRuntimeCatalog.test.ts src/utils/windowsInstaller.test.ts
+          npx tsx --test src/utils/dualArchitectureEngine.test.ts src/utils/builtInRuntimeCatalog.test.ts src/utils/windowsInstaller.test.ts src/utils/dynamicRuntimeManifest.test.ts src/utils/runtimeInstallerEngine.test.ts src/utils/box64SmartValidator.test.ts src/utils/smartSetupAction.test.ts src/utils/armv7Runtime.test.ts
 
-      - name: Validate manifest builder script & anti-contamination checks
+      - name: Validate manifest builder script, JSON manifests & anti-contamination checks
         shell: bash
         run: |
           set -euo pipefail
           node --check scripts/build_runtime_manifest.mjs
           python3 - <<'PY'
-          import ast, pathlib, re, subprocess, tempfile, textwrap
+          import ast, json, pathlib, re, textwrap
           forbidden = "continue-on-" + "error:"
           for wf in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
               text = wf.read_text(encoding="utf-8")
@@ -62,5 +62,27 @@ jobs:
               for m in re.finditer(r"python3 [^\n]*<<'PY'\n([\s\S]*?)\n([ \t]*)PY", text):
                   ast.parse(textwrap.dedent(m.group(1)), filename=str(wf))
               print(f"OK: {wf}")
+          for mf_path, expected_abi in [("public/runtime-arm64.json", "arm64-v8a"), ("public/runtime-armv7.json", "armeabi-v7a")]:
+              data = json.loads(pathlib.Path(mf_path).read_text(encoding="utf-8"))
+              assert data.get("schemaVersion") in (1, 2), f"Invalid schemaVersion in {mf_path}"
+              assert data.get("architecture") == expected_abi, f"Wrong ABI in {mf_path}"
+              ids = set()
+              for c in data.get("components", []):
+                  cid = c.get("id", "")
+                  assert cid and cid not in ids, f"Duplicate/empty id in {mf_path}: {cid}"
+                  ids.add(cid)
+                  assert c.get("architecture") == expected_abi, f"Cross-ABI component {cid} in {mf_path}"
+                  if expected_abi == "armeabi-v7a":
+                      assert "box64" not in cid.lower(), f"Box64 leaked into {mf_path}"
+                  sha = c.get("sha256")
+                  if sha is not None:
+                      assert re.fullmatch(r"[0-9a-fA-F]{64}", sha) and len(set(sha.lower())) > 1, f"Placeholder/bad sha256 in {mf_path}: {cid}"
+                  url = c.get("downloadUrl")
+                  if url is not None:
+                      assert url.startswith("https://") and "example." not in url, f"Invalid URL in {mf_path}: {cid}"
+              for c in data.get("components", []):
+                  for dep in c.get("dependencies", []):
+                      assert dep in ids, f"Missing dependency {dep} for {c.get('id')} in {mf_path}"
+              print(f"OK: {mf_path} ({len(ids)} components)")
           PY
           echo "PASS: Runtime validation checks completed."

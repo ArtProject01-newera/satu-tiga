@@ -679,7 +679,8 @@ class RuntimeInstaller(private val privateFilesDir: File) {
         val safeId = WinePrefixManager.sanitizePrefixId(componentId)
             ?: return RuntimeInstallOutcome(false, RuntimeState.UNSUPPORTED, listOf("ID tidak valid."), null, "ID komponen tidak valid.")
         val targetDir = File(installedRoot, safeId)
-        if (!targetDir.exists() || !File(targetDir, "MANIFEST.verified").exists()) {
+        val markerFile = File(targetDir, "MANIFEST.verified")
+        if (!targetDir.exists() || !markerFile.exists()) {
             return RuntimeInstallOutcome(
                 staged = false,
                 state = RuntimeState.NOT_INTEGRATED,
@@ -689,6 +690,15 @@ class RuntimeInstaller(private val privateFilesDir: File) {
             )
         }
         val checks = inspectAndAuthorizeNativeBinaries(targetDir)
+        if (checks.isEmpty()) {
+            return RuntimeInstallOutcome(
+                staged = false,
+                state = RuntimeState.NOT_INTEGRATED,
+                blockingReasons = listOf("Tidak ditemukan binary/library native (.so atau bin/*) di dalam direktori '\$safeId' walaupun MANIFEST.verified ada."),
+                stagingPath = targetDir.absolutePath,
+                message = "Repair mendeteksi instalasi '\$safeId' kosong/tidak lengkap. Pasang ulang dari sumber HTTPS resmi; data prefix pengguna tetap aman."
+            )
+        }
         val broken = checks.filter { !it.isElf64Aarch64 || (it.interpreter != null && !it.bionicCompatible) }
         return if (broken.isEmpty()) {
             RuntimeInstallOutcome(
@@ -696,7 +706,7 @@ class RuntimeInstaller(private val privateFilesDir: File) {
                 state = RuntimeState.VALIDATION_REQUIRED,
                 blockingReasons = emptyList(),
                 stagingPath = targetDir.absolutePath,
-                message = "Repair selesai: integritas binary '\$safeId' utuh, data prefix pengguna dipertahankan."
+                message = "Repair selesai: integritas \${checks.size} binary '\$safeId' utuh, data prefix pengguna dipertahankan."
             )
         } else {
             RuntimeInstallOutcome(

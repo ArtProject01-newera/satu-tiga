@@ -35,7 +35,10 @@ import {
 import { probeBrowserGpu } from '../../../utils/gpuProbe';
 import {
   BOX64_STATUS_META,
+  buildRuntimeValidationSuite,
   type Box64SmartStatus,
+  type Box64ValidationInput,
+  type Box64ValidationResult,
 } from '../../../utils/box64SmartValidator';
 import {
   buildManagedRuntimeComponents,
@@ -43,9 +46,19 @@ import {
   savePersistedSmartSetupState,
 } from '../../../utils/smartSetupAction';
 import {
+  buildDependencyTree,
   detectActualRuntimeArchitecture,
   formatArchDebugLogs,
+  getEmbeddedManifestForAbi,
+  type DependencyTreeNode,
 } from '../../../utils/dynamicRuntimeManifest';
+import {
+  buildDiagnosticExportReport,
+  createStructuredDiagnosticLog,
+  downloadDiagnosticReportFile,
+  formatStructuredLogsText,
+  type StructuredDiagnosticLog,
+} from '../../../utils/runtimeDiagnosticLog';
 import { Box64SmartValidatorCard } from './Box64SmartValidatorCard';
 import { RuntimeComponentsManageView } from './RuntimeComponentsManageView';
 import {
@@ -69,6 +82,39 @@ interface AdvancedProps {
   optimizeFeedback: string | null;
 }
 
+function DependencyTreeRow({ node, depth }: { node: DependencyTreeNode; depth: number }) {
+  const statusCls =
+    node.status === 'INSTALLED'
+      ? 'text-emerald-600 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/10'
+      : node.status === 'FAILED'
+        ? 'text-rose-600 dark:text-rose-300 border-rose-500/30 bg-rose-500/10'
+        : 'text-amber-600 dark:text-amber-300 border-amber-500/30 bg-amber-500/10';
+  return (
+    <div className="space-y-1">
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 py-0.5"
+        style={{ paddingLeft: `${depth * 14}px` }}
+      >
+        <div className="min-w-0 flex items-center gap-1.5">
+          {depth > 0 && <span className="text-slate-400">└─</span>}
+          <span className="text-slate-900 dark:text-slate-100 font-semibold">{node.id}</span>
+          <span className="text-[10px] text-slate-500 dark:text-slate-400">
+            ({node.installedVersion || 'none'} / {node.availableVersion || 'CI pending'})
+          </span>
+          {node.isCycle && <span className="text-[10px] text-rose-500 font-semibold">CYCLE</span>}
+          {node.isMissing && <span className="text-[10px] text-rose-500 font-semibold">MISSING</span>}
+        </div>
+        <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold shrink-0 ${statusCls}`}>
+          {node.status}
+        </span>
+      </div>
+      {node.children.map((child, idx) => (
+        <DependencyTreeRow key={`${node.id}-${child.id}-${idx}`} node={child} depth={depth + 1} />
+      ))}
+    </div>
+  );
+}
+
 export function RuntimePanel({
   settings,
   onUpdateSettings,
@@ -79,24 +125,64 @@ export function RuntimePanel({
   const [gfxPref, setGfxPref] = useState<GraphicsPreference>(() => loadGraphicsPreference());
   const [diagMessage, setDiagMessage] = useState<string | null>(null);
   const [runtimeActionMsg, setRuntimeActionMsg] = useState<string | null>(null);
-  const [runtimeLogs, setRuntimeLogs] = useState<Array<{ time: string; level: string; message: string }>>([]);
+  const [runtimeLogs, setRuntimeLogs] = useState<StructuredDiagnosticLog[]>([]);
   const [box64Status, setBox64Status] = useState<Box64SmartStatus>('NEEDS_VALIDATION');
   const [box64Version, setBox64Version] = useState<string | null>(null);
+  const [box64Result, setBox64Result] = useState<Box64ValidationResult | null>(null);
+  const [box64InputSnapshot, setBox64InputSnapshot] = useState<Box64ValidationInput | null>(null);
   const [manageViewOpen, setManageViewOpen] = useState(false);
   const [manageFeedback, setManageFeedback] = useState<string | null>(null);
   const gpu = useMemo(() => probeBrowserGpu(), []);
   const runtimeArch = useMemo(() => detectActualRuntimeArchitecture(), []);
   const isArmv7 = runtimeArch.activeAbi === 'armeabi-v7a';
+  const activeManifest = useMemo(
+    () => getEmbeddedManifestForAbi(runtimeArch.activeAbi),
+    [runtimeArch.activeAbi]
+  );
 
-  const pushRuntimeLog = useCallback((level: 'INFO' | 'WARN' | 'ERROR', message: string) => {
-    const time = new Date().toLocaleTimeString('id-ID', { hour12: false });
-    setRuntimeLogs((prev) => [{ time, level, message }, ...prev].slice(0, 30));
-  }, []);
+  const pushRuntimeLog = useCallback(
+    (
+      level: 'INFO' | 'WARN' | 'ERROR',
+      message: string,
+      meta?: {
+        componentName?: string;
+        componentVersion?: string | null;
+        binaryPath?: string | null;
+        missingDependencies?: string[];
+        errorCode?: string | null;
+        cause?: string | null;
+        remediation?: string | null;
+      }
+    ) => {
+      const entry = createStructuredDiagnosticLog({
+        level,
+        message,
+        componentName: meta?.componentName ?? 'runtime-engine',
+        deviceArch: runtimeArch.activeAbi,
+        componentVersion: meta?.componentVersion ?? null,
+        binaryPath: meta?.binaryPath ?? null,
+        missingDependencies: meta?.missingDependencies ?? [],
+        errorCode: meta?.errorCode ?? null,
+        cause: meta?.cause ?? null,
+        remediation: meta?.remediation ?? null,
+      });
+      setRuntimeLogs((prev) => [entry, ...prev].slice(0, 40));
+    },
+    [runtimeArch.activeAbi]
+  );
 
   const handleBox64StatusChange = useCallback((status: Box64SmartStatus, version: string | null) => {
     setBox64Status(status);
     setBox64Version(version);
   }, []);
+
+  const handleBox64ResultChange = useCallback(
+    (result: Box64ValidationResult | null, input: Box64ValidationInput) => {
+      setBox64Result(result);
+      setBox64InputSnapshot(input);
+    },
+    []
+  );
 
   const bridgeAvailable =
     typeof window !== 'undefined' && Boolean(window.NexoraAndroidBridge);
@@ -121,21 +207,61 @@ export function RuntimePanel({
 
   const storageBytes = Number(nativeSnapshot?.storageUsedBytes) || 0;
   const downloadedBytes = Number(nativeSnapshot?.downloadedBytes) || 0;
+  const totalBytes = Number(nativeSnapshot?.totalBytes) || 0;
   const verifiedIds: string[] = Array.isArray(nativeSnapshot?.verifiedComponentIds)
     ? nativeSnapshot.verifiedComponentIds
     : [];
+  const failedIds: string[] = Array.isArray(nativeSnapshot?.failedComponentIds)
+    ? nativeSnapshot.failedComponentIds
+    : [];
+
+  const rawNativeState = String(nativeSnapshot?.state || '').toUpperCase();
   const runtimeStatusLabel: string =
-    nativeSnapshot?.state === 'READY' && verifiedIds.length > 0
+    rawNativeState === 'READY' && verifiedIds.length > 0
       ? 'INSTALLED'
-      : nativeSnapshot?.state === 'DOWNLOADING'
+      : rawNativeState === 'DOWNLOADING'
         ? 'DOWNLOADING'
-        : nativeSnapshot?.state === 'VERIFYING'
+        : rawNativeState === 'VERIFYING'
           ? 'VERIFYING'
-          : nativeSnapshot?.state === 'INSTALLING'
+          : rawNativeState === 'INSTALLING'
             ? 'INSTALLING'
-            : nativeSnapshot?.state
-              ? 'FAILED'
-              : 'NOT_INSTALLED';
+            : rawNativeState === 'CONFIGURING'
+              ? 'CONFIGURING'
+              : rawNativeState === 'TESTING'
+                ? 'TESTING'
+                : rawNativeState === 'VERIFIED' || rawNativeState === 'INSTALLED'
+                  ? 'INSTALLED'
+                  : rawNativeState === 'FAILED' ||
+                      rawNativeState === 'ERROR' ||
+                      rawNativeState === 'CHECKSUM_FAILED' ||
+                      rawNativeState === 'DOWNLOAD_FAILED' ||
+                      rawNativeState === 'INSTALLATION_FAILED' ||
+                      rawNativeState === 'DEVICE_UNSUPPORTED'
+                    ? 'FAILED'
+                    : 'NOT INSTALLED';
+
+  const wineComponentId = isArmv7 ? 'wine-arm32' : 'wine-arm64';
+  const wineStatusLabel = failedIds.includes(wineComponentId)
+    ? 'FAILED'
+    : verifiedIds.includes(wineComponentId)
+      ? 'INSTALLED'
+      : 'NOT INSTALLED';
+  const box64InstallLabel = isArmv7
+    ? 'N/A (ARMv7)'
+    : failedIds.includes('box64-dynarec')
+      ? 'FAILED'
+      : verifiedIds.includes('box64-dynarec')
+        ? BOX64_STATUS_META[box64Status].shortLabel
+        : 'NOT INSTALLED';
+  const adapterStatusLabel = isArmv7
+    ? 'ARMv7 (No Box64)'
+    : !verifiedIds.includes('box64-dynarec')
+      ? 'NOT INSTALLED'
+      : box64Status === 'VALIDATED'
+        ? 'VALIDATED'
+        : box64Status === 'FAILED'
+          ? 'FAILED'
+          : 'VALIDATION REQUIRED';
 
   const smartAction = useMemo(
     () =>
@@ -159,14 +285,61 @@ export function RuntimePanel({
     [nativeSnapshot, box64Status, box64Version, runtimeArch.activeAbi]
   );
 
+  const dependencyTree = useMemo(
+    () =>
+      buildDependencyTree(activeManifest, {
+        verifiedIds,
+        failedIds,
+        installedVersions: {
+          'box64-dynarec': box64Version,
+          [wineComponentId]:
+            managedComponents.find((c) => c.componentIdForBridge === wineComponentId)?.version ?? null,
+        },
+      }),
+    [activeManifest, verifiedIds, failedIds, box64Version, wineComponentId, managedComponents]
+  );
+
+  const validationSuite = useMemo(() => {
+    const effectiveInput: Box64ValidationInput = box64InputSnapshot ?? {
+      bridgeAvailable,
+      nativeSnapshot,
+      deviceReport: null,
+      nativeValidationReport: null,
+      box64Version,
+      box64Sha256: box64Result?.box64Sha256 ?? null,
+      box64TestStatus: null,
+      wineTestStatus: null,
+      graphicsPreference: gfxPref,
+      runtimeIsolationEnabled: settings.runtimeIsolationEnabled,
+      httpsOnlyDownloads: settings.httpsOnlyDownloads,
+    };
+    return buildRuntimeValidationSuite(effectiveInput, box64Result ?? undefined);
+  }, [
+    box64InputSnapshot,
+    box64Result,
+    bridgeAvailable,
+    nativeSnapshot,
+    box64Version,
+    gfxPref,
+    settings.runtimeIsolationEnabled,
+    settings.httpsOnlyDownloads,
+  ]);
+
   useEffect(() => {
-    const lines = formatArchDebugLogs(runtimeArch);
-    const time = new Date().toLocaleTimeString('id-ID', { hour12: false });
+    const lines = formatArchDebugLogs(runtimeArch, activeManifest);
     setRuntimeLogs((prev) => {
       if (prev.some((l) => l.message.startsWith('[ARCH] Hardware ABI:'))) return prev;
-      return [...lines.map((message) => ({ time, level: 'INFO', message })), ...prev].slice(0, 36);
+      const entries = lines.map((message) =>
+        createStructuredDiagnosticLog({
+          level: 'INFO',
+          message,
+          componentName: 'arch-detector',
+          deviceArch: runtimeArch.activeAbi,
+        })
+      );
+      return [...entries, ...prev].slice(0, 40);
     });
-  }, [runtimeArch]);
+  }, [runtimeArch, activeManifest]);
 
   useEffect(() => {
     const now = new Date().toISOString();
@@ -193,21 +366,32 @@ export function RuntimePanel({
           action === 'update'
             ? 'Memeriksa pembaruan komponen dari repositori resmi...'
             : action === 'repair'
-              ? 'Menjalankan perbaikan non-destruktif komponen runtime...'
+              ? 'Menjalankan perbaikan non-destruktif komponen runtime (data pengguna tetap aman)...'
               : 'Menjalankan pemasangan ulang komponen runtime...';
         setRuntimeActionMsg(msg);
-        pushRuntimeLog('INFO', msg);
+        pushRuntimeLog('INFO', msg, { componentName: `runtime-${action}` });
         return;
       }
     }
     const msg =
       action === 'update'
-        ? `Belum ada rilis binary standalone ${runtimeArch.activeAbi} terbaru untuk diperbarui.`
+        ? `Check Updates: belum ada rilis binary resmi ${runtimeArch.activeAbi} dengan SHA-256 valid di manifest ${runtimeArch.manifestFileName}.`
         : action === 'repair'
-          ? `Repair native berjalan di APK Android 10+ ${runtimeArch.shortLabel} setelah komponen terpasang.`
-          : `Reinstall membutuhkan paket binary resmi ${runtimeArch.activeAbi} dengan SHA-256 valid dari CI.`;
+          ? `Repair Installation membutuhkan komponen terpasang di APK Android 10+ ${runtimeArch.shortLabel}. Data prefix pengguna tetap aman.`
+          : `Reinstall Components membutuhkan paket binary resmi ${runtimeArch.activeAbi} (HTTPS + SHA-256 valid) dari CI.`;
     setRuntimeActionMsg(msg);
-    pushRuntimeLog('WARN', msg);
+    pushRuntimeLog('WARN', msg, {
+      componentName: `runtime-${action}`,
+      errorCode: action === 'update' ? 'NO_PUBLISHED_RELEASE' : 'NATIVE_BRIDGE_REQUIRED',
+      cause:
+        action === 'update'
+          ? `Manifest ${runtimeArch.manifestFileName} belum memiliki URL/SHA-256 artefak Android Bionic.`
+          : 'Aksi native filesystem hanya tersedia di APK Android 10+.',
+      remediation:
+        action === 'update'
+          ? 'Tunggu publikasi artefak CI resmi lalu jalankan Check Updates lagi.'
+          : `Buka NEXORA melalui APK Android 10+ ${runtimeArch.shortLabel}.`,
+    });
   };
 
   const handlePrefChange = (pref: GraphicsPreference) => {
@@ -220,26 +404,58 @@ export function RuntimePanel({
     );
   };
 
-  const handleCopyDiag = async () => {
-    const payload = {
-      status: runtimeStatusLabel,
-      verifiedComponents: verifiedIds,
-      downloadedBytes,
-      storageUsedBytes: storageBytes,
+  const buildCurrentDiagnosticReport = () =>
+    buildDiagnosticExportReport({
+      runtimeStatus: runtimeStatusLabel,
       targetAbi: runtimeArch.activeAbi,
       manifestFile: runtimeArch.manifestFileName,
-      minSdk: 29,
+      bridgeAvailable,
+      wineStatus: wineStatusLabel,
+      box64Status: box64InstallLabel,
+      translationAdapterStatus: adapterStatusLabel,
+      box64Version,
+      box64Sha256: box64Result?.box64Sha256 ?? null,
+      binaryPath: box64Result?.binaryPath ?? null,
+      dependencyTree,
+      validationSuite,
+      downloadedBytes,
+      storageUsedBytes: storageBytes,
       graphicsPreference: gfxPref,
       hostWebGl: `${gpu.apiDetected} · ${gpu.renderer}`,
       isolationEnabled: settings.runtimeIsolationEnabled,
       httpsOnly: settings.httpsOnlyDownloads,
-    };
+      logs: runtimeLogs,
+    });
+
+  const handleCopyDiag = async () => {
     try {
-      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      await navigator.clipboard.writeText(JSON.stringify(buildCurrentDiagnosticReport(), null, 2));
       setDiagMessage(isId ? 'Laporan diagnostik runtime disalin.' : 'Runtime diagnostic JSON copied.');
     } catch {
       setDiagMessage(isId ? 'Clipboard tidak tersedia.' : 'Clipboard unavailable.');
     }
+  };
+
+  const handleCopyLogs = async () => {
+    try {
+      await navigator.clipboard.writeText(formatStructuredLogsText(runtimeLogs));
+      setDiagMessage(isId ? 'Log error terstruktur disalin ke clipboard.' : 'Structured logs copied.');
+    } catch {
+      setDiagMessage(isId ? 'Clipboard tidak tersedia.' : 'Clipboard unavailable.');
+    }
+  };
+
+  const handleExportReport = () => {
+    const ok = downloadDiagnosticReportFile(buildCurrentDiagnosticReport());
+    setDiagMessage(
+      ok
+        ? isId
+          ? 'Laporan diagnostik JSON diekspor.'
+          : 'Diagnostic report JSON exported.'
+        : isId
+          ? 'Gagal mengekspor laporan di lingkungan ini.'
+          : 'Failed to export diagnostic report.'
+    );
   };
 
   const handleSmartSetupAction = () => {
@@ -380,13 +596,35 @@ export function RuntimePanel({
             </div>
           </div>
         )}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs mb-3.5">
+        {/* Runtime Health Overview */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs mb-3">
           <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
-            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Status</div>
-            <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Runtime Health</div>
+            <div className={`font-mono font-semibold mt-0.5 ${runtimeStatusLabel === 'INSTALLED' ? 'text-emerald-600 dark:text-emerald-300' : runtimeStatusLabel === 'FAILED' ? 'text-rose-600 dark:text-rose-300' : 'text-amber-600 dark:text-amber-300'}`}>
               {runtimeStatusLabel}
             </div>
           </div>
+          <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
+            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Status Wine</div>
+            <div className={`font-mono font-semibold mt-0.5 ${wineStatusLabel === 'INSTALLED' ? 'text-emerald-600 dark:text-emerald-300' : wineStatusLabel === 'FAILED' ? 'text-rose-600 dark:text-rose-300' : 'text-amber-600 dark:text-amber-300'}`}>
+              {wineStatusLabel}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
+            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Status Box64</div>
+            <div className={`font-mono font-semibold mt-0.5 ${box64InstallLabel === 'VALIDATED' ? 'text-emerald-600 dark:text-emerald-300' : box64InstallLabel === 'FAILED' ? 'text-rose-600 dark:text-rose-300' : 'text-amber-600 dark:text-amber-300'}`}>
+              {box64InstallLabel}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
+            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Translation Adapter</div>
+            <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5 text-[11px]">
+              {adapterStatusLabel}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs mb-3.5">
           <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
             <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Target ABI</div>
             <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
@@ -394,15 +632,25 @@ export function RuntimePanel({
             </div>
           </div>
           <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
-            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Terunduh</div>
+            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Download Progress</div>
             <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5 tabular-nums">
-              {downloadedBytes > 0 ? `${(downloadedBytes / (1024 * 1024)).toFixed(1)} MB` : '0 B'}
+              {totalBytes > 0
+                ? `${Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))}% (${(downloadedBytes / (1024 * 1024)).toFixed(1)} / ${(totalBytes / (1024 * 1024)).toFixed(1)} MB)`
+                : downloadedBytes > 0
+                  ? `${(downloadedBytes / (1024 * 1024)).toFixed(1)} MB`
+                  : '0% (0 B)'}
             </div>
           </div>
           <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
             <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Penyimpanan</div>
             <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5 tabular-nums">
               {storageBytes > 0 ? `${(storageBytes / (1024 * 1024)).toFixed(1)} MB` : '0 B'}
+            </div>
+          </div>
+          <div className="p-2.5 rounded-xl bg-slate-100/80 dark:bg-[#070f2b]/75 border border-slate-200 dark:border-blue-400/15">
+            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">Manifest</div>
+            <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5 text-[11px] truncate">
+              {runtimeArch.manifestFileName}
             </div>
           </div>
         </div>
@@ -432,6 +680,17 @@ export function RuntimePanel({
             <Download className="w-3.5 h-3.5" />
             Reinstall Components
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              handleValidateAllRuntime();
+              setManageViewOpen(true);
+            }}
+            className="h-8.5 px-3 rounded-xl border border-sky-400/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-800 dark:text-sky-200 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            Validate All
+          </button>
         </div>
 
         {runtimeActionMsg && (
@@ -445,35 +704,90 @@ export function RuntimePanel({
             isArmv7 ? b.id !== 'box64-android-validator' && !b.name.toLowerCase().includes('box64') : true
           ).map((b) => {
             const isBox64 = b.id === 'box64-android-validator';
+            const isWine = b.id === 'wine-android-contract';
             const box64Meta = BOX64_STATUS_META[box64Status];
+            const manifestEntry = activeManifest.components.find((c) =>
+              isBox64 ? c.id === 'box64-dynarec' : isWine ? c.id === wineComponentId : false
+            );
+            const installedVer = isBox64
+              ? box64Version
+              : isWine
+                ? managedComponents.find((c) => c.componentIdForBridge === wineComponentId)?.version ?? null
+                : null;
+            const availableVer = manifestEntry?.version ?? null;
             return (
               <div key={b.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="font-semibold text-slate-900 dark:text-white">{b.name}</div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono">
                     {b.layer} · ABI {isArmv7 ? 'armeabi-v7a' : b.targetAbi} · {b.licenseRequirement}
-                    {isBox64 && box64Version ? ` · v${box64Version}` : ''}
                   </div>
+                  {(isBox64 || isWine) && (
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono">
+                      Installed: {installedVer || 'NOT INSTALLED'} · Available: {availableVer || 'Menunggu rilis CI'}
+                    </div>
+                  )}
                 </div>
                 {isBox64 ? (
                   <span
                     className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border font-mono text-[10.5px] font-semibold shrink-0 ${box64Meta.bgClass} ${box64Meta.borderClass} ${box64Meta.textClass}`}
                   >
                     <span className={`w-1.5 h-1.5 rounded-full ${box64Meta.dotClass}`} />
-                    {box64Meta.shortLabel}
+                    {verifiedIds.includes('box64-dynarec') ? box64Meta.shortLabel : 'NOT INSTALLED'}
                   </span>
                 ) : (
                   <span className="font-mono text-[11px] text-sky-600 dark:text-sky-300 shrink-0">
-                    {verifiedIds.includes(isArmv7 ? 'wine-arm32' : 'wine-arm64') &&
-                    b.id === 'wine-android-contract'
+                    {verifiedIds.includes(wineComponentId) && isWine
                       ? 'INSTALLED'
-                      : b.statusLabel}
+                      : isWine
+                        ? 'NOT INSTALLED'
+                        : b.statusLabel}
                   </span>
                 )}
               </div>
             );
           })}
         </div>
+
+        {/* 7-Check Runtime Validation Overview (A-G) */}
+        {!isArmv7 && (
+          <div className="mb-4 rounded-xl border border-slate-200/80 dark:border-blue-400/20 bg-slate-50/70 dark:bg-[#050b20]/70 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-900 dark:text-white">
+                {isId ? 'Ringkasan Validasi Runtime (A–G)' : 'Runtime Validation Suite (A–G)'}
+              </span>
+              <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                PASS / FAIL / SKIP / NOT INSTALLED
+              </span>
+            </div>
+            <div className="divide-y divide-slate-200/60 dark:divide-blue-400/10 text-[11px]">
+              {validationSuite.map((item) => (
+                <div key={item.code} className="py-1.5 flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-800 dark:text-slate-100">
+                      <span className="font-mono text-sky-500 mr-1.5">{item.code}.</span>
+                      {item.label}
+                    </div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-snug">
+                      {item.detail}
+                    </div>
+                  </div>
+                  <span
+                    className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0 border ${
+                      item.badgeLabel === 'PASS'
+                        ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                        : item.badgeLabel === 'FAIL'
+                          ? 'bg-rose-500/12 border-rose-500/30 text-rose-700 dark:text-rose-300'
+                          : 'bg-amber-500/12 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {item.badgeLabel}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {!isArmv7 ? (
           <Box64SmartValidatorCard
@@ -485,6 +799,7 @@ export function RuntimePanel({
             onUpdateGraphicsPreference={handlePrefChange}
             onLog={pushRuntimeLog}
             onStatusChange={handleBox64StatusChange}
+            onResultChange={handleBox64ResultChange}
             onReinstallComponents={() => triggerRuntimeAction('reinstall')}
             onOpenRuntimeInstaller={() => onLaunchApp('runtime')}
           />
@@ -497,25 +812,82 @@ export function RuntimePanel({
         )}
       </SettingsCard>
 
+      {/* Dependency Tree Card */}
       <SettingsCard
-        title={isId ? 'Log Runtime' : 'Runtime Logs'}
+        title={isId ? `Dependency Tree (${runtimeArch.manifestFileName})` : `Dependency Tree (${runtimeArch.manifestFileName})`}
+        icon={<Shield className="w-4 h-4" />}
+      >
+        <div className="space-y-2.5 text-xs">
+          <div className="font-mono text-[10.5px] text-slate-600 dark:text-slate-300">
+            {isId ? 'Urutan instalasi topologis' : 'Topological install order'}:{' '}
+            <span className="text-sky-600 dark:text-sky-300">
+              {dependencyTree.orderedIds.join(' → ') || 'none'}
+            </span>
+            {!dependencyTree.valid && (
+              <span className="ml-2 text-rose-500 font-semibold">[INVALID GRAPH]</span>
+            )}
+          </div>
+          <div className="rounded-xl border border-slate-200/80 dark:border-blue-400/20 bg-slate-50/70 dark:bg-[#050b20]/70 p-3 space-y-1.5 font-mono text-[11px]">
+            {dependencyTree.roots.map((root) => (
+              <DependencyTreeRow key={root.id} node={root} depth={0} />
+            ))}
+          </div>
+        </div>
+      </SettingsCard>
+
+      <SettingsCard
+        title={isId ? 'Detailed Error Logs & Diagnostik' : 'Detailed Error Logs & Diagnostics'}
         icon={<AlertTriangle className="w-4 h-4" />}
+        action={
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={handleCopyLogs}
+              className="h-7.5 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/30 hover:bg-blue-500/10 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Copy className="w-3 h-3" />
+              Copy Logs
+            </button>
+            <button
+              type="button"
+              onClick={handleExportReport}
+              className="h-7.5 px-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3 h-3" />
+              Export Diagnostic Report
+            </button>
+          </div>
+        }
       >
         {runtimeLogs.length === 0 ? (
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {isId
-              ? 'Belum ada log aktivitas runtime pada sesi ini. Gunakan Check Updates, Repair Installation, atau Reinstall Components.'
+              ? 'Belum ada log aktivitas runtime pada sesi ini. Gunakan Check Updates, Repair Installation, Reinstall Components, atau Validate All.'
               : 'No runtime activity logs in this session yet.'}
           </p>
         ) : (
-          <div className="max-h-36 overflow-y-auto nexora-scrollbar rounded-xl bg-slate-950/70 border border-blue-400/15 divide-y divide-white/5 font-mono text-[10.5px]">
-            {runtimeLogs.map((log, i) => (
-              <div key={`${log.time}-${i}`} className="px-3 py-1.5 flex items-start gap-2">
-                <span className="text-slate-400 shrink-0 tabular-nums">{log.time}</span>
-                <span className={log.level === 'ERROR' ? 'text-rose-400' : log.level === 'WARN' ? 'text-amber-300' : 'text-sky-300'}>
-                  {log.level}
-                </span>
-                <span className="text-slate-100 break-words">{log.message}</span>
+          <div className="max-h-56 overflow-y-auto nexora-scrollbar rounded-xl bg-slate-950/80 border border-blue-400/15 divide-y divide-white/5 font-mono text-[10.5px]">
+            {runtimeLogs.map((log) => (
+              <div key={log.id} className="px-3 py-2 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-slate-400 shrink-0 tabular-nums">{log.timestamp}</span>
+                  <span className={log.level === 'ERROR' ? 'text-rose-400 font-semibold' : log.level === 'WARN' ? 'text-amber-300 font-semibold' : 'text-sky-300 font-semibold'}>
+                    {log.level}
+                  </span>
+                  <span className="text-slate-300">[{log.componentName}]</span>
+                  <span className="text-slate-400">{log.deviceArch}</span>
+                  {log.componentVersion && <span className="text-slate-400">v{log.componentVersion}</span>}
+                  {log.errorCode && <span className="text-rose-300">{log.errorCode}</span>}
+                </div>
+                <div className="text-slate-100 break-words">{log.message}</div>
+                {(log.binaryPath || log.missingDependencies.length > 0 || log.cause || log.remediation) && (
+                  <div className="text-[10px] text-slate-400 space-y-0.5 pl-2 border-l border-blue-400/30">
+                    {log.binaryPath && <div>Path: {log.binaryPath}</div>}
+                    {log.missingDependencies.length > 0 && <div>Missing: {log.missingDependencies.join(', ')}</div>}
+                    {log.cause && <div>Cause: {log.cause}</div>}
+                    {log.remediation && <div className="text-sky-300">Fix: {log.remediation}</div>}
+                  </div>
+                )}
               </div>
             ))}
           </div>

@@ -7565,6 +7565,13 @@ class RuntimeComponentTester(
                 System.currentTimeMillis() - start,
             )
         }
+        if (elf.usesNonBionicLinker) {
+            return ComponentTestResult(
+                testId, title, componentId, ComponentTestStatus.UNSUPPORTED,
+                "Binary '\$relBinPath' menarget linker non-Bionic (\${elf.interpreter ?: "unknown"}). Diperlukan rootfs/container glibc terisolasi atau build Android NDK/Bionic.",
+                System.currentTimeMillis() - start,
+            )
+        }
         if (!bin.canExecute()) {
             return ComponentTestResult(
                 testId, title, componentId, ComponentTestStatus.FAILED,
@@ -7734,6 +7741,11 @@ class RuntimeComponentTester(
     data class Box64SmartValidationReport(
         val status: String, // VALIDATED | NEEDS_VALIDATION | FAILED | PARTIALLY_VALIDATED
         val box64Version: String?,
+        val box64Sha256: String?,
+        val binaryPath: String,
+        val interpreter: String?,
+        val isGlibc: Boolean,
+        val missingDependencies: List<String>,
         val checkedAtEpochMs: Long,
         val passedCount: Int,
         val failedCount: Int,
@@ -7763,6 +7775,11 @@ class RuntimeComponentTester(
                 put("status", status)
                 put("statusLabel", status.replace('_', ' '))
                 put("box64Version", box64Version ?: JSONObject.NULL)
+                put("box64Sha256", box64Sha256 ?: JSONObject.NULL)
+                put("binaryPath", binaryPath)
+                put("interpreter", interpreter ?: JSONObject.NULL)
+                put("isGlibc", isGlibc)
+                put("missingDependencies", JSONArray(missingDependencies))
                 put("sourceArch", "x86_64 (PE32+)")
                 put("targetArch", "arm64-v8a (Android Bionic)")
                 put("checkedAtEpochMs", checkedAtEpochMs)
@@ -7793,10 +7810,13 @@ class RuntimeComponentTester(
         val manualActions = mutableListOf<String>()
         var detectedVersion: String? = marker?.version
 
-        // 1. Binary Integrity Check
+        // 1. Binary Integrity Check (real file hash + ELF64 EM_AARCH64)
         val t1 = System.currentTimeMillis()
         val binExists = box64Bin.exists() && box64Bin.isFile && box64Bin.length() > 0L
         val elfReport = if (binExists) integrityManager.inspectElf64Dynamic(box64Bin) else null
+        val actualSha256 = if (binExists) {
+            runCatching { integrityManager.computeSha256(box64Bin) }.getOrNull()
+        } else null
         val check1 = when {
             !binExists -> {
                 val msg = "Binary box64-dynarec/bin/box64 belum terpasang di filesDir."
@@ -7825,6 +7845,19 @@ class RuntimeComponentTester(
                     durationMs = System.currentTimeMillis() - t1,
                 )
             }
+            actualSha256 == null || !integrityManager.isPlausibleSha256(actualSha256) -> {
+                manualActions.add("Gagal menghitung hash SHA-256 aktual bin/box64.")
+                Box64SmartCheck(
+                    id = "binary_integrity",
+                    label = "Binary Integrity Check",
+                    required = true,
+                    state = "FAIL",
+                    detail = "Hash SHA-256 aktual pada bin/box64 tidak dapat diverifikasi.",
+                    cause = "File tidak terbaca atau rusak.",
+                    remediation = "Periksa izin file atau pasang ulang paket resmi box64-dynarec.",
+                    durationMs = System.currentTimeMillis() - t1,
+                )
+            }
             marker == null || !integrityManager.isPlausibleSha256(marker.sha256) -> {
                 manualActions.add("Verifikasi ulang checksum SHA-256 paket box64-dynarec.")
                 Box64SmartCheck(
@@ -7832,7 +7865,7 @@ class RuntimeComponentTester(
                     label = "Binary Integrity Check",
                     required = true,
                     state = "FAIL",
-                    detail = "Penanda integritas SHA-256 untuk box64-dynarec belum valid atau tidak ditemukan.",
+                    detail = "Penanda integritas SHA-256 untuk box64-dynarec belum valid atau tidak ditemukan (file SHA-256: \${actualSha256.take(12)}...).",
                     cause = "Metadata verifikasi SHA-256 hilang atau rusak.",
                     remediation = "Jalankan Repair Runtime atau Reinstall Components untuk membangun ulang marker SHA-256.",
                     durationMs = System.currentTimeMillis() - t1,
@@ -7843,7 +7876,7 @@ class RuntimeComponentTester(
                 label = "Binary Integrity Check",
                 required = true,
                 state = "PASS",
-                detail = "ELF64 EM_AARCH64 valid (\${box64Bin.length()} B), SHA-256 marker terverifikasi.",
+                detail = "ELF64 EM_AARCH64 valid (\${box64Bin.length()} B), file SHA-256: \${actualSha256.take(12)}..., marker terverifikasi.",
                 cause = null,
                 remediation = null,
                 durationMs = System.currentTimeMillis() - t1,
@@ -7879,10 +7912,22 @@ class RuntimeComponentTester(
             )
         }
 
-        // 3. Runtime Dependency Check
+        // 3. Runtime Dependency Check (verifies real binaries on disk, not marker alone)
         val t3 = System.currentTimeMillis()
-        val hasWine = repository.readInstalledMarker("wine-arm64") != null
-        val hasMesa = repository.readInstalledMarker("mesa-turnip") != null || repository.readInstalledMarker("mesa-fallback") != null
+        val wineBinFile = File(repository.componentDir("wine-arm64"), "bin/wine")
+        val hasWine = repository.readInstalledMarker("wine-arm64") != null &&
+            wineBinFile.exists() && wineBinFile.isFile && wineBinFile.length() > 0L
+        val turnipDir = repository.componentDir("mesa-turnip")
+        val fallbackDir = repository.componentDir("mesa-fallback")
+        val hasTurnipFiles = repository.readInstalledMarker("mesa-turnip") != null &&
+            turnipDir.exists() && turnipDir.walkTopDown().any { it.isFile && it.name.endsWith(".so") && it.length() > 0L }
+        val hasFallbackFiles = repository.readInstalledMarker("mesa-fallback") != null &&
+            fallbackDir.exists() && fallbackDir.walkTopDown().any { it.isFile && it.name.endsWith(".so") && it.length() > 0L }
+        val hasMesa = hasTurnipFiles || hasFallbackFiles
+        val missingDeps = buildList {
+            if (!hasWine) add("wine-arm64 (bin/wine)")
+            if (!hasMesa) add("mesa-turnip/mesa-fallback (.so)")
+        }
         val nonBionic = elfReport?.usesNonBionicLinker == true
         val check3 = when {
             nonBionic -> {
@@ -7893,24 +7938,20 @@ class RuntimeComponentTester(
                     required = true,
                     state = "FAIL",
                     detail = "PT_INTERP menarget linker non-Bionic: \${elfReport?.interpreter ?: "unknown"}.",
-                    cause = "Binary Box64 dikompilasi untuk Linux glibc sehingga tidak kompatibel langsung dengan Android Bionic.",
+                    cause = "Binary Box64 dikompilasi untuk Linux glibc sehingga tidak kompatibel langsung dengan Android Bionic tanpa rootfs terisolasi.",
                     remediation = "Pasang paket box64-dynarec hasil kompilasi Android NDK/Bionic.",
                     durationMs = System.currentTimeMillis() - t3,
                 )
             }
-            !hasWine || !hasMesa -> {
-                val missing = buildList {
-                    if (!hasWine) add("wine-arm64")
-                    if (!hasMesa) add("mesa-turnip/mesa-fallback")
-                }
-                manualActions.add("Pasang dependency runtime yang hilang: \${missing.joinToString(", ")}.")
+            missingDeps.isNotEmpty() -> {
+                manualActions.add("Pasang dependency runtime yang hilang: \${missingDeps.joinToString(", ")}.")
                 Box64SmartCheck(
                     id = "runtime_dependency",
                     label = "Runtime Dependency Check",
                     required = true,
                     state = "FAIL",
-                    detail = "Dependency inti belum lengkap: \${missing.joinToString(", ")}.",
-                    cause = "Komponen pendamping Wine atau driver grafis Mesa belum terpasang.",
+                    detail = "File dependency inti belum lengkap di disk: \${missingDeps.joinToString(", ")}.",
+                    cause = "Binary Wine atau library driver grafis Mesa belum terpasang/tidak ditemukan di disk.",
                     remediation = "Klik Reinstall Components untuk memasang seluruh dependency inti.",
                     durationMs = System.currentTimeMillis() - t3,
                 )
@@ -7922,7 +7963,7 @@ class RuntimeComponentTester(
                     label = "Runtime Dependency Check",
                     required = true,
                     state = "PASS",
-                    detail = "wine-arm64 & Mesa terpasang · DT_NEEDED: $needed.",
+                    detail = "wine-arm64/bin/wine & Mesa .so terverifikasi di disk · DT_NEEDED: $needed.",
                     cause = null,
                     remediation = null,
                     durationMs = System.currentTimeMillis() - t3,
@@ -8225,6 +8266,11 @@ class RuntimeComponentTester(
         return Box64SmartValidationReport(
             status = finalStatus,
             box64Version = detectedVersion,
+            box64Sha256 = actualSha256,
+            binaryPath = box64Bin.absolutePath,
+            interpreter = elfReport?.interpreter,
+            isGlibc = nonBionic,
+            missingDependencies = missingDeps,
             checkedAtEpochMs = nowMs,
             passedCount = passedCount,
             failedCount = failedCount,

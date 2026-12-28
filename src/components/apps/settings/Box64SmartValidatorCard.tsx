@@ -32,6 +32,7 @@ import {
   loadPersistedBox64Validation,
   parseBox64TestFromBridgeJson,
   parseNativeBox64ReportJson,
+  parseWineTestFromBridgeJson,
   resolveBox64ValidationMemory,
   savePersistedBox64Validation,
   type Box64CheckState,
@@ -43,7 +44,8 @@ import {
 } from '../../../utils/box64SmartValidator';
 
 interface SessionLogItem {
-  time: string;
+  time?: string;
+  timestamp?: string;
   level: string;
   message: string;
 }
@@ -57,6 +59,7 @@ interface Box64SmartValidatorCardProps {
   onUpdateGraphicsPreference: (pref: GraphicsPreference) => void;
   onLog?: (level: 'INFO' | 'WARN' | 'ERROR', message: string) => void;
   onStatusChange?: (status: Box64SmartStatus, version: string | null) => void;
+  onResultChange?: (result: Box64ValidationResult | null, input: Box64ValidationInput) => void;
   onReinstallComponents?: () => void;
   onOpenRuntimeInstaller?: () => void;
 }
@@ -116,6 +119,7 @@ export function Box64SmartValidatorCard({
   onUpdateGraphicsPreference,
   onLog,
   onStatusChange,
+  onResultChange,
   onReinstallComponents,
   onOpenRuntimeInstaller,
 }: Box64SmartValidatorCardProps) {
@@ -167,6 +171,7 @@ export function Box64SmartValidatorCard({
       const freshSnap = snapshotOverride ?? readFreshRuntimeSnapshot(nativeSnapshot);
       const freshReport = deviceOverride ?? readFreshDeviceReport();
       const parsedTest = parseBox64TestFromBridgeJson(testJson);
+      const parsedWineTest = parseWineTestFromBridgeJson(testJson);
       const version =
         nativeReport?.box64Version ||
         extractBox64VersionFromLogs(freshSnap, null);
@@ -177,8 +182,11 @@ export function Box64SmartValidatorCard({
         deviceReport: freshReport,
         nativeValidationReport: nativeReport ?? null,
         box64Version: version,
+        box64Sha256: nativeReport?.box64Sha256 ?? null,
         box64TestStatus: parsedTest.status,
         box64TestDetail: parsedTest.detail,
+        wineTestStatus: parsedWineTest.status,
+        wineTestDetail: parsedWineTest.detail,
         graphicsPreference: overrideGfx ?? graphicsPreference,
         runtimeIsolationEnabled:
           overrideSettings?.runtimeIsolationEnabled ?? settings.runtimeIsolationEnabled,
@@ -281,6 +289,7 @@ export function Box64SmartValidatorCard({
           setIsValidating(false);
           isValidatingRef.current = false;
           onStatusChange?.(evaluated.status, evaluated.box64Version);
+          onResultChange?.(evaluated, evalInput);
 
           const logLevel =
             evaluated.status === 'VALIDATED'
@@ -295,7 +304,7 @@ export function Box64SmartValidatorCard({
         }, totalSteps * stepDelayMs + 60)
       );
     },
-    [buildFreshInput, nativeSnapshot, onLog, onStatusChange]
+    [buildFreshInput, nativeSnapshot, onLog, onResultChange, onStatusChange]
   );
 
   // Initial load & validation memory check (auto-revalidates only if missing or fingerprint changed)
@@ -308,6 +317,7 @@ export function Box64SmartValidatorCard({
       lastValidatedFpRef.current = reused.fingerprint;
       setResult(reused);
       onStatusChange?.(reused.status, reused.box64Version);
+      onResultChange?.(reused, baseInput);
       return;
     }
     const currentFingerprint = computeBox64ValidationFingerprint(baseInput);
@@ -318,7 +328,7 @@ export function Box64SmartValidatorCard({
       onLog?.('INFO', `[Box64 Validator] ${invalidationReason}`);
     }
     runValidation('auto');
-  }, [buildFreshInput, onLog, onStatusChange, runValidation]);
+  }, [buildFreshInput, onLog, onResultChange, onStatusChange, runValidation]);
 
   // Listen to native runtime state events so status refreshes automatically on Android APK
   useEffect(() => {
@@ -687,6 +697,18 @@ export function Box64SmartValidatorCard({
               </div>
             </div>
           </div>
+          {(result?.box64Sha256 || result?.binaryPath || result?.interpreter) && (
+            <div className="rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15 p-2 font-mono text-[10px] space-y-0.5 text-slate-700 dark:text-slate-300 break-all">
+              {result.binaryPath && <div>Path: {result.binaryPath}</div>}
+              {result.box64Sha256 && <div>SHA-256: {result.box64Sha256}</div>}
+              {result.interpreter && (
+                <div className={result.isGlibc ? 'text-rose-500 dark:text-rose-300' : ''}>
+                  PT_INTERP: {result.interpreter}
+                  {result.isGlibc ? ' (glibc rootfs required)' : ''}
+                </div>
+              )}
+            </div>
+          )}
           {history.length > 0 && (
             <div className="space-y-1">
               <div className="text-[10.5px] font-medium text-slate-600 dark:text-slate-300">
@@ -731,7 +753,7 @@ export function Box64SmartValidatorCard({
             <div className="max-h-40 overflow-y-auto nexora-scrollbar space-y-1 text-slate-200">
               {sessionLogs.slice(0, 20).map((log, i) => (
                 <div key={`sess-${i}`} className="flex items-start gap-2">
-                  <span className="text-slate-500 shrink-0 tabular-nums">{log.time}</span>
+                  <span className="text-slate-500 shrink-0 tabular-nums">{log.time || log.timestamp || ''}</span>
                   <span
                     className={
                       log.level === 'ERROR'
