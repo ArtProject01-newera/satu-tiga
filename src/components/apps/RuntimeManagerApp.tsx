@@ -1902,6 +1902,42 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
                         <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
                           {result.detail}
                         </p>
+                        {(result.binaryPath ||
+                          result.elfArchitecture ||
+                          result.dependencyStatus ||
+                          result.exitCode != null ||
+                          result.runtimeVersion ||
+                          result.stderr) && (
+                          <div className="mt-1 p-2 rounded-lg bg-slate-100/80 dark:bg-[#060d24]/80 border border-slate-200/80 dark:border-blue-400/15 font-mono text-[10px] space-y-0.5 text-slate-600 dark:text-slate-300 break-all">
+                            <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+                              {result.abiArchitecture && <span>ABI: {result.abiArchitecture}</span>}
+                              {result.elfArchitecture && <span>ELF: {result.elfArchitecture}</span>}
+                              {typeof result.executablePermission === 'boolean' && (
+                                <span>Exec: {result.executablePermission ? 'YES (+x)' : 'NO'}</span>
+                              )}
+                              {result.exitCode != null && <span>Exit: {result.exitCode}</span>}
+                              {result.runtimeVersion && <span>Ver: {result.runtimeVersion}</span>}
+                              {result.executionMode && <span>Mode: {result.executionMode}</span>}
+                            </div>
+                            {result.binaryPath && <div>Path: {result.binaryPath}</div>}
+                            {result.dependencyStatus && <div>Deps: {result.dependencyStatus}</div>}
+                            {result.selinuxBlocked && (
+                              <div className="text-rose-600 dark:text-rose-300 font-semibold">
+                                SELinux W^X / error=13 (EACCES) terdeteksi.
+                              </div>
+                            )}
+                            {result.mountNoExec && (
+                              <div className="text-rose-600 dark:text-rose-300 font-semibold">
+                                Partisi mount noexec terdeteksi.
+                              </div>
+                            )}
+                            {result.stderr && (
+                              <div className="text-rose-600 dark:text-rose-300 whitespace-pre-wrap">
+                                stderr: {result.stderr}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <span
                         className={`px-2 py-0.5 rounded-md border font-mono text-[10.5px] font-semibold whitespace-nowrap shrink-0 ${TEST_STATUS_STYLE[result.status]}`}

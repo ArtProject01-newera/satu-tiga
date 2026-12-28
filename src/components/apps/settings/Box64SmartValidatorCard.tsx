@@ -9,6 +9,7 @@ import {
   Loader2,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   SkipForward,
   Trash2,
   Wrench,
@@ -98,7 +99,7 @@ function readNativeLogs(): string[] {
         : null;
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.map(String).slice(-40).reverse() : [];
+    return Array.isArray(parsed) ? parsed.map(String).slice(-150).reverse() : [];
   } catch {
     return [];
   }
@@ -145,6 +146,22 @@ export function Box64SmartValidatorCard({
   const [latestDeviceReport, setLatestDeviceReport] = useState<NativeRuntimeDeviceReport | null>(
     () => readFreshDeviceReport()
   );
+  const [liveComponentDiag, setLiveComponentDiag] = useState<{
+    source: string;
+    status: string;
+    binaryPath?: string | null;
+    abiArchitecture?: string | null;
+    elfArchitecture?: string | null;
+    executablePermission?: boolean | null;
+    dependencyStatus?: string | null;
+    exitCode?: number | null;
+    stderr?: string | null;
+    runtimeVersion?: string | null;
+    executionMode?: string | null;
+    selinuxBlocked?: boolean;
+    mountNoExec?: boolean;
+    detail?: string;
+  } | null>(null);
 
   const isValidatingRef = useRef(false);
   const lastValidatedFpRef = useRef<string | null>(null);
@@ -461,6 +478,140 @@ export function Box64SmartValidatorCard({
     });
   };
 
+  const handleVerifyFiles = () => {
+    if (isValidatingRef.current) return;
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge?.verifyRuntimeFilesJson) {
+      try {
+        const raw = bridge.verifyRuntimeFilesJson();
+        const parsed = JSON.parse(raw) as { ok?: boolean; summary?: string; files?: Array<{ path?: string; exists?: boolean; elfArch?: string; canExecute?: boolean; noExec?: boolean }> };
+        const ok = Boolean(parsed?.ok);
+        const msg = parsed?.summary || (ok ? 'Seluruh file runtime terverifikasi.' : 'Sebagian file runtime hilang atau tidak valid.');
+        setActionFeedback({ tone: ok ? 'success' : 'warn', message: msg });
+        onLog?.(ok ? 'INFO' : 'WARN', `[Verify Files] ${msg}`);
+        if (Array.isArray(parsed?.files) && parsed.files.length > 0) {
+          for (const f of parsed.files) {
+            onLog?.(
+              f.exists && !f.noExec ? 'INFO' : 'WARN',
+              `[Verify File] ${f.path || '?'} · exists=${Boolean(f.exists)} · elf=${f.elfArch || '?'} · exec=${Boolean(f.canExecute)} · noexec=${Boolean(f.noExec)}`
+            );
+          }
+        }
+        setNativeLogs(readNativeLogs());
+        setShowDiagnostic(true);
+        return;
+      } catch (err) {
+        const msg = `Gagal memverifikasi file runtime native: ${err instanceof Error ? err.message : 'unknown error'}`;
+        setActionFeedback({ tone: 'warn', message: msg });
+        onLog?.('ERROR', `[Verify Files] ${msg}`);
+        return;
+      }
+    }
+    const msg = isId
+      ? 'Verifikasi file ELF, mount noexec, dan izin +x native memerlukan APK Android 10+ arm64-v8a.'
+      : 'ELF, noexec mount, and +x file verification requires the Android 10+ arm64-v8a APK.';
+    setActionFeedback({ tone: 'info', message: msg });
+    onLog?.('WARN', `[Verify Files] ${msg}`);
+  };
+
+  const handleRetryBox64 = () => {
+    if (isValidatingRef.current) return;
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge?.retryBox64TestJson) {
+      try {
+        const raw = bridge.retryBox64TestJson();
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        const status = String(parsed.status || 'FAILED').toUpperCase();
+        const detail = String(parsed.detail || '');
+        setLiveComponentDiag({
+          source: 'Box64 Retry',
+          status,
+          binaryPath: typeof parsed.binaryPath === 'string' ? parsed.binaryPath : null,
+          abiArchitecture: typeof parsed.abiArchitecture === 'string' ? parsed.abiArchitecture : null,
+          elfArchitecture: typeof parsed.elfArchitecture === 'string' ? parsed.elfArchitecture : null,
+          executablePermission: typeof parsed.executablePermission === 'boolean' ? parsed.executablePermission : null,
+          dependencyStatus: typeof parsed.dependencyStatus === 'string' ? parsed.dependencyStatus : null,
+          exitCode: typeof parsed.exitCode === 'number' ? parsed.exitCode : null,
+          stderr: typeof parsed.stderr === 'string' ? parsed.stderr : null,
+          runtimeVersion: typeof parsed.runtimeVersion === 'string' ? parsed.runtimeVersion : null,
+          executionMode: typeof parsed.executionMode === 'string' ? parsed.executionMode : null,
+          selinuxBlocked: Boolean(parsed.selinuxBlocked),
+          mountNoExec: Boolean(parsed.mountNoExec),
+          detail,
+        });
+        const ok = status === 'PASSED';
+        setActionFeedback({
+          tone: ok ? 'success' : 'warn',
+          message: `Retry Box64 → ${status}: ${detail || 'Selesai'}`,
+        });
+        onLog?.(ok ? 'INFO' : 'ERROR', `[Retry Box64] ${status} · ${detail}`);
+        setNativeLogs(readNativeLogs());
+        setShowDiagnostic(true);
+        runValidation('manual');
+        return;
+      } catch (err) {
+        const msg = `Retry Box64 gagal memanggil native bridge: ${err instanceof Error ? err.message : 'unknown error'}`;
+        setActionFeedback({ tone: 'warn', message: msg });
+        onLog?.('ERROR', `[Retry Box64] ${msg}`);
+        return;
+      }
+    }
+    const msg = isId
+      ? 'Eksekusi ulang `box64 --version` tidak tersedia di Web Preview; jalankan di APK Android 10+ arm64-v8a.'
+      : 'Retrying `box64 --version` is unavailable in Web Preview; run inside the Android 10+ arm64-v8a APK.';
+    setActionFeedback({ tone: 'info', message: msg });
+    onLog?.('WARN', `[Retry Box64] ${msg}`);
+  };
+
+  const handleRetryWine = () => {
+    if (isValidatingRef.current) return;
+    const bridge = typeof window !== 'undefined' ? window.NexoraAndroidBridge : undefined;
+    if (bridge?.retryWineTestJson) {
+      try {
+        const raw = bridge.retryWineTestJson();
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        const status = String(parsed.status || 'FAILED').toUpperCase();
+        const detail = String(parsed.detail || '');
+        setLiveComponentDiag({
+          source: 'Wine Retry',
+          status,
+          binaryPath: typeof parsed.binaryPath === 'string' ? parsed.binaryPath : null,
+          abiArchitecture: typeof parsed.abiArchitecture === 'string' ? parsed.abiArchitecture : null,
+          elfArchitecture: typeof parsed.elfArchitecture === 'string' ? parsed.elfArchitecture : null,
+          executablePermission: typeof parsed.executablePermission === 'boolean' ? parsed.executablePermission : null,
+          dependencyStatus: typeof parsed.dependencyStatus === 'string' ? parsed.dependencyStatus : null,
+          exitCode: typeof parsed.exitCode === 'number' ? parsed.exitCode : null,
+          stderr: typeof parsed.stderr === 'string' ? parsed.stderr : null,
+          runtimeVersion: typeof parsed.runtimeVersion === 'string' ? parsed.runtimeVersion : null,
+          executionMode: typeof parsed.executionMode === 'string' ? parsed.executionMode : null,
+          selinuxBlocked: Boolean(parsed.selinuxBlocked),
+          mountNoExec: Boolean(parsed.mountNoExec),
+          detail,
+        });
+        const ok = status === 'PASSED';
+        setActionFeedback({
+          tone: ok ? 'success' : 'warn',
+          message: `Retry Wine → ${status}: ${detail || 'Selesai'}`,
+        });
+        onLog?.(ok ? 'INFO' : 'ERROR', `[Retry Wine] ${status} · ${detail}`);
+        setNativeLogs(readNativeLogs());
+        setShowDiagnostic(true);
+        runValidation('manual');
+        return;
+      } catch (err) {
+        const msg = `Retry Wine gagal memanggil native bridge: ${err instanceof Error ? err.message : 'unknown error'}`;
+        setActionFeedback({ tone: 'warn', message: msg });
+        onLog?.('ERROR', `[Retry Wine] ${msg}`);
+        return;
+      }
+    }
+    const msg = isId
+      ? 'Pengujian ulang Wine backend & prefix tidak tersedia di Web Preview; jalankan di APK Android 10+ arm64-v8a.'
+      : 'Retrying Wine backend & prefix checks is unavailable in Web Preview; run inside the Android 10+ arm64-v8a APK.';
+    setActionFeedback({ tone: 'info', message: msg });
+    onLog?.('WARN', `[Retry Wine] ${msg}`);
+  };
+
   const handleToggleLogs = () => {
     const next = !showLogs;
     if (next) {
@@ -525,7 +676,7 @@ export function Box64SmartValidatorCard({
         )}
       </div>
 
-      {/* 6 Diagnostic Action Buttons */}
+      {/* Diagnostic Action Buttons */}
       <div className="flex flex-wrap gap-1.5">
         <button
           type="button"
@@ -538,7 +689,7 @@ export function Box64SmartValidatorCard({
           ) : (
             <RefreshCw className="w-3.5 h-3.5" />
           )}
-          {isId ? 'Validate Again' : 'Validate Again'}
+          Validate Again
         </button>
 
         <button
@@ -549,6 +700,36 @@ export function Box64SmartValidatorCard({
         >
           <Wrench className="w-3.5 h-3.5" />
           Repair Runtime
+        </button>
+
+        <button
+          type="button"
+          disabled={isValidating}
+          onClick={handleVerifyFiles}
+          className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/10 disabled:opacity-60 text-slate-700 dark:text-slate-200 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+        >
+          <ShieldCheck className="w-3.5 h-3.5" />
+          Verify Files
+        </button>
+
+        <button
+          type="button"
+          disabled={isValidating}
+          onClick={handleRetryBox64}
+          className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/10 disabled:opacity-60 text-slate-700 dark:text-slate-200 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+        >
+          <Cpu className="w-3.5 h-3.5" />
+          Retry Box64
+        </button>
+
+        <button
+          type="button"
+          disabled={isValidating}
+          onClick={handleRetryWine}
+          className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-blue-400/25 hover:bg-blue-500/10 disabled:opacity-60 text-slate-700 dark:text-slate-200 text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          Retry Wine
         </button>
 
         <button
@@ -574,7 +755,7 @@ export function Box64SmartValidatorCard({
           }`}
         >
           <FileText className="w-3.5 h-3.5" />
-          View Logs
+          View Full Logs
         </button>
 
         <button
@@ -656,8 +837,8 @@ export function Box64SmartValidatorCard({
         </div>
       )}
 
-      {/* Expandable Diagnostic Panel */}
-      {showDiagnostic && (
+      {/* Expandable Diagnostic Panel (auto-visible on failure or toggle) */}
+      {(showDiagnostic || result?.status === 'FAILED') && (
         <div className="rounded-lg border border-blue-400/25 bg-white/75 dark:bg-[#040a1d]/90 p-3 space-y-2.5 text-[11px]">
           <div className="flex items-center justify-between">
             <span className="font-semibold text-slate-900 dark:text-white">
@@ -669,9 +850,53 @@ export function Box64SmartValidatorCard({
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[10.5px]">
             <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
-              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Primary ABI</div>
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">ABI Architecture</div>
               <div className="text-slate-900 dark:text-white font-semibold mt-0.5">
-                {latestDeviceReport?.primaryAbi || 'browser-js'}
+                {liveComponentDiag?.abiArchitecture || latestDeviceReport?.primaryAbi || 'browser-js'}
+              </div>
+            </div>
+            <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">ELF Architecture</div>
+              <div className="text-slate-900 dark:text-white font-semibold mt-0.5 break-all">
+                {liveComponentDiag?.elfArchitecture || result?.elfArch || 'N/A'}
+              </div>
+            </div>
+            <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Exec Permission</div>
+              <div className="text-slate-900 dark:text-white font-semibold mt-0.5">
+                {typeof (liveComponentDiag?.executablePermission ?? result?.executablePermission) === 'boolean'
+                  ? (liveComponentDiag?.executablePermission ?? result?.executablePermission)
+                    ? 'YES (+x)'
+                    : 'NO'
+                  : 'N/A'}
+              </div>
+            </div>
+            <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Exit Code</div>
+              <div
+                className={`font-semibold mt-0.5 ${
+                  (liveComponentDiag?.exitCode ?? result?.exitCode) === 0
+                    ? 'text-emerald-600 dark:text-emerald-300'
+                    : (liveComponentDiag?.exitCode ?? result?.exitCode) != null
+                      ? 'text-rose-600 dark:text-rose-300'
+                      : 'text-slate-900 dark:text-white'
+                }`}
+              >
+                {(liveComponentDiag?.exitCode ?? result?.exitCode) != null
+                  ? String(liveComponentDiag?.exitCode ?? result?.exitCode)
+                  : 'N/A'}
+              </div>
+            </div>
+            <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Box64 Version</div>
+              <div className="text-slate-900 dark:text-white font-semibold mt-0.5">
+                {result?.box64Version || liveComponentDiag?.runtimeVersion || 'Not detected'}
+              </div>
+            </div>
+            <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Wine Version</div>
+              <div className="text-slate-900 dark:text-white font-semibold mt-0.5">
+                {result?.wineVersion || 'Not detected'}
               </div>
             </div>
             <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
@@ -681,34 +906,56 @@ export function Box64SmartValidatorCard({
               </div>
             </div>
             <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
-              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Vulkan Loader</div>
+              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Vulkan / Policy</div>
               <div className="text-slate-900 dark:text-white font-semibold mt-0.5">
                 {latestDeviceReport
                   ? latestDeviceReport.hasVulkanLoader
-                    ? 'DETECTED'
-                    : 'NOT FOUND'
-                  : 'N/A'}
-              </div>
-            </div>
-            <div className="p-2 rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15">
-              <div className="text-slate-500 dark:text-slate-400 text-[9.5px]">Graphics Policy</div>
-              <div className="text-slate-900 dark:text-white font-semibold mt-0.5">
-                {graphicsPreference.toUpperCase()}
+                    ? `VK · ${graphicsPreference.toUpperCase()}`
+                    : `NO VK · ${graphicsPreference.toUpperCase()}`
+                  : graphicsPreference.toUpperCase()}
               </div>
             </div>
           </div>
-          {(result?.box64Sha256 || result?.binaryPath || result?.interpreter) && (
-            <div className="rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15 p-2 font-mono text-[10px] space-y-0.5 text-slate-700 dark:text-slate-300 break-all">
-              {result.binaryPath && <div>Path: {result.binaryPath}</div>}
-              {result.box64Sha256 && <div>SHA-256: {result.box64Sha256}</div>}
-              {result.interpreter && (
-                <div className={result.isGlibc ? 'text-rose-500 dark:text-rose-300' : ''}>
-                  PT_INTERP: {result.interpreter}
-                  {result.isGlibc ? ' (glibc rootfs required)' : ''}
-                </div>
-              )}
+
+          <div className="rounded-md bg-slate-100/80 dark:bg-[#081230] border border-slate-200 dark:border-blue-400/15 p-2 font-mono text-[10px] space-y-1 text-slate-700 dark:text-slate-300 break-all">
+            <div>
+              <span className="text-slate-500 dark:text-slate-400">Binary path: </span>
+              {liveComponentDiag?.binaryPath || result?.binaryPath || 'N/A'}
             </div>
-          )}
+            <div>
+              <span className="text-slate-500 dark:text-slate-400">Dependency status: </span>
+              {liveComponentDiag?.dependencyStatus || result?.dependencyStatus || 'N/A'}
+            </div>
+            {(liveComponentDiag?.executionMode || result?.executionMode) && (
+              <div>
+                <span className="text-slate-500 dark:text-slate-400">Execution mode: </span>
+                {liveComponentDiag?.executionMode || result?.executionMode}
+              </div>
+            )}
+            {(liveComponentDiag?.selinuxBlocked || result?.selinuxBlocked) && (
+              <div className="text-rose-600 dark:text-rose-300 font-semibold">
+                SELinux W^X / error=13 (EACCES): eksekusi dari filesDir (app_data_file) diblokir oleh Android 10+.
+              </div>
+            )}
+            {(liveComponentDiag?.mountNoExec || result?.mountNoExec) && (
+              <div className="text-rose-600 dark:text-rose-300 font-semibold">
+                Mount flag noexec terdeteksi pada direktori binary.
+              </div>
+            )}
+            {result?.box64Sha256 && <div>SHA-256: {result.box64Sha256}</div>}
+            {result?.interpreter && (
+              <div className={result.isGlibc ? 'text-rose-500 dark:text-rose-300' : ''}>
+                PT_INTERP: {result.interpreter}
+                {result.isGlibc ? ' (glibc rootfs required)' : ''}
+              </div>
+            )}
+            {(liveComponentDiag?.stderr || result?.stderr) && (
+              <div className="mt-1 p-1.5 rounded bg-slate-950 text-rose-300 whitespace-pre-wrap break-words max-h-28 overflow-y-auto nexora-scrollbar">
+                <span className="text-slate-400">stderr: </span>
+                {liveComponentDiag?.stderr || result?.stderr}
+              </div>
+            )}
+          </div>
           {history.length > 0 && (
             <div className="space-y-1">
               <div className="text-[10.5px] font-medium text-slate-600 dark:text-slate-300">
@@ -734,24 +981,30 @@ export function Box64SmartValidatorCard({
         </div>
       )}
 
-      {/* Expandable Logs Panel */}
+      {/* Expandable Full Logs Panel */}
       {showLogs && (
         <div className="rounded-lg border border-blue-400/25 bg-slate-950/90 p-3 space-y-2 text-[10.5px] font-mono">
           <div className="flex items-center justify-between text-sky-300">
             <span className="font-semibold">
-              {isId ? 'Log Validasi & Runtime Native' : 'Validation & Native Runtime Logs'}
+              {isId ? 'Log Lengkap Validasi & Runtime Native' : 'Full Validation & Native Runtime Logs'}
             </span>
             <span className="text-slate-400">
               {sessionLogs.length + nativeLogs.length} lines
             </span>
           </div>
+          {result?.stderr && (
+            <div className="p-2 rounded bg-rose-950/50 border border-rose-500/30 text-rose-200 whitespace-pre-wrap break-words max-h-28 overflow-y-auto nexora-scrollbar">
+              <div className="text-[10px] text-rose-300 font-semibold mb-0.5">Last Native stderr</div>
+              {result.stderr}
+            </div>
+          )}
           {sessionLogs.length === 0 && nativeLogs.length === 0 ? (
             <p className="text-slate-400">
               {isId ? 'Belum ada log validasi pada sesi ini.' : 'No validation logs recorded yet.'}
             </p>
           ) : (
-            <div className="max-h-40 overflow-y-auto nexora-scrollbar space-y-1 text-slate-200">
-              {sessionLogs.slice(0, 20).map((log, i) => (
+            <div className="max-h-64 overflow-y-auto nexora-scrollbar space-y-1 text-slate-200">
+              {sessionLogs.slice(0, 60).map((log, i) => (
                 <div key={`sess-${i}`} className="flex items-start gap-2">
                   <span className="text-slate-500 shrink-0 tabular-nums">{log.time || log.timestamp || ''}</span>
                   <span

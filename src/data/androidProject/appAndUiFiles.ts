@@ -1496,6 +1496,36 @@ class MainActivity : ComponentActivity() {
                             """{"environment":"android_native","status":"FAILED","statusLabel":"FAILED","passedCount":0,"failedCount":1,"skippedCount":9,"summary":"Error native validator: $safeMsg","checks":[],"manualActions":["Periksa View Logs untuk detail exception native."]}"""
                         }
                     },
+                    onRetryBox64TestJson = {
+                        runCatching {
+                            appContainer?.runtimeComponentTester?.retryBox64Test(buildDeviceRuntimeProfile())?.toJsonObject()?.toString()
+                                ?: """{"id":"box64_execution","name":"Box64 Execution Test","componentId":"box64-dynarec","status":"FAILED","detail":"Runtime container belum siap.","durationMs":0}"""
+                        }.getOrElse { err ->
+                            NexoraLogger.error("Box64", "retryBox64TestJson gagal", err)
+                            val safeMsg = (err.message ?: "unknown error").replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"")
+                            """{"id":"box64_execution","name":"Box64 Execution Test","componentId":"box64-dynarec","status":"FAILED","detail":"Error native retry Box64: $safeMsg","durationMs":0,"stderr":"$safeMsg"}"""
+                        }
+                    },
+                    onRetryWineTestJson = {
+                        runCatching {
+                            appContainer?.runtimeComponentTester?.retryWineTest(buildDeviceRuntimeProfile())?.toJsonObject()?.toString()
+                                ?: """{"id":"wine_executable","name":"Wine Executable Test","componentId":"wine-arm64","status":"FAILED","detail":"Runtime container belum siap.","durationMs":0}"""
+                        }.getOrElse { err ->
+                            NexoraLogger.error("Wine", "retryWineTestJson gagal", err)
+                            val safeMsg = (err.message ?: "unknown error").replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"")
+                            """{"id":"wine_executable","name":"Wine Executable Test","componentId":"wine-arm64","status":"FAILED","detail":"Error native retry Wine: $safeMsg","durationMs":0,"stderr":"$safeMsg"}"""
+                        }
+                    },
+                    onVerifyRuntimeFilesJson = {
+                        runCatching {
+                            appContainer?.runtimeComponentTester?.verifyRuntimeFiles(buildDeviceRuntimeProfile())
+                                ?: """{"ok":false,"environment":"android_native","summary":"Runtime container belum siap.","files":[]}"""
+                        }.getOrElse { err ->
+                            NexoraLogger.error("Runtime", "verifyRuntimeFilesJson gagal", err)
+                            val safeMsg = (err.message ?: "unknown error").replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"")
+                            """{"ok":false,"environment":"android_native","summary":"Error verifikasi file runtime: $safeMsg","files":[]}"""
+                        }
+                    },
                     onClearRuntimeCache = {
                         runCatching {
                             val bytes = appContainer?.builtInRuntimeRepository?.clearTemporaryCache() ?: 0L

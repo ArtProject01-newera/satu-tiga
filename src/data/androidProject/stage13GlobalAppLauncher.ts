@@ -301,6 +301,15 @@ class NexoraWebViewBridge(
     private val onRunBox64ValidationJson: () -> String = {
         """{"environment":"android_native","status":"NEEDS_VALIDATION","statusLabel":"NEEDS VALIDATION","passedCount":0,"failedCount":0,"skippedCount":10,"summary":"Box64 validator belum terhubung.","checks":[],"manualActions":[]}"""
     },
+    private val onRetryBox64TestJson: () -> String = {
+        """{"id":"box64_execution","name":"Box64 Execution Test","componentId":"box64-dynarec","status":"FAILED","detail":"Bridge retryBox64TestJson belum terhubung.","durationMs":0}"""
+    },
+    private val onRetryWineTestJson: () -> String = {
+        """{"id":"wine_executable","name":"Wine Executable Test","componentId":"wine-arm64","status":"FAILED","detail":"Bridge retryWineTestJson belum terhubung.","durationMs":0}"""
+    },
+    private val onVerifyRuntimeFilesJson: () -> String = {
+        """{"ok":false,"environment":"android_native","summary":"Bridge verifyRuntimeFilesJson belum terhubung.","files":[]}"""
+    },
     private val onClearRuntimeCache: () -> Boolean = { false },
     private val onGetRuntimeLogsJson: () -> String = { "[]" },
     private val onLaunchWindowsExe: (String) -> String = {
@@ -578,6 +587,18 @@ class NexoraWebViewBridge(
     @JavascriptInterface
     fun runBox64ValidationJson(): String =
         onRunBox64ValidationJson()
+
+    @JavascriptInterface
+    fun retryBox64TestJson(): String =
+        onRetryBox64TestJson()
+
+    @JavascriptInterface
+    fun retryWineTestJson(): String =
+        onRetryWineTestJson()
+
+    @JavascriptInterface
+    fun verifyRuntimeFilesJson(): String =
+        onVerifyRuntimeFilesJson()
 
     @JavascriptInterface
     fun clearRuntimeCache(): Boolean =

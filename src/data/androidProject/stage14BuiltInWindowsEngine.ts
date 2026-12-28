@@ -476,6 +476,19 @@ private fun resolveInstallPreferences(context: Context): SharedPreferences =
     (context.applicationContext ?: context)
         .getSharedPreferences(BuiltInRuntimeRepository.INSTALL_PREFS_NAME, Context.MODE_PRIVATE)
 
+private fun resolveNativeLibraryDir(context: Context): File? =
+    (context.applicationContext ?: context)
+        .applicationInfo
+        ?.nativeLibraryDir
+        ?.takeIf { it.isNotBlank() }
+        ?.let(::File)
+
+private fun resolveAppTargetSdk(context: Context): Int =
+    (context.applicationContext ?: context)
+        .applicationInfo
+        ?.targetSdkVersion
+        ?: 0
+
 /**
  * Zero-configuration internal repository supplying the NEXORA Windows Engine catalog.
  * Uses Android's built-in org.json parser, atomic writes in app-private filesDir storage
@@ -485,11 +498,15 @@ class BuiltInRuntimeRepository(
     private val rootDir: File,
     private val assetOpener: ((String) -> InputStream?)? = null,
     private val backupPrefs: SharedPreferences? = null,
+    private val nativeLibraryDir: File? = null,
+    private val appTargetSdk: Int = 0,
 ) {
     constructor(context: Context) : this(
         rootDir = resolveBuiltInRuntimeRootDir(context),
         assetOpener = createBuiltInAssetOpener(context),
         backupPrefs = resolveInstallPreferences(context),
+        nativeLibraryDir = resolveNativeLibraryDir(context),
+        appTargetSdk = resolveAppTargetSdk(context),
     )
 
     private fun writeTextAtomically(target: File, content: String) {
@@ -609,6 +626,117 @@ class BuiltInRuntimeRepository(
     fun containersRootDir(): File = File(runtimeRootDir(), "containers").apply { mkdirs() }
 
     fun containerDir(containerId: String): File = File(containersRootDir(), containerId)
+
+    fun getNativeLibraryDir(): File? = nativeLibraryDir
+
+    fun getAppTargetSdk(): Int = appTargetSdk
+
+    /**
+     * Resolves an executable binary preferring app nativeLibraryDir (permitted by Android 10+
+     * SELinux execve policy) when present and non-empty, falling back to app-private filesDir.
+     */
+    fun resolveExecutableCandidate(
+        componentId: String,
+        relBinPath: String,
+        nativeLibName: String? = null,
+    ): Pair<File, String> {
+        val natDir = nativeLibraryDir
+        if (!nativeLibName.isNullOrBlank() && natDir != null && natDir.isDirectory) {
+            val natBin = File(natDir, nativeLibName)
+            if (natBin.exists() && natBin.isFile && natBin.length() > 0L) {
+                return Pair(natBin, "native_lib_dir")
+            }
+        }
+        return Pair(File(componentDir(componentId), relBinPath), "files_dir")
+    }
+
+    /**
+     * Inspects /proc/mounts to detect whether the filesystem hosting [file] is mounted with noexec.
+     * Never throws; returns false when /proc/mounts is inaccessible.
+     */
+    fun isPathOnNoExecMount(file: File): Boolean {
+        return runCatching {
+            val targetPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+            val mountsFile = File("/proc/mounts")
+            if (!mountsFile.exists() || !mountsFile.canRead()) return@runCatching false
+            var bestMount = ""
+            var bestNoExec = false
+            mountsFile.forEachLine { line ->
+                val parts = line.trim().split(Regex("\\\\s+"))
+                if (parts.size < 4) return@forEachLine
+                val mountPoint = parts[1].replace("\\\\040", " ")
+                val matches = targetPath == mountPoint ||
+                    (mountPoint == "/" && targetPath.startsWith("/")) ||
+                    targetPath.startsWith(if (mountPoint.endsWith("/")) mountPoint else "$mountPoint/")
+                if (matches && mountPoint.length >= bestMount.length) {
+                    bestMount = mountPoint
+                    val options = parts[3].split(',')
+                    bestNoExec = options.contains("noexec")
+                }
+            }
+            bestNoExec
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Builds deduplicated library search paths for LD_LIBRARY_PATH / BOX64_LD_LIBRARY_PATH
+     * without mixing ARM32 and ARM64 directories.
+     */
+    fun buildRuntimeLibraryPaths(
+        isArmv7: Boolean = false,
+        includeMesa: Boolean = true,
+    ): List<String> {
+        val dirs = linkedSetOf<String>()
+        val natDir = nativeLibraryDir
+        if (natDir != null && natDir.isDirectory) {
+            dirs.add(natDir.absolutePath)
+        }
+        val componentIds = if (isArmv7) {
+            buildList {
+                add("wine-arm32")
+                add("box86-dynarec")
+                if (includeMesa) {
+                    add("mesa-fallback-armv7")
+                }
+            }
+        } else {
+            buildList {
+                add("wine-arm64")
+                add("box64-dynarec")
+                if (includeMesa) {
+                    add("mesa-turnip")
+                    add("mesa-fallback")
+                }
+            }
+        }
+        for (id in componentIds) {
+            val base = componentDir(id)
+            if (!base.exists()) continue
+            listOf("lib64", "lib", "lib/wine/x86_64-unix", "lib/wine/aarch64-unix", "lib/wine/i386-unix")
+                .forEach { rel ->
+                    val candidate = File(base, rel)
+                    if (candidate.exists() && candidate.isDirectory) {
+                        dirs.add(candidate.absolutePath)
+                    }
+                }
+        }
+        return dirs.toList()
+    }
+
+    /**
+     * Checks whether the Wine prefix directory contains expected subdirectories.
+     */
+    fun verifyWinePrefixStructure(prefixRoot: File = prefixDir().parentFile ?: runtimeRootDir()): Pair<Boolean, List<String>> {
+        val missing = mutableListOf<String>()
+        val driveC = File(prefixRoot, "drive_c")
+        val dosDevices = File(prefixRoot, "dosdevices")
+        val sys32 = File(driveC, "windows/system32")
+        if (!prefixRoot.exists() || !prefixRoot.isDirectory) missing.add("prefix root")
+        if (!driveC.exists() || !driveC.isDirectory) missing.add("drive_c")
+        if (!sys32.exists() || !sys32.isDirectory) missing.add("drive_c/windows/system32")
+        if (!dosDevices.exists() || !dosDevices.isDirectory) missing.add("dosdevices")
+        return Pair(missing.isEmpty(), missing)
+    }
 
     fun saveVerifiedManifest(rawJson: String) {
         val target = File(runtimeRootDir(), CACHED_MANIFEST_NAME)
@@ -1303,6 +1431,19 @@ data class ElfDynamicReport(
     val warnings: List<String>,
 )
 
+data class ElfArchInfo(
+    val isValidElf: Boolean,
+    val elfClass: Int,
+    val machine: Int,
+    val machineName: String,
+    val interpreter: String?,
+    val neededLibraries: List<String>,
+    val usesNonBionicLinker: Boolean,
+    val isArm64: Boolean,
+    val isX86_64: Boolean,
+    val isArm32: Boolean,
+)
+
 /**
  * Cryptographic SHA-256 integrity gate, ELF64 AArch64 architecture & PT_DYNAMIC dependency
  * verifier, and hardened Zip Slip / zip-bomb archive extractor.
@@ -1405,6 +1546,99 @@ class RuntimeIntegrityManager {
         "arm64-v8a" -> isElfArm64(file)
         "armeabi-v7a" -> isElfArm32(file)
         else -> false
+    }
+
+    /**
+     * Inspects any ELF32/ELF64 little-endian binary and returns its machine architecture
+     * (EM_AARCH64, EM_X86_64, EM_ARM, EM_386) plus interpreter and DT_NEEDED for ELF64.
+     * Does NOT relax strict isElfArm64/isElfArm32/isElfForAbi checks.
+     */
+    fun inspectElfMachine(file: File): ElfArchInfo {
+        if (!file.exists() || !file.isFile || file.length() < 20L) {
+            return ElfArchInfo(false, 0, 0, "INVALID", null, emptyList(), false, false, false, false)
+        }
+        val maxRead = minOf(file.length(), 2L * 1024L * 1024L).toInt()
+        val bytes = ByteArray(maxRead)
+        val totalRead = runCatching {
+            file.inputStream().buffered().use { input ->
+                var offset = 0
+                while (offset < maxRead) {
+                    val n = input.read(bytes, offset, maxRead - offset)
+                    if (n <= 0) break
+                    offset += n
+                }
+                offset
+            }
+        }.getOrDefault(0)
+        return inspectElfMachineBytes(if (totalRead == maxRead) bytes else bytes.copyOf(totalRead))
+    }
+
+    fun inspectElfMachineBytes(bytes: ByteArray): ElfArchInfo {
+        if (bytes.size < 20) {
+            return ElfArchInfo(false, 0, 0, "INVALID", null, emptyList(), false, false, false, false)
+        }
+        val magicOk = bytes[0] == 0x7F.toByte() &&
+            bytes[1] == 'E'.code.toByte() &&
+            bytes[2] == 'L'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte()
+        if (!magicOk) {
+            return ElfArchInfo(false, 0, 0, "NOT_ELF", null, emptyList(), false, false, false, false)
+        }
+        val elfClass = bytes[4].toInt() and 0xFF
+        val dataEncoding = bytes[5].toInt() and 0xFF
+        if (dataEncoding != ELFDATA2LSB) {
+            return ElfArchInfo(false, elfClass, 0, "BIG_ENDIAN_UNSUPPORTED", null, emptyList(), false, false, false, false)
+        }
+        val machine = readUInt16LE(bytes, 18)
+        val machineName = when (machine) {
+            EM_AARCH64 -> "ELF64 EM_AARCH64 (183)"
+            EM_X86_64 -> "ELF64 EM_X86_64 (62)"
+            EM_ARM -> "ELF32 EM_ARM (40)"
+            EM_386 -> "ELF32 EM_386 (3)"
+            else -> "ELF class=$elfClass machine=$machine"
+        }
+        var interp: String? = null
+        var needed: List<String> = emptyList()
+        var usesNonBionic = false
+        if (elfClass == ELFCLASS64 && bytes.size >= 64 && machine == EM_AARCH64) {
+            val dyn = inspectElf64DynamicBytes(bytes)
+            interp = dyn.interpreter
+            needed = dyn.neededLibraries
+            usesNonBionic = dyn.usesNonBionicLinker
+        } else if (elfClass == ELFCLASS64 && bytes.size >= 64 && machine == EM_X86_64) {
+            val ePhoff = readUInt64LE(bytes, 32)
+            val ePhentsize = readUInt16LE(bytes, 54)
+            val ePhnum = readUInt16LE(bytes, 56)
+            if (ePhoff > 0L && ePhentsize >= 56 && ePhnum in 1..512) {
+                for (i in 0 until ePhnum) {
+                    val entryOff = (ePhoff + i.toLong() * ePhentsize.toLong()).toInt()
+                    if (entryOff < 0 || entryOff + 56 > bytes.size) break
+                    val pType = readUInt32LE(bytes, entryOff)
+                    if (pType == PT_INTERP) {
+                        val pOffset = readUInt64LE(bytes, entryOff + 8)
+                        val pFilesz = readUInt64LE(bytes, entryOff + 32)
+                        if (pOffset in 0 until bytes.size.toLong() && pFilesz > 0L) {
+                            val size = minOf(pFilesz.toInt(), bytes.size - pOffset.toInt(), 256)
+                            interp = readCString(bytes, pOffset.toInt(), size)
+                        }
+                        break
+                    }
+                }
+            }
+            usesNonBionic = interp != null && !interp.contains("/system/bin/linker")
+        }
+        return ElfArchInfo(
+            isValidElf = true,
+            elfClass = elfClass,
+            machine = machine,
+            machineName = machineName,
+            interpreter = interp,
+            neededLibraries = needed,
+            usesNonBionicLinker = usesNonBionic,
+            isArm64 = elfClass == ELFCLASS64 && machine == EM_AARCH64,
+            isX86_64 = elfClass == ELFCLASS64 && machine == EM_X86_64,
+            isArm32 = elfClass == ELFCLASS32 && machine == EM_ARM,
+        )
     }
 
     /**
@@ -1757,7 +1991,9 @@ class RuntimeIntegrityManager {
         const val ELFCLASS32 = 1
         const val ELFCLASS64 = 2
         const val ELFDATA2LSB = 1
+        const val EM_386 = 3
         const val EM_ARM = 40
+        const val EM_X86_64 = 62
         const val EM_AARCH64 = 183
         const val PT_LOAD = 1
         const val PT_DYNAMIC = 2
@@ -2116,15 +2352,28 @@ class RuntimePackageManager(
     ): PackageAcquireResult {
         val dir = repository.componentDir(spec.id)
         if (dir.exists() && dir.isDirectory) {
+            // Ensure owner-only traverse permission on component and bin/ directories (never chmod 777).
+            runCatching {
+                dir.setReadable(true, true)
+                dir.setExecutable(true, true)
+                val binDir = File(dir, "bin")
+                if (binDir.exists() && binDir.isDirectory) {
+                    binDir.setReadable(true, true)
+                    binDir.setExecutable(true, true)
+                }
+            }
             dir.walkTopDown()
                 .filter { file ->
                     if (!file.isFile) return@filter false
                     val rel = file.relativeTo(dir).path.replace('\\\\', '/')
-                    rel.startsWith("bin/") && !rel.endsWith(".txt") && !rel.endsWith(".md") && !file.canExecute()
+                    rel.startsWith("bin/") && !rel.endsWith(".txt") && !rel.endsWith(".md") && (!file.canExecute() || !file.canRead())
                 }
                 .forEach { file ->
                     if (integrityManager.isElfForAbi(file, spec.androidAbi)) {
-                        file.setExecutable(true, true)
+                        runCatching {
+                            file.setReadable(true, true)
+                            file.setExecutable(true, true)
+                        }
                     }
                 }
 
@@ -2492,7 +2741,11 @@ class RuntimePackageManager(
             }
             val rel = bin.relativeTo(dir).path.replace('\\\\', '/')
             if (rel.startsWith("bin/")) {
-                bin.setExecutable(true, true)
+                runCatching {
+                    bin.parentFile?.setExecutable(true, true)
+                    bin.setReadable(true, true)
+                    bin.setExecutable(true, true)
+                }
             }
         }
     }
@@ -5038,23 +5291,38 @@ class WindowsExeLauncher(
             return ExeLaunchResult.Blocked(guestArch, reasons, alternatives)
         }
 
-        val wineBin = File(repository.componentDir("wine-arm64"), "bin/wine")
-        val box64Bin = File(repository.componentDir("box64-dynarec"), "bin/box64")
-        if (!wineBin.exists() || !wineBin.canExecute()) {
+        val (wineBin, wineSource) = repository.resolveExecutableCandidate("wine-arm64", "bin/wine", "libwine.so")
+        val (box64Bin, box64Source) = repository.resolveExecutableCandidate("box64-dynarec", "bin/box64", "libbox64.so")
+        if (!wineBin.exists() || !wineBin.isFile) {
             return ExeLaunchResult.Blocked(
                 guestArch = guestArch,
-                reasons = listOf("Binary Wine (bin/wine) tidak ditemukan atau tidak executable."),
+                reasons = listOf("Binary Wine (\${wineBin.absolutePath}) tidak ditemukan."),
                 alternatives = listOf("Jalankan Repair Runtime untuk memulihkan paket Wine ARM64."),
+            )
+        }
+        val canExecWine = wineBin.canExecute() || wineSource == "native_lib_dir"
+        if (!canExecWine) {
+            return ExeLaunchResult.Blocked(
+                guestArch = guestArch,
+                reasons = listOf("Binary Wine (\${wineBin.absolutePath}) tidak memiliki izin eksekusi."),
+                alternatives = listOf("Jalankan Repair Runtime untuk memulihkan izin +r/+x secara aman."),
             )
         }
 
         val command = when (guestArch) {
             WindowsGuestArch.X86_64 -> {
-                if (!box64Bin.exists() || !box64Bin.canExecute()) {
+                if (!box64Bin.exists() || !box64Bin.isFile) {
                     return ExeLaunchResult.Blocked(
                         guestArch = guestArch,
-                        reasons = listOf("Binary Box64 (bin/box64) diperlukan untuk EXE x86_64 namun belum tersedia."),
+                        reasons = listOf("Binary Box64 (\${box64Bin.absolutePath}) diperlukan untuk EXE x86_64 namun belum tersedia."),
                         alternatives = listOf("Jalankan Repair Runtime atau gunakan EXE Windows ARM64."),
+                    )
+                }
+                if (!box64Bin.canExecute() && box64Source != "native_lib_dir") {
+                    return ExeLaunchResult.Blocked(
+                        guestArch = guestArch,
+                        reasons = listOf("Binary Box64 (\${box64Bin.absolutePath}) tidak memiliki izin eksekusi."),
+                        alternatives = listOf("Jalankan Repair Runtime untuk memulihkan izin +r/+x pada Box64."),
                     )
                 }
                 listOf(box64Bin.absolutePath, wineBin.absolutePath, exeFile.absolutePath)
@@ -5073,13 +5341,28 @@ class WindowsExeLauncher(
         }
 
         val prefixRoot = repository.prefixDir().parentFile ?: repository.runtimeRootDir()
+        val libPaths = repository.buildRuntimeLibraryPaths(isArmv7 = false, includeMesa = true)
+        val wineServerFile = repository.resolveExecutableCandidate("wine-arm64", "bin/wineserver", "libwineserver.so").first
         val tuning = compatibilityManager.computeLowMemoryTuning(profile.totalRamBytes)
         val env = linkedMapOf(
             "WINEPREFIX" to prefixRoot.absolutePath,
             "WINEARCH" to "win64",
+            "WINELOADER" to wineBin.absolutePath,
+            "BOX64_DYNAREC" to "1",
             "MESA_GL_VERSION_OVERRIDE" to "4.1",
             "NEXORA_GRAPHICS_BACKEND" to decision.selectedGraphics.name,
+            "NEXORA_BOX64_SOURCE" to box64Source,
+            "NEXORA_WINE_SOURCE" to wineSource,
         )
+        if (wineServerFile.exists() && wineServerFile.isFile) {
+            env["WINESERVER"] = wineServerFile.absolutePath
+        }
+        if (libPaths.isNotEmpty()) {
+            val joined = libPaths.joinToString(":")
+            val existingLd = System.getenv("LD_LIBRARY_PATH").orEmpty()
+            env["LD_LIBRARY_PATH"] = if (existingLd.isNotBlank()) "$joined:$existingLd" else joined
+            env["BOX64_LD_LIBRARY_PATH"] = joined
+        }
         if (!decision.dxvkAllowed) {
             env["WINEDLLOVERRIDES"] = "dxgi,d3d9,d3d10core,d3d11=b"
         }
@@ -5761,23 +6044,51 @@ class WindowsExeLauncher(
         }
     }
 
-    private fun executePrepared(exeFile: File, prepared: ExeLaunchResult.Prepared): ExeLaunchResult =
-        runCatching {
-            val pb = ProcessBuilder(prepared.command)
+    private fun executePrepared(exeFile: File, prepared: ExeLaunchResult.Prepared): ExeLaunchResult {
+        val workDir = exeFile.parentFile ?: repository.runtimeRootDir()
+        fun startCmd(cmd: List<String>): ExeLaunchResult.Launched {
+            val pb = ProcessBuilder(cmd)
             pb.environment().putAll(prepared.environment)
-            pb.directory(exeFile.parentFile ?: repository.runtimeRootDir())
+            pb.directory(workDir)
             val process = pb.start()
             val pid = runCatching {
                 process.javaClass.getMethod("pid").invoke(process) as? Long ?: -1L
             }.getOrDefault(-1L)
-            ExeLaunchResult.Launched(pid = pid, guestArch = prepared.guestArch, command = prepared.command)
+            return ExeLaunchResult.Launched(pid = pid, guestArch = prepared.guestArch, command = cmd)
+        }
+        return runCatching {
+            startCmd(prepared.command)
         }.getOrElse { err ->
+            val msg = err.message.orEmpty()
+            val isEacces = msg.contains("error=13", ignoreCase = true) ||
+                msg.contains("Permission denied", ignoreCase = true) ||
+                msg.contains("EACCES", ignoreCase = true)
+            val linker64 = File("/system/bin/linker64")
+            if (isEacces && linker64.exists() && linker64.canExecute() && prepared.command.isNotEmpty()) {
+                val firstBin = File(prepared.command.first())
+                val isBionicArm64 = runCatching {
+                    RuntimeIntegrityManager().inspectElf64Dynamic(firstBin).let { it.isValidElf64Arm64 && !it.usesNonBionicLinker }
+                }.getOrDefault(false)
+                if (isBionicArm64) {
+                    val linkedCmd = listOf(linker64.absolutePath) + prepared.command
+                    runCatching { return startCmd(linkedCmd) }
+                }
+            }
+            val alternatives = if (isEacces) {
+                listOf(
+                    "Android 10+ (targetSdk>=29) memblokir execve() di app_data_file/filesDir (SELinux W^X).",
+                    "Paketkan binary sebagai libbox64.so/libwine.so di nativeLibraryDir atau gunakan environment container yang diizinkan.",
+                )
+            } else {
+                listOf("Periksa izin eksekusi Android (W^X/seccomp) dan log Runtime Manager.")
+            }
             ExeLaunchResult.Blocked(
                 guestArch = prepared.guestArch,
-                reasons = listOf("Gagal menjalankan proses Wine/Box64: \${err.message ?: "kesalahan tidak diketahui"}"),
-                alternatives = listOf("Periksa izin eksekusi Android (W^X/seccomp) dan log Runtime Manager."),
+                reasons = listOf("Gagal menjalankan proses Wine/Box64: \${msg.ifBlank { "kesalahan tidak diketahui" }}"),
+                alternatives = alternatives,
             )
         }
+    }
 
     private fun readUInt16LE(bytes: ByteArray, offset: Int): Int =
         (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
@@ -7472,13 +7783,14 @@ class BuiltInRuntimeEngineTest {
     module: ':runtime:builtin',
     language: 'kotlin',
     description:
-      'Suite 6 pengujian komponen terpisah (Wine executable, Box64 execution, Mesa driver init, Vulkan capability, OpenGL ES, dan integrasi runtime) tanpa hasil palsu.',
+      'Suite 6 pengujian komponen terpisah (urutan startup Box64 -> Wine -> Mesa -> Vulkan -> GLES -> Integration) dengan audit error=13/SELinux/noexec, fallback /system/bin/linker64 aman, stderr/exitCode nyata, resolusi DT_NEEDED, dan validasi prefix Wine.',
     content: `package com.nexora.runtime.builtin
 
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 enum class ComponentTestStatus {
     PASSED,
@@ -7494,7 +7806,44 @@ data class ComponentTestResult(
     val status: ComponentTestStatus,
     val detail: String,
     val durationMs: Long,
-)
+    val binaryPath: String? = null,
+    val abiArchitecture: String? = null,
+    val elfArchitecture: String? = null,
+    val executablePermission: Boolean? = null,
+    val dependencyStatus: String? = null,
+    val missingLibraries: List<String> = emptyList(),
+    val exitCode: Int? = null,
+    val stdout: String? = null,
+    val stderr: String? = null,
+    val runtimeVersion: String? = null,
+    val executionMode: String? = null,
+    val selinuxBlocked: Boolean = false,
+    val mountNoExec: Boolean = false,
+    val errorCode: String? = null,
+) {
+    fun toJsonObject(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("name", name)
+        put("componentId", componentId)
+        put("status", status.name)
+        put("detail", detail)
+        put("durationMs", durationMs)
+        put("binaryPath", binaryPath ?: JSONObject.NULL)
+        put("abiArchitecture", abiArchitecture ?: JSONObject.NULL)
+        put("elfArchitecture", elfArchitecture ?: JSONObject.NULL)
+        put("executablePermission", executablePermission ?: JSONObject.NULL)
+        put("dependencyStatus", dependencyStatus ?: JSONObject.NULL)
+        put("missingLibraries", JSONArray(missingLibraries))
+        put("exitCode", exitCode ?: JSONObject.NULL)
+        put("stdout", stdout ?: JSONObject.NULL)
+        put("stderr", stderr ?: JSONObject.NULL)
+        put("runtimeVersion", runtimeVersion ?: JSONObject.NULL)
+        put("executionMode", executionMode ?: JSONObject.NULL)
+        put("selinuxBlocked", selinuxBlocked)
+        put("mountNoExec", mountNoExec)
+        put("errorCode", errorCode ?: JSONObject.NULL)
+    }
+}
 
 data class ComponentTestSuiteReport(
     val environment: String,
@@ -7507,16 +7856,7 @@ data class ComponentTestSuiteReport(
     fun toJsonString(): String {
         val arr = JSONArray()
         for (r in results) {
-            arr.put(
-                JSONObject().apply {
-                    put("id", r.id)
-                    put("name", r.name)
-                    put("componentId", r.componentId)
-                    put("status", r.status.name)
-                    put("detail", r.detail)
-                    put("durationMs", r.durationMs)
-                }
-            )
+            arr.put(r.toJsonObject())
         }
         return JSONObject().apply {
             put("environment", environment)
@@ -7529,9 +7869,21 @@ data class ComponentTestSuiteReport(
     }
 }
 
+private data class ProcessExecutionOutcome(
+    val exitCode: Int,
+    val stdout: String,
+    val stderr: String,
+    val executionMode: String,
+    val selinuxBlocked: Boolean,
+    val mountNoExec: Boolean,
+    val errorCode: String?,
+)
+
 /**
- * Executes 6 separated real verification tests for the NEXORA Windows Engine.
- * Never fabricates PASSED status when native binaries or loaders are missing.
+ * Executes 6 separated real verification tests for the NEXORA Windows Engine in strict startup order:
+ * 1) Box64 Execution Test -> 2) Wine Backend Test (wrapped via Box64 if EM_X86_64/AMD64) ->
+ * 3) Mesa Driver Init -> 4) Vulkan Capability -> 5) OpenGL ES Capability -> 6) Runtime Integration.
+ * Never fabricates PASSED status and never runs chmod 777.
  */
 class RuntimeComponentTester(
     private val repository: BuiltInRuntimeRepository,
@@ -7541,13 +7893,15 @@ class RuntimeComponentTester(
 ) {
     fun runAll(profile: DeviceRuntimeProfile): ComponentTestSuiteReport {
         val decision = compatibilityManager.evaluateDevice(profile)
+        val box64Res = testBox64Execution(profile)
+        val wineRes = testWineBackend(profile, box64Res)
         val results = listOf(
-            testExecutableBinary("wine_executable", "Wine Executable Test", "wine-arm64", "bin/wine"),
-            testExecutableBinary("box64_execution", "Box64 Execution Test", "box64-dynarec", "bin/box64"),
+            box64Res,
+            wineRes,
             testMesaDriverInit(decision),
             testVulkanCapability(profile, decision),
             testOpenGlEsCapability(profile),
-            testRuntimeIntegration(profile, decision),
+            testRuntimeIntegration(profile, decision, box64Res, wineRes),
         )
         val passed = results.count { it.status == ComponentTestStatus.PASSED }
         val failed = results.count { it.status == ComponentTestStatus.FAILED }
@@ -7562,67 +7916,590 @@ class RuntimeComponentTester(
         )
     }
 
-    private fun testExecutableBinary(
-        testId: String,
-        title: String,
-        componentId: String,
-        relBinPath: String,
-    ): ComponentTestResult {
-        val start = System.currentTimeMillis()
-        val bin = File(repository.componentDir(componentId), relBinPath)
-        if (!bin.exists() || !bin.isFile) {
-            return ComponentTestResult(
-                testId, title, componentId, ComponentTestStatus.FAILED,
-                "Binary '\$relBinPath' belum terpasang di \$componentId.",
-                System.currentTimeMillis() - start,
+    /**
+     * Runs only the real Box64 verification & execution test for targeted Retry Box64 actions.
+     */
+    fun retryBox64Test(profile: DeviceRuntimeProfile): ComponentTestResult = testBox64Execution(profile)
+
+    /**
+     * Runs Box64 prerequisite check followed by the real Wine backend & prefix test for Retry Wine.
+     */
+    fun retryWineTest(profile: DeviceRuntimeProfile): ComponentTestResult {
+        val box64Res = testBox64Execution(profile)
+        return testWineBackend(profile, box64Res)
+    }
+
+    /**
+     * Verifies existence, non-zero size, ELF architecture, SHA-256 markers, and executable bits
+     * across core runtime components without modifying healthy data.
+     */
+    fun verifyRuntimeFiles(profile: DeviceRuntimeProfile): String {
+        val checks = JSONArray()
+        val entries = listOf(
+            Triple("box64-dynarec", "bin/box64", "libbox64.so"),
+            Triple("wine-arm64", "bin/wine", "libwine.so"),
+            Triple("wine-arm64", "bin/wineserver", "libwineserver.so"),
+        )
+        var allOk = true
+        for ((compId, relPath, natLib) in entries) {
+            val (bin, source) = repository.resolveExecutableCandidate(compId, relPath, natLib)
+            val exists = bin.exists() && bin.isFile
+            val sizeBytes = if (exists) bin.length() else 0L
+            val elfInfo = if (exists && sizeBytes > 0L) integrityManager.inspectElfMachine(bin) else null
+            val sha256 = if (exists && sizeBytes > 0L) runCatching { integrityManager.computeSha256(bin) }.getOrNull() else null
+            val canRead = exists && bin.canRead()
+            val canExec = exists && (bin.canExecute() || source == "native_lib_dir")
+            val noExec = exists && repository.isPathOnNoExecMount(bin)
+            val marker = repository.readInstalledMarker(compId)
+            val ok = exists && sizeBytes > 0L && elfInfo?.isValidElf == true && canRead && canExec && !noExec
+            if (!ok && relPath != "bin/wineserver") allOk = false
+            checks.put(
+                JSONObject().apply {
+                    put("componentId", compId)
+                    put("relativePath", relPath)
+                    put("binaryPath", bin.absolutePath)
+                    put("source", source)
+                    put("exists", exists)
+                    put("sizeBytes", sizeBytes)
+                    put("elfArchitecture", elfInfo?.machineName ?: "MISSING")
+                    put("interpreter", elfInfo?.interpreter ?: JSONObject.NULL)
+                    put("usesNonBionicLinker", elfInfo?.usesNonBionicLinker ?: false)
+                    put("canRead", canRead)
+                    put("canExecute", canExec)
+                    put("mountNoExec", noExec)
+                    put("sha256", sha256 ?: JSONObject.NULL)
+                    put("markerVersion", marker?.version ?: JSONObject.NULL)
+                    put("markerValid", marker != null && integrityManager.isPlausibleSha256(marker.sha256))
+                    put("ok", ok)
+                }
             )
         }
-        val elf = integrityManager.inspectElf64Dynamic(bin)
-        if (!elf.isValidElf64Arm64) {
-            return ComponentTestResult(
-                testId, title, componentId, ComponentTestStatus.FAILED,
-                "Binary '\$relBinPath' gagal validasi ELF64 little-endian EM_AARCH64.",
-                System.currentTimeMillis() - start,
-            )
+        val (prefixOk, missingPrefix) = repository.verifyWinePrefixStructure()
+        return JSONObject().apply {
+            put("environment", "android_native")
+            put("abiArchitecture", profile.primaryAbi)
+            put("allOk", allOk && prefixOk)
+            put("winePrefixOk", prefixOk)
+            put("winePrefixMissing", JSONArray(missingPrefix))
+            put("targetSdk", repository.getAppTargetSdk())
+            put("nativeLibraryDir", repository.getNativeLibraryDir()?.absolutePath ?: JSONObject.NULL)
+            put("files", checks)
+        }.toString()
+    }
+
+    private fun buildRuntimeEnvironment(
+        profile: DeviceRuntimeProfile,
+        wineBin: File? = null,
+        wineServerBin: File? = null,
+        extraEnv: Map<String, String> = emptyMap(),
+    ): Map<String, String> {
+        val env = linkedMapOf<String, String>()
+        val isArmv7 = profile.primaryAbi == "armeabi-v7a"
+        val libPaths = repository.buildRuntimeLibraryPaths(isArmv7 = isArmv7, includeMesa = true)
+        if (libPaths.isNotEmpty()) {
+            val joined = libPaths.joinToString(":")
+            val existing = System.getenv("LD_LIBRARY_PATH").orEmpty()
+            env["LD_LIBRARY_PATH"] = if (existing.isNotBlank()) "$joined:$existing" else joined
+            env["BOX64_LD_LIBRARY_PATH"] = joined
         }
-        if (elf.usesNonBionicLinker) {
-            return ComponentTestResult(
-                testId, title, componentId, ComponentTestStatus.UNSUPPORTED,
-                "Binary '\$relBinPath' menarget linker non-Bionic (\${elf.interpreter ?: "unknown"}). Diperlukan rootfs/container glibc terisolasi atau build Android NDK/Bionic.",
-                System.currentTimeMillis() - start,
-            )
+        val prefixRoot = repository.prefixDir().parentFile ?: repository.runtimeRootDir()
+        env["WINEPREFIX"] = prefixRoot.absolutePath
+        env["WINEARCH"] = if (isArmv7) "win32" else "win64"
+        env["BOX64_DYNAREC"] = "1"
+        env["BOX64_NOBANNER"] = "0"
+        if (wineBin != null) env["WINELOADER"] = wineBin.absolutePath
+        if (wineServerBin != null && wineServerBin.exists()) env["WINESERVER"] = wineServerBin.absolutePath
+        val tmpDir = File(repository.runtimeRootDir(), ".tmp").apply { mkdirs() }
+        env["TMPDIR"] = tmpDir.absolutePath
+        env["HOME"] = prefixRoot.absolutePath
+        env.putAll(extraEnv)
+        return env
+    }
+
+    private fun resolveNeededLibraries(
+        needed: List<String>,
+        isArmv7: Boolean = false,
+    ): Pair<List<String>, List<String>> {
+        if (needed.isEmpty()) return Pair(emptyList(), emptyList())
+        val searchDirs = linkedSetOf<String>()
+        searchDirs.addAll(repository.buildRuntimeLibraryPaths(isArmv7 = isArmv7, includeMesa = true))
+        val systemDirs = if (isArmv7) {
+            listOf("/system/lib", "/vendor/lib", "/apex/com.android.runtime/lib/bionic")
+        } else {
+            listOf("/system/lib64", "/vendor/lib64", "/apex/com.android.runtime/lib64/bionic")
         }
-        if (!bin.canExecute()) {
-            return ComponentTestResult(
-                testId, title, componentId, ComponentTestStatus.FAILED,
-                "Izin eksekusi belum aktif pada '\$relBinPath'.",
-                System.currentTimeMillis() - start,
-            )
+        systemDirs.forEach { d ->
+            val f = File(d)
+            if (f.exists() && f.isDirectory) searchDirs.add(d)
         }
-        val runResult = runCatching {
-            val proc = ProcessBuilder(bin.absolutePath, "--version")
-                .redirectErrorStream(true)
+        val found = mutableListOf<String>()
+        val missing = mutableListOf<String>()
+        for (libName in needed) {
+            val present = searchDirs.any { dirPath ->
+                val f = File(dirPath, libName)
+                f.exists() && f.isFile && f.length() > 0L
+            }
+            if (present) found.add(libName) else missing.add(libName)
+        }
+        return Pair(found, missing)
+    }
+
+    private fun readStreamBounded(stream: java.io.InputStream, maxChars: Int = 4096): String =
+        runCatching {
+            val text = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
+            if (text.length > maxChars) text.take(maxChars) + "..." else text
+        }.getOrDefault("")
+
+    private fun runProcessWithCapturedStreams(
+        command: List<String>,
+        environment: Map<String, String>,
+        workDir: File,
+        timeoutSec: Long,
+        modeLabel: String,
+        targetBinary: File,
+        allowLinker64Fallback: Boolean,
+    ): ProcessExecutionOutcome {
+        val mountNoExec = repository.isPathOnNoExecMount(targetBinary)
+
+        fun executeOnce(cmd: List<String>, label: String): ProcessExecutionOutcome {
+            val proc = ProcessBuilder(cmd)
+                .directory(if (workDir.exists() && workDir.isDirectory) workDir else repository.runtimeRootDir())
+                .apply { this.environment().putAll(environment) }
                 .start()
-            val finished = proc.waitFor(5, TimeUnit.SECONDS)
+            val outRef = AtomicReference("")
+            val errRef = AtomicReference("")
+            val outThread = Thread { outRef.set(readStreamBounded(proc.inputStream)) }.apply { isDaemon = true; start() }
+            val errThread = Thread { errRef.set(readStreamBounded(proc.errorStream)) }.apply { isDaemon = true; start() }
+            val finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
             if (!finished) {
                 proc.destroyForcibly()
-                return@runCatching Pair(-1, "Timeout > 5s")
+                runCatching { outThread.join(500); errThread.join(500) }
+                return ProcessExecutionOutcome(
+                    exitCode = -1,
+                    stdout = outRef.get(),
+                    stderr = errRef.get().ifBlank { "Timeout > \${timeoutSec}s" },
+                    executionMode = label,
+                    selinuxBlocked = false,
+                    mountNoExec = mountNoExec,
+                    errorCode = "TIMEOUT",
+                )
             }
-            val output = proc.inputStream.bufferedReader().use { it.readText().trim().lineSequence().firstOrNull().orEmpty() }
-            Pair(proc.exitValue(), output)
-        }.getOrElse { err ->
-            return ComponentTestResult(
-                testId, title, componentId, ComponentTestStatus.FAILED,
-                "Gagal mengeksekusi '\$relBinPath': \${err.message ?: "unknown"}",
-                System.currentTimeMillis() - start,
+            runCatching { outThread.join(1000); errThread.join(1000) }
+            val code = proc.exitValue()
+            val stderrText = errRef.get()
+            val blockedByPolicy = code != 0 && (
+                stderrText.contains("Permission denied", ignoreCase = true) ||
+                    stderrText.contains("EACCES", ignoreCase = true) ||
+                    stderrText.contains("avc: denied", ignoreCase = true)
+                )
+            return ProcessExecutionOutcome(
+                exitCode = code,
+                stdout = outRef.get(),
+                stderr = stderrText,
+                executionMode = label,
+                selinuxBlocked = blockedByPolicy,
+                mountNoExec = mountNoExec,
+                errorCode = if (code == 0) null else if (blockedByPolicy) "SELINUX_EXEC_DENIED" else "EXIT_NON_ZERO",
             )
         }
-        val status = if (runResult.first == 0) ComponentTestStatus.PASSED else ComponentTestStatus.FAILED
-        val deps = if (elf.neededLibraries.isEmpty()) "statis/tanpa DT_NEEDED" else elf.neededLibraries.joinToString(", ")
+
+        return runCatching {
+            executeOnce(command, modeLabel)
+        }.getOrElse { err ->
+            val msg = err.message.orEmpty()
+            val isEacces = msg.contains("error=13", ignoreCase = true) ||
+                msg.contains("Permission denied", ignoreCase = true) ||
+                msg.contains("EACCES", ignoreCase = true)
+            val isEnoent = msg.contains("error=2", ignoreCase = true) ||
+                msg.contains("No such file", ignoreCase = true)
+            val isExecFormat = msg.contains("error=8", ignoreCase = true) ||
+                msg.contains("Exec format error", ignoreCase = true)
+
+            if (isEacces && allowLinker64Fallback) {
+                val linker64 = File("/system/bin/linker64")
+                if (linker64.exists() && linker64.canExecute()) {
+                    val linkedCmd = listOf(linker64.absolutePath) + command
+                    val fallbackOutcome = runCatching {
+                        executeOnce(linkedCmd, "linker64")
+                    }.getOrNull()
+                    if (fallbackOutcome != null) {
+                        if (fallbackOutcome.exitCode == 0) return fallbackOutcome
+                        val combinedErr = listOf(
+                            "Direct exec error=13 (Permission denied)",
+                            "Fallback /system/bin/linker64 gagal (exit=\${fallbackOutcome.exitCode}): \${fallbackOutcome.stderr.ifBlank { fallbackOutcome.stdout }}",
+                        ).joinToString(" | ")
+                        return fallbackOutcome.copy(
+                            stderr = combinedErr,
+                            selinuxBlocked = true,
+                            mountNoExec = mountNoExec,
+                            errorCode = if (mountNoExec) "NOEXEC_MOUNT" else "SELINUX_ERROR_13",
+                        )
+                    }
+                }
+            }
+
+            val errCode = when {
+                isEacces && mountNoExec -> "NOEXEC_MOUNT"
+                isEacces -> "SELINUX_ERROR_13"
+                isEnoent -> "FILE_OR_LINKER_NOT_FOUND"
+                isExecFormat -> "EXEC_FORMAT_ERROR"
+                else -> "EXEC_IO_ERROR"
+            }
+            val selinuxLikely = isEacces && (
+                repository.getAppTargetSdk() >= 29 ||
+                    targetBinary.absolutePath.contains("/files/") ||
+                    targetBinary.absolutePath.contains("/data/user/") ||
+                    targetBinary.absolutePath.contains("/data/data/")
+                )
+            ProcessExecutionOutcome(
+                exitCode = if (isEacces) 13 else -2,
+                stdout = "",
+                stderr = msg.ifBlank { "unknown execution error" },
+                executionMode = modeLabel,
+                selinuxBlocked = selinuxLikely,
+                mountNoExec = mountNoExec,
+                errorCode = errCode,
+            )
+        }
+    }
+
+    private fun extractVersionToken(text: String): String? {
+        val m = Regex("v?(\\\\d+\\\\.\\\\d+(?:\\\\.\\\\d+)?[A-Za-z0-9._-]*)").find(text)
+        return m?.groupValues?.getOrNull(1)
+    }
+
+    private fun testBox64Execution(profile: DeviceRuntimeProfile): ComponentTestResult {
+        val start = System.currentTimeMillis()
+        val (bin, source) = repository.resolveExecutableCandidate("box64-dynarec", "bin/box64", "libbox64.so")
+        val noExec = bin.exists() && repository.isPathOnNoExecMount(bin)
+        if (!bin.exists() || !bin.isFile || bin.length() <= 0L) {
+            return ComponentTestResult(
+                id = "box64_execution",
+                name = "Box64 Execution Test",
+                componentId = "box64-dynarec",
+                status = ComponentTestStatus.FAILED,
+                detail = "Binary Box64 tidak ditemukan atau kosong (0 byte) di \${bin.absolutePath}.",
+                durationMs = System.currentTimeMillis() - start,
+                binaryPath = bin.absolutePath,
+                abiArchitecture = profile.primaryAbi,
+                elfArchitecture = "MISSING",
+                executablePermission = false,
+                dependencyStatus = "NOT_CHECKED",
+                executionMode = source,
+                mountNoExec = noExec,
+                errorCode = "BINARY_MISSING",
+            )
+        }
+
+        val elf = integrityManager.inspectElf64Dynamic(bin)
+        if (!elf.isValidElf64Arm64) {
+            val archInfo = integrityManager.inspectElfMachine(bin)
+            return ComponentTestResult(
+                id = "box64_execution",
+                name = "Box64 Execution Test",
+                componentId = "box64-dynarec",
+                status = ComponentTestStatus.FAILED,
+                detail = "Binary '\${bin.name}' gagal validasi ELF64 little-endian EM_AARCH64 (terdeteksi: \${archInfo.machineName}).",
+                durationMs = System.currentTimeMillis() - start,
+                binaryPath = bin.absolutePath,
+                abiArchitecture = profile.primaryAbi,
+                elfArchitecture = archInfo.machineName,
+                executablePermission = bin.canExecute(),
+                dependencyStatus = "INVALID_ELF",
+                executionMode = source,
+                mountNoExec = noExec,
+                errorCode = "ELF_ARCH_MISMATCH",
+            )
+        }
+
+        val (foundDeps, missingDeps) = resolveNeededLibraries(elf.neededLibraries, isArmv7 = false)
+        val depSummary = when {
+            elf.neededLibraries.isEmpty() -> "statis/tanpa DT_NEEDED"
+            missingDeps.isEmpty() -> "OK (\${foundDeps.size}/\${elf.neededLibraries.size} .so)"
+            else -> "MISSING: \${missingDeps.joinToString(", ")}"
+        }
+
+        if (elf.usesNonBionicLinker) {
+            return ComponentTestResult(
+                id = "box64_execution",
+                name = "Box64 Execution Test",
+                componentId = "box64-dynarec",
+                status = ComponentTestStatus.UNSUPPORTED,
+                detail = "Binary menarget linker non-Bionic (\${elf.interpreter ?: "unknown"}). Diperlukan build Android NDK/Bionic atau container glibc terisolasi.",
+                durationMs = System.currentTimeMillis() - start,
+                binaryPath = bin.absolutePath,
+                abiArchitecture = profile.primaryAbi,
+                elfArchitecture = "ELF64 EM_AARCH64 (183)",
+                executablePermission = bin.canExecute(),
+                dependencyStatus = depSummary,
+                missingLibraries = missingDeps,
+                executionMode = source,
+                mountNoExec = noExec,
+                errorCode = "GLIBC_LINKER_DETECTED",
+            )
+        }
+
+        val canExec = bin.canExecute() || source == "native_lib_dir"
+        if (!canExec) {
+            return ComponentTestResult(
+                id = "box64_execution",
+                name = "Box64 Execution Test",
+                componentId = "box64-dynarec",
+                status = ComponentTestStatus.FAILED,
+                detail = "Izin eksekusi (+x) belum aktif pada \${bin.absolutePath}. Jalankan Repair Runtime.",
+                durationMs = System.currentTimeMillis() - start,
+                binaryPath = bin.absolutePath,
+                abiArchitecture = profile.primaryAbi,
+                elfArchitecture = "ELF64 EM_AARCH64 (183)",
+                executablePermission = false,
+                dependencyStatus = depSummary,
+                missingLibraries = missingDeps,
+                executionMode = source,
+                mountNoExec = noExec,
+                errorCode = "EXEC_PERMISSION_MISSING",
+            )
+        }
+
+        val env = buildRuntimeEnvironment(profile)
+        val outcome = runProcessWithCapturedStreams(
+            command = listOf(bin.absolutePath, "--version"),
+            environment = env,
+            workDir = bin.parentFile ?: repository.runtimeRootDir(),
+            timeoutSec = 6L,
+            modeLabel = if (source == "native_lib_dir") "native_lib_dir" else "direct",
+            targetBinary = bin,
+            allowLinker64Fallback = true,
+        )
+        val combinedOutput = listOf(outcome.stdout, outcome.stderr).filter { it.isNotBlank() }.joinToString(" | ")
+        val ver = if (outcome.exitCode == 0) extractVersionToken(outcome.stdout.ifBlank { outcome.stderr }) else null
+        val status = if (outcome.exitCode == 0) ComponentTestStatus.PASSED else ComponentTestStatus.FAILED
+        val detail = if (status == ComponentTestStatus.PASSED) {
+            "Exit=0 (\${outcome.executionMode}) · \${ver?.let { "Box64 v\$it" } ?: combinedOutput.lineSequence().firstOrNull().orEmpty().ifBlank { "OK" }} · deps: \$depSummary"
+        } else {
+            val policyNote = when {
+                outcome.mountNoExec -> " [mount noexec]"
+                outcome.selinuxBlocked -> " [Android 10+ SELinux W^X app_data_file / error=13]"
+                else -> ""
+            }
+            "Exit=\${outcome.exitCode}\$policyNote (\${outcome.executionMode}) · \${combinedOutput.take(260).ifBlank { "no output" }} · deps: \$depSummary"
+        }
         return ComponentTestResult(
-            testId, title, componentId, status,
-            "Exit=\${runResult.first} (\${runResult.second.ifBlank { "no output" }}) · DT_NEEDED: \$deps",
-            System.currentTimeMillis() - start,
+            id = "box64_execution",
+            name = "Box64 Execution Test",
+            componentId = "box64-dynarec",
+            status = status,
+            detail = detail,
+            durationMs = System.currentTimeMillis() - start,
+            binaryPath = bin.absolutePath,
+            abiArchitecture = profile.primaryAbi,
+            elfArchitecture = "ELF64 EM_AARCH64 (183)",
+            executablePermission = canExec,
+            dependencyStatus = depSummary,
+            missingLibraries = missingDeps,
+            exitCode = outcome.exitCode,
+            stdout = outcome.stdout.take(1024),
+            stderr = outcome.stderr.take(2048),
+            runtimeVersion = ver,
+            executionMode = outcome.executionMode,
+            selinuxBlocked = outcome.selinuxBlocked,
+            mountNoExec = outcome.mountNoExec,
+            errorCode = outcome.errorCode,
+        )
+    }
+
+    private fun testWineBackend(
+        profile: DeviceRuntimeProfile,
+        box64Result: ComponentTestResult,
+    ): ComponentTestResult {
+        val start = System.currentTimeMillis()
+        val (wineBin, wineSource) = repository.resolveExecutableCandidate("wine-arm64", "bin/wine", "libwine.so")
+        val wineServerBin = repository.resolveExecutableCandidate("wine-arm64", "bin/wineserver", "libwineserver.so").first
+        val (box64Bin, box64Source) = repository.resolveExecutableCandidate("box64-dynarec", "bin/box64", "libbox64.so")
+        val noExec = wineBin.exists() && repository.isPathOnNoExecMount(wineBin)
+
+        if (!wineBin.exists() || !wineBin.isFile || wineBin.length() <= 0L) {
+            return ComponentTestResult(
+                id = "wine_executable",
+                name = "Wine Backend Test",
+                componentId = "wine-arm64",
+                status = ComponentTestStatus.FAILED,
+                detail = "Binary Wine tidak ditemukan atau kosong (0 byte) di \${wineBin.absolutePath}.",
+                durationMs = System.currentTimeMillis() - start,
+                binaryPath = wineBin.absolutePath,
+                abiArchitecture = profile.primaryAbi,
+                elfArchitecture = "MISSING",
+                executablePermission = false,
+                dependencyStatus = "NOT_CHECKED",
+                executionMode = wineSource,
+                mountNoExec = noExec,
+                errorCode = "WINE_BINARY_MISSING",
+            )
+        }
+
+        val elfInfo = integrityManager.inspectElfMachine(wineBin)
+        if (!elfInfo.isValidElf || (!elfInfo.isArm64 && !elfInfo.isX86_64)) {
+            return ComponentTestResult(
+                id = "wine_executable",
+                name = "Wine Backend Test",
+                componentId = "wine-arm64",
+                status = ComponentTestStatus.FAILED,
+                detail = "Binary Wine bukan ELF64 ARM64 atau x86_64/AMD64 yang valid (terdeteksi: \${elfInfo.machineName}).",
+                durationMs = System.currentTimeMillis() - start,
+                binaryPath = wineBin.absolutePath,
+                abiArchitecture = profile.primaryAbi,
+                elfArchitecture = elfInfo.machineName,
+                executablePermission = wineBin.canExecute(),
+                dependencyStatus = "INVALID_ELF",
+                executionMode = wineSource,
+                mountNoExec = noExec,
+                errorCode = "WINE_ELF_INVALID",
+            )
+        }
+
+        val (foundDeps, missingDeps) = resolveNeededLibraries(elfInfo.neededLibraries, isArmv7 = false)
+        val hasWineServer = wineServerBin.exists() && wineServerBin.isFile && wineServerBin.length() > 0L
+        val (prefixOk, missingPrefix) = repository.verifyWinePrefixStructure()
+        val depNotes = buildList {
+            if (elfInfo.neededLibraries.isNotEmpty()) {
+                add(if (missingDeps.isEmpty()) "DT_NEEDED OK (\${foundDeps.size})" else "missing \${missingDeps.joinToString(",")}")
+            } else {
+                add(if (elfInfo.isX86_64) "x86_64 guest (via Box64)" else "statis/Bionic")
+            }
+            add(if (hasWineServer) "wineserver OK" else "wineserver MISSING")
+            add(if (prefixOk) "prefix OK" else "prefix missing(\${missingPrefix.joinToString(",")})")
+        }
+        val depSummary = depNotes.joinToString(" · ")
+
+        if (elfInfo.usesNonBionicLinker && !elfInfo.isX86_64) {
+            return ComponentTestResult(
+                id = "wine_executable",
+                name = "Wine Backend Test",
+                componentId = "wine-arm64",
+                status = ComponentTestStatus.UNSUPPORTED,
+                detail = "Binary Wine ARM64 menarget linker non-Bionic (\${elfInfo.interpreter ?: "unknown"}). Diperlukan rootfs glibc atau build Android NDK/Bionic.",
+                durationMs = System.currentTimeMillis() - start,
+                binaryPath = wineBin.absolutePath,
+                abiArchitecture = profile.primaryAbi,
+                elfArchitecture = elfInfo.machineName,
+                executablePermission = wineBin.canExecute(),
+                dependencyStatus = depSummary,
+                missingLibraries = missingDeps,
+                executionMode = wineSource,
+                mountNoExec = noExec,
+                errorCode = "WINE_GLIBC_LINKER",
+            )
+        }
+
+        // AMD64/x86_64 Wine MUST be launched via verified Box64.
+        val wrapViaBox64 = elfInfo.isX86_64
+        if (wrapViaBox64 && box64Result.status != ComponentTestStatus.PASSED) {
+            return ComponentTestResult(
+                id = "wine_executable",
+                name = "Wine Backend Test",
+                componentId = "wine-arm64",
+                status = ComponentTestStatus.FAILED,
+                detail = "Wine AMD64/x86_64 wajib dijalankan melalui Box64, namun Box64 Execution Test berstatus \${box64Result.status.name} (\${box64Result.errorCode ?: "BOX64_FAILED"}).",
+                durationMs = System.currentTimeMillis() - start,
+                binaryPath = wineBin.absolutePath,
+                abiArchitecture = profile.primaryAbi,
+                elfArchitecture = elfInfo.machineName,
+                executablePermission = wineBin.canExecute(),
+                dependencyStatus = depSummary,
+                missingLibraries = missingDeps,
+                stderr = box64Result.stderr,
+                executionMode = "box64_wrapped",
+                selinuxBlocked = box64Result.selinuxBlocked,
+                mountNoExec = box64Result.mountNoExec || noExec,
+                errorCode = "BOX64_PREREQ_FAILED",
+            )
+        }
+
+        val canExecWine = wineBin.canExecute() || wineSource == "native_lib_dir" || wrapViaBox64
+        if (!canExecWine) {
+            return ComponentTestResult(
+                id = "wine_executable",
+                name = "Wine Backend Test",
+                componentId = "wine-arm64",
+                status = ComponentTestStatus.FAILED,
+                detail = "Izin eksekusi (+x) belum aktif pada \${wineBin.absolutePath}. Jalankan Repair Runtime.",
+                durationMs = System.currentTimeMillis() - start,
+                binaryPath = wineBin.absolutePath,
+                abiArchitecture = profile.primaryAbi,
+                elfArchitecture = elfInfo.machineName,
+                executablePermission = false,
+                dependencyStatus = depSummary,
+                missingLibraries = missingDeps,
+                executionMode = wineSource,
+                mountNoExec = noExec,
+                errorCode = "WINE_EXEC_PERMISSION_MISSING",
+            )
+        }
+
+        val cmd = if (wrapViaBox64) {
+            listOf(box64Bin.absolutePath, wineBin.absolutePath, "--version")
+        } else {
+            listOf(wineBin.absolutePath, "--version")
+        }
+        val targetBin = if (wrapViaBox64) box64Bin else wineBin
+        val modeLabel = if (wrapViaBox64) {
+            "box64_wrapped"
+        } else if (wineSource == "native_lib_dir") {
+            "native_lib_dir"
+        } else {
+            "direct"
+        }
+        val env = buildRuntimeEnvironment(
+            profile = profile,
+            wineBin = wineBin,
+            wineServerBin = wineServerBin.takeIf { hasWineServer },
+        )
+        val outcome = runProcessWithCapturedStreams(
+            command = cmd,
+            environment = env,
+            workDir = repository.prefixDir().parentFile ?: repository.runtimeRootDir(),
+            timeoutSec = 8L,
+            modeLabel = modeLabel,
+            targetBinary = targetBin,
+            allowLinker64Fallback = !wrapViaBox64 || box64Source != "native_lib_dir",
+        )
+        val combined = listOf(outcome.stdout, outcome.stderr).filter { it.isNotBlank() }.joinToString(" | ")
+        val wineVer = if (outcome.exitCode == 0) extractVersionToken(outcome.stdout.ifBlank { outcome.stderr }) else null
+        val versionOk = outcome.exitCode == 0
+        val passed = versionOk && prefixOk
+        val status = if (passed) ComponentTestStatus.PASSED else ComponentTestStatus.FAILED
+        val detail = when {
+            passed -> "Exit=0 (\${outcome.executionMode}) · \${wineVer?.let { "Wine \$it" } ?: outcome.stdout.lineSequence().firstOrNull().orEmpty().ifBlank { "OK" }} · \$depSummary"
+            versionOk && !prefixOk -> "Wine --version lulus (Exit=0), namun struktur Wine prefix belum lengkap: \${missingPrefix.joinToString(", ")}."
+            else -> {
+                val policyNote = when {
+                    outcome.mountNoExec -> " [mount noexec]"
+                    outcome.selinuxBlocked -> " [Android 10+ SELinux W^X app_data_file / error=13]"
+                    else -> ""
+                }
+                "Exit=\${outcome.exitCode}\$policyNote (\${outcome.executionMode}) · \${combined.take(260).ifBlank { "no output" }} · \$depSummary"
+            }
+        }
+        return ComponentTestResult(
+            id = "wine_executable",
+            name = "Wine Backend Test",
+            componentId = "wine-arm64",
+            status = status,
+            detail = detail,
+            durationMs = System.currentTimeMillis() - start,
+            binaryPath = wineBin.absolutePath,
+            abiArchitecture = profile.primaryAbi,
+            elfArchitecture = elfInfo.machineName,
+            executablePermission = canExecWine,
+            dependencyStatus = depSummary,
+            missingLibraries = missingDeps,
+            exitCode = outcome.exitCode,
+            stdout = outcome.stdout.take(1024),
+            stderr = outcome.stderr.take(2048),
+            runtimeVersion = wineVer,
+            executionMode = outcome.executionMode,
+            selinuxBlocked = outcome.selinuxBlocked,
+            mountNoExec = outcome.mountNoExec,
+            errorCode = if (passed) null else if (versionOk && !prefixOk) "WINE_PREFIX_INCOMPLETE" else outcome.errorCode,
         )
     }
 
@@ -7637,23 +8514,38 @@ class RuntimeComponentTester(
         }
         if (libs.isEmpty()) {
             return ComponentTestResult(
-                "mesa_driver_init", "Mesa Driver Initialization Test", targetId, ComponentTestStatus.FAILED,
-                "Library driver .so belum ditemukan pada \$targetId.",
-                System.currentTimeMillis() - start,
+                id = "mesa_driver_init",
+                name = "Mesa Driver Initialization Test",
+                componentId = targetId,
+                status = ComponentTestStatus.FAILED,
+                detail = "Library driver .so belum ditemukan pada \$targetId.",
+                durationMs = System.currentTimeMillis() - start,
+                dependencyStatus = "MISSING_LIBS",
+                errorCode = "MESA_LIBS_MISSING",
             )
         }
         val invalid = libs.firstOrNull { !integrityManager.isElfArm64(it) }
         if (invalid != null) {
             return ComponentTestResult(
-                "mesa_driver_init", "Mesa Driver Initialization Test", targetId, ComponentTestStatus.FAILED,
-                "Library '\${invalid.name}' bukan ELF64 EM_AARCH64 valid.",
-                System.currentTimeMillis() - start,
+                id = "mesa_driver_init",
+                name = "Mesa Driver Initialization Test",
+                componentId = targetId,
+                status = ComponentTestStatus.FAILED,
+                detail = "Library '\${invalid.name}' bukan ELF64 EM_AARCH64 valid.",
+                durationMs = System.currentTimeMillis() - start,
+                binaryPath = invalid.absolutePath,
+                errorCode = "MESA_ELF_INVALID",
             )
         }
         return ComponentTestResult(
-            "mesa_driver_init", "Mesa Driver Initialization Test", targetId, ComponentTestStatus.PASSED,
-            "\${libs.size} library ARM64 terverifikasi (backend: \${decision.selectedGraphics.name}).",
-            System.currentTimeMillis() - start,
+            id = "mesa_driver_init",
+            name = "Mesa Driver Initialization Test",
+            componentId = targetId,
+            status = ComponentTestStatus.PASSED,
+            detail = "\${libs.size} library ARM64 terverifikasi (backend: \${decision.selectedGraphics.name}).",
+            durationMs = System.currentTimeMillis() - start,
+            elfArchitecture = "ELF64 EM_AARCH64 (183)",
+            dependencyStatus = "OK (\${libs.size} .so)",
         )
     }
 
@@ -7674,8 +8566,13 @@ class RuntimeComponentTester(
             "Loader Vulkan tidak terdeteksi atau versi Vulkan=0; menggunakan OpenGL ES fallback."
         }
         return ComponentTestResult(
-            "vulkan_capability", "Vulkan Capability Test", "mesa-turnip", status, detail,
-            System.currentTimeMillis() - start,
+            id = "vulkan_capability",
+            name = "Vulkan Capability Test",
+            componentId = "mesa-turnip",
+            status = status,
+            detail = detail,
+            durationMs = System.currentTimeMillis() - start,
+            abiArchitecture = profile.primaryAbi,
         )
     }
 
@@ -7683,68 +8580,102 @@ class RuntimeComponentTester(
         val start = System.currentTimeMillis()
         val ok = profile.sdkInt >= android.os.Build.VERSION_CODES.Q
         return ComponentTestResult(
-            "opengles_capability",
-            "OpenGL ES Capability Test",
-            "mesa-fallback",
-            if (ok) ComponentTestStatus.PASSED else ComponentTestStatus.FAILED,
-            if (ok) {
+            id = "opengles_capability",
+            name = "OpenGL ES Capability Test",
+            componentId = "mesa-fallback",
+            status = if (ok) ComponentTestStatus.PASSED else ComponentTestStatus.FAILED,
+            detail = if (ok) {
                 "Android API \${profile.sdkInt} memenuhi syarat OpenGL ES 3.0+ (\${profile.gpuRenderer.ifBlank { "renderer belum dilaporkan" }})."
             } else {
                 "Android API \${profile.sdkInt} di bawah API 29 (Android 10+ wajib)."
             },
-            System.currentTimeMillis() - start,
+            durationMs = System.currentTimeMillis() - start,
+            abiArchitecture = profile.primaryAbi,
         )
     }
 
     private fun testRuntimeIntegration(
         profile: DeviceRuntimeProfile,
         decision: CompatibilityDecision,
+        box64Result: ComponentTestResult,
+        wineResult: ComponentTestResult,
     ): ComponentTestResult {
         val start = System.currentTimeMillis()
         if (!decision.supported) {
             return ComponentTestResult(
-                "runtime_integration", "Runtime Integration Test", "runtime-engine",
-                ComponentTestStatus.UNSUPPORTED,
-                decision.reasons.joinToString(" "),
-                System.currentTimeMillis() - start,
+                id = "runtime_integration",
+                name = "Runtime Integration Test",
+                componentId = "runtime-engine",
+                status = ComponentTestStatus.UNSUPPORTED,
+                detail = decision.reasons.joinToString(" "),
+                durationMs = System.currentTimeMillis() - start,
+                abiArchitecture = profile.primaryAbi,
             )
         }
         val required = repository.loadBuiltInCatalog().components.filter { it.required }
         val health = healthChecker.runChecks(required)
-        val ok = health.healthy && profile.primaryAbi == "arm64-v8a"
+        val (prefixOk, missingPrefix) = repository.verifyWinePrefixStructure()
+        val box64Ok = box64Result.status == ComponentTestStatus.PASSED
+        val wineOk = wineResult.status == ComponentTestStatus.PASSED
+        val ok = health.healthy && prefixOk && box64Ok && wineOk && profile.primaryAbi == "arm64-v8a"
+        val issues = buildList {
+            addAll(health.failures)
+            if (!box64Ok) add("Box64 Execution=\${box64Result.status.name}")
+            if (!wineOk) add("Wine Backend=\${wineResult.status.name}")
+            if (!prefixOk) add("Wine prefix belum lengkap: \${missingPrefix.joinToString(", ")}")
+        }
         return ComponentTestResult(
-            "runtime_integration",
-            "Runtime Integration Test",
-            "runtime-engine",
-            if (ok) ComponentTestStatus.PASSED else ComponentTestStatus.FAILED,
-            if (ok) {
-                "Seluruh \${health.verifiedComponents.size} komponen inti & Wine prefix terisolasi lulus validasi integrasi."
+            id = "runtime_integration",
+            name = "Runtime Integration Test",
+            componentId = "runtime-engine",
+            status = if (ok) ComponentTestStatus.PASSED else ComponentTestStatus.FAILED,
+            detail = if (ok) {
+                "Seluruh \${health.verifiedComponents.size} komponen inti, Box64, Wine, dan prefix terisolasi lulus validasi integrasi."
             } else {
-                health.failures.joinToString(" ").ifBlank { "Integrasi runtime belum siap." }
+                issues.joinToString(" · ").ifBlank { "Integrasi runtime belum siap." }
             },
-            System.currentTimeMillis() - start,
+            durationMs = System.currentTimeMillis() - start,
+            abiArchitecture = profile.primaryAbi,
+            errorCode = if (ok) null else "INTEGRATION_FAILED",
         )
     }
 
     /**
-     * Attempts safe non-destructive permission repair (+x on verified ELF64 ARM64 bin/box64)
-     * and cleans stale .staging/.tmp files without deleting healthy installed components.
+     * Safe non-destructive owner-only permission repair (+r/+x on verified ELF binaries and
+     * traverse bit on bin/ directories) for box64, wine, and wineserver. Never uses chmod 777.
      */
     fun repairBox64ExecutablePermissions(): Boolean {
-        val box64Bin = File(repository.componentDir("box64-dynarec"), "bin/box64")
-        if (!box64Bin.exists() || !box64Bin.isFile) return false
-        val elf = integrityManager.inspectElf64Dynamic(box64Bin)
-        if (!elf.isValidElf64Arm64 || elf.usesNonBionicLinker) return false
-        val ok = runCatching {
-            box64Bin.setReadable(true, true)
-            box64Bin.setExecutable(true, true)
-        }.getOrDefault(false)
-        repository.appendLogLine(
-            if (ok) "INFO" else "WARN",
-            12,
-            if (ok) "Izin eksekusi bin/box64 dipulihkan." else "Gagal mengatur izin eksekusi bin/box64."
+        var anyRepaired = false
+        val targets = listOf(
+            Triple("box64-dynarec", "bin/box64", true),
+            Triple("wine-arm64", "bin/wine", false),
+            Triple("wine-arm64", "bin/wineserver", false),
         )
-        return ok
+        for ((compId, relPath, mustBeArm64) in targets) {
+            val compDir = repository.componentDir(compId)
+            val bin = File(compDir, relPath)
+            if (!bin.exists() || !bin.isFile || bin.length() <= 0L) continue
+            val valid = if (mustBeArm64) {
+                integrityManager.inspectElf64Dynamic(bin).let { it.isValidElf64Arm64 && !it.usesNonBionicLinker }
+            } else {
+                integrityManager.inspectElfMachine(bin).let { it.isValidElf && (it.isArm64 || it.isX86_64) }
+            }
+            if (!valid) continue
+            val ok = runCatching {
+                compDir.setReadable(true, true)
+                compDir.setExecutable(true, true)
+                bin.parentFile?.setReadable(true, true)
+                bin.parentFile?.setExecutable(true, true)
+                bin.setReadable(true, true) && bin.setExecutable(true, true)
+            }.getOrDefault(false)
+            if (ok) anyRepaired = true
+            repository.appendLogLine(
+                if (ok) "INFO" else "WARN",
+                12,
+                if (ok) "Izin owner-only +r/+x dipulihkan pada \$compId/\$relPath." else "Gagal mengatur izin pada \$compId/\$relPath."
+            )
+        }
+        return anyRepaired
     }
 
     data class Box64SmartCheck(
@@ -7761,8 +8692,17 @@ class RuntimeComponentTester(
     data class Box64SmartValidationReport(
         val status: String, // VALIDATED | NEEDS_VALIDATION | FAILED | PARTIALLY_VALIDATED
         val box64Version: String?,
+        val wineVersion: String?,
         val box64Sha256: String?,
         val binaryPath: String,
+        val elfArch: String?,
+        val executablePermission: Boolean,
+        val dependencyStatus: String?,
+        val executionMode: String?,
+        val exitCode: Int?,
+        val stderr: String?,
+        val selinuxBlocked: Boolean,
+        val mountNoExec: Boolean,
         val interpreter: String?,
         val isGlibc: Boolean,
         val missingDependencies: List<String>,
@@ -7773,6 +8713,7 @@ class RuntimeComponentTester(
         val summary: String,
         val checks: List<Box64SmartCheck>,
         val manualActions: List<String>,
+        val wineBackendDetail: String? = null,
     ) {
         fun toJsonString(): String {
             val checksArr = JSONArray()
@@ -7795,8 +8736,17 @@ class RuntimeComponentTester(
                 put("status", status)
                 put("statusLabel", status.replace('_', ' '))
                 put("box64Version", box64Version ?: JSONObject.NULL)
+                put("wineVersion", wineVersion ?: JSONObject.NULL)
                 put("box64Sha256", box64Sha256 ?: JSONObject.NULL)
                 put("binaryPath", binaryPath)
+                put("elfArch", elfArch ?: JSONObject.NULL)
+                put("executablePermission", executablePermission)
+                put("dependencyStatus", dependencyStatus ?: JSONObject.NULL)
+                put("executionMode", executionMode ?: JSONObject.NULL)
+                put("exitCode", exitCode ?: JSONObject.NULL)
+                put("stderr", stderr ?: JSONObject.NULL)
+                put("selinuxBlocked", selinuxBlocked)
+                put("mountNoExec", mountNoExec)
                 put("interpreter", interpreter ?: JSONObject.NULL)
                 put("isGlibc", isGlibc)
                 put("missingDependencies", JSONArray(missingDependencies))
@@ -7809,13 +8759,16 @@ class RuntimeComponentTester(
                 put("summary", summary)
                 put("checks", checksArr)
                 put("manualActions", JSONArray(manualActions))
+                put("wineBackendDetail", wineBackendDetail ?: JSONObject.NULL)
             }.toString()
         }
     }
 
     /**
-     * Runs the real 10-point Box64 Smart Validation System on Android ARM64.
-     * Never fabricates PASS or VALIDATED when binaries are missing or fail execution.
+     * Runs the real 10-point Box64 Smart Validation System on Android ARM64 following the strict
+     * startup order: ABI -> File Verification -> Permissions/SELinux -> Dependencies ->
+     * Box64 Execution -> Translation Adapter -> CPU -> Runtime Environment/Wine Prefix ->
+     * Error Detection -> Final Validation.
      */
     fun runBox64SmartValidation(
         profile: DeviceRuntimeProfile,
@@ -7824,8 +8777,7 @@ class RuntimeComponentTester(
     ): Box64SmartValidationReport {
         val nowMs = System.currentTimeMillis()
         val decision = compatibilityManager.evaluateDevice(profile)
-        val box64Dir = repository.componentDir("box64-dynarec")
-        val box64Bin = File(box64Dir, "bin/box64")
+        val (box64Bin, box64Source) = repository.resolveExecutableCandidate("box64-dynarec", "bin/box64", "libbox64.so")
         val marker = repository.readInstalledMarker("box64-dynarec")
         val manualActions = mutableListOf<String>()
         var detectedVersion: String? = marker?.version
@@ -7834,19 +8786,19 @@ class RuntimeComponentTester(
         val t1 = System.currentTimeMillis()
         val binExists = box64Bin.exists() && box64Bin.isFile && box64Bin.length() > 0L
         val elfReport = if (binExists) integrityManager.inspectElf64Dynamic(box64Bin) else null
+        val archInfo = if (binExists) integrityManager.inspectElfMachine(box64Bin) else null
         val actualSha256 = if (binExists) {
             runCatching { integrityManager.computeSha256(box64Bin) }.getOrNull()
         } else null
         val check1 = when {
             !binExists -> {
-                val msg = "Binary box64-dynarec/bin/box64 belum terpasang di filesDir."
                 manualActions.add("Pasang komponen box64-dynarec (arm64-v8a) dengan SHA-256 resmi melalui Runtime Installer.")
                 Box64SmartCheck(
                     id = "binary_integrity",
                     label = "Binary Integrity Check",
                     required = true,
                     state = "FAIL",
-                    detail = msg,
+                    detail = "Binary box64-dynarec/bin/box64 belum terpasang di \${box64Bin.absolutePath}.",
                     cause = "File binary Box64 tidak ditemukan atau berukuran 0 byte.",
                     remediation = "Klik Reinstall Components atau pasang paket box64-dynarec arm64-v8a resmi.",
                     durationMs = System.currentTimeMillis() - t1,
@@ -7859,7 +8811,7 @@ class RuntimeComponentTester(
                     label = "Binary Integrity Check",
                     required = true,
                     state = "FAIL",
-                    detail = "Header ELF64 little-endian EM_AARCH64 tidak valid pada bin/box64 (\${box64Bin.length()} B).",
+                    detail = "Header ELF64 little-endian EM_AARCH64 tidak valid (\${archInfo?.machineName ?: "UNKNOWN"}, \${box64Bin.length()} B).",
                     cause = "Binary korup atau salah arsitektur (bukan ARM64).",
                     remediation = "Hapus cache dan pasang ulang paket resmi arm64-v8a.",
                     durationMs = System.currentTimeMillis() - t1,
@@ -7878,14 +8830,14 @@ class RuntimeComponentTester(
                     durationMs = System.currentTimeMillis() - t1,
                 )
             }
-            marker == null || !integrityManager.isPlausibleSha256(marker.sha256) -> {
+            box64Source != "native_lib_dir" && (marker == null || !integrityManager.isPlausibleSha256(marker.sha256)) -> {
                 manualActions.add("Verifikasi ulang checksum SHA-256 paket box64-dynarec.")
                 Box64SmartCheck(
                     id = "binary_integrity",
                     label = "Binary Integrity Check",
                     required = true,
                     state = "FAIL",
-                    detail = "Penanda integritas SHA-256 untuk box64-dynarec belum valid atau tidak ditemukan (file SHA-256: \${actualSha256.take(12)}...).",
+                    detail = "Penanda integritas SHA-256 untuk box64-dynarec belum valid (file SHA-256: \${actualSha256.take(12)}...).",
                     cause = "Metadata verifikasi SHA-256 hilang atau rusak.",
                     remediation = "Jalankan Repair Runtime atau Reinstall Components untuk membangun ulang marker SHA-256.",
                     durationMs = System.currentTimeMillis() - t1,
@@ -7896,7 +8848,7 @@ class RuntimeComponentTester(
                 label = "Binary Integrity Check",
                 required = true,
                 state = "PASS",
-                detail = "ELF64 EM_AARCH64 valid (\${box64Bin.length()} B), file SHA-256: \${actualSha256.take(12)}..., marker terverifikasi.",
+                detail = "ELF64 EM_AARCH64 valid (\${box64Bin.length()} B, src=\$box64Source), SHA-256: \${actualSha256.take(12)}...",
                 cause = null,
                 remediation = null,
                 durationMs = System.currentTimeMillis() - t1,
@@ -7913,7 +8865,7 @@ class RuntimeComponentTester(
                 label = "Architecture Compatibility Check",
                 required = true,
                 state = "PASS",
-                detail = "ABI arm64-v8a terkonfirmasi (Android API \${profile.sdkInt}, nativeArm64=$nativeArm64).",
+                detail = "ABI arm64-v8a terkonfirmasi (Android API \${profile.sdkInt}, targetSdk=\${repository.getAppTargetSdk()}, nativeArm64=$nativeArm64).",
                 cause = null,
                 remediation = null,
                 durationMs = System.currentTimeMillis() - t2,
@@ -7932,23 +8884,27 @@ class RuntimeComponentTester(
             )
         }
 
-        // 3. Runtime Dependency Check (verifies real binaries on disk, not marker alone)
+        // 3. Runtime Dependency Check (verifies real binaries + DT_NEEDED .so resolution)
         val t3 = System.currentTimeMillis()
-        val wineBinFile = File(repository.componentDir("wine-arm64"), "bin/wine")
-        val hasWine = repository.readInstalledMarker("wine-arm64") != null &&
-            wineBinFile.exists() && wineBinFile.isFile && wineBinFile.length() > 0L
+        val (wineBinFile, _) = repository.resolveExecutableCandidate("wine-arm64", "bin/wine", "libwine.so")
+        val hasWine = wineBinFile.exists() && wineBinFile.isFile && wineBinFile.length() > 0L
         val turnipDir = repository.componentDir("mesa-turnip")
         val fallbackDir = repository.componentDir("mesa-fallback")
-        val hasTurnipFiles = repository.readInstalledMarker("mesa-turnip") != null &&
-            turnipDir.exists() && turnipDir.walkTopDown().any { it.isFile && it.name.endsWith(".so") && it.length() > 0L }
-        val hasFallbackFiles = repository.readInstalledMarker("mesa-fallback") != null &&
-            fallbackDir.exists() && fallbackDir.walkTopDown().any { it.isFile && it.name.endsWith(".so") && it.length() > 0L }
+        val hasTurnipFiles = turnipDir.exists() && turnipDir.walkTopDown().any { it.isFile && it.name.endsWith(".so") && it.length() > 0L }
+        val hasFallbackFiles = fallbackDir.exists() && fallbackDir.walkTopDown().any { it.isFile && it.name.endsWith(".so") && it.length() > 0L }
         val hasMesa = hasTurnipFiles || hasFallbackFiles
+        val (_, missingDtNeeded) = resolveNeededLibraries(elfReport?.neededLibraries.orEmpty(), isArmv7 = false)
         val missingDeps = buildList {
             if (!hasWine) add("wine-arm64 (bin/wine)")
             if (!hasMesa) add("mesa-turnip/mesa-fallback (.so)")
+            missingDtNeeded.forEach { add("DT_NEEDED:\$it") }
         }
         val nonBionic = elfReport?.usesNonBionicLinker == true
+        val depStatusLabel = when {
+            nonBionic -> "NON_BIONIC_LINKER"
+            missingDeps.isNotEmpty() -> "MISSING: \${missingDeps.joinToString(", ")}"
+            else -> "OK (\${elfReport?.neededLibraries?.size ?: 0} DT_NEEDED)"
+        }
         val check3 = when {
             nonBionic -> {
                 manualActions.add("Gunakan build Box64 khusus Android Bionic (bukan Linux glibc).")
@@ -7970,31 +8926,29 @@ class RuntimeComponentTester(
                     label = "Runtime Dependency Check",
                     required = true,
                     state = "FAIL",
-                    detail = "File dependency inti belum lengkap di disk: \${missingDeps.joinToString(", ")}.",
-                    cause = "Binary Wine atau library driver grafis Mesa belum terpasang/tidak ditemukan di disk.",
-                    remediation = "Klik Reinstall Components untuk memasang seluruh dependency inti.",
+                    detail = "Dependency belum lengkap: \${missingDeps.joinToString(", ")}.",
+                    cause = "Binary Wine, driver Mesa, atau library DT_NEEDED Box64 tidak ditemukan di search path runtime.",
+                    remediation = "Klik Reinstall Components atau Repair Runtime untuk melengkapi dependency.",
                     durationMs = System.currentTimeMillis() - t3,
                 )
             }
-            else -> {
-                val needed = elfReport?.neededLibraries?.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "statis/Bionic"
-                Box64SmartCheck(
-                    id = "runtime_dependency",
-                    label = "Runtime Dependency Check",
-                    required = true,
-                    state = "PASS",
-                    detail = "wine-arm64/bin/wine & Mesa .so terverifikasi di disk · DT_NEEDED: $needed.",
-                    cause = null,
-                    remediation = null,
-                    durationMs = System.currentTimeMillis() - t3,
-                )
-            }
+            else -> Box64SmartCheck(
+                id = "runtime_dependency",
+                label = "Runtime Dependency Check",
+                required = true,
+                state = "PASS",
+                detail = "wine-arm64/bin/wine, Mesa .so, dan seluruh DT_NEEDED (\${elfReport?.neededLibraries?.joinToString(", ")?.ifBlank { "statis/Bionic" } ?: "statis/Bionic"}) tersedia.",
+                cause = null,
+                remediation = null,
+                durationMs = System.currentTimeMillis() - t3,
+            )
         }
 
-        // 4. File Permission Check
+        // 4. File Permission Check (POSIX +r/+x AND filesystem noexec / SELinux W^X audit)
         val t4 = System.currentTimeMillis()
         val canRead = binExists && box64Bin.canRead()
-        val canExec = binExists && box64Bin.canExecute()
+        val canExec = binExists && (box64Bin.canExecute() || box64Source == "native_lib_dir")
+        val mountNoExec = binExists && repository.isPathOnNoExecMount(box64Bin)
         val check4 = when {
             !binExists -> Box64SmartCheck(
                 id = "file_permission",
@@ -8006,18 +8960,31 @@ class RuntimeComponentTester(
                 remediation = "Pasang box64-dynarec terlebih dahulu lalu validasi ulang.",
                 durationMs = System.currentTimeMillis() - t4,
             )
+            mountNoExec -> {
+                manualActions.add("Mount filesystem runtime bersifat noexec — pindahkan executable ke nativeLibraryDir.")
+                Box64SmartCheck(
+                    id = "file_permission",
+                    label = "File Permission Check",
+                    required = true,
+                    state = "FAIL",
+                    detail = "Filesystem host untuk \${box64Bin.absolutePath} berstatus mount noexec meskipun read=$canRead, execute=$canExec.",
+                    cause = "Kernel menolak eksekusi native binary pada partisi noexec (error=13 / EACCES).",
+                    remediation = "Paketkan binary sebagai libbox64.so/libwine.so di nativeLibraryDir APK (bukan filesDir).",
+                    durationMs = System.currentTimeMillis() - t4,
+                )
+            }
             canRead && canExec -> Box64SmartCheck(
                 id = "file_permission",
                 label = "File Permission Check",
                 required = true,
                 state = "PASS",
-                detail = "Izin baca (+r) dan eksekusi (+x) aktif pada bin/box64.",
+                detail = "Izin POSIX owner-only (+r/+x) aktif pada \${box64Bin.name} (src=\$box64Source, noexec=false).",
                 cause = null,
                 remediation = null,
                 durationMs = System.currentTimeMillis() - t4,
             )
             else -> {
-                manualActions.add("Aktifkan izin baca dan eksekusi (+x) pada bin/box64 melalui Repair Runtime.")
+                manualActions.add("Aktifkan izin owner-only (+r/+x) pada bin/box64 melalui Repair Runtime (bukan chmod 777).")
                 Box64SmartCheck(
                     id = "file_permission",
                     label = "File Permission Check",
@@ -8025,71 +8992,67 @@ class RuntimeComponentTester(
                     state = "FAIL",
                     detail = "Status izin bin/box64: read=$canRead, execute=$canExec.",
                     cause = "Izin file tidak mengizinkan aplikasi membaca atau mengeksekusi Box64.",
-                    remediation = "Klik Repair Runtime untuk memulihkan izin +r/+x secara aman.",
+                    remediation = "Klik Repair Runtime untuk memulihkan izin owner-only +r/+x.",
                     durationMs = System.currentTimeMillis() - t4,
                 )
             }
         }
 
-        // 5. Box64 Execution Test
+        // 5. Box64 Execution Test (real --version execution with separate stdout/stderr & linker64 fallback)
         val t5 = System.currentTimeMillis()
+        var box64TestResult: ComponentTestResult? = null
         val check5 = when {
             check1.state != "PASS" || !archOk || check4.state != "PASS" -> Box64SmartCheck(
                 id = "box64_execution",
                 label = "Box64 Execution Test",
                 required = true,
                 state = "SKIPPED",
-                detail = "Uji eksekusi bin/box64 --version dilewati karena prasyarat binary, arsitektur, atau izin belum lulus.",
-                cause = "Binary belum valid/tidak dapat dieksekusi di perangkat ini.",
-                remediation = "Perbaiki Binary Integrity, Architecture, dan File Permission lalu ulangi validasi.",
+                detail = "Uji eksekusi bin/box64 --version dilewati karena prasyarat binary, arsitektur, atau izin/mount belum lulus.",
+                cause = "Binary belum valid atau berada pada path yang tidak dapat dieksekusi.",
+                remediation = "Perbaiki Binary Integrity, Architecture, dan File Permission lalu tekan Retry Box64.",
                 durationMs = System.currentTimeMillis() - t5,
             )
             else -> {
-                val execOutcome = runCatching {
-                    val proc = ProcessBuilder(box64Bin.absolutePath, "--version")
-                        .redirectErrorStream(true)
-                        .start()
-                    val finished = proc.waitFor(5, TimeUnit.SECONDS)
-                    if (!finished) {
-                        proc.destroyForcibly()
-                        Triple(-1, "", "Timeout > 5s")
-                    } else {
-                        val out = proc.inputStream.bufferedReader().use { it.readText().trim() }
-                        Triple(proc.exitValue(), out.lineSequence().firstOrNull().orEmpty(), out)
-                    }
-                }.getOrElse { err ->
-                    Triple(-2, "", err.message ?: "unknown execution error")
-                }
-                if (execOutcome.first == 0) {
-                    val verMatch = Regex("v?(\\\\d+\\\\.\\\\d+(?:\\\\.\\\\d+)?[A-Za-z0-9._-]*)").find(execOutcome.second)
-                    if (verMatch != null) detectedVersion = verMatch.groupValues[1]
+                val realRes = testBox64Execution(profile)
+                box64TestResult = realRes
+                if (realRes.runtimeVersion != null) detectedVersion = realRes.runtimeVersion
+                if (realRes.status == ComponentTestStatus.PASSED) {
                     Box64SmartCheck(
                         id = "box64_execution",
                         label = "Box64 Execution Test",
                         required = true,
                         state = "PASS",
-                        detail = "Exit=0 · \${execOutcome.second.ifBlank { "box64 executed cleanly" }}",
+                        detail = realRes.detail,
                         cause = null,
                         remediation = null,
-                        durationMs = System.currentTimeMillis() - t5,
+                        durationMs = realRes.durationMs,
                     )
                 } else {
-                    manualActions.add("Periksa kompatibilitas seccomp/W^X dan linker Bionic untuk binary Box64.")
+                    val causeText = when {
+                        realRes.mountNoExec -> "Filesystem runtime dipasang dengan opsi noexec sehingga execve() ditolak (error=13)."
+                        realRes.selinuxBlocked -> "Android 10+ (targetSdk>=29) SELinux W^X memblokir execve() di app_data_file (filesDir) dengan error=13 (Permission denied)."
+                        else -> "Proses Box64 gagal dijalankan (exit=\${realRes.exitCode}, kode=\${realRes.errorCode ?: "UNKNOWN"})."
+                    }
+                    val remText = when {
+                        realRes.selinuxBlocked || realRes.mountNoExec -> "Paketkan binary Box64/Wine terverifikasi sebagai native library di nativeLibraryDir atau jalankan pada environment yang mendukung execve()."
+                        else -> "Periksa stderr di View Full Logs, pastikan seluruh DT_NEEDED tersedia, lalu klik Retry Box64."
+                    }
+                    manualActions.add(remText)
                     Box64SmartCheck(
                         id = "box64_execution",
                         label = "Box64 Execution Test",
                         required = true,
                         state = "FAIL",
-                        detail = "Exit=\${execOutcome.first} · \${execOutcome.third.ifBlank { "no output" }.take(240)}",
-                        cause = "Proses Box64 gagal berjalan atau diblokir oleh kebijakan kernel/seccomp/W^X Android.",
-                        remediation = "Periksa View Logs untuk detail stderr dan pastikan binary dikompilasi untuk Android API 29+.",
-                        durationMs = System.currentTimeMillis() - t5,
+                        detail = realRes.detail,
+                        cause = causeText,
+                        remediation = remText,
+                        durationMs = realRes.durationMs,
                     )
                 }
             }
         }
 
-        // 6. Translation Adapter Check
+        // 6. Translation Adapter Check (preserves x86_64->ARM64 dynarec config & verifies Box64 link)
         val t6 = System.currentTimeMillis()
         val adapterProblems = buildList {
             if (!runtimeIsolationEnabled) add("isolasi filesDir nonaktif")
@@ -8103,7 +9066,7 @@ class RuntimeComponentTester(
                 label = "Translation Adapter Check",
                 required = true,
                 state = "PASS",
-                detail = "Konfigurasi adapter x86_64→ARM64 valid (isolasi aktif, HTTPS-only aktif, Bionic ready).",
+                detail = "Konfigurasi adapter x86_64→ARM64 dynarec aktif & terhubung ke \${box64Bin.name} (isolasi aktif, HTTPS-only aktif, Bionic ready).",
                 cause = null,
                 remediation = null,
                 durationMs = System.currentTimeMillis() - t6,
@@ -8160,15 +9123,15 @@ class RuntimeComponentTester(
             )
         }
 
-        // 8. Runtime Environment Check
+        // 8. Runtime Environment Check (including real Wine prefix structure verification)
         val t8 = System.currentTimeMillis()
         val rootDir = repository.runtimeRootDir()
-        val prefixExists = repository.prefixDir().exists()
+        val (prefixOk, missingPrefix) = repository.verifyWinePrefixStructure()
         val freeMb = profile.availableStorageBytes / (1024L * 1024L)
         val envIssues = buildList {
             if (!rootDir.exists() || !rootDir.canWrite()) add("filesDir tidak dapat ditulis")
             if (freeMb in 1L..99L) add("ruang penyimpanan < 100 MB (\${freeMb} MB)")
-            if (!prefixExists) add("Wine prefix belum diinisialisasi")
+            if (!prefixOk) add("Wine prefix belum lengkap (\${missingPrefix.joinToString(", ")})")
             if (profile.sdkInt < android.os.Build.VERSION_CODES.Q) add("Android API < 29")
         }
         val check8 = if (envIssues.isEmpty()) {
@@ -8177,7 +9140,7 @@ class RuntimeComponentTester(
                 label = "Runtime Environment Check",
                 required = true,
                 state = "PASS",
-                detail = "filesDir writable, prefix siap, ruang kosong \${if (freeMb > 0) "\${freeMb} MB" else "tersedia"}, grafis=\${decision.selectedGraphics.name}.",
+                detail = "filesDir writable, prefix lengkap (drive_c/system32/dosdevices), ruang kosong \${if (freeMb > 0) "\${freeMb} MB" else "tersedia"}, grafis=\${decision.selectedGraphics.name}.",
                 cause = null,
                 remediation = null,
                 durationMs = System.currentTimeMillis() - t8,
@@ -8190,38 +9153,52 @@ class RuntimeComponentTester(
                 required = true,
                 state = "FAIL",
                 detail = "Lingkungan belum siap: \${envIssues.joinToString(", ")}.",
-                cause = "Salah satu prasyarat direktori, prefix, API Android, atau kapasitas penyimpanan belum terpenuhi.",
+                cause = "Salah satu prasyarat direktori, struktur prefix Wine, API Android, atau penyimpanan belum terpenuhi.",
                 remediation = "Kosongkan ruang penyimpanan (>100 MB) dan jalankan Repair Runtime untuk inisialisasi prefix.",
                 durationMs = System.currentTimeMillis() - t8,
             )
         }
 
+        // Run real Wine Backend check after Box64 & Environment checks so Wine diagnostics stay honest & complete
+        val wineRes = if (box64TestResult != null) {
+            testWineBackend(profile, box64TestResult)
+        } else {
+            null
+        }
+
         // 9. Error Detection
         val t9 = System.currentTimeMillis()
         val recentErrorLines = repository.readRecentLogs(40).filter { line ->
-            line.contains("|ERROR|") && (line.contains("box64", ignoreCase = true) || line.contains("checksum", ignoreCase = true) || line.contains("ELF", ignoreCase = true))
+            line.contains("|ERROR|") && (line.contains("box64", ignoreCase = true) || line.contains("wine", ignoreCase = true) || line.contains("checksum", ignoreCase = true) || line.contains("ELF", ignoreCase = true))
         }
         val priorChecks = listOf(check1, check2, check3, check4, check5, check6, check7, check8)
         val failedPrior = priorChecks.filter { it.state == "FAIL" }
+        val wineFailed = wineRes != null && wineRes.status == ComponentTestStatus.FAILED
         val check9 = when {
-            failedPrior.isNotEmpty() -> Box64SmartCheck(
-                id = "error_detection",
-                label = "Error Detection",
-                required = true,
-                state = "FAIL",
-                detail = "\${failedPrior.size} kegagalan terdeteksi pada: \${failedPrior.joinToString(", ") { it.label }}.",
-                cause = failedPrior.first().cause ?: "Terjadi kegagalan pemeriksaan Box64.",
-                remediation = failedPrior.first().remediation ?: "Buka View Diagnostic / View Logs untuk detail perbaikan.",
-                durationMs = System.currentTimeMillis() - t9,
-            )
+            failedPrior.isNotEmpty() || wineFailed -> {
+                val labels = buildList {
+                    failedPrior.forEach { add(it.label) }
+                    if (wineFailed) add("Wine Backend Test")
+                }
+                Box64SmartCheck(
+                    id = "error_detection",
+                    label = "Error Detection",
+                    required = true,
+                    state = "FAIL",
+                    detail = "\${labels.size} kegagalan terdeteksi pada: \${labels.joinToString(", ")}.",
+                    cause = failedPrior.firstOrNull()?.cause ?: wineRes?.detail ?: "Terjadi kegagalan pemeriksaan runtime.",
+                    remediation = failedPrior.firstOrNull()?.remediation ?: "Buka View Full Logs lalu jalankan Retry Box64 / Retry Wine.",
+                    durationMs = System.currentTimeMillis() - t9,
+                )
+            }
             recentErrorLines.isNotEmpty() -> Box64SmartCheck(
                 id = "error_detection",
                 label = "Error Detection",
                 required = false,
                 state = "SKIPPED",
-                detail = "Tidak ada kegagalan aktif, namun ditemukan \${recentErrorLines.size} log error lama terkait Box64/integritas.",
+                detail = "Tidak ada kegagalan aktif, namun ditemukan \${recentErrorLines.size} log error lama terkait Box64/Wine/integritas.",
                 cause = "Riwayat error sebelumnya masih tersimpan di file log.",
-                remediation = "Periksa View Logs lalu bersihkan cache bila error sudah teratasi.",
+                remediation = "Periksa View Full Logs lalu bersihkan cache bila error sudah teratasi.",
                 durationMs = System.currentTimeMillis() - t9,
             )
             else -> Box64SmartCheck(
@@ -8229,7 +9206,7 @@ class RuntimeComponentTester(
                 label = "Error Detection",
                 required = true,
                 state = "PASS",
-                detail = "Tidak ada error aktif maupun kegagalan integritas Box64 terdeteksi.",
+                detail = "Tidak ada error aktif maupun kegagalan integritas Box64/Wine terdeteksi.",
                 cause = null,
                 remediation = null,
                 durationMs = System.currentTimeMillis() - t9,
@@ -8238,7 +9215,7 @@ class RuntimeComponentTester(
 
         // 10. Final Validation Result
         val allPriorChecks = priorChecks + check9
-        val requiredFailed = allPriorChecks.any { it.required && it.state == "FAIL" }
+        val requiredFailed = allPriorChecks.any { it.required && it.state == "FAIL" } || wineFailed
         val requiredSkipped = allPriorChecks.any { it.required && it.state == "SKIPPED" }
         val anyPassed = allPriorChecks.any { it.state == "PASS" }
         val finalStatus = when {
@@ -8254,8 +9231,8 @@ class RuntimeComponentTester(
             required = true,
             state = if (finalStatus == "VALIDATED") "PASS" else if (finalStatus == "FAILED") "FAIL" else "SKIPPED",
             detail = when (finalStatus) {
-                "VALIDATED" -> "Seluruh pemeriksaan wajib Box64 lulus di perangkat Android ARM64."
-                "FAILED" -> "Validasi gagal karena satu atau lebih pemeriksaan wajib tidak lulus."
+                "VALIDATED" -> "Seluruh pemeriksaan wajib Box64 & Wine lulus di perangkat Android ARM64."
+                "FAILED" -> "Validasi gagal karena satu atau lebih pemeriksaan wajib berstatus FAIL."
                 "PARTIALLY_VALIDATED" -> "Sebagian pemeriksaan lulus, namun masih ada pemeriksaan wajib yang dilewati."
                 else -> "Validasi belum lengkap; perangkat/binary belum siap untuk status VALIDATED."
             },
@@ -8269,7 +9246,7 @@ class RuntimeComponentTester(
         val failedCount = allChecks.count { it.state == "FAIL" }
         val skippedCount = allChecks.count { it.state == "SKIPPED" }
         val summary = when (finalStatus) {
-            "VALIDATED" -> "Seluruh 10 pemeriksaan nyata Box64 lulus pada perangkat Android ARM64."
+            "VALIDATED" -> "Seluruh 10 pemeriksaan nyata Box64 & backend Wine lulus pada perangkat Android ARM64."
             "FAILED" -> "Validasi GAGAL: $failedCount pemeriksaan gagal, $passedCount lulus, $skippedCount dilewati."
             "PARTIALLY_VALIDATED" -> "Validasi SEBAGIAN: $passedCount pemeriksaan lulus, $skippedCount masih dilewati."
             else -> "Validasi belum lengkap ($skippedCount dilewati). Status tetap NEEDS VALIDATION."
@@ -8281,13 +9258,22 @@ class RuntimeComponentTester(
                 else -> "WARN"
             },
             13,
-            "[Box64 10-Point] status=$finalStatus pass=$passedCount fail=$failedCount skip=$skippedCount"
+            "[Box64 10-Point] status=$finalStatus pass=$passedCount fail=$failedCount skip=$skippedCount exit=\${box64TestResult?.exitCode ?: "none"} selinux=\${box64TestResult?.selinuxBlocked ?: false} wine=\${wineRes?.status?.name ?: "SKIP"}"
         )
         return Box64SmartValidationReport(
             status = finalStatus,
             box64Version = detectedVersion,
+            wineVersion = wineRes?.runtimeVersion,
             box64Sha256 = actualSha256,
             binaryPath = box64Bin.absolutePath,
+            elfArch = archInfo?.machineName,
+            executablePermission = canExec,
+            dependencyStatus = depStatusLabel,
+            executionMode = box64TestResult?.executionMode ?: box64Source,
+            exitCode = box64TestResult?.exitCode,
+            stderr = box64TestResult?.stderr?.takeIf { it.isNotBlank() } ?: wineRes?.stderr?.takeIf { it.isNotBlank() },
+            selinuxBlocked = (box64TestResult?.selinuxBlocked == true) || (wineRes?.selinuxBlocked == true),
+            mountNoExec = mountNoExec || (box64TestResult?.mountNoExec == true),
             interpreter = elfReport?.interpreter,
             isGlibc = nonBionic,
             missingDependencies = missingDeps,
@@ -8298,6 +9284,7 @@ class RuntimeComponentTester(
             summary = summary,
             checks = allChecks,
             manualActions = manualActions.distinct(),
+            wineBackendDetail = wineRes?.detail,
         )
     }
 }

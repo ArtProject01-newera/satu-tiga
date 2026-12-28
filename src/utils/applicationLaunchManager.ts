@@ -45,6 +45,9 @@ export interface NexoraAndroidBridge {
   checkRuntimeUpdates?: () => boolean;
   runComponentTestsJson?: () => string;
   runBox64ValidationJson?: () => string;
+  retryBox64TestJson?: () => string;
+  retryWineTestJson?: () => string;
+  verifyRuntimeFilesJson?: () => string;
   clearRuntimeCache?: () => boolean;
   getRuntimeLogsJson?: () => string;
   launchWindowsExe?: (exePath: string) => string;

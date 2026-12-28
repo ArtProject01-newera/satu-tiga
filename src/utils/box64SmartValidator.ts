@@ -52,8 +52,18 @@ export interface Box64NativeReport {
   status: string;
   statusLabel?: string;
   box64Version?: string | null;
+  wineVersion?: string | null;
   box64Sha256?: string | null;
   binaryPath?: string | null;
+  elfArch?: string | null;
+  executablePermission?: boolean | null;
+  dependencyStatus?: string | null;
+  executionMode?: string | null;
+  exitCode?: number | null;
+  stderr?: string | null;
+  selinuxBlocked?: boolean;
+  mountNoExec?: boolean;
+  wineBackendDetail?: string | null;
   interpreter?: string | null;
   isGlibc?: boolean;
   missingDependencies?: string[];
@@ -99,8 +109,18 @@ export interface Box64ValidationResult {
   fingerprint: string;
   checkedAtIso: string;
   box64Version: string | null;
+  wineVersion?: string | null;
   box64Sha256: string | null;
   binaryPath: string | null;
+  elfArch?: string | null;
+  executablePermission?: boolean | null;
+  dependencyStatus?: string | null;
+  executionMode?: string | null;
+  exitCode?: number | null;
+  stderr?: string | null;
+  selinuxBlocked?: boolean;
+  mountNoExec?: boolean;
+  wineBackendDetail?: string | null;
   interpreter: string | null;
   isGlibc: boolean;
   missingDependencies: string[];
@@ -314,8 +334,19 @@ export function parseNativeBox64ReportJson(rawJson: string | null | undefined): 
       status: typeof parsed.status === 'string' ? parsed.status : 'NEEDS_VALIDATION',
       statusLabel: typeof parsed.statusLabel === 'string' ? parsed.statusLabel : undefined,
       box64Version: typeof parsed.box64Version === 'string' ? parsed.box64Version : null,
+      wineVersion: typeof parsed.wineVersion === 'string' ? parsed.wineVersion : null,
       box64Sha256: typeof parsed.box64Sha256 === 'string' ? parsed.box64Sha256.toLowerCase() : null,
       binaryPath: typeof parsed.binaryPath === 'string' ? parsed.binaryPath : null,
+      elfArch: typeof parsed.elfArch === 'string' ? parsed.elfArch : null,
+      executablePermission:
+        typeof parsed.executablePermission === 'boolean' ? parsed.executablePermission : null,
+      dependencyStatus: typeof parsed.dependencyStatus === 'string' ? parsed.dependencyStatus : null,
+      executionMode: typeof parsed.executionMode === 'string' ? parsed.executionMode : null,
+      exitCode: typeof parsed.exitCode === 'number' ? parsed.exitCode : null,
+      stderr: typeof parsed.stderr === 'string' ? parsed.stderr : null,
+      selinuxBlocked: Boolean(parsed.selinuxBlocked),
+      mountNoExec: Boolean(parsed.mountNoExec),
+      wineBackendDetail: typeof parsed.wineBackendDetail === 'string' ? parsed.wineBackendDetail : null,
       interpreter: typeof parsed.interpreter === 'string' ? parsed.interpreter : null,
       isGlibc: Boolean(parsed.isGlibc),
       missingDependencies: Array.isArray(parsed.missingDependencies)
@@ -453,8 +484,24 @@ function finalizeChecksAndStatus(
     fingerprint,
     checkedAtIso: nowIso,
     box64Version: detectedVersion,
+    wineVersion: input.nativeValidationReport?.wineVersion ?? null,
     box64Sha256: (input.box64Sha256 ?? input.nativeValidationReport?.box64Sha256 ?? null)?.toLowerCase() || null,
     binaryPath: input.nativeValidationReport?.binaryPath ?? null,
+    elfArch: input.nativeValidationReport?.elfArch ?? null,
+    executablePermission:
+      typeof input.nativeValidationReport?.executablePermission === 'boolean'
+        ? input.nativeValidationReport.executablePermission
+        : null,
+    dependencyStatus: input.nativeValidationReport?.dependencyStatus ?? null,
+    executionMode: input.nativeValidationReport?.executionMode ?? null,
+    exitCode:
+      typeof input.nativeValidationReport?.exitCode === 'number'
+        ? input.nativeValidationReport.exitCode
+        : null,
+    stderr: input.nativeValidationReport?.stderr ?? null,
+    selinuxBlocked: Boolean(input.nativeValidationReport?.selinuxBlocked),
+    mountNoExec: Boolean(input.nativeValidationReport?.mountNoExec),
+    wineBackendDetail: input.nativeValidationReport?.wineBackendDetail ?? null,
     interpreter: input.nativeValidationReport?.interpreter ?? null,
     isGlibc: Boolean(input.nativeValidationReport?.isGlibc),
     missingDependencies: input.nativeValidationReport?.missingDependencies ?? [],
@@ -754,6 +801,27 @@ export function evaluateBox64Validation(
   } else if (
     input.box64TestStatus === 'FAILED' &&
     input.box64TestDetail &&
+    /error=13|eacces|selinux|w\^x|app_data_file|noexec/i.test(input.box64TestDetail)
+  ) {
+    const isNoExec = /noexec/i.test(input.box64TestDetail);
+    priorChecks.push({
+      id: 'file_permission',
+      label: 'File Permission Check',
+      labelEn: 'File Permission Check',
+      required: true,
+      state: 'FAIL',
+      detail: input.box64TestDetail,
+      cause: isNoExec
+        ? 'Filesystem tempat binary disimpan dipasang dengan opsi noexec sehingga kernel menolak execve().'
+        : 'POSIX +x bisa aktif, tetapi Android 10+ SELinux W^X memblokir eksekusi binary dari filesDir (app_data_file) dengan error=13 (EACCES).',
+      remediation:
+        'Pindahkan/paketkan binary ELF64 ARM64 ke nativeLibraryDir (lib/arm64-v8a/libbox64.so) atau gunakan fallback /system/bin/linker64. Jangan gunakan chmod 777.',
+      repairable: true,
+      durationMs: 0,
+    });
+  } else if (
+    input.box64TestStatus === 'FAILED' &&
+    input.box64TestDetail &&
     /izin eksekusi|permission denied|not executable|belum memiliki izin|cannot execute/i.test(
       input.box64TestDetail
     )
@@ -766,7 +834,7 @@ export function evaluateBox64Validation(
       state: 'FAIL',
       detail: input.box64TestDetail,
       cause: 'Bit izin eksekusi (+x) tidak aktif pada binary bin/box64.',
-      remediation: 'Klik Repair Runtime untuk memulihkan izin file.',
+      remediation: 'Klik Repair Runtime untuk memulihkan izin eksekusi pemilik (owner-only +r/+x).',
       repairable: true,
       durationMs: 0,
     });
@@ -813,6 +881,10 @@ export function evaluateBox64Validation(
       durationMs: 0,
     });
   } else if (input.box64TestStatus === 'FAILED') {
+    const isEacces = Boolean(
+      input.box64TestDetail && /error=13|eacces|selinux|w\^x|app_data_file|permission denied/i.test(input.box64TestDetail)
+    );
+    const isNoExec = Boolean(input.box64TestDetail && /noexec/i.test(input.box64TestDetail));
     priorChecks.push({
       id: 'box64_execution',
       label: 'Box64 Execution Test',
@@ -820,12 +892,22 @@ export function evaluateBox64Validation(
       required: true,
       state: 'FAIL',
       detail: input.box64TestDetail || 'Uji eksekusi Box64 gagal (ketidakcocokan Bionic/glibc, seccomp, atau izin).',
-      cause: 'Proses Box64 mengembalikan exit code non-zero atau diblokir oleh kebijakan Android.',
-      remediation: 'Periksa View Logs untuk stderr dan pastikan binary dikompilasi untuk Android Bionic.',
-      repairable: false,
+      cause: isNoExec
+        ? 'Partisi penyimpanan dipasang dengan flag noexec sehingga kernel menolak eksekusi.'
+        : isEacces
+          ? 'Kernel/SELinux menolak execve() (error=13 EACCES) pada direktori aplikasi writable (app_data_file).'
+          : 'Proses Box64 mengembalikan exit code non-zero atau diblokir oleh kebijakan Android.',
+      remediation: isEacces || isNoExec
+        ? 'Gunakan lokasi nativeLibraryDir (libbox64.so) atau fallback linker64, lalu klik Retry Box64.'
+        : 'Periksa View Full Logs untuk stderr dan pastikan binary dikompilasi untuk Android Bionic.',
+      repairable: isEacces,
       durationMs: 0,
     });
-    manualActions.push('Periksa kompatibilitas seccomp/W^X dan linker Bionic pada log Box64.');
+    manualActions.push(
+      isEacces || isNoExec
+        ? 'Android 10+ W^X/SELinux memblokir execve() di filesDir; sediakan binary di nativeLibraryDir atau gunakan build Bionic dengan linker64.'
+        : 'Periksa kompatibilitas seccomp/W^X dan linker Bionic pada log Box64.'
+    );
   } else {
     priorChecks.push({
       id: 'box64_execution',
@@ -1313,15 +1395,23 @@ export function buildRuntimeValidationSuite(
       remediation: 'Pasang paket resmi wine-arm64 (HTTPS + SHA-256) pada APK Android 10+ arm64-v8a.',
     };
   } else if (wineFailed) {
+    const resolvedWineDetail =
+      input.wineTestDetail ||
+      box64Result.wineBackendDetail ||
+      'Pemeriksaan backend Wine Android gagal (binary korup, ABI tidak cocok, dependency hilang, atau exit non-zero).';
     itemF = {
       code: 'F',
       id: 'wine_backend',
       label: 'Wine Backend Test',
       status: 'FAIL',
       badgeLabel: 'FAIL',
-      detail: input.wineTestDetail || 'Pemeriksaan backend Wine Android gagal (binary korup, ABI tidak cocok, atau exit non-zero).',
-      cause: 'wine-arm64/bin/wine gagal verifikasi ELF64/SHA-256 atau uji eksekusi.',
-      remediation: 'Jalankan Repair Installation atau Reinstall Components untuk memasang ulang wine-arm64.',
+      detail: resolvedWineDetail,
+      cause: /error=13|eacces|selinux|w\^x/i.test(resolvedWineDetail)
+        ? 'Eksekusi Wine atau Box64 wrapper diblokir kebijakan Android 10+ SELinux W^X (error=13).'
+        : /box64/i.test(resolvedWineDetail)
+          ? 'Backend Wine AMD64 memerlukan Box64 yang lulus eksekusi terlebih dahulu.'
+          : 'wine-arm64/bin/wine gagal verifikasi ELF, prefix, dependency, atau uji eksekusi.',
+      remediation: 'Pastikan Box64 berstatus PASS, periksa View Full Logs, lalu jalankan Retry Wine atau Repair Runtime.',
     };
   } else if (!wineInstalled) {
     itemF = {
@@ -1341,7 +1431,10 @@ export function buildRuntimeValidationSuite(
       label: 'Wine Backend Test',
       status: 'PASS',
       badgeLabel: 'PASS',
-      detail: input.wineTestDetail || 'Wine Android backend (bin/wine) terverifikasi dan merespons dengan benar.',
+      detail:
+        input.wineTestDetail ||
+        box64Result.wineBackendDetail ||
+        'Wine Android backend (bin/wine) terverifikasi dan merespons dengan benar.',
       cause: null,
       remediation: null,
     };
@@ -1352,9 +1445,12 @@ export function buildRuntimeValidationSuite(
       label: 'Wine Backend Test',
       status: 'SKIP',
       badgeLabel: 'SKIP',
-      detail: input.wineTestDetail || 'wine-arm64 terpasang tetapi uji eksekusi wine_executable belum dijalankan.',
+      detail:
+        input.wineTestDetail ||
+        box64Result.wineBackendDetail ||
+        'wine-arm64 terpasang tetapi uji eksekusi wine_executable belum dijalankan.',
       cause: 'Hasil self-test Wine belum tersedia dari native bridge.',
-      remediation: 'Klik Validate All untuk menjalankan pengujian Wine Android backend.',
+      remediation: 'Klik Retry Wine atau Validate Again untuk menjalankan pengujian Wine Android backend.',
     };
   }
 

@@ -214,3 +214,71 @@ test('safe auto-repair fixes only safe configuration issues without deleting bin
     ['runtimeIsolationEnabled', 'httpsOnlyDownloads', 'graphicsPreference']
   );
 });
+
+test('classifies error=13 SELinux W^X and noexec mount accurately without chmod 777', () => {
+  const eaccesResult = evaluateBox64Validation(
+    makeHealthyNativeInput({
+      nativeValidationReport: null,
+      box64TestStatus: 'FAILED',
+      box64TestDetail: 'Exit=-1 [Android 10+ SELinux W^X app_data_file / error=13] Cannot run program: error=13, Permission denied',
+    })
+  );
+  assert.equal(eaccesResult.status, 'FAILED');
+  const permCheck = eaccesResult.checks.find((c) => c.id === 'file_permission');
+  const execCheck = eaccesResult.checks.find((c) => c.id === 'box64_execution');
+  assert.equal(permCheck?.state, 'FAIL');
+  assert.equal(execCheck?.state, 'FAIL');
+  assert.ok(permCheck?.cause?.includes('SELinux W^X'));
+  assert.ok(permCheck?.remediation?.includes('nativeLibraryDir'));
+  assert.ok(permCheck?.remediation?.includes('linker64'));
+  assert.ok(permCheck?.remediation?.includes('Jangan gunakan chmod 777'));
+  assert.ok(execCheck?.cause?.includes('error=13'));
+
+  const noExecResult = evaluateBox64Validation(
+    makeHealthyNativeInput({
+      nativeValidationReport: null,
+      box64TestStatus: 'FAILED',
+      box64TestDetail: 'Exit=-1 [mount noexec] execve blocked on /data/user/0',
+    })
+  );
+  assert.ok(noExecResult.checks.find((c) => c.id === 'file_permission')?.cause?.includes('noexec'));
+  assert.ok(noExecResult.checks.find((c) => c.id === 'box64_execution')?.cause?.includes('noexec'));
+});
+
+test('parseNativeBox64ReportJson preserves rich Box64 and Wine diagnostic metadata', () => {
+  const raw = JSON.stringify(
+    makeHealthyNativeReport({
+      status: 'FAILED',
+      box64Version: '0.4.4',
+      wineVersion: '9.18',
+      elfArch: 'ELF64 EM_AARCH64 (183)',
+      executablePermission: true,
+      dependencyStatus: 'OK (4/4 .so)',
+      executionMode: 'direct',
+      exitCode: -1,
+      stderr: 'error=13, Permission denied',
+      selinuxBlocked: true,
+      mountNoExec: false,
+      wineBackendDetail: 'Wine AMD64 menunggu Box64 berstatus PASS.',
+    })
+  );
+  const parsed = parseNativeBox64ReportJson(raw);
+  assert.ok(parsed);
+  assert.equal(parsed?.wineVersion, '9.18');
+  assert.equal(parsed?.elfArch, 'ELF64 EM_AARCH64 (183)');
+  assert.equal(parsed?.executablePermission, true);
+  assert.equal(parsed?.dependencyStatus, 'OK (4/4 .so)');
+  assert.equal(parsed?.executionMode, 'direct');
+  assert.equal(parsed?.exitCode, -1);
+  assert.equal(parsed?.stderr, 'error=13, Permission denied');
+  assert.equal(parsed?.selinuxBlocked, true);
+  assert.equal(parsed?.mountNoExec, false);
+  assert.equal(parsed?.wineBackendDetail, 'Wine AMD64 menunggu Box64 berstatus PASS.');
+
+  const evaluated = evaluateBox64Validation(makeHealthyNativeInput({ nativeValidationReport: parsed }));
+  assert.equal(evaluated.wineVersion, '9.18');
+  assert.equal(evaluated.exitCode, -1);
+  assert.equal(evaluated.selinuxBlocked, true);
+  assert.equal(evaluated.stderr, 'error=13, Permission denied');
+});
+

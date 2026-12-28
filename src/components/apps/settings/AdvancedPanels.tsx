@@ -771,6 +771,26 @@ export function RuntimePanel({
                     <div className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-snug">
                       {item.detail}
                     </div>
+                    {item.status !== 'PASS' && (item.cause || item.remediation) && (
+                      <div className="mt-0.5 pl-2 border-l border-blue-400/30 text-[10px] space-y-0.5">
+                        {item.cause && (
+                          <div className="text-slate-500 dark:text-slate-400">
+                            <span className="font-semibold text-slate-700 dark:text-slate-300">
+                              {isId ? 'Penyebab: ' : 'Cause: '}
+                            </span>
+                            {item.cause}
+                          </div>
+                        )}
+                        {item.remediation && (
+                          <div className="text-sky-700 dark:text-sky-300">
+                            <span className="font-semibold">
+                              {isId ? 'Solusi: ' : 'Fix: '}
+                            </span>
+                            {item.remediation}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <span
                     className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0 border ${

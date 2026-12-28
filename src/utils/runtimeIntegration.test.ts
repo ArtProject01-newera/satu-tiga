@@ -251,3 +251,39 @@ test('Kotlin Wine adapter and Box64 validator enforce real binary checks and ver
   assert.ok(installer?.content.includes('checks.isEmpty()'));
   assert.ok(installer?.content.includes('extractZipSafely'));
 });
+
+test('RuntimeComponentTester orders Box64 before Wine, avoids chmod 777, supports linker64 fallback, and bridge exposes retry/verify methods', () => {
+  const tester = findSourceFileByPath(
+    'runtime/builtin/src/main/java/com/nexora/runtime/builtin/RuntimeComponentTester.kt'
+  );
+  assert.ok(tester, 'RuntimeComponentTester.kt must exist');
+  const content = tester.content;
+  assert.ok(!content.includes('testId = "box64_execution"'), 'Must use id = "box64_execution"');
+  assert.ok(!/ProcessBuilder\([^)]*chmod[^)]*777|exec\([^)]*chmod\s+777/i.test(content), 'Must never execute chmod 777');
+  assert.ok(content.includes('setExecutable(true, true)'), 'Must use owner-only executable permissions');
+  assert.ok(content.includes('/system/bin/linker64'), 'Must support Bionic linker64 fallback');
+  assert.ok(content.includes('verifyWinePrefixStructure'), 'Must verify Wine prefix structure');
+  assert.ok(content.includes('fun retryBox64Test('), 'Must expose retryBox64Test');
+  assert.ok(content.includes('fun retryWineTest('), 'Must expose retryWineTest');
+  assert.ok(content.includes('fun verifyRuntimeFiles('), 'Must expose verifyRuntimeFiles');
+
+  const runAllIdx = content.indexOf('fun runAll(');
+  const runAllBody = content.slice(runAllIdx, runAllIdx + 1600);
+  const box64CallIdx = runAllBody.indexOf('testBox64Execution(');
+  const wineCallIdx = runAllBody.indexOf('testWineBackend(');
+  assert.ok(box64CallIdx > 0 && wineCallIdx > box64CallIdx, 'Box64 test must execute before Wine backend test');
+
+  const repo = findSourceFileByPath(
+    'runtime/builtin/src/main/java/com/nexora/runtime/builtin/BuiltInRuntimeRepository.kt'
+  );
+  assert.ok(repo?.content.includes('/proc/mounts'), 'Must inspect /proc/mounts for noexec');
+  assert.ok(repo?.content.includes('drive_c/windows/system32'), 'Must verify drive_c/windows/system32');
+
+  const bridge = findSourceFileByPath(
+    'app/src/main/java/com/nexora/desktop/bridge/NexoraWebViewBridge.kt'
+  );
+  assert.ok(bridge?.content.includes('fun retryBox64TestJson()'));
+  assert.ok(bridge?.content.includes('fun retryWineTestJson()'));
+  assert.ok(bridge?.content.includes('fun verifyRuntimeFilesJson()'));
+});
+

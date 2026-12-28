@@ -18,6 +18,20 @@ export interface ComponentTestResult {
   status: ComponentTestStatus;
   detail: string;
   durationMs: number;
+  binaryPath?: string | null;
+  abiArchitecture?: string | null;
+  elfArchitecture?: string | null;
+  executablePermission?: boolean | null;
+  dependencyStatus?: string | null;
+  missingLibraries?: string[];
+  exitCode?: number | null;
+  stdout?: string | null;
+  stderr?: string | null;
+  runtimeVersion?: string | null;
+  executionMode?: string | null;
+  selinuxBlocked?: boolean;
+  mountNoExec?: boolean;
+  errorCode?: string | null;
 }
 
 export interface RuntimeSelfTestSuite {
@@ -47,8 +61,38 @@ export function runBrowserComponentTests(
   const autoGpu = selectAutoGraphicsBackend(gpu);
   const results: ComponentTestResult[] = [];
 
-  // 1. Wine executable test
+  // 1. Box translator execution test (runs before Wine per startup sequence)
   const t0 = performance.now();
+  if (isArmv7) {
+    results.push({
+      id: 'box86_execution',
+      name: 'Box86 Execution Test (Opsional)',
+      componentId: 'box86-dynarec',
+      status: verifiedSet.has('box86-dynarec') ? 'SKIPPED' : 'UNSUPPORTED',
+      detail: verifiedSet.has('box86-dynarec')
+        ? 'Arsip terverifikasi, tetapi uji Box86 (ELF32 EM_ARM=40) wajib dijalankan di perangkat Android ARMv7 32-bit.'
+        : 'Binary box86-dynarec belum tersedia/terverifikasi. Box64 tidak digunakan pada perangkat ARMv7.',
+      durationMs: Math.max(0, Math.round(performance.now() - t0)),
+      abiArchitecture: targetAbi,
+      executionMode: 'web_preview',
+    });
+  } else {
+    results.push({
+      id: 'box64_execution',
+      name: 'Box64 Execution Test',
+      componentId: 'box64-dynarec',
+      status: verifiedSet.has('box64-dynarec') ? 'SKIPPED' : 'UNSUPPORTED',
+      detail: verifiedSet.has('box64-dynarec')
+        ? 'Arsip terverifikasi, tetapi uji dynarec Box64 (bionic/seccomp/W^X) wajib dijalankan di perangkat ARM64.'
+        : 'Binary box64-dynarec belum tersedia/terverifikasi untuk diuji.',
+      durationMs: Math.max(0, Math.round(performance.now() - t0)),
+      abiArchitecture: targetAbi,
+      executionMode: 'web_preview',
+    });
+  }
+
+  // 2. Wine executable test (runs after Box64/Box86 verification)
+  const t1 = performance.now();
   const wineId = isArmv7 ? 'wine-arm32' : 'wine-arm64';
   results.push({
     id: 'wine_executable',
@@ -62,34 +106,10 @@ export function runBrowserComponentTests(
       : isArmv7
         ? 'Binary wine-arm32 (ELF32 EM_ARM=40) belum tersedia/terverifikasi untuk perangkat ARMv7 32-bit.'
         : 'Binary wine-arm64 belum tersedia/terverifikasi (SHA-256 & URL rilis resmi masih null).',
-    durationMs: Math.max(0, Math.round(performance.now() - t0)),
+    durationMs: Math.max(0, Math.round(performance.now() - t1)),
+    abiArchitecture: targetAbi,
+    executionMode: 'web_preview',
   });
-
-  // 2. Box translator execution test (Box86 optional on ARMv7, Box64 on ARM64)
-  const t1 = performance.now();
-  if (isArmv7) {
-    results.push({
-      id: 'box86_execution',
-      name: 'Box86 Execution Test (Opsional)',
-      componentId: 'box86-dynarec',
-      status: verifiedSet.has('box86-dynarec') ? 'SKIPPED' : 'UNSUPPORTED',
-      detail: verifiedSet.has('box86-dynarec')
-        ? 'Arsip terverifikasi, tetapi uji Box86 (ELF32 EM_ARM=40) wajib dijalankan di perangkat Android ARMv7 32-bit.'
-        : 'Binary box86-dynarec belum tersedia/terverifikasi. Box64 tidak digunakan pada perangkat ARMv7.',
-      durationMs: Math.max(0, Math.round(performance.now() - t1)),
-    });
-  } else {
-    results.push({
-      id: 'box64_execution',
-      name: 'Box64 Execution Test',
-      componentId: 'box64-dynarec',
-      status: verifiedSet.has('box64-dynarec') ? 'SKIPPED' : 'UNSUPPORTED',
-      detail: verifiedSet.has('box64-dynarec')
-        ? 'Arsip terverifikasi, tetapi uji dynarec Box64 (bionic/seccomp/W^X) wajib dijalankan di perangkat ARM64.'
-        : 'Binary box64-dynarec belum tersedia/terverifikasi untuk diuji.',
-      durationMs: Math.max(0, Math.round(performance.now() - t1)),
-    });
-  }
 
   // 3. Mesa / Graphics backend initialization test
   const t2 = performance.now();
