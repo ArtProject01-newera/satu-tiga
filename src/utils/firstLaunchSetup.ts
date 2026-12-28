@@ -443,14 +443,19 @@ export function mapNativeStateToFirstLaunchStatus(
     case 'DEVICE_UNSUPPORTED':
     case 'UNSUPPORTED':
       return 'DEVICE_UNSUPPORTED';
+    case 'RUNTIME_NOT_INSTALLED':
     case 'RUNTIME_MISSING':
       return 'RUNTIME_MISSING';
+    case 'RUNTIME_DOWNLOAD_FAILED':
     case 'DOWNLOAD_FAILED':
       return 'DOWNLOAD_FAILED';
     case 'CHECKSUM_FAILED':
       return 'CHECKSUM_FAILED';
+    case 'RUNTIME_ARCH_MISMATCH':
     case 'INSTALLATION_FAILED':
       return 'INSTALLATION_FAILED';
+    case 'RUNTIME_DEPENDENCY_MISSING':
+      return 'RUNTIME_MISSING';
     case 'ERROR':
     case 'FAILED':
       return 'FAILED';
@@ -586,10 +591,41 @@ export function categorizeSetupError(
         : 'Paket runtime-arm64.json (Wine ARM64 + Box64) belum ditemukan di rilis atau penyimpanan lokal.',
     };
   }
+  if (lower.includes('runtime_arch_mismatch')) {
+    return {
+      code: 'ABI_MISMATCH',
+      title: 'Arsitektur runtime tidak cocok dengan perangkat',
+      message: rawMessage,
+      solution: isArmv7
+        ? 'Perangkat berjalan dalam mode ARMv7 (armeabi-v7a). Gunakan paket runtime-armv7.json (ELF32 EM_ARM=40) — jangan memuat paket arm64-v8a.'
+        : 'Perangkat berjalan dalam mode ARM64 (arm64-v8a). Gunakan paket runtime-arm64.json (ELF64 EM_AARCH64=183).',
+    };
+  }
+  if (lower.includes('runtime_dependency_missing')) {
+    return {
+      code: 'MISSING_DEPENDENCIES',
+      title: 'Dependensi runtime belum lengkap',
+      message: rawMessage,
+      solution: isArmv7
+        ? 'Pastikan Wine 32-bit, Box86, dan backend grafis Mesa ARMv7 terpasang bersama pada direktori runtime ARMv7.'
+        : 'Pastikan seluruh dependensi inti Wine ARM64, Box64, dan backend grafis Mesa terpasang lalu jalankan Repair.',
+    };
+  }
+  if (lower.includes('runtime_download_failed')) {
+    return {
+      code: 'DOWNLOAD_FAILED',
+      title: 'Unduhan runtime terputus atau gagal',
+      message: rawMessage,
+      solution: 'Periksa koneksi internet dan ulangi unduhan runtime; sistem akan melanjutkan unduhan parsial bila server mendukung HTTP Range.',
+    };
+  }
   // Check missing runtime artifacts BEFORE architecture keywords so strings like
   // "wine-arm64 belum dibundel" or "wine-arm32 belum tersedia" are never misclassified as UNSUPPORTED_ARCHITECTURE.
   if (
+    lower.includes('runtime_not_installed') ||
     lower.includes('runtime_missing') ||
+    lower.includes('belum terpasang') ||
+    lower.includes('belum terverifikasi') ||
     lower.includes('belum dibundel') ||
     lower.includes('wine-arm64') ||
     lower.includes('box64-dynarec') ||
@@ -604,11 +640,11 @@ export function categorizeSetupError(
     return {
       code: 'RUNTIME_MISSING',
       title: isArmv7
-        ? 'Runtime ARMv7 32-bit belum tersedia'
+        ? 'Runtime ARMv7 32-bit belum terpasang'
         : 'Runtime belum tersedia di perangkat',
       message: rawMessage,
       solution: isArmv7
-        ? 'Perangkat ARMv7 (armeabi-v7a) didukung. Unduh artefak runtime ARMv7 (Wine 32-bit + Box86 opsional, ELF32 EM_ARM=40) dengan URL HTTPS & SHA-256 resmi saat tersedia di rilis CI.'
+        ? 'Perangkat ARMv7 (armeabi-v7a) didukung. Unduh & pasang paket runtime ARMv7 (Wine 32-bit + Box86, ELF32 EM_ARM=40) dari rilis resmi CI melalui Setup Awal.'
         : 'Perangkat Anda mendukung ARM64 (DEVICE_SUPPORTED), namun artefak runtime (Wine/Box64/Mesa) dengan URL HTTPS & SHA-256 resmi belum tersedia atau belum terpasang.',
     };
   }

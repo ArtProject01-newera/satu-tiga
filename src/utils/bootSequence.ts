@@ -168,9 +168,46 @@ export function classifyNativeRuntimeForBoot(params: {
   }
 
   const state = (snap.state || '').toUpperCase();
+  const msgLower = (snap.message || '').toLowerCase();
+  const isMisclassifiedMissingRuntime =
+    (state === 'DEVICE_UNSUPPORTED' || state === 'UNSUPPORTED' || state === 'FAILED') &&
+    (msgLower.includes('belum terpasang') ||
+      msgLower.includes('belum terverifikasi') ||
+      msgLower.includes('runtime_not_installed') ||
+      msgLower.includes('runtime_missing')) &&
+    !msgLower.includes('api 29') &&
+    !msgLower.includes('ruang penyimpanan') &&
+    !msgLower.includes('tidak ada abi');
+
+  if (
+    state === 'RUNTIME_NOT_INSTALLED' ||
+    state === 'RUNTIME_MISSING' ||
+    state === 'NOT_INSTALLED' ||
+    state === 'DEVICE_SUPPORTED' ||
+    isMisclassifiedMissingRuntime
+  ) {
+    return {
+      outcome: 'setup_required',
+      message:
+        snap.message ||
+        'Runtime packages are not yet installed — Initial Setup will guide installation after unlock.',
+    };
+  }
+
+  if (state === 'RUNTIME_DOWNLOAD_FAILED' || state === 'DOWNLOAD_FAILED') {
+    return {
+      outcome: 'setup_required',
+      message:
+        snap.message ||
+        'Previous runtime download was interrupted — you can resume or retry inside Initial Setup.',
+    };
+  }
+
   if (
     state === 'DEVICE_UNSUPPORTED' ||
     state === 'UNSUPPORTED' ||
+    state === 'RUNTIME_ARCH_MISMATCH' ||
+    state === 'RUNTIME_DEPENDENCY_MISSING' ||
     state === 'CHECKSUM_FAILED' ||
     state === 'INSTALLATION_FAILED' ||
     state === 'ERROR' ||
@@ -185,17 +222,14 @@ export function classifyNativeRuntimeForBoot(params: {
         suggestion:
           state === 'CHECKSUM_FAILED'
             ? 'Integrity verification failed. Open Logs to inspect details, then retry boot or run Repair in Initial Setup.'
-            : state === 'DEVICE_UNSUPPORTED' || state === 'UNSUPPORTED'
-              ? 'This device architecture or Android version does not meet NEXORA requirements.'
-              : 'Review startup logs for runtime details and tap Retry once resolved.',
+            : state === 'RUNTIME_ARCH_MISMATCH'
+              ? 'Installed runtime binary architecture does not match this device ABI. Remove mismatched files and reinstall the matching ABI package.'
+              : state === 'RUNTIME_DEPENDENCY_MISSING'
+                ? 'One or more required runtime dependencies are missing. Open Logs and run Repair in Initial Setup.'
+                : state === 'DEVICE_UNSUPPORTED' || state === 'UNSUPPORTED'
+                  ? 'This device architecture or Android version does not meet NEXORA requirements.'
+                  : 'Review startup logs for runtime details and tap Retry once resolved.',
       },
-    };
-  }
-
-  if (state === 'RUNTIME_MISSING' || state === 'NOT_INSTALLED' || state === 'DEVICE_SUPPORTED') {
-    return {
-      outcome: 'setup_required',
-      message: snap.message || 'Runtime packages not yet installed — Initial Setup available after unlock.',
     };
   }
 
