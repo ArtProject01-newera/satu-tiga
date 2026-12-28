@@ -298,7 +298,9 @@ fun SystemInfoPane(
             totalRamMb = snapshot.totalRamMb,
             availableStorageMb = snapshot.availableStorageMb,
             gpuConfirmed = gpu.selectedApi != GraphicsApi.UNKNOWN,
-            gpuSummary = gpu.summary()
+            gpuSummary = gpu.summary(),
+            supported64BitAbis = snapshot.supported64BitAbis,
+            appProcessIs64Bit = snapshot.processIs64Bit
         )
     }
 
@@ -357,6 +359,8 @@ fun SystemInfoPane(
                 Text("CPU & ABI", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
                 SysRow("Primary ABI", snapshot.primaryAbi)
                 SysRow("Supported ABIs", snapshot.supportedAbis.joinToString(", "))
+                SysRow("64-bit ABIs", snapshot.supported64BitAbis.joinToString(", ").ifBlank { "Tidak ada" })
+                SysRow("Process Bitness", if (snapshot.processIs64Bit) "64-bit" else "32-bit")
                 SysRow("SoC / Hardware", "\${snapshot.hardware} (\${snapshot.board})")
                 SysRow("CPU Cores", snapshot.cpuCoreCount.toString())
                 SysRow("Fitur JNI", snapshot.cpuFeaturesSummary)
@@ -519,11 +523,12 @@ class GpuSelectorTest {
     path: 'core/system/src/test/java/com/nexora/system/info/CompatibilityEvaluatorTest.kt',
     module: ':core:system',
     language: 'kotlin',
-    description: 'Unit test JUnit untuk CompatibilityEvaluator Android 10+ (API 29), arm64-v8a, RAM, storage, dan GPU.',
+    description: 'Unit test JUnit untuk CompatibilityEvaluator Dual-ABI (arm64-v8a & armeabi-v7a), process bitness, APK ABI, dan ketersediaan runtime native.',
     content: `package com.nexora.system.info
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -539,6 +544,7 @@ class CompatibilityEvaluatorTest {
             gpuSummary = "Vulkan 1.3.0"
         )
         assertTrue(report.allRequiredPassed)
+        assertEquals("arm64-v8a", report.recommendedAbi)
         assertTrue(report.checks.all { it.status == CheckStatus.PASS })
     }
 
@@ -558,7 +564,9 @@ class CompatibilityEvaluatorTest {
 
     @Test
     fun missingArm64AbiFailsRequiredCheck() {
-        val report = CompatibilityEvaluator.evaluate(
+        // Dual-ABI policy: perangkat tanpa arm64-v8a tetapi memiliki armeabi-v7a tetap lulus gate ABI
+        // dengan rekomendasi ARMv7 32-bit; gagal total hanya bila kedua ABI (arm64-v8a & armeabi-v7a) absen.
+        val armv7Only = CompatibilityEvaluator.evaluate(
             sdkInt = 31,
             supportedAbis = listOf("armeabi-v7a"),
             totalRamMb = 4096L,
@@ -566,9 +574,271 @@ class CompatibilityEvaluatorTest {
             gpuConfirmed = false,
             gpuSummary = "Tidak terdeteksi"
         )
+        assertTrue(armv7Only.allRequiredPassed)
+        assertEquals("armeabi-v7a", armv7Only.recommendedAbi)
+        assertFalse(armv7Only.supportsArm64Profile)
+        assertTrue(armv7Only.supportsArm32Profile)
+        assertEquals(CheckStatus.PASS, armv7Only.checks.first { it.id == "abi" }.status)
+        assertEquals(CheckStatus.WARN, armv7Only.checks.first { it.id == "gpu" }.status)
+        assertTrue(armv7Only.checks.first { it.id == "abi" }.detail.contains("bukan ARM64"))
+
+        val unsupportedOnly = CompatibilityEvaluator.evaluate(
+            sdkInt = 31,
+            supportedAbis = listOf("x86"),
+            totalRamMb = 4096L,
+            availableStorageMb = 4096L,
+            gpuConfirmed = false,
+            gpuSummary = "Tidak terdeteksi"
+        )
+        assertFalse(unsupportedOnly.allRequiredPassed)
+        assertNull(unsupportedOnly.recommendedAbi)
+        assertFalse(unsupportedOnly.supportsArm64Profile)
+        assertFalse(unsupportedOnly.supportsArm32Profile)
+        assertEquals(CheckStatus.FAIL, unsupportedOnly.checks.first { it.id == "abi" }.status)
+        assertEquals(CheckStatus.WARN, unsupportedOnly.checks.first { it.id == "gpu" }.status)
+    }
+
+    @Test
+    fun armV7UnavailableOnArm64OnlyDevice() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 34,
+            supportedAbis = listOf("arm64-v8a"),
+            totalRamMb = 8192L,
+            availableStorageMb = 16000L,
+            gpuConfirmed = true,
+            gpuSummary = "Vulkan 1.3.0"
+        )
+        assertTrue(report.allRequiredPassed)
+        assertTrue(report.supportsArm64Profile)
+        assertFalse(report.supportsArm32Profile)
+        assertEquals("arm64-v8a", report.recommendedAbi)
+    }
+
+    @Test
+    fun arm64RuntimeUnavailableFailsRequiredCheck() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 34,
+            supportedAbis = listOf("arm64-v8a"),
+            totalRamMb = 8192L,
+            availableStorageMb = 16000L,
+            gpuConfirmed = true,
+            gpuSummary = "Vulkan 1.3.0",
+            apkAbi = "arm64-v8a",
+            nativeLibraryAbi = "arm64-v8a",
+            runtimeAbi = "arm64-v8a",
+            runtimeNativeAvailable = false
+        )
         assertFalse(report.allRequiredPassed)
+        assertTrue(report.supportsArm64Profile)
+        assertEquals(CheckStatus.FAIL, report.checks.first { it.id == "runtime" }.status)
+    }
+
+    @Test
+    fun armV7WithAllArm32DependenciesAvailablePassesRuntimeCheck() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 30,
+            supportedAbis = listOf("armeabi-v7a"),
+            totalRamMb = 4096L,
+            availableStorageMb = 4096L,
+            gpuConfirmed = true,
+            gpuSummary = "OpenGL ES 3.0",
+            apkAbi = "armeabi-v7a",
+            nativeLibraryAbi = "armeabi-v7a",
+            runtimeAbi = "armeabi-v7a",
+            runtimeNativeAvailable = true
+        )
+        assertTrue(report.allRequiredPassed)
+        assertEquals("armeabi-v7a", report.recommendedAbi)
+        assertFalse(report.supportsArm64Profile)
+        assertTrue(report.supportsArm32Profile)
+        assertEquals(CheckStatus.PASS, report.checks.first { it.id == "runtime" }.status)
+    }
+
+    @Test
+    fun armV7WithMissingNativeDependenciesFailsRuntimeCheck() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 30,
+            supportedAbis = listOf("armeabi-v7a"),
+            totalRamMb = 4096L,
+            availableStorageMb = 4096L,
+            gpuConfirmed = true,
+            gpuSummary = "OpenGL ES 3.0",
+            apkAbi = "armeabi-v7a",
+            nativeLibraryAbi = "armeabi-v7a",
+            runtimeAbi = "armeabi-v7a",
+            runtimeNativeAvailable = false
+        )
+        assertFalse(report.allRequiredPassed)
+        assertEquals(CheckStatus.PASS, report.checks.first { it.id == "abi" }.status)
+        assertEquals(CheckStatus.FAIL, report.checks.first { it.id == "runtime" }.status)
+    }
+
+    @Test
+    fun bothAbisAvailableSelectsArm64WithoutMisdetection() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 34,
+            supportedAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            totalRamMb = 8192L,
+            availableStorageMb = 16000L,
+            gpuConfirmed = true,
+            gpuSummary = "Vulkan 1.3.0",
+            supported64BitAbis = listOf("arm64-v8a"),
+            appProcessIs64Bit = true,
+            apkAbi = "arm64-v8a",
+            nativeLibraryAbi = "arm64-v8a",
+            runtimeAbi = "arm64-v8a",
+            runtimeNativeAvailable = true
+        )
+        assertTrue(report.allRequiredPassed)
+        assertTrue(report.supportsArm64Profile)
+        assertTrue(report.supportsArm32Profile)
+        assertEquals("arm64-v8a", report.recommendedAbi)
+        assertTrue(report.checks.first { it.id == "abi" }.detail.contains("arm64-v8a 64-bit"))
+        assertEquals(CheckStatus.PASS, report.checks.first { it.id == "runtime" }.status)
+    }
+
+    @Test
+    fun bothAbisMissingFailsRequiredAbiCheck() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 33,
+            supportedAbis = emptyList(),
+            totalRamMb = 4096L,
+            availableStorageMb = 4096L,
+            gpuConfirmed = true,
+            gpuSummary = "OpenGL ES 3.1"
+        )
+        assertFalse(report.allRequiredPassed)
+        assertNull(report.recommendedAbi)
+        assertFalse(report.supportsArm64Profile)
+        assertFalse(report.supportsArm32Profile)
         assertEquals(CheckStatus.FAIL, report.checks.first { it.id == "abi" }.status)
-        assertEquals(CheckStatus.WARN, report.checks.first { it.id == "gpu" }.status)
+    }
+
+    @Test
+    fun arm64CpuWith32BitAppProcessSelectsArmV7Safely() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 33,
+            supportedAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            totalRamMb = 6144L,
+            availableStorageMb = 8000L,
+            gpuConfirmed = true,
+            gpuSummary = "Vulkan 1.1.0",
+            supported64BitAbis = listOf("arm64-v8a"),
+            appProcessIs64Bit = false
+        )
+        assertTrue(report.allRequiredPassed)
+        assertFalse(report.supportsArm64Profile)
+        assertTrue(report.supportsArm32Profile)
+        assertEquals("armeabi-v7a", report.recommendedAbi)
+        assertEquals(CheckStatus.PASS, report.checks.first { it.id == "abi" }.status)
+        assertTrue(report.checks.first { it.id == "abi" }.detail.contains("32-bit"))
+    }
+
+    @Test
+    fun arm64CpuOnlyWith32BitProcessAndNoArm32FailsAbiCheck() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 33,
+            supportedAbis = listOf("arm64-v8a"),
+            totalRamMb = 6144L,
+            availableStorageMb = 8000L,
+            gpuConfirmed = true,
+            gpuSummary = "Vulkan 1.1.0",
+            supported64BitAbis = listOf("arm64-v8a"),
+            appProcessIs64Bit = false
+        )
+        assertFalse(report.allRequiredPassed)
+        assertNull(report.recommendedAbi)
+        assertFalse(report.supportsArm64Profile)
+        assertFalse(report.supportsArm32Profile)
+        assertEquals(CheckStatus.FAIL, report.checks.first { it.id == "abi" }.status)
+        assertTrue(report.checks.first { it.id == "abi" }.detail.contains("tanpa dukungan armeabi-v7a"))
+    }
+
+    @Test
+    fun runtimeAbiMismatchWithDeviceFailsRequiredCheck() {
+        val arm64OnArmv7 = CompatibilityEvaluator.evaluate(
+            sdkInt = 31,
+            supportedAbis = listOf("armeabi-v7a"),
+            totalRamMb = 4096L,
+            availableStorageMb = 4096L,
+            gpuConfirmed = true,
+            gpuSummary = "OpenGL ES 3.0",
+            runtimeAbi = "arm64-v8a",
+            runtimeNativeAvailable = true
+        )
+        assertFalse(arm64OnArmv7.allRequiredPassed)
+        assertEquals(CheckStatus.FAIL, arm64OnArmv7.checks.first { it.id == "runtime" }.status)
+
+        val armv7OnArm64Only = CompatibilityEvaluator.evaluate(
+            sdkInt = 34,
+            supportedAbis = listOf("arm64-v8a"),
+            totalRamMb = 8192L,
+            availableStorageMb = 16000L,
+            gpuConfirmed = true,
+            gpuSummary = "Vulkan 1.3.0",
+            runtimeAbi = "armeabi-v7a",
+            runtimeNativeAvailable = true
+        )
+        assertFalse(armv7OnArm64Only.allRequiredPassed)
+        assertEquals(CheckStatus.FAIL, armv7OnArm64Only.checks.first { it.id == "runtime" }.status)
+    }
+
+    @Test
+    fun appAbiAndRuntimeAbiMismatchFailsRequiredCheck() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 34,
+            supportedAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            totalRamMb = 8192L,
+            availableStorageMb = 16000L,
+            gpuConfirmed = true,
+            gpuSummary = "Vulkan 1.3.0",
+            supported64BitAbis = listOf("arm64-v8a"),
+            appProcessIs64Bit = true,
+            apkAbi = "arm64-v8a",
+            runtimeAbi = "armeabi-v7a",
+            runtimeNativeAvailable = true
+        )
+        assertFalse(report.allRequiredPassed)
+        val runtimeCheck = report.checks.first { it.id == "runtime" }
+        assertEquals(CheckStatus.FAIL, runtimeCheck.status)
+        assertTrue(runtimeCheck.detail.contains("berbeda"))
+    }
+
+    @Test
+    fun nativeLibraryAbiMismatchFailsRequiredCheck() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 34,
+            supportedAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            totalRamMb = 8192L,
+            availableStorageMb = 16000L,
+            gpuConfirmed = true,
+            gpuSummary = "Vulkan 1.3.0",
+            supported64BitAbis = listOf("arm64-v8a"),
+            appProcessIs64Bit = true,
+            apkAbi = "arm64-v8a",
+            nativeLibraryAbi = "armeabi-v7a",
+            runtimeAbi = "arm64-v8a",
+            runtimeNativeAvailable = true
+        )
+        assertFalse(report.allRequiredPassed)
+        val runtimeCheck = report.checks.first { it.id == "runtime" }
+        assertEquals(CheckStatus.FAIL, runtimeCheck.status)
+        assertTrue(runtimeCheck.detail.contains("Native library ABI"))
+    }
+
+    @Test
+    fun apkAbiMismatchWithDeviceFailsRequiredCheck() {
+        val report = CompatibilityEvaluator.evaluate(
+            sdkInt = 31,
+            supportedAbis = listOf("armeabi-v7a"),
+            totalRamMb = 4096L,
+            availableStorageMb = 4096L,
+            gpuConfirmed = true,
+            gpuSummary = "OpenGL ES 3.0",
+            apkAbi = "arm64-v8a"
+        )
+        assertFalse(report.allRequiredPassed)
+        assertEquals(CheckStatus.FAIL, report.checks.first { it.id == "runtime" }.status)
     }
 }
 `,

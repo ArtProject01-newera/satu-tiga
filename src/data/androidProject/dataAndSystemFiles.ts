@@ -2325,7 +2325,10 @@ data class DeviceCompatibilityCheck(
 
 data class DeviceCompatibilityReport(
     val allRequiredPassed: Boolean,
-    val checks: List<DeviceCompatibilityCheck>
+    val checks: List<DeviceCompatibilityCheck>,
+    val recommendedAbi: String? = null,
+    val supportsArm64Profile: Boolean = false,
+    val supportsArm32Profile: Boolean = false
 )
 
 data class SystemSnapshot(
@@ -2348,7 +2351,8 @@ data class SystemSnapshot(
     val totalStorageMb: Long,
     val availableStorageMb: Long,
     val usedStorageMb: Long,
-    val isArm64OnlyCompliant: Boolean
+    val isArm64OnlyCompliant: Boolean,
+    val processIs64Bit: Boolean = supported64BitAbis.contains("arm64-v8a")
 )
 
 object CompatibilityEvaluator {
@@ -2364,27 +2368,40 @@ object CompatibilityEvaluator {
         gpuConfirmed: Boolean,
         gpuSummary: String,
         supported64BitAbis: List<String> = supportedAbis.filter { it == "arm64-v8a" || it == "x86_64" },
-        appProcessIs64Bit: Boolean = supported64BitAbis.contains("arm64-v8a")
+        appProcessIs64Bit: Boolean = supported64BitAbis.contains("arm64-v8a"),
+        apkAbi: String? = null,
+        runtimeAbi: String? = null,
+        runtimeNativeAvailable: Boolean? = null,
+        nativeLibraryAbi: String? = null
     ): DeviceCompatibilityReport {
+        val cpuHasArm64 = supportedAbis.contains("arm64-v8a")
+        val cpuHasArm32 = supportedAbis.contains("armeabi-v7a")
         val osHas64 = supported64BitAbis.contains("arm64-v8a")
-        val hasArm64 = supportedAbis.contains("arm64-v8a") && osHas64 && appProcessIs64Bit
-        val hasArm32 = supportedAbis.contains("armeabi-v7a")
-        val checks = listOf(
+        val hasArm64Process = cpuHasArm64 && osHas64 && appProcessIs64Bit
+        val recommendedAbi = when {
+            hasArm64Process -> "arm64-v8a"
+            cpuHasArm32 -> "armeabi-v7a"
+            else -> null
+        }
+
+        val checks = mutableListOf(
             DeviceCompatibilityCheck(
                 id = "sdk",
                 label = "Versi Android (minSdk 29)",
                 status = if (sdkInt >= MIN_SDK_REQUIRED) CheckStatus.PASS else CheckStatus.FAIL,
-                detail = if (sdkInt >= MIN_SDK_REQUIRED) "API $sdkInt memenuhi syarat Android 10+" else "API $sdkInt di bawah minimum API 29"
+                detail = if (sdkInt >= MIN_SDK_REQUIRED) "API \$sdkInt memenuhi syarat Android 10+" else "API \$sdkInt di bawah minimum API 29"
             ),
             DeviceCompatibilityCheck(
                 id = "abi",
                 label = "Arsitektur CPU (Dual-Arch ARM64 / ARMv7)",
-                status = if (hasArm64 || hasArm32) CheckStatus.PASS else CheckStatus.FAIL,
+                status = if (recommendedAbi != null) CheckStatus.PASS else CheckStatus.FAIL,
                 detail = when {
-                    hasArm64 -> "Mendukung arm64-v8a 64-bit penuh (\${supportedAbis.joinToString()})"
-                    supportedAbis.contains("arm64-v8a") && !osHas64 && hasArm32 -> "OS Android 32-bit pada CPU ARM64; otomatis dialihkan ke runtime ARMv7 (armeabi-v7a, Wine Win32 + Box86)"
-                    supportedAbis.contains("arm64-v8a") && !appProcessIs64Bit && hasArm32 -> "Proses aplikasi 32-bit (Process.is64Bit()=false); menggunakan runtime ARMv7 (armeabi-v7a) yang aman"
-                    hasArm32 -> "Mendukung ARMv7 32-bit (armeabi-v7a): gunakan runtime Wine 32-bit + Box86 (ELF32 EM_ARM=40)"
+                    hasArm64Process -> "Mendukung arm64-v8a 64-bit penuh (CPU=\${supportedAbis.joinToString()}, proses=64-bit)"
+                    cpuHasArm64 && !osHas64 && cpuHasArm32 -> "OS Android 32-bit pada CPU ARM64; profil ARM64 tidak aktif, otomatis dialihkan ke runtime ARMv7 (armeabi-v7a, proses=32-bit)"
+                    cpuHasArm64 && !appProcessIs64Bit && cpuHasArm32 -> "CPU mendukung arm64-v8a namun proses aplikasi 32-bit (Process.is64Bit()=false); profil ARM64 tidak aktif, dialihkan aman ke ARMv7 (armeabi-v7a)"
+                    cpuHasArm64 && !appProcessIs64Bit -> "INCOMPATIBLE: CPU arm64-v8a berjalan sebagai proses 32-bit tanpa dukungan armeabi-v7a"
+                    cpuHasArm64 && !osHas64 -> "INCOMPATIBLE: CPU arm64-v8a pada OS non-64-bit tanpa dukungan armeabi-v7a"
+                    cpuHasArm32 -> "Mendukung profil ARMv7 32-bit (armeabi-v7a) saja — bukan ARM64; memerlukan dependency ARM32 lengkap (ELF32 EM_ARM=40)"
                     else -> "INCOMPATIBLE: ABI arm64-v8a maupun armeabi-v7a tidak ditemukan"
                 }
             ),
@@ -2396,7 +2413,7 @@ object CompatibilityEvaluator {
                     totalRamMb >= 2048L -> CheckStatus.WARN
                     else -> CheckStatus.FAIL
                 },
-                detail = "$totalRamMb MB terdeteksi (rekomendasi >= $RECOMMENDED_RAM_MB MB)"
+                detail = "\$totalRamMb MB terdeteksi (rekomendasi >= \$RECOMMENDED_RAM_MB MB)"
             ),
             DeviceCompatibilityCheck(
                 id = "storage",
@@ -2406,7 +2423,7 @@ object CompatibilityEvaluator {
                     availableStorageMb >= 512L -> CheckStatus.WARN
                     else -> CheckStatus.FAIL
                 },
-                detail = "$availableStorageMb MB tersedia (rekomendasi >= $RECOMMENDED_FREE_STORAGE_MB MB)"
+                detail = "\$availableStorageMb MB tersedia (rekomendasi >= \$RECOMMENDED_FREE_STORAGE_MB MB)"
             ),
             DeviceCompatibilityCheck(
                 id = "gpu",
@@ -2415,8 +2432,93 @@ object CompatibilityEvaluator {
                 detail = gpuSummary
             )
         )
-        val requiredOk = checks.none { (it.id == "sdk" || it.id == "abi") && it.status == CheckStatus.FAIL }
-        return DeviceCompatibilityReport(allRequiredPassed = requiredOk, checks = checks)
+
+        val runtimeIssues = mutableListOf<String>()
+        if (apkAbi != null) {
+            when (apkAbi) {
+                "arm64-v8a" -> {
+                    if (!cpuHasArm64 || !osHas64) {
+                        runtimeIssues += "APK ABI arm64-v8a tidak kompatibel dengan perangkat (\${supportedAbis.joinToString().ifBlank { "none" }})"
+                    } else if (!appProcessIs64Bit && cpuHasArm32) {
+                        runtimeIssues += "APK ABI arm64-v8a berbeda dengan proses 32-bit saat ini (Process.is64Bit()=false)"
+                    }
+                }
+                "armeabi-v7a" -> {
+                    if (!cpuHasArm32) {
+                        runtimeIssues += "APK ABI armeabi-v7a tidak didukung perangkat (\${supportedAbis.joinToString().ifBlank { "none" }})"
+                    }
+                }
+                else -> runtimeIssues += "APK ABI tidak didukung kebijakan dual-ABI NEXORA: \$apkAbi"
+            }
+        }
+        if (runtimeAbi != null) {
+            when (runtimeAbi) {
+                "arm64-v8a" -> {
+                    if (!hasArm64Process) {
+                        runtimeIssues += "Runtime arm64-v8a tidak boleh dipaksa berjalan pada perangkat/proses 32-bit (recommended=\${recommendedAbi ?: "none"})"
+                    }
+                }
+                "armeabi-v7a" -> {
+                    if (!cpuHasArm32) {
+                        runtimeIssues += "Runtime armeabi-v7a tidak cocok dengan ABI perangkat (\${supportedAbis.joinToString().ifBlank { "none" }})"
+                    }
+                }
+                else -> runtimeIssues += "Runtime ABI tidak didukung: \$runtimeAbi"
+            }
+        }
+        if (apkAbi != null && runtimeAbi != null && apkAbi != runtimeAbi) {
+            runtimeIssues += "ABI aplikasi (\$apkAbi) berbeda dengan ABI runtime (\$runtimeAbi)"
+        }
+        if (nativeLibraryAbi != null) {
+            when (nativeLibraryAbi) {
+                "arm64-v8a" -> {
+                    if (!hasArm64Process) {
+                        runtimeIssues += "Native library ABI arm64-v8a tidak kompatibel dengan proses/perangkat saat ini"
+                    }
+                }
+                "armeabi-v7a" -> {
+                    if (!cpuHasArm32) {
+                        runtimeIssues += "Native library ABI armeabi-v7a tidak didukung perangkat (\${supportedAbis.joinToString().ifBlank { "none" }})"
+                    }
+                }
+                else -> runtimeIssues += "Native library ABI tidak didukung kebijakan dual-ABI NEXORA: \$nativeLibraryAbi"
+            }
+            if (apkAbi != null && nativeLibraryAbi != apkAbi) {
+                runtimeIssues += "Native library ABI (\$nativeLibraryAbi) berbeda dengan APK ABI (\$apkAbi)"
+            }
+            if (runtimeAbi != null && nativeLibraryAbi != runtimeAbi) {
+                runtimeIssues += "Native library ABI (\$nativeLibraryAbi) berbeda dengan runtime ABI (\$runtimeAbi)"
+            }
+        }
+        if (runtimeNativeAvailable == false) {
+            val targetLabel = runtimeAbi ?: nativeLibraryAbi ?: recommendedAbi ?: "unknown"
+            runtimeIssues += "Binary native runtime untuk \$targetLabel belum tersedia; jangan nyatakan runtime siap"
+        }
+
+        if (apkAbi != null || runtimeAbi != null || nativeLibraryAbi != null || runtimeNativeAvailable != null) {
+            val detailText = if (runtimeIssues.isEmpty()) {
+                val targetLabel = runtimeAbi ?: nativeLibraryAbi ?: apkAbi ?: recommendedAbi ?: "unknown"
+                val availLabel = if (runtimeNativeAvailable == true) "seluruh dependency native tersedia" else "kompatibel (ketersediaan binary belum dicek)"
+                "Target \$targetLabel cocok dengan perangkat (\$availLabel)"
+            } else {
+                runtimeIssues.joinToString("; ")
+            }
+            checks += DeviceCompatibilityCheck(
+                id = "runtime",
+                label = "Kesesuaian APK, Native Library & Runtime",
+                status = if (runtimeIssues.isEmpty()) CheckStatus.PASS else CheckStatus.FAIL,
+                detail = detailText
+            )
+        }
+
+        val requiredOk = checks.none { (it.id == "sdk" || it.id == "abi" || it.id == "runtime") && it.status == CheckStatus.FAIL }
+        return DeviceCompatibilityReport(
+            allRequiredPassed = requiredOk,
+            checks = checks,
+            recommendedAbi = recommendedAbi,
+            supportsArm64Profile = hasArm64Process,
+            supportsArm32Profile = cpuHasArm32
+        )
     }
 }
 
@@ -2436,6 +2538,7 @@ class SystemInfoProvider(private val context: Context) {
         val abis = Build.SUPPORTED_ABIS?.toList().orEmpty()
         val abis64 = Build.SUPPORTED_64_BIT_ABIS?.toList().orEmpty()
         val primary = abis.firstOrNull() ?: "unknown"
+        val isProcess64 = runCatching { android.os.Process.is64Bit() }.getOrDefault(false)
         val cpuSummary = if (NexoraNativeBridge.isLibraryLoaded()) {
             runCatching { NexoraNativeBridge.getCpuSummary() }.getOrDefault("native-probe-error")
         } else {
@@ -2469,7 +2572,8 @@ class SystemInfoProvider(private val context: Context) {
             usedStorageMb = (totalStorageMb - availStorageMb).coerceAtLeast(0L),
             isArm64OnlyCompliant = abis.contains("arm64-v8a") &&
                 abis64.contains("arm64-v8a") &&
-                runCatching { android.os.Process.is64Bit() }.getOrDefault(false)
+                isProcess64,
+            processIs64Bit = isProcess64
         )
     }
 
@@ -2477,7 +2581,8 @@ class SystemInfoProvider(private val context: Context) {
         appendLine("=== NEXORA Device Diagnostic Report ===")
         appendLine("Perangkat : \${snapshot.manufacturer} \${snapshot.model} (\${snapshot.hardware}/\${snapshot.board})")
         appendLine("Android   : \${snapshot.androidVersion} (API \${snapshot.sdkInt})")
-        appendLine("CPU ABI   : \${snapshot.primaryAbi} | \${snapshot.supportedAbis.joinToString()}")
+        appendLine("CPU ABI   : \${snapshot.primaryAbi} | \${snapshot.supportedAbis.joinToString()} (64-bit: \${snapshot.supported64BitAbis.joinToString().ifBlank { "none" }})")
+        appendLine("Proses    : \${if (snapshot.processIs64Bit) "64-bit" else "32-bit"}")
         appendLine("CPU Cores : \${snapshot.cpuCoreCount} | \${snapshot.cpuFeaturesSummary}")
         appendLine("RAM       : \${snapshot.availableRamMb} MB bebas / \${snapshot.totalRamMb} MB total (lowMemory=\${snapshot.lowMemory})")
         appendLine("Storage   : \${snapshot.availableStorageMb} MB bebas / \${snapshot.totalStorageMb} MB total")

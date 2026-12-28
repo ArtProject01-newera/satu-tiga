@@ -65,6 +65,12 @@ export interface SystemCompatibilityInput {
   availableStorageMb: number;
   gpuConfirmed: boolean;
   gpuSummary: string;
+  supported64BitAbis?: string[];
+  appProcessIs64Bit?: boolean;
+  apkAbi?: string | null;
+  runtimeAbi?: string | null;
+  runtimeNativeAvailable?: boolean | null;
+  nativeLibraryAbi?: string | null;
 }
 
 export interface SystemCompatibilityItem {
@@ -77,6 +83,9 @@ export interface SystemCompatibilityItem {
 export interface SystemCompatibilityReport {
   allRequiredPassed: boolean;
   checks: SystemCompatibilityItem[];
+  recommendedAbi: 'arm64-v8a' | 'armeabi-v7a' | null;
+  supportsArm64Profile: boolean;
+  supportsArm32Profile: boolean;
 }
 
 export interface BrowserStorageEstimate {
@@ -269,7 +278,37 @@ export function selectGraphicsBackend(
 export function evaluateDeviceCompatibility(
   input: SystemCompatibilityInput
 ): SystemCompatibilityReport {
-  const hasArm64 = input.supportedAbis.includes('arm64-v8a');
+  const cpuHasArm64 = input.supportedAbis.includes('arm64-v8a');
+  const cpuHasArm32 = input.supportedAbis.includes('armeabi-v7a');
+  const supported64BitAbis =
+    input.supported64BitAbis ??
+    input.supportedAbis.filter((abi) => abi === 'arm64-v8a' || abi === 'x86_64');
+  const osHas64 = supported64BitAbis.includes('arm64-v8a');
+  const appProcessIs64Bit = input.appProcessIs64Bit ?? osHas64;
+  const hasArm64Process = cpuHasArm64 && osHas64 && appProcessIs64Bit;
+  const recommendedAbi: 'arm64-v8a' | 'armeabi-v7a' | null = hasArm64Process
+    ? 'arm64-v8a'
+    : cpuHasArm32
+      ? 'armeabi-v7a'
+      : null;
+
+  let abiDetail: string;
+  if (hasArm64Process) {
+    abiDetail = `Mendukung arm64-v8a 64-bit penuh (CPU=${input.supportedAbis.join(', ')}, proses=64-bit)`;
+  } else if (cpuHasArm64 && !osHas64 && cpuHasArm32) {
+    abiDetail = 'OS Android 32-bit pada CPU ARM64; otomatis dialihkan ke runtime ARMv7 (armeabi-v7a, proses=32-bit)';
+  } else if (cpuHasArm64 && !appProcessIs64Bit && cpuHasArm32) {
+    abiDetail = 'CPU mendukung arm64-v8a namun proses aplikasi 32-bit; dialihkan aman ke ARMv7 (armeabi-v7a)';
+  } else if (cpuHasArm64 && !appProcessIs64Bit) {
+    abiDetail = 'INCOMPATIBLE: CPU arm64-v8a berjalan sebagai proses 32-bit tanpa dukungan armeabi-v7a';
+  } else if (cpuHasArm64 && !osHas64) {
+    abiDetail = 'INCOMPATIBLE: CPU arm64-v8a pada OS non-64-bit tanpa dukungan armeabi-v7a';
+  } else if (cpuHasArm32) {
+    abiDetail = 'Mendukung ARMv7 32-bit (armeabi-v7a): gunakan runtime ARM32 (ELF32 EM_ARM=40); jangan paksa runtime ARM64';
+  } else {
+    abiDetail = 'INCOMPATIBLE: ABI arm64-v8a maupun armeabi-v7a tidak ditemukan';
+  }
+
   const checks: SystemCompatibilityItem[] = [
     {
       id: 'sdk',
@@ -282,11 +321,9 @@ export function evaluateDeviceCompatibility(
     },
     {
       id: 'abi',
-      label: 'Arsitektur CPU arm64-v8a',
-      status: hasArm64 ? 'PASS' : 'FAIL',
-      detail: hasArm64
-        ? `Mendukung arm64-v8a (${input.supportedAbis.join(', ')})`
-        : 'ABI arm64-v8a tidak ditemukan',
+      label: 'Arsitektur CPU (Dual-Arch ARM64 / ARMv7)',
+      status: recommendedAbi !== null ? 'PASS' : 'FAIL',
+      detail: abiDetail,
     },
     {
       id: 'ram',
@@ -318,10 +355,112 @@ export function evaluateDeviceCompatibility(
     },
   ];
 
+  const runtimeIssues: string[] = [];
+  if (input.apkAbi != null) {
+    if (input.apkAbi === 'arm64-v8a') {
+      if (!cpuHasArm64 || !osHas64) {
+        runtimeIssues.push(
+          `APK ABI arm64-v8a tidak kompatibel dengan perangkat (${input.supportedAbis.join(', ') || 'none'})`
+        );
+      } else if (!appProcessIs64Bit && cpuHasArm32) {
+        runtimeIssues.push('APK ABI arm64-v8a berbeda dengan proses 32-bit saat ini');
+      }
+    } else if (input.apkAbi === 'armeabi-v7a') {
+      if (!cpuHasArm32) {
+        runtimeIssues.push(
+          `APK ABI armeabi-v7a tidak didukung perangkat (${input.supportedAbis.join(', ') || 'none'})`
+        );
+      }
+    } else {
+      runtimeIssues.push(`APK ABI tidak didukung kebijakan dual-ABI NEXORA: ${input.apkAbi}`);
+    }
+  }
+  if (input.runtimeAbi != null) {
+    if (input.runtimeAbi === 'arm64-v8a') {
+      if (!hasArm64Process) {
+        runtimeIssues.push(
+          `Runtime arm64-v8a tidak boleh dipaksa berjalan pada perangkat/proses 32-bit (recommended=${recommendedAbi ?? 'none'})`
+        );
+      }
+    } else if (input.runtimeAbi === 'armeabi-v7a') {
+      if (!cpuHasArm32) {
+        runtimeIssues.push(
+          `Runtime armeabi-v7a tidak cocok dengan ABI perangkat (${input.supportedAbis.join(', ') || 'none'})`
+        );
+      }
+    } else {
+      runtimeIssues.push(`Runtime ABI tidak didukung: ${input.runtimeAbi}`);
+    }
+  }
+  if (input.apkAbi != null && input.runtimeAbi != null && input.apkAbi !== input.runtimeAbi) {
+    runtimeIssues.push(
+      `ABI aplikasi (${input.apkAbi}) berbeda dengan ABI runtime (${input.runtimeAbi})`
+    );
+  }
+  if (input.nativeLibraryAbi != null) {
+    if (input.nativeLibraryAbi === 'arm64-v8a') {
+      if (!hasArm64Process) {
+        runtimeIssues.push('Native library ABI arm64-v8a tidak kompatibel dengan proses/perangkat saat ini');
+      }
+    } else if (input.nativeLibraryAbi === 'armeabi-v7a') {
+      if (!cpuHasArm32) {
+        runtimeIssues.push(
+          `Native library ABI armeabi-v7a tidak didukung perangkat (${input.supportedAbis.join(', ') || 'none'})`
+        );
+      }
+    } else {
+      runtimeIssues.push(
+        `Native library ABI tidak didukung kebijakan dual-ABI NEXORA: ${input.nativeLibraryAbi}`
+      );
+    }
+    if (input.apkAbi != null && input.nativeLibraryAbi !== input.apkAbi) {
+      runtimeIssues.push(
+        `Native library ABI (${input.nativeLibraryAbi}) berbeda dengan APK ABI (${input.apkAbi})`
+      );
+    }
+    if (input.runtimeAbi != null && input.nativeLibraryAbi !== input.runtimeAbi) {
+      runtimeIssues.push(
+        `Native library ABI (${input.nativeLibraryAbi}) berbeda dengan runtime ABI (${input.runtimeAbi})`
+      );
+    }
+  }
+  if (input.runtimeNativeAvailable === false) {
+    const targetLabel = input.runtimeAbi ?? input.nativeLibraryAbi ?? recommendedAbi ?? 'unknown';
+    runtimeIssues.push(`Binary native runtime untuk ${targetLabel} belum tersedia; jangan nyatakan runtime siap`);
+  }
+
+  if (
+    input.apkAbi != null ||
+    input.runtimeAbi != null ||
+    input.nativeLibraryAbi != null ||
+    input.runtimeNativeAvailable != null
+  ) {
+    const targetLabel = input.runtimeAbi ?? input.nativeLibraryAbi ?? input.apkAbi ?? recommendedAbi ?? 'unknown';
+    const availLabel =
+      input.runtimeNativeAvailable === true
+        ? 'seluruh dependency native tersedia'
+        : 'kompatibel (ketersediaan binary belum dicek)';
+    checks.push({
+      id: 'runtime',
+      label: 'Kesesuaian APK, Native Library & Runtime',
+      status: runtimeIssues.length === 0 ? 'PASS' : 'FAIL',
+      detail:
+        runtimeIssues.length === 0
+          ? `Target ${targetLabel} cocok dengan perangkat (${availLabel})`
+          : runtimeIssues.join('; '),
+    });
+  }
+
   const allRequiredPassed = !checks.some(
-    (c) => (c.id === 'sdk' || c.id === 'abi') && c.status === 'FAIL'
+    (c) => (c.id === 'sdk' || c.id === 'abi' || c.id === 'runtime') && c.status === 'FAIL'
   );
-  return { allRequiredPassed, checks };
+  return {
+    allRequiredPassed,
+    checks,
+    recommendedAbi,
+    supportsArm64Profile: hasArm64Process,
+    supportsArm32Profile: cpuHasArm32,
+  };
 }
 
 export function loadGraphicsPreference(): GraphicsPreference {

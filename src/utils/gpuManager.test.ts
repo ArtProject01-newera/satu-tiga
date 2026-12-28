@@ -89,8 +89,8 @@ test('selectGraphicsBackend honors opengles preference directly', () => {
   assert.equal(failRes.selectedApi, 'UNAVAILABLE');
 });
 
-test('evaluateDeviceCompatibility enforces API 29 and arm64-v8a gates', () => {
-  const pass = evaluateDeviceCompatibility({
+test('evaluateDeviceCompatibility enforces API 29 and dual-ABI compatibility rules', () => {
+  const passArm64 = evaluateDeviceCompatibility({
     sdkInt: 34,
     supportedAbis: ['arm64-v8a'],
     totalRamMb: 8192,
@@ -98,8 +98,9 @@ test('evaluateDeviceCompatibility enforces API 29 and arm64-v8a gates', () => {
     gpuConfirmed: true,
     gpuSummary: 'Vulkan 1.3.250',
   });
-  assert.equal(pass.allRequiredPassed, true);
-  assert.ok(pass.checks.every((c) => c.status === 'PASS'));
+  assert.equal(passArm64.allRequiredPassed, true);
+  assert.equal(passArm64.recommendedAbi, 'arm64-v8a');
+  assert.ok(passArm64.checks.every((c) => c.status === 'PASS'));
 
   const failSdk = evaluateDeviceCompatibility({
     sdkInt: 28,
@@ -113,7 +114,8 @@ test('evaluateDeviceCompatibility enforces API 29 and arm64-v8a gates', () => {
   assert.equal(failSdk.checks.find((c) => c.id === 'sdk')?.status, 'FAIL');
   assert.equal(failSdk.checks.find((c) => c.id === 'gpu')?.status, 'WARN');
 
-  const failAbi = evaluateDeviceCompatibility({
+  // ARMv7 available without ARM64 passes dual-ABI gate, with RAM/storage evaluated independently.
+  const armv7Only = evaluateDeviceCompatibility({
     sdkInt: 31,
     supportedAbis: ['armeabi-v7a'],
     totalRamMb: 1536,
@@ -121,10 +123,151 @@ test('evaluateDeviceCompatibility enforces API 29 and arm64-v8a gates', () => {
     gpuConfirmed: false,
     gpuSummary: 'Belum terdeteksi',
   });
-  assert.equal(failAbi.allRequiredPassed, false);
-  assert.equal(failAbi.checks.find((c) => c.id === 'abi')?.status, 'FAIL');
-  assert.equal(failAbi.checks.find((c) => c.id === 'ram')?.status, 'FAIL');
-  assert.equal(failAbi.checks.find((c) => c.id === 'storage')?.status, 'FAIL');
+  assert.equal(armv7Only.allRequiredPassed, true);
+  assert.equal(armv7Only.recommendedAbi, 'armeabi-v7a');
+  assert.equal(armv7Only.checks.find((c) => c.id === 'abi')?.status, 'PASS');
+  assert.equal(armv7Only.checks.find((c) => c.id === 'ram')?.status, 'FAIL');
+  assert.equal(armv7Only.checks.find((c) => c.id === 'storage')?.status, 'FAIL');
+
+  // Missing native binaries must never be reported as ready.
+  const armv7MissingRuntime = evaluateDeviceCompatibility({
+    sdkInt: 31,
+    supportedAbis: ['armeabi-v7a'],
+    totalRamMb: 4096,
+    availableStorageMb: 4096,
+    gpuConfirmed: true,
+    gpuSummary: 'OpenGL ES 3.0',
+    apkAbi: 'armeabi-v7a',
+    runtimeAbi: 'armeabi-v7a',
+    runtimeNativeAvailable: false,
+  });
+  assert.equal(armv7MissingRuntime.allRequiredPassed, false);
+  assert.equal(armv7MissingRuntime.checks.find((c) => c.id === 'runtime')?.status, 'FAIL');
+
+  // ARMv7 passes runtime check when ARM32 native dependencies are actually present.
+  const armv7WithRuntime = evaluateDeviceCompatibility({
+    sdkInt: 31,
+    supportedAbis: ['armeabi-v7a'],
+    totalRamMb: 4096,
+    availableStorageMb: 4096,
+    gpuConfirmed: true,
+    gpuSummary: 'OpenGL ES 3.0',
+    apkAbi: 'armeabi-v7a',
+    runtimeAbi: 'armeabi-v7a',
+    runtimeNativeAvailable: true,
+  });
+  assert.equal(armv7WithRuntime.allRequiredPassed, true);
+  assert.equal(armv7WithRuntime.checks.find((c) => c.id === 'runtime')?.status, 'PASS');
+
+  // Both ABIs present must select arm64-v8a and never misdetect as ARMv7.
+  const bothAbis = evaluateDeviceCompatibility({
+    sdkInt: 34,
+    supportedAbis: ['arm64-v8a', 'armeabi-v7a'],
+    totalRamMb: 8192,
+    availableStorageMb: 12000,
+    gpuConfirmed: true,
+    gpuSummary: 'Vulkan 1.3.250',
+    supported64BitAbis: ['arm64-v8a'],
+    appProcessIs64Bit: true,
+  });
+  assert.equal(bothAbis.allRequiredPassed, true);
+  assert.equal(bothAbis.recommendedAbi, 'arm64-v8a');
+
+  // Neither ABI present fails required ABI check.
+  const noSupportedAbi = evaluateDeviceCompatibility({
+    sdkInt: 33,
+    supportedAbis: ['x86'],
+    totalRamMb: 4096,
+    availableStorageMb: 4096,
+    gpuConfirmed: true,
+    gpuSummary: 'OpenGL ES 3.1',
+  });
+  assert.equal(noSupportedAbi.allRequiredPassed, false);
+  assert.equal(noSupportedAbi.recommendedAbi, null);
+  assert.equal(noSupportedAbi.checks.find((c) => c.id === 'abi')?.status, 'FAIL');
+
+  // ARM64 CPU running a 32-bit process selects armeabi-v7a safely when available.
+  const arm64Cpu32Process = evaluateDeviceCompatibility({
+    sdkInt: 33,
+    supportedAbis: ['arm64-v8a', 'armeabi-v7a'],
+    totalRamMb: 6144,
+    availableStorageMb: 8000,
+    gpuConfirmed: true,
+    gpuSummary: 'Vulkan 1.1.0',
+    supported64BitAbis: ['arm64-v8a'],
+    appProcessIs64Bit: false,
+  });
+  assert.equal(arm64Cpu32Process.allRequiredPassed, true);
+  assert.equal(arm64Cpu32Process.recommendedAbi, 'armeabi-v7a');
+
+  // Runtime mismatch fails.
+  const arm64ForcedOnArmv7 = evaluateDeviceCompatibility({
+    sdkInt: 31,
+    supportedAbis: ['armeabi-v7a'],
+    totalRamMb: 4096,
+    availableStorageMb: 4096,
+    gpuConfirmed: true,
+    gpuSummary: 'OpenGL ES 3.0',
+    runtimeAbi: 'arm64-v8a',
+    runtimeNativeAvailable: true,
+  });
+  assert.equal(arm64ForcedOnArmv7.allRequiredPassed, false);
+  assert.equal(arm64ForcedOnArmv7.checks.find((c) => c.id === 'runtime')?.status, 'FAIL');
+  assert.equal(arm64ForcedOnArmv7.supportsArm64Profile, false);
+  assert.equal(arm64ForcedOnArmv7.supportsArm32Profile, true);
+
+  // ARM64 runtime unavailable fails even on ARM64 hardware.
+  const arm64RuntimeMissing = evaluateDeviceCompatibility({
+    sdkInt: 34,
+    supportedAbis: ['arm64-v8a'],
+    totalRamMb: 8192,
+    availableStorageMb: 16000,
+    gpuConfirmed: true,
+    gpuSummary: 'Vulkan 1.3.250',
+    apkAbi: 'arm64-v8a',
+    nativeLibraryAbi: 'arm64-v8a',
+    runtimeAbi: 'arm64-v8a',
+    runtimeNativeAvailable: false,
+  });
+  assert.equal(arm64RuntimeMissing.allRequiredPassed, false);
+  assert.equal(arm64RuntimeMissing.supportsArm64Profile, true);
+  assert.equal(arm64RuntimeMissing.supportsArm32Profile, false);
+  assert.equal(arm64RuntimeMissing.checks.find((c) => c.id === 'runtime')?.status, 'FAIL');
+
+  // APK ABI differing from runtime ABI fails.
+  const appRuntimeMismatch = evaluateDeviceCompatibility({
+    sdkInt: 34,
+    supportedAbis: ['arm64-v8a', 'armeabi-v7a'],
+    totalRamMb: 8192,
+    availableStorageMb: 16000,
+    gpuConfirmed: true,
+    gpuSummary: 'Vulkan 1.3.250',
+    supported64BitAbis: ['arm64-v8a'],
+    appProcessIs64Bit: true,
+    apkAbi: 'arm64-v8a',
+    runtimeAbi: 'armeabi-v7a',
+    runtimeNativeAvailable: true,
+  });
+  assert.equal(appRuntimeMismatch.allRequiredPassed, false);
+  assert.equal(appRuntimeMismatch.checks.find((c) => c.id === 'runtime')?.status, 'FAIL');
+
+  // Native library ABI differing from APK/runtime ABI fails.
+  const nativeLibMismatch = evaluateDeviceCompatibility({
+    sdkInt: 34,
+    supportedAbis: ['arm64-v8a', 'armeabi-v7a'],
+    totalRamMb: 8192,
+    availableStorageMb: 16000,
+    gpuConfirmed: true,
+    gpuSummary: 'Vulkan 1.3.250',
+    supported64BitAbis: ['arm64-v8a'],
+    appProcessIs64Bit: true,
+    apkAbi: 'arm64-v8a',
+    nativeLibraryAbi: 'armeabi-v7a',
+    runtimeAbi: 'arm64-v8a',
+    runtimeNativeAvailable: true,
+  });
+  assert.equal(nativeLibMismatch.allRequiredPassed, false);
+  assert.equal(nativeLibMismatch.checks.find((c) => c.id === 'runtime')?.status, 'FAIL');
 });
 
 test('formatBytesHuman formats sizes cleanly', () => {

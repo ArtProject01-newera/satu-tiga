@@ -198,7 +198,7 @@ jobs:
               rm -f "$ATTEMPT_LOG"
               exit 0
             fi
-            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ] && grep -Eiq '(status code 429|Too Many Requests|status code 50[234]|Read timed out|Connection reset|SocketTimeoutException|UnknownHostException|Could not (GET|HEAD) .*repo\.maven\.apache\.org|Could not (GET|HEAD) .*maven-central\.storage-download\.googleapis\.com)' "$ATTEMPT_LOG"; then
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ] && grep -Eiq '(status code 429|HTTP 429|Too Many Requests|status code 50[234]|Read timed out|Connection reset|SocketTimeoutException|UnknownHostException|Could not (GET|HEAD) .*(repo\.maven\.apache\.org|maven-central\.storage-download\.googleapis\.com|dl\.google\.com|plugins\.gradle\.org|services\.gradle\.org))' "$ATTEMPT_LOG"; then
               SLEEP_FOR=$((BACKOFF_SECS * ATTEMPT))
               echo "WARNING: Transient HTTP 429/network error during Gradle dependency resolution. Retrying in ${SLEEP_FOR}s (attempt $((ATTEMPT + 1))/${MAX_ATTEMPTS})..." | tee -a "$LOG_FILE"
               rm -f "$ATTEMPT_LOG"
