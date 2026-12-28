@@ -416,6 +416,56 @@ test('evaluatePspNinePointDiagnostics returns all 9 checks with honest statuses'
   const readyChecks = evaluatePspNinePointDiagnostics(readyStatus, true, lt, 1);
   assert.equal(readyChecks.length, 9);
   assert.ok(readyChecks.every((c) => c.status === 'PASS'));
+
+  // Standard non-PSP ARM64 APK (libnexora_native.so + NativeApp present, libppsspp_jni.so + assets not bundled)
+  const nonPspApkStatus = parsePpssppStatusJson(
+    JSON.stringify({
+      installed: false,
+      coreAvailable: false,
+      coreState: 'CORE NOT AVAILABLE',
+      deviceAbi: 'arm64-v8a',
+      is64BitProcess: true,
+      nativeLibLoaded: false,
+      nativeBridgeLoaded: true,
+      nativeBindingPresent: true,
+      jniFunctionsReady: false,
+      runtimeAssetsPresent: false,
+      assetsExtracted: false,
+      missingAssets: ['LICENSE.TXT', 'ppge_atlas.zim', 'ui_atlas.zim', 'compat.ini'],
+      rendererReady: true,
+      vulkanSupported: true,
+      gles3Supported: true,
+      audioBackend: 'Auto',
+      coreInitialized: false,
+      errorCode: 'library_missing',
+      technicalError: 'dlopen failed: library "libppsspp_jni.so" not found',
+    })
+  );
+  const nonPspChecks = evaluatePspNinePointDiagnostics(nonPspApkStatus, true, null, 0);
+  const byId = Object.fromEntries(nonPspChecks.map((c) => [c.id, c.status]));
+  assert.equal(nonPspApkStatus.coreState, 'CORE NOT AVAILABLE');
+  assert.equal(byId.ppsspp_jni, 'MISSING');
+  assert.equal(byId.abi_match, 'MISSING');
+  assert.equal(byId.jni_bridge, 'MISSING');
+  assert.equal(byId.ppsspp_assets, 'MISSING');
+  assert.equal(byId.renderer, 'PASS');
+  assert.equal(byId.audio_backend, 'MISSING');
+  assert.equal(byId.core_init, 'MISSING');
+  assert.equal(byId.game_loading, 'MISSING');
+  assert.equal(byId.launch_test, 'MISSING');
+
+  // When native lib IS loaded but symbols are missing, jni_bridge MUST still FAIL
+  const brokenJniStatus = parsePpssppStatusJson(
+    JSON.stringify({
+      nativeLibLoaded: true,
+      nativeBridgeLoaded: true,
+      nativeBindingPresent: true,
+      jniFunctionsReady: false,
+      errorCode: 'jni_failed',
+    })
+  );
+  const brokenChecks = evaluatePspNinePointDiagnostics(brokenJniStatus, true, null, 0);
+  assert.equal(brokenChecks.find((c) => c.id === 'jni_bridge')?.status, 'FAIL');
 });
 
 test('stage23PlaystationHub includes NativeApp class resolution, APK ZIP ABI inspection, size validation, and 9-stage startup', () => {

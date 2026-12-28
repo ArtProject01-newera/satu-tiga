@@ -28,6 +28,7 @@ import {
   evaluatePspNinePointDiagnostics,
   formatFileSizeBytes,
   generatePpssppIniSnippet,
+  getPspCoreRemediationHint,
   type PpssppAudioBackend,
   type PpssppBackend,
   type PpssppDisplayScale,
@@ -493,6 +494,19 @@ export function PsHubSettingsPanel({
                   </span>
                 )}
               </div>
+              {ppssppStatus.errorCode && (
+                <div className="rounded-lg border border-sky-400/25 bg-sky-500/10 px-2.5 py-1.5 text-[10.5px] text-sky-100 leading-relaxed">
+                  <span className="font-bold text-sky-300">Solusi: </span>
+                  {getPspCoreRemediationHint(ppssppStatus.errorCode)}
+                  {ppssppStatus.errorCode === 'library_missing' && (
+                    <>
+                      {' '}
+                      Pasang <span className="font-mono font-semibold">NEXORA-PSP-ARM64-debug.apk</span> (atau{' '}
+                      <span className="font-mono font-semibold">NEXORA-PSP-ARM64.apk</span>) untuk perangkat 64-bit.
+                    </>
+                  )}
+                </div>
+              )}
               {ppssppStatus.initSteps.length > 0 && (
                 <div className="space-y-1 pt-1 border-t border-white/10">
                   {ppssppStatus.initSteps.map((step) => (

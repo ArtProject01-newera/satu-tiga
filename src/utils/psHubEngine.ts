@@ -1161,9 +1161,11 @@ export function evaluatePspNinePointDiagnostics(
         status.nativeBindingPresent &&
         status.jniFunctionsReady
       ? 'PASS'
-      : status.nativeLibLoaded || status.nativeBridgeLoaded
+      : status.nativeLibLoaded || (status.nativeBridgeLoaded && !status.nativeBindingPresent)
         ? 'FAIL'
-        : 'MISSING';
+        : !status.nativeBridgeLoaded
+          ? 'FAIL'
+          : 'MISSING';
 
   const assetsStatus: PspDiagCheckStatus = !isNativeBridgeAvailable
     ? 'NOT INSTALLED'
@@ -1220,9 +1222,11 @@ export function evaluatePspNinePointDiagnostics(
       ? 'PASS'
       : launchTest && !launchTest.launchTestPassed
         ? 'FAIL'
-        : status.coreAvailable
+        : !status.nativeLibLoaded
           ? 'MISSING'
-          : 'FAIL';
+          : status.coreAvailable
+            ? 'MISSING'
+            : 'FAIL';
 
   return [
     {
@@ -1259,7 +1263,9 @@ export function evaluatePspNinePointDiagnostics(
             ? `Simbol hilang: ${status.missingJniSymbols.join(', ')}`
             : !isNativeBridgeAvailable
               ? 'Bridge JNI Android tidak aktif di browser preview'
-              : 'libnexora_native.so / NativeApp / simbol PPSSPP belum lengkap',
+              : !status.nativeLibLoaded && status.nativeBridgeLoaded && status.nativeBindingPresent
+                ? 'Bridge native siap, menunggu libppsspp_jni.so untuk resolusi simbol JNI_OnLoad / NativeApp_*'
+                : 'libnexora_native.so / NativeApp / simbol PPSSPP belum lengkap',
     },
     {
       id: 'ppsspp_assets',
