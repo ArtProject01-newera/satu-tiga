@@ -7,12 +7,20 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { X } from 'lucide-react';
 import { AppContextMenu } from './components/AppContextMenu';
 import { AppIcon } from './components/AppIcon';
+import { BootLoadingScreen } from './components/BootLoadingScreen';
 import { CalendarPopover } from './components/CalendarPopover';
 import { ContextMenu } from './components/ContextMenu';
 import { ControlCenter } from './components/ControlCenter';
 import { DesktopWidgets } from './components/DesktopWidgets';
 import { DesktopWindow } from './components/DesktopWindow';
 import { DynamicIsland } from './components/DynamicIsland';
+import {
+  createInitialBootSteps,
+  runNexoraBootSequence,
+  type BootErrorState,
+  type BootLogEntry,
+  type BootStepState,
+} from './utils/bootSequence';
 import {
   isRuntimeSnapshotReady,
   loadFirstLaunchMemory,
@@ -557,6 +565,18 @@ export default function App() {
   const otaManualCheckRef = useRef(false);
   const otaStartupCheckedRef = useRef(false);
   const [isLocked, setIsLocked] = useState(false);
+  const [bootPhase, setBootPhase] = useState<'booting' | 'error' | 'exiting' | 'done'>('booting');
+  const [bootProgress, setBootProgress] = useState(0);
+  const [bootActiveLabel, setBootActiveLabel] = useState('Initializing NEXORA...');
+  const [bootSteps, setBootSteps] = useState<BootStepState[]>(() => createInitialBootSteps());
+  const [bootLogs, setBootLogs] = useState<BootLogEntry[]>([]);
+  const [bootError, setBootError] = useState<BootErrorState | null>(null);
+  const [bootRunNonce, setBootRunNonce] = useState(0);
+  const bootExitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const nativeSnapshotRef = useRef<NativeRuntimeSnapshot | null>(nativeRuntimeSnapshot);
+  useEffect(() => {
+    nativeSnapshotRef.current = nativeRuntimeSnapshot;
+  }, [nativeRuntimeSnapshot]);
   const [snapPreviewZone, setSnapPreviewZone] = useState<SnapZone | null>(null);
   const [hostVisible, setHostVisible] = useState(
     () => (typeof document !== 'undefined' ? !document.hidden : true)
@@ -849,6 +869,119 @@ export default function App() {
   }, [pushNotification]);
 
   useEffect(() => {
+    let cancelled = false;
+    if (bootExitTimerRef.current) {
+      clearTimeout(bootExitTimerRef.current);
+      bootExitTimerRef.current = null;
+    }
+    setBootPhase('booting');
+    setBootProgress(0);
+    setBootActiveLabel('Initializing NEXORA...');
+    setBootSteps(createInitialBootSteps());
+    setBootLogs([]);
+    setBootError(null);
+
+    const isNativeAndroid =
+      typeof window !== 'undefined' &&
+      typeof window.NexoraAndroidBridge?.installBuiltInRuntime === 'function';
+
+    void runNexoraBootSequence(
+      {
+        isCancelled: () => cancelled,
+        isNativeAndroid,
+        loadUserConfig: async () => {
+          const memory = loadFirstLaunchMemory();
+          const loadedSettings = loadInitialSettings();
+          if (!cancelled) {
+            setFirstLaunchMemory(memory);
+            setSettings(loadedSettings);
+          }
+          return memory;
+        },
+        getNativeSnapshot: () => {
+          if (typeof window !== 'undefined' && window.NexoraAndroidBridge?.getRuntimeSnapshotJson) {
+            try {
+              const parsed = JSON.parse(
+                window.NexoraAndroidBridge.getRuntimeSnapshotJson()
+              ) as NativeRuntimeSnapshot;
+              if (parsed && typeof parsed.state === 'string') {
+                return parsed;
+              }
+            } catch {
+              // Fall back to latest synced snapshot
+            }
+          }
+          return nativeSnapshotRef.current;
+        },
+        initSystemComponents: async () => {
+          const appCount = Object.keys(APP_MAP).length;
+          if (appCount === 0 || WALLPAPERS.length === 0) {
+            throw new Error('Core desktop catalog failed to initialize.');
+          }
+          return appCount;
+        },
+        prepareDesktopEnvironment: async () => {
+          const loadedSettings = loadInitialSettings();
+          const vp = getLogicalViewport(
+            {
+              width: typeof window !== 'undefined' ? window.innerWidth : 1440,
+              height: typeof window !== 'undefined' ? window.innerHeight : 900,
+            },
+            loadedSettings.desktopScale
+          );
+          const wp =
+            WALLPAPERS.find((w) => w.id === loadedSettings.wallpaper) ?? WALLPAPERS[0];
+          return `Viewport ${Math.round(vp.width)}×${Math.round(vp.height)} · Wallpaper: ${wp.name}.`;
+        },
+        preloadUiEngine: async () => {
+          await import('./components/LockscreenOverlay');
+        },
+      },
+      {
+        onStepUpdate: (steps, pct, activeLabel) => {
+          if (cancelled) return;
+          setBootSteps(steps);
+          setBootProgress(pct);
+          setBootActiveLabel(activeLabel);
+        },
+        onLog: (entry) => {
+          if (cancelled) return;
+          setBootLogs((prev) => [...prev, entry].slice(-80));
+        },
+        onError: (err, steps, pct) => {
+          if (cancelled) return;
+          setBootSteps(steps);
+          setBootProgress(pct);
+          setBootError(err);
+          setBootPhase('error');
+        },
+        onComplete: (steps) => {
+          if (cancelled) return;
+          setBootSteps(steps);
+          setBootProgress(100);
+          setBootActiveLabel('Starting Windows Environment...');
+          setIsLocked(true);
+          setBootPhase('exiting');
+          bootExitTimerRef.current = setTimeout(() => {
+            if (!cancelled) {
+              setBootPhase('done');
+            }
+          }, 550);
+        },
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      if (bootExitTimerRef.current) {
+        clearTimeout(bootExitTimerRef.current);
+        bootExitTimerRef.current = null;
+      }
+    };
+  }, [bootRunNonce]);
+
+  useEffect(() => {
+    if (bootPhase !== 'done') return;
     if (otaStartupCheckedRef.current) return;
     otaStartupCheckedRef.current = true;
     if (!otaPrefs.autoCheckUpdates) return;
@@ -856,7 +989,7 @@ export default function App() {
       void runOtaCheck(otaPrefs.channel, false);
     }, 1800);
     return () => clearTimeout(timer);
-  }, [otaPrefs.autoCheckUpdates, otaPrefs.channel, runOtaCheck]);
+  }, [bootPhase, otaPrefs.autoCheckUpdates, otaPrefs.channel, runOtaCheck]);
 
   const handleOtaToggleAutoCheck = useCallback((enabled: boolean) => {
     setOtaPrefs(saveOtaPrefs({ autoCheckUpdates: enabled }));
@@ -1640,6 +1773,7 @@ export default function App() {
             initialUrl={win.payload?.initialUrl}
             isActive={activeWindowId === win.id && !win.isMinimized}
             isObscured={
+              bootPhase !== 'done' ||
               startMenuOpen ||
               controlCenterOpen ||
               calendarOpen ||
@@ -2311,6 +2445,7 @@ export default function App() {
 
       {/* First Launch Setup Gate (Direct Desktop once installed & verified) */}
       {(() => {
+        if (bootPhase !== 'done' || isLocked) return null;
         const isNativeAndroid =
           typeof window !== 'undefined' &&
           typeof window.NexoraAndroidBridge?.installBuiltInRuntime === 'function';
@@ -2365,6 +2500,21 @@ export default function App() {
             onClose={() => setOtaModalOpen(false)}
           />
         </Suspense>
+      )}
+
+      {/* Ultra Premium Boot Loading Screen (outside scaled desktop wrapper) */}
+      {bootPhase !== 'done' && (
+        <BootLoadingScreen
+          progressPercent={bootProgress}
+          activeLabel={bootActiveLabel}
+          phase={bootPhase}
+          error={bootError}
+          steps={bootSteps}
+          logs={bootLogs}
+          isPaused={!hostVisible}
+          powerSaver={settings.powerSaverUi || !settings.animationsEnabled}
+          onRetry={() => setBootRunNonce((prev) => prev + 1)}
+        />
       )}
     </main>
   );

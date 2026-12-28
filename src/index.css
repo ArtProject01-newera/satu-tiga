@@ -1033,6 +1033,243 @@
   animation: none !important;
 }
 
+/* ============================================================
+   NEXORA Ultra Premium Boot Loading Screen & Lockscreen Enter
+   GPU-friendly (transform, opacity, filter only)
+   ============================================================ */
+
+@keyframes nexora-boot-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes nexora-boot-float {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -6px, 0);
+  }
+}
+
+@keyframes nexora-boot-glow-pulse {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes nexora-boot-light-sweep {
+  0% {
+    transform: translate3d(-150%, 0, 0) rotate(24deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.55;
+  }
+  52% {
+    transform: translate3d(195%, 0, 0) rotate(24deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translate3d(195%, 0, 0) rotate(24deg);
+    opacity: 0;
+  }
+}
+
+@keyframes nexora-boot-wave-drift-l {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(12px, -8px, 0) scale(1.025);
+  }
+}
+
+@keyframes nexora-boot-wave-drift-r {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-12px, 6px, 0) scale(1.025);
+  }
+}
+
+@keyframes nexora-boot-particle {
+  0%,
+  100% {
+    opacity: 0.16;
+    transform: translate3d(0, 0, 0) scale(0.85);
+  }
+  50% {
+    opacity: 0.92;
+    transform: translate3d(0, -14px, 0) scale(1.18);
+  }
+}
+
+@keyframes nexora-boot-orbit-pulse {
+  0%,
+  100% {
+    opacity: 0.85;
+    filter: brightness(1);
+  }
+  50% {
+    opacity: 1;
+    filter: brightness(1.22);
+  }
+}
+
+@keyframes nexora-boot-spinner {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes nexora-boot-exit {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.025);
+  }
+}
+
+@keyframes nexora-lock-enter {
+  0% {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.nexora-boot-root {
+  background:
+    radial-gradient(58% 68% at 14% 48%, rgba(14, 165, 233, 0.24) 0%, rgba(14, 165, 233, 0) 68%),
+    radial-gradient(54% 66% at 88% 52%, rgba(139, 92, 246, 0.28) 0%, rgba(124, 58, 237, 0) 68%),
+    radial-gradient(48% 36% at 50% 96%, rgba(59, 130, 246, 0.24) 0%, rgba(88, 28, 135, 0.14) 55%, rgba(2, 5, 18, 0) 100%),
+    linear-gradient(160deg, #020512 0%, #03081a 48%, #040618 100%);
+  contain: layout paint;
+}
+
+.nexora-boot-enter {
+  animation: nexora-boot-enter 680ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.nexora-boot-float {
+  animation: nexora-boot-float 4.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+.nexora-boot-glow {
+  animation: nexora-boot-glow-pulse 3.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.nexora-boot-complete-glow {
+  transform: scale(1.16);
+  opacity: 1 !important;
+  transition: transform 420ms cubic-bezier(0.16, 1, 0.3, 1), opacity 420ms ease;
+}
+
+.nexora-boot-sweep {
+  animation: nexora-boot-light-sweep 4.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.nexora-boot-wave-l {
+  animation: nexora-boot-wave-drift-l 12s ease-in-out infinite;
+  will-change: transform;
+}
+
+.nexora-boot-wave-r {
+  animation: nexora-boot-wave-drift-r 13.5s ease-in-out infinite;
+  will-change: transform;
+}
+
+.nexora-boot-orbit {
+  animation: nexora-boot-orbit-pulse 3.8s ease-in-out infinite;
+  will-change: opacity, filter;
+}
+
+.nexora-boot-particle {
+  animation: nexora-boot-particle var(--p-dur, 5s) ease-in-out var(--p-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.nexora-boot-spinner {
+  animation: nexora-boot-spinner 1.15s linear infinite;
+  will-change: transform;
+}
+
+.nexora-boot-exit {
+  animation: nexora-boot-exit 550ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  pointer-events: none;
+}
+
+.nexora-boot-wordmark {
+  background: linear-gradient(180deg, #ffffff 0%, #e0eeff 46%, #9cb8e8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(56, 189, 248, 0.28));
+}
+
+.nexora-boot-wordmark-accent {
+  background: linear-gradient(160deg, #7dd3fc 0%, #818cf8 48%, #c084fc 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 4px 18px rgba(168, 85, 247, 0.45));
+}
+
+.nexora-boot-progress-fill {
+  background: linear-gradient(90deg, #06b6d4 0%, #3b82f6 44%, #8b5cf6 78%, #d946ef 100%);
+  box-shadow:
+    0 0 18px rgba(56, 189, 248, 0.55),
+    0 0 28px rgba(168, 85, 247, 0.42);
+  transform-origin: left center;
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.nexora-boot-paused,
+.nexora-boot-paused * {
+  animation-play-state: paused !important;
+}
+
+.nexora-boot-power-saver .nexora-boot-wave-l,
+.nexora-boot-power-saver .nexora-boot-wave-r,
+.nexora-boot-power-saver .nexora-boot-particle,
+.nexora-boot-power-saver .nexora-boot-sweep {
+  animation: none !important;
+}
+
+.nexora-lock-enter {
+  animation: nexora-lock-enter 550ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

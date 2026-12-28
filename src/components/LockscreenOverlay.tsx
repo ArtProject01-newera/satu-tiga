@@ -72,7 +72,7 @@ export function LockscreenOverlay({
         transform: `translateY(${dragY}px)`,
         opacity: Math.max(0.45, 1 + dragY / 320),
       }}
-      className="fixed inset-0 z-[9990] flex flex-col items-center justify-between py-14 px-6 select-none overflow-hidden bg-[#04091b] text-white transition-transform duration-150 animate-nexora-fade"
+      className="fixed inset-0 z-[9990] flex flex-col items-center justify-between py-14 px-6 select-none overflow-hidden bg-[#04091b] text-white transition-transform duration-150 nexora-lock-enter"
     >
       {/* Blurred Dynamic Wallpaper */}
       <img
