@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   DEFAULT_CONTROLLER_PROFILE,
   DEFAULT_PPSSPP_SETTINGS,
+  evaluatePspCoreSummaryMatrix,
   evaluatePspNinePointDiagnostics,
   getPspCoreRemediationHint,
   loadPpssppSettings,
@@ -416,4 +417,132 @@ test('evaluatePspNinePointDiagnostics returns all 9 checks with honest statuses'
   assert.equal(readyChecks.length, 9);
   assert.ok(readyChecks.every((c) => c.status === 'PASS'));
 });
+
+test('stage23PlaystationHub includes NativeApp class resolution, APK ZIP ABI inspection, size validation, and 9-stage startup', () => {
+  const jni = stage23PlaystationHubFiles.find((f) => f.path === 'core/native/src/main/cpp/nexora_psp_jni.cpp')!;
+  const bridge = stage23PlaystationHubFiles.find(
+    (f) => f.path === 'core/system/src/main/java/com/nexora/system/pshub/PspNativeBridge.kt'
+  )!;
+  const assetsMgr = stage23PlaystationHubFiles.find(
+    (f) => f.path === 'core/system/src/main/java/com/nexora/system/pshub/PspAssetsManager.kt'
+  )!;
+  const buildSh = stage23PlaystationHubFiles.find((f) => f.path === 'scripts/build_ppsspp_android.sh')!;
+
+  // NativeApp class resolution and cleanup
+  assert.ok(jni.content.includes('resolveNativeAppClassLocked('));
+  assert.ok(jni.content.includes('releaseNativeAppClassLocked('));
+  assert.ok(jni.content.includes('org/ppsspp/ppsspp/NativeApp'));
+  assert.ok(jni.content.includes('is 32-bit instead of 64-bit'));
+  assert.ok(jni.content.includes('is 64-bit instead of 32-bit'));
+  assert.ok(jni.content.includes('ExceptionCheck()'));
+
+  // APK ZIP ABI inspection & 9-stage ordered startup
+  assert.ok(bridge.content.includes('inspectApkPpssppAbis('));
+  assert.ok(bridge.content.includes('apkBundledPpssppAbis'));
+  for (const stageKey of [
+    '"device_detect"',
+    '"abi_match"',
+    '"native_lib"',
+    '"assets"',
+    '"jni_bridge"',
+    '"renderer"',
+    '"audio_backend"',
+    '"core_init"',
+    '"game_scanner"',
+  ]) {
+    assert.ok(bridge.content.includes(stageKey), `Missing startup stage ${stageKey}`);
+  }
+
+  // Asset size + SHA-256 verification
+  assert.ok(assetsMgr.content.includes('readExpectedSizeMap'));
+  assert.ok(assetsMgr.content.includes('requiredAssetSizes'));
+  assert.ok(buildSh.content.includes('requiredAssetSizes'));
+  assert.ok(buildSh.content.includes('loadFile'));
+});
+
+test('evaluatePspCoreSummaryMatrix returns honest 7-row statuses across preview, incompatible, missing, and ready states', () => {
+  const emptyStatus = parsePpssppStatusJson('{}');
+
+  // Web Preview (no native bridge) must report NOT TESTED, never OK
+  const previewRows = evaluatePspCoreSummaryMatrix(emptyStatus, false);
+  assert.equal(previewRows.length, 7);
+  assert.ok(previewRows.every((r) => r.status === 'NOT TESTED'));
+
+  // Native Android before scan completes (checkedAtMs === null) must stay NOT TESTED
+  const untestedNativeRows = evaluatePspCoreSummaryMatrix(emptyStatus, true);
+  assert.ok(untestedNativeRows.every((r) => r.status === 'NOT TESTED'));
+
+  // Native Android with missing library and assets
+  const missingRows = evaluatePspCoreSummaryMatrix(
+    parsePpssppStatusJson(
+      JSON.stringify({
+        checkedAtMs: 1700000000000,
+        installed: false,
+        nativeLibLoaded: false,
+        abiMatched: false,
+        deviceAbi: 'arm64-v8a',
+        apkBundledPpssppAbis: [],
+        jniFunctionsReady: false,
+        runtimeAssetsPresent: false,
+        rendererReady: false,
+        audioReady: false,
+        coreInitialized: false,
+      })
+    ),
+    true
+  );
+  const missingById = Object.fromEntries(missingRows.map((r) => [r.id, r.status]));
+  assert.equal(missingById.ppsspp_jni, 'MISSING');
+  assert.equal(missingById.ppsspp_assets, 'MISSING');
+  assert.equal(missingById.jni_bridge, 'MISSING');
+
+  // Cross-ABI APK must report INCOMPATIBLE
+  const mismatchRows = evaluatePspCoreSummaryMatrix(
+    parsePpssppStatusJson(
+      JSON.stringify({
+        checkedAtMs: 1700000000000,
+        deviceAbi: 'arm64-v8a',
+        apkBundledPpssppAbis: ['armeabi-v7a'],
+        abiMatched: false,
+        errorCode: 'abi_mismatch',
+        nativeLibLoaded: false,
+      })
+    ),
+    true
+  );
+  const mismatchById = Object.fromEntries(mismatchRows.map((r) => [r.id, r.status]));
+  assert.equal(mismatchById.abi_compatibility, 'INCOMPATIBLE');
+
+  // Fully verified ready state reports OK across all 7 rows
+  const readyRows = evaluatePspCoreSummaryMatrix(
+    parsePpssppStatusJson(
+      JSON.stringify({
+        checkedAtMs: 1700000000000,
+        installed: true,
+        coreAvailable: true,
+        coreState: 'CORE READY',
+        loadedAbi: 'arm64-v8a',
+        deviceAbi: 'arm64-v8a',
+        apkBundledPpssppAbis: ['arm64-v8a'],
+        abiMatched: true,
+        nativeLibLoaded: true,
+        nativeBridgeLoaded: true,
+        jniFunctionsReady: true,
+        nativeBindingPresent: true,
+        jniOnLoadFound: true,
+        runtimeAssetsPresent: true,
+        assetsExtracted: true,
+        rendererReady: true,
+        vulkanSupported: true,
+        audioReady: true,
+        audioBackend: 'AAudio',
+        coreInitialized: true,
+      })
+    ),
+    true
+  );
+  assert.equal(readyRows.length, 7);
+  assert.ok(readyRows.every((r) => r.status === 'OK'), `Expected all OK, got ${JSON.stringify(readyRows)}`);
+});
+
 

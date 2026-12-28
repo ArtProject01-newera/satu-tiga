@@ -18,6 +18,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  evaluatePspCoreSummaryMatrix,
   evaluatePspNinePointDiagnostics,
   formatFileSizeBytes,
   getPspCoreRemediationHint,
@@ -29,6 +30,7 @@ import {
   type PspDiagnosticLogEntry,
   type PspJniVerifyResult,
   type PspLaunchTestResult,
+  type PspSystemDiagStatus,
   type PpssppStatus,
 } from '../../../utils/psHubEngine';
 
@@ -53,6 +55,7 @@ interface PsHubDiagnosticsPanelProps {
   onVerifyJniLibrary: () => void;
   onVerifyAssets: () => void;
   onRestartCore: () => void;
+  onAutoRepair?: () => void;
   onClearLogs: () => void;
   onNotify?: (title: string, message: string) => void;
 }
@@ -88,6 +91,12 @@ function diagStatusToLevel(status: PspDiagCheckStatus): HealthLevel {
   return 'warning';
 }
 
+function sysDiagToLevel(status: PspSystemDiagStatus): HealthLevel {
+  if (status === 'OK') return 'ok';
+  if (status === 'ERROR' || status === 'INCOMPATIBLE') return 'error';
+  return 'warning';
+}
+
 export function PsHubDiagnosticsPanel({
   ppssppStatus,
   activeBackend,
@@ -107,11 +116,13 @@ export function PsHubDiagnosticsPanel({
   onVerifyJniLibrary,
   onVerifyAssets,
   onRestartCore,
+  onAutoRepair,
   onClearLogs,
   onNotify,
 }: PsHubDiagnosticsPanelProps) {
   const [copiedLogs, setCopiedLogs] = useState(false);
   const logsSectionRef = useRef<HTMLDivElement | null>(null);
+  const summaryRows = evaluatePspCoreSummaryMatrix(ppssppStatus, isNativeBridgeAvailable);
   const nineChecks = evaluatePspNinePointDiagnostics(
     ppssppStatus,
     isNativeBridgeAvailable,
@@ -248,13 +259,52 @@ export function PsHubDiagnosticsPanel({
           )}
         </div>
 
-        {/* 6 Required Real Diagnostic Action Buttons */}
+        {/* Primary Indonesian System Diagnostics Actions */}
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onAutoRepair ?? onRepairMissingFiles}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/50 bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-55 px-3 py-2 text-xs font-bold text-amber-100 transition-colors cursor-pointer"
+          >
+            <Wrench className={`w-3.5 h-3.5 ${busyAction === 'repair' ? 'animate-spin' : ''}`} />
+            Perbaiki Otomatis
+          </button>
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onScanFiles}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/45 bg-sky-500/20 hover:bg-sky-500/30 disabled:opacity-55 px-3 py-2 text-xs font-bold text-sky-100 transition-colors cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'scan' ? 'animate-spin' : ''}`} />
+            Scan Ulang
+          </button>
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onValidateCore}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-55 px-3 py-2 text-xs font-bold text-emerald-100 transition-colors cursor-pointer"
+          >
+            <ShieldCheck className={`w-3.5 h-3.5 ${busyAction === 'validate' ? 'animate-pulse' : ''}`} />
+            Verifikasi Komponen
+          </button>
+          <button
+            type="button"
+            onClick={() => logsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/45 bg-indigo-500/20 hover:bg-indigo-500/30 px-3 py-2 text-xs font-bold text-indigo-100 transition-colors cursor-pointer"
+          >
+            <ScrollText className="w-3.5 h-3.5" />
+            Lihat Log
+          </button>
+        </div>
+
+        {/* 6 Legacy Core Action Buttons (kept intact) */}
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
             disabled={isBusy}
             onClick={onScanFiles}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-sky-100 transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-sky-100 transition-colors cursor-pointer"
           >
             <Activity className={`w-3.5 h-3.5 ${busyAction === 'scan' ? 'animate-pulse' : ''}`} />
             System Diagnostics
@@ -263,7 +313,7 @@ export function PsHubDiagnosticsPanel({
             type="button"
             disabled={isBusy}
             onClick={onRetryAndClearUi}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/40 bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-cyan-100 transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/40 bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-cyan-100 transition-colors cursor-pointer"
           >
             <RotateCcw className={`w-3.5 h-3.5 ${busyAction === 'restart' ? 'animate-spin' : ''}`} />
             Retry &amp; Clear UI
@@ -272,7 +322,7 @@ export function PsHubDiagnosticsPanel({
             type="button"
             disabled={isBusy}
             onClick={onInstallCore}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-55 px-3 py-2 text-xs font-bold text-white transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-55 px-3 py-2 text-xs font-bold text-white transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             Install PPSSPP Core
@@ -281,7 +331,7 @@ export function PsHubDiagnosticsPanel({
             type="button"
             disabled={isBusy}
             onClick={onRepairMissingFiles}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-amber-100 transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/45 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-amber-100 transition-colors cursor-pointer"
           >
             <Wrench className={`w-3.5 h-3.5 ${busyAction === 'repair' ? 'animate-spin' : ''}`} />
             Repair PPSSPP
@@ -290,7 +340,7 @@ export function PsHubDiagnosticsPanel({
             type="button"
             disabled={isBusy}
             onClick={onValidateCore}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-emerald-100 transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/40 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-55 px-3 py-2 text-xs font-semibold text-emerald-100 transition-colors cursor-pointer"
           >
             <ShieldCheck className={`w-3.5 h-3.5 ${busyAction === 'validate' ? 'animate-pulse' : ''}`} />
             Validate Core
@@ -298,7 +348,7 @@ export function PsHubDiagnosticsPanel({
           <button
             type="button"
             onClick={() => logsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/40 bg-indigo-500/15 hover:bg-indigo-500/25 px-3 py-2 text-xs font-semibold text-indigo-100 transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/40 bg-indigo-500/15 hover:bg-indigo-500/25 px-3 py-2 text-xs font-semibold text-indigo-100 transition-colors cursor-pointer"
           >
             <ScrollText className="w-3.5 h-3.5" />
             View Detailed Logs
@@ -379,6 +429,36 @@ export function PsHubDiagnosticsPanel({
             )}
           </div>
         )}
+      </div>
+
+      {/* 7-Point Core Subsystem Status Summary */}
+      <div className="rounded-2xl border border-sky-400/25 bg-[#081230]/85 backdrop-blur-md p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs sm:text-sm font-bold text-white flex items-center gap-2">
+            <Activity className="w-4 h-4 text-sky-300" />
+            Ringkasan Status Komponen (OK / MISSING / INCOMPATIBLE / ERROR / NOT TESTED)
+          </h3>
+          <span className="text-[10.5px] font-mono text-slate-300">
+            {summaryRows.filter((r) => r.status === 'OK').length}/{summaryRows.length} OK
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5">
+          {summaryRows.map((row) => {
+            const level = sysDiagToLevel(row.status);
+            return (
+              <div
+                key={row.id}
+                className={`rounded-xl border px-3 py-2.5 space-y-1 ${cardBorderClass(level)}`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-white">{row.label}</span>
+                  <StatusBadge level={level} label={row.status} />
+                </div>
+                <p className="text-[10px] font-mono text-slate-300/85 break-words">{row.detail}</p>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {/* 9-Point Required Real Diagnostic Checklist */}
@@ -495,6 +575,14 @@ export function PsHubDiagnosticsPanel({
               <span>Supported ABIs</span>
               <span className="font-mono text-slate-100 text-right">
                 {ppssppStatus.supportedAbis.length > 0 ? ppssppStatus.supportedAbis.join(', ') : 'arm64-v8a / armeabi-v7a'}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span>Bundled in APK</span>
+              <span className="font-mono text-slate-100 text-right">
+                {ppssppStatus.apkBundledPpssppAbis && ppssppStatus.apkBundledPpssppAbis.length > 0
+                  ? ppssppStatus.apkBundledPpssppAbis.join(', ')
+                  : 'none'}
               </span>
             </div>
           </div>

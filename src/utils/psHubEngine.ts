@@ -54,6 +54,27 @@ export type PspDiagCheckStatus =
   | 'NOT INSTALLED'
   | 'UNSUPPORTED';
 
+export type PspSystemDiagStatus =
+  | 'OK'
+  | 'MISSING'
+  | 'INCOMPATIBLE'
+  | 'ERROR'
+  | 'NOT TESTED';
+
+export interface PspSummaryDiagRow {
+  id:
+    | 'ppsspp_jni'
+    | 'abi_compatibility'
+    | 'jni_bridge'
+    | 'ppsspp_assets'
+    | 'renderer'
+    | 'audio_backend'
+    | 'core_init';
+  label: string;
+  status: PspSystemDiagStatus;
+  detail: string;
+}
+
 export interface PspNineCheckItem {
   id:
     | 'ppsspp_jni'
@@ -175,6 +196,7 @@ export interface PpssppStatus {
   edition: string;
   versionName: string | null;
   supportedAbis: string[];
+  apkBundledPpssppAbis?: string[];
   officialSiteUrl: string;
   playStoreUrl: string;
 }
@@ -720,6 +742,7 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
     edition: 'CORE NOT AVAILABLE',
     versionName: PPSSPP_PINNED_VERSION,
     supportedAbis: [],
+    apkBundledPpssppAbis: [],
     officialSiteUrl: PPSSPP_UPSTREAM_REPO,
     playStoreUrl: OFFICIAL_PPSSPP_PLAY_STORE,
   };
@@ -910,6 +933,9 @@ export function parsePpssppStatusJson(rawJson: string): PpssppStatus {
       versionName: typeof obj.versionName === 'string' ? obj.versionName : PPSSPP_PINNED_VERSION,
       supportedAbis: Array.isArray(obj.supportedAbis)
         ? obj.supportedAbis.filter((s): s is string => typeof s === 'string')
+        : [],
+      apkBundledPpssppAbis: Array.isArray(obj.apkBundledPpssppAbis)
+        ? obj.apkBundledPpssppAbis.filter((s): s is string => typeof s === 'string')
         : [],
       officialSiteUrl:
         typeof obj.officialSiteUrl === 'string' ? obj.officialSiteUrl : PPSSPP_UPSTREAM_REPO,
@@ -1305,6 +1331,181 @@ export function evaluatePspNinePointDiagnostics(
           : !isNativeBridgeAvailable
             ? 'Uji peluncuran emulator membutuhkan APK hasil nexora-psp-build.yml'
             : 'Jalankan Validate Core untuk menguji kesiapan peluncuran',
+    },
+  ];
+}
+
+/**
+ * Evaluates the 7 required System Diagnostics rows using strictly honest labels:
+ * OK | MISSING | INCOMPATIBLE | ERROR | NOT TESTED.
+ * Never reports OK when the native bridge has not genuinely tested the component.
+ */
+export function evaluatePspCoreSummaryMatrix(
+  status: PpssppStatus,
+  isNativeBridgeAvailable: boolean
+): PspSummaryDiagRow[] {
+  const tested = isNativeBridgeAvailable && status.checkedAtMs !== null;
+  const apkAbis = status.apkBundledPpssppAbis ?? [];
+  const unsupportedDeviceAbi =
+    Boolean(status.deviceAbi) &&
+    status.deviceAbi !== 'arm64-v8a' &&
+    status.deviceAbi !== 'armeabi-v7a';
+  const wrongAbiInApk =
+    Boolean(status.deviceAbi) &&
+    apkAbis.length > 0 &&
+    !apkAbis.includes(status.deviceAbi ?? '');
+
+  const jniLibStatus: PspSystemDiagStatus = !tested
+    ? 'NOT TESTED'
+    : status.nativeLibLoaded
+      ? 'OK'
+      : status.errorCode === 'abi_mismatch' || wrongAbiInApk
+        ? 'INCOMPATIBLE'
+        : apkAbis.includes(status.deviceAbi ?? '')
+          ? 'ERROR'
+          : 'MISSING';
+
+  const abiStatus: PspSystemDiagStatus = !tested
+    ? 'NOT TESTED'
+    : unsupportedDeviceAbi || wrongAbiInApk || status.errorCode === 'abi_mismatch'
+      ? 'INCOMPATIBLE'
+      : status.abiMatched
+        ? 'OK'
+        : !status.nativeLibLoaded
+          ? 'MISSING'
+          : 'ERROR';
+
+  const jniBridgeStatus: PspSystemDiagStatus = !tested
+    ? 'NOT TESTED'
+    : status.nativeBridgeLoaded && status.nativeBindingPresent && status.jniFunctionsReady
+      ? 'OK'
+      : !status.nativeLibLoaded && !status.nativeBridgeLoaded
+        ? 'MISSING'
+        : 'ERROR';
+
+  const assetsStatus: PspSystemDiagStatus = !tested
+    ? 'NOT TESTED'
+    : status.runtimeAssetsPresent && status.assetsExtracted && status.missingAssets.length === 0
+      ? 'OK'
+      : status.runtimeAssetsPresent && !status.assetsExtracted
+        ? 'ERROR'
+        : 'MISSING';
+
+  const rendererStatus: PspSystemDiagStatus = !tested
+    ? 'NOT TESTED'
+    : status.rendererReady && (status.vulkanSupported || status.gles3Supported)
+      ? 'OK'
+      : 'ERROR';
+
+  const audioOk =
+    status.audioReady === true ||
+    (status.nativeLibLoaded &&
+      status.audioBackend !== 'Unavailable' &&
+      status.audioBackend !== 'None' &&
+      status.audioBackend !== 'Auto');
+  const audioStatus: PspSystemDiagStatus = !tested
+    ? 'NOT TESTED'
+    : audioOk
+      ? 'OK'
+      : !status.nativeLibLoaded
+        ? 'MISSING'
+        : 'ERROR';
+
+  const coreInitStatus: PspSystemDiagStatus = !tested
+    ? 'NOT TESTED'
+    : status.coreInitialized && status.coreAvailable
+      ? 'OK'
+      : status.errorCode === 'abi_mismatch'
+        ? 'INCOMPATIBLE'
+        : !status.nativeLibLoaded || !status.runtimeAssetsPresent
+          ? 'MISSING'
+          : 'ERROR';
+
+  return [
+    {
+      id: 'ppsspp_jni',
+      label: 'PPSSPP JNI Library',
+      status: jniLibStatus,
+      detail:
+        jniLibStatus === 'OK'
+          ? `libppsspp_jni.so dimuat (${status.loadedAbi ?? status.deviceAbi ?? 'ARM'})`
+          : jniLibStatus === 'NOT TESTED'
+            ? 'Belum diuji di perangkat Android (Web Preview).'
+            : jniLibStatus === 'INCOMPATIBLE'
+              ? `APK memuat ABI berbeda (${apkAbis.join(', ') || status.loadedAbi || 'unknown'})`
+              : status.technicalError ?? 'libppsspp_jni.so tidak ditemukan di APK.',
+    },
+    {
+      id: 'abi_compatibility',
+      label: 'ABI Compatibility',
+      status: abiStatus,
+      detail:
+        abiStatus === 'OK'
+          ? `${status.deviceAbi ?? 'ARM'} cocok (${status.is64BitProcess ? '64-bit' : '32-bit'})`
+          : abiStatus === 'NOT TESTED'
+            ? 'Menunggu pemeriksaan ABI Android native.'
+            : abiStatus === 'INCOMPATIBLE'
+              ? `Proses=${status.deviceAbi ?? 'unknown'} · APK=${apkAbis.join(', ') || status.loadedAbi || 'unknown'}`
+              : `Menunggu libppsspp_jni.so untuk ${status.deviceAbi ?? 'ARM'}.`,
+    },
+    {
+      id: 'jni_bridge',
+      label: 'JNI Bridge',
+      status: jniBridgeStatus,
+      detail:
+        jniBridgeStatus === 'OK'
+          ? `JNI_OnLoad + NativeApp (${status.jniNativeAppSymbols ?? 0} simbol) siap`
+          : jniBridgeStatus === 'NOT TESTED'
+            ? 'Bridge JNI Android belum diuji.'
+            : status.missingJniSymbols && status.missingJniSymbols.length > 0
+              ? `Simbol hilang: ${status.missingJniSymbols.join(', ')}`
+              : 'NativeApp / simbol JNI belum terverifikasi.',
+    },
+    {
+      id: 'ppsspp_assets',
+      label: 'PPSSPP Assets',
+      status: assetsStatus,
+      detail:
+        assetsStatus === 'OK'
+          ? `LICENSE.TXT, ppge_atlas.zim, ui_atlas.zim, compat.ini valid`
+          : assetsStatus === 'NOT TESTED'
+            ? 'Belum diuji di APK Android.'
+            : status.missingAssets.length > 0
+              ? `Hilang/rusak: ${status.missingAssets.join(', ')}`
+              : 'Direktori assets/ppsspp/ belum lengkap.',
+    },
+    {
+      id: 'renderer',
+      label: 'Renderer',
+      status: rendererStatus,
+      detail:
+        rendererStatus === 'OK'
+          ? `Vulkan=${status.vulkanSupported ? 'OK' : 'Fallback'} · GLES3=${status.gles3Supported ? 'OK' : 'Tidak'}`
+          : rendererStatus === 'NOT TESTED'
+            ? 'Probe Vulkan/OpenGL ES membutuhkan APK Android.'
+            : 'Vulkan dan OpenGL ES 3.0 tidak tersedia.',
+    },
+    {
+      id: 'audio_backend',
+      label: 'Audio Backend',
+      status: audioStatus,
+      detail:
+        audioStatus === 'OK'
+          ? `Backend aktif: ${status.audioBackend}`
+          : audioStatus === 'NOT TESTED'
+            ? 'Probe AAudio/OpenSL ES membutuhkan APK Android.'
+            : `Backend belum siap (${status.audioBackend}).`,
+    },
+    {
+      id: 'core_init',
+      label: 'Core Initialization',
+      status: coreInitStatus,
+      detail:
+        coreInitStatus === 'OK'
+          ? `PPSSPP ${status.coreVersion} terinisialisasi`
+          : coreInitStatus === 'NOT TESTED'
+            ? 'Inisialisasi core belum dijalankan di perangkat.'
+            : status.technicalError ?? 'CoreInit gagal atau komponen wajib belum lengkap.',
     },
   ];
 }

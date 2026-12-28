@@ -109,9 +109,40 @@ bool g_assetsReady = false;
 bool g_nativeCoreInited = false;
 bool g_gameLoaded = false;
 bool g_launchTestPassed = false;
+jclass g_nativeAppClass = nullptr;
 std::string g_lastLaunchTestDetail;
 std::string g_activeBackend = "OpenGL ES 3.0";
 std::string g_activeAudioBackend = "None";
+
+// Resolves org.ppsspp.ppsspp.NativeApp as a cached global reference so calls into
+// libppsspp_jni.so use the exact JNI class context rather than PspNativeCore.
+jclass resolveNativeAppClassLocked(JNIEnv* env, jclass fallbackClazz) {
+    if (g_nativeAppClass != nullptr) {
+        return g_nativeAppClass;
+    }
+    if (env == nullptr) return fallbackClazz;
+    jclass local = env->FindClass("org/ppsspp/ppsspp/NativeApp");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        local = nullptr;
+    }
+    if (local != nullptr) {
+        jobject globalObj = env->NewGlobalRef(local);
+        env->DeleteLocalRef(local);
+        if (globalObj != nullptr) {
+            g_nativeAppClass = reinterpret_cast<jclass>(globalObj);
+            return g_nativeAppClass;
+        }
+    }
+    return fallbackClazz;
+}
+
+void releaseNativeAppClassLocked(JNIEnv* env) {
+    if (g_nativeAppClass != nullptr && env != nullptr) {
+        env->DeleteGlobalRef(g_nativeAppClass);
+        g_nativeAppClass = nullptr;
+    }
+}
 
 #if defined(__aarch64__)
 constexpr const char* kCompiledAbi = "arm64-v8a";
@@ -346,7 +377,10 @@ bool loadPpssppLibraryLocked() {
         const std::string lowerErr = g_lastError;
         if (lowerErr.find("wrong ELF class") != std::string::npos ||
             lowerErr.find("EM_AARCH64") != std::string::npos ||
-            lowerErr.find("EM_ARM") != std::string::npos) {
+            lowerErr.find("EM_ARM") != std::string::npos ||
+            lowerErr.find("is 32-bit instead of 64-bit") != std::string::npos ||
+            lowerErr.find("is 64-bit instead of 32-bit") != std::string::npos ||
+            lowerErr.find("not for this machine") != std::string::npos) {
             g_errorCode = "abi_mismatch";
         } else {
             g_errorCode = "library_missing";
@@ -666,7 +700,8 @@ Java_com_nexora_system_pshub_PspNativeCore_initializeEmulator(
             !env->ExceptionCheck();
         bool initThrew = false;
         if (stringsAllocated) {
-            fn(env, clazz, jModel, 0, jLang, jApk, jData, jExt, jExtFiles, jLibDir, jAdditional, jCache, jBuild, 0, jInstaller);
+            jclass targetClazz = resolveNativeAppClassLocked(env, clazz);
+            fn(env, targetClazz, jModel, 0, jLang, jApk, jData, jExt, jExtFiles, jLibDir, jAdditional, jCache, jBuild, 0, jInstaller);
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
                 initThrew = true;
@@ -774,17 +809,63 @@ Java_com_nexora_system_pshub_PspNativeCore_loadGame(
     g_loadedGameUri = uri;
     g_loadedGameFormat = val.format;
 
+    jclass targetClazz = resolveNativeAppClassLocked(env, clazz);
+    bool dispatched = false;
     if (g_syms.hasNativeAppLoadFile && g_syms.fnLoadFile != nullptr) {
         using LoadFileFn = void(JNICALL*)(JNIEnv*, jclass, jstring);
         auto fn = reinterpret_cast<LoadFileFn>(g_syms.fnLoadFile);
         jstring jUri = env->NewStringUTF(uri.c_str());
-        fn(env, clazz, jUri);
+        if (!jUri || env->ExceptionCheck()) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (jUri) env->DeleteLocalRef(jUri);
+            g_errorCode = "core_init_failed";
+            g_lastError = "Alokasi JNI string gagal saat memanggil NativeApp.loadFile.";
+            return JNI_FALSE;
+        }
+        fn(env, targetClazz, jUri);
+        const bool threw = env->ExceptionCheck();
+        if (threw) env->ExceptionClear();
         env->DeleteLocalRef(jUri);
+        if (threw) {
+            g_errorCode = "core_init_failed";
+            g_lastError = "NativeApp.loadFile melempar exception JNI saat memuat game.";
+            return JNI_FALSE;
+        }
+        dispatched = true;
+    } else if (g_syms.hasNativeAppSendMessage && g_syms.fnSendMessage != nullptr) {
+        using SendMsgFn = void(JNICALL*)(JNIEnv*, jclass, jstring, jstring);
+        auto fn = reinterpret_cast<SendMsgFn>(g_syms.fnSendMessage);
+        jstring jk = env->NewStringUTF("boot");
+        jstring jv = env->NewStringUTF(uri.c_str());
+        if (jk && jv && !env->ExceptionCheck()) {
+            fn(env, targetClazz, jk, jv);
+            const bool threw = env->ExceptionCheck();
+            if (threw) env->ExceptionClear();
+            env->DeleteLocalRef(jk);
+            env->DeleteLocalRef(jv);
+            if (threw) {
+                g_errorCode = "core_init_failed";
+                g_lastError = "NativeApp.sendMessage(boot) melempar exception JNI.";
+                return JNI_FALSE;
+            }
+            dispatched = true;
+        } else {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (jk) env->DeleteLocalRef(jk);
+            if (jv) env->DeleteLocalRef(jv);
+        }
+    }
+
+    if (!dispatched) {
+        g_errorCode = "jni_failed";
+        g_lastError = "Tidak ada simbol NativeApp.loadFile maupun NativeApp.sendMessage untuk memuat game.";
+        return JNI_FALSE;
     }
 
     g_gameLoaded = true;
     g_state = CoreLifecycleState::GameLoaded;
     g_lastError.clear();
+    g_errorCode.clear();
     return JNI_TRUE;
 }
 
@@ -799,13 +880,20 @@ Java_com_nexora_system_pshub_PspNativeCore_startEmulation(JNIEnv* env, jclass cl
         g_lastError = "Tidak dapat memulai emulasi: SurfaceView rendering belum terpasang.";
         return JNI_FALSE;
     }
+    jclass targetClazz = resolveNativeAppClassLocked(env, clazz);
     if (g_syms.hasNativeAppAudioInit && g_syms.fnAudioInit != nullptr && g_audioEnabled.load()) {
         using AudioInitFn = void(JNICALL*)(JNIEnv*, jclass);
-        reinterpret_cast<AudioInitFn>(g_syms.fnAudioInit)(env, clazz);
+        reinterpret_cast<AudioInitFn>(g_syms.fnAudioInit)(env, targetClazz);
+        if (env->ExceptionCheck()) env->ExceptionClear();
     }
     if (g_syms.hasNativeAppDisplayInit && g_syms.fnDisplayInit != nullptr) {
         using DisplayInitFn = void(JNICALL*)(JNIEnv*, jclass);
-        reinterpret_cast<DisplayInitFn>(g_syms.fnDisplayInit)(env, clazz);
+        reinterpret_cast<DisplayInitFn>(g_syms.fnDisplayInit)(env, targetClazz);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            g_lastError = "NativeApp.displayInit melempar exception JNI.";
+            return JNI_FALSE;
+        }
     }
     g_state = CoreLifecycleState::Running;
     g_lastError.clear();
@@ -820,7 +908,12 @@ Java_com_nexora_system_pshub_PspNativeCore_stepFrame(JNIEnv* env, jclass clazz) 
     }
     if (g_syms.hasNativeAppDisplayRender && g_syms.fnDisplayRender != nullptr) {
         using DisplayRenderFn = void(JNICALL*)(JNIEnv*, jclass);
-        reinterpret_cast<DisplayRenderFn>(g_syms.fnDisplayRender)(env, clazz);
+        reinterpret_cast<DisplayRenderFn>(g_syms.fnDisplayRender)(env, resolveNativeAppClassLocked(env, clazz));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            g_lastError = "NativeApp.displayRender melempar exception JNI.";
+            return JNI_FALSE;
+        }
         return JNI_TRUE;
     }
     return JNI_FALSE;
@@ -853,16 +946,20 @@ Java_com_nexora_system_pshub_PspNativeCore_resumeEmulation(JNIEnv* env, jclass c
 extern "C" JNIEXPORT void JNICALL
 Java_com_nexora_system_pshub_PspNativeCore_stopEmulation(JNIEnv* env, jclass clazz) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    jclass targetClazz = resolveNativeAppClassLocked(env, clazz);
     if (g_syms.handle != nullptr) {
         if (g_syms.hasNativeAppAudioShutdown && g_syms.fnAudioShutdown != nullptr) {
             using AudioShutdownFn = void(JNICALL*)(JNIEnv*, jclass);
-            reinterpret_cast<AudioShutdownFn>(g_syms.fnAudioShutdown)(env, clazz);
+            reinterpret_cast<AudioShutdownFn>(g_syms.fnAudioShutdown)(env, targetClazz);
+            if (env->ExceptionCheck()) env->ExceptionClear();
         }
         if (g_syms.hasNativeAppShutdown && g_syms.fnShutdown != nullptr) {
             using ShutdownFn = void(JNICALL*)(JNIEnv*, jclass);
-            reinterpret_cast<ShutdownFn>(g_syms.fnShutdown)(env, clazz);
+            reinterpret_cast<ShutdownFn>(g_syms.fnShutdown)(env, targetClazz);
+            if (env->ExceptionCheck()) env->ExceptionClear();
         }
     }
+    releaseNativeAppClassLocked(env);
     g_loadedGameUri.clear();
     g_loadedGameFormat.clear();
     g_gameLoaded = false;
@@ -882,9 +979,22 @@ Java_com_nexora_system_pshub_PspNativeCore_resetEmulator(JNIEnv* env, jclass cla
         auto fn = reinterpret_cast<SendMsgFn>(g_syms.fnSendMessage);
         jstring jk = env->NewStringUTF("core_reset");
         jstring jv = env->NewStringUTF("");
-        fn(env, clazz, jk, jv);
+        if (!jk || !jv || env->ExceptionCheck()) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (jk) env->DeleteLocalRef(jk);
+            if (jv) env->DeleteLocalRef(jv);
+            g_lastError = "Alokasi string JNI gagal saat reset emulator.";
+            return JNI_FALSE;
+        }
+        fn(env, resolveNativeAppClassLocked(env, clazz), jk, jv);
+        const bool threw = env->ExceptionCheck();
+        if (threw) env->ExceptionClear();
         env->DeleteLocalRef(jk);
         env->DeleteLocalRef(jv);
+        if (threw) {
+            g_lastError = "NativeApp.sendMessage(core_reset) melempar exception JNI.";
+            return JNI_FALSE;
+        }
         if (g_gameLoaded) {
             g_state = CoreLifecycleState::Running;
         }
@@ -980,12 +1090,16 @@ Java_com_nexora_system_pshub_PspNativeCore_setGraphicsSettings(
     if (g_syms.hasNativeAppSendMessage && g_syms.fnSendMessage != nullptr) {
         using SendMsgFn = void(JNICALL*)(JNIEnv*, jclass, jstring, jstring);
         auto fn = reinterpret_cast<SendMsgFn>(g_syms.fnSendMessage);
+        jclass targetClazz = resolveNativeAppClassLocked(env, clazz);
         auto emit = [&](const char* k, const std::string& v) {
             jstring jk = env->NewStringUTF(k);
             jstring jv = env->NewStringUTF(v.c_str());
-            fn(env, clazz, jk, jv);
-            env->DeleteLocalRef(jk);
-            env->DeleteLocalRef(jv);
+            if (jk && jv && !env->ExceptionCheck()) {
+                fn(env, targetClazz, jk, jv);
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (jk) env->DeleteLocalRef(jk);
+            if (jv) env->DeleteLocalRef(jv);
         };
         emit("config_backend", g_activeBackend);
         emit("config_resolution", std::to_string(g_resolutionScale.load()));
@@ -1027,9 +1141,12 @@ Java_com_nexora_system_pshub_PspNativeCore_setAudioSettings(
                               std::to_string(g_audioVolumePct.load()) + "," +
                               reqBackend + "," + reqLatency;
         jstring jv = env->NewStringUTF(payload.c_str());
-        fn(env, clazz, jk, jv);
-        env->DeleteLocalRef(jk);
-        env->DeleteLocalRef(jv);
+        if (jk && jv && !env->ExceptionCheck()) {
+            fn(env, resolveNativeAppClassLocked(env, clazz), jk, jv);
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (jk) env->DeleteLocalRef(jk);
+        if (jv) env->DeleteLocalRef(jv);
     }
     return JNI_TRUE;
 }
@@ -1049,6 +1166,7 @@ Java_com_nexora_system_pshub_PspNativeCore_setControllerInput(
 
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_syms.handle == nullptr) return JNI_FALSE;
+    jclass targetClazz = resolveNativeAppClassLocked(env, clazz);
 
     if (g_syms.hasNativeAppKey && g_syms.fnKey != nullptr && prevMask != static_cast<int>(buttonMask)) {
         using KeyFn = jboolean(JNICALL*)(JNIEnv*, jclass, jint, jint, jboolean);
@@ -1057,15 +1175,17 @@ Java_com_nexora_system_pshub_PspNativeCore_setControllerInput(
         for (int bit = 0; bit < 16; ++bit) {
             if (changed & (1 << bit)) {
                 const jboolean down = (buttonMask & (1 << bit)) ? JNI_TRUE : JNI_FALSE;
-                fn(env, clazz, deviceId, bit + 1, down);
+                fn(env, targetClazz, deviceId, bit + 1, down);
+                if (env->ExceptionCheck()) env->ExceptionClear();
             }
         }
     }
     if (g_syms.hasNativeAppAxis && g_syms.fnAxis != nullptr) {
         using AxisFn = jboolean(JNICALL*)(JNIEnv*, jclass, jint, jint, jfloat);
         auto fn = reinterpret_cast<AxisFn>(g_syms.fnAxis);
-        fn(env, clazz, deviceId, 0, g_analogX.load());
-        fn(env, clazz, deviceId, 1, g_analogY.load());
+        fn(env, targetClazz, deviceId, 0, g_analogX.load());
+        fn(env, targetClazz, deviceId, 1, g_analogY.load());
+        if (env->ExceptionCheck()) env->ExceptionClear();
     }
     return JNI_TRUE;
 }
@@ -1084,9 +1204,22 @@ Java_com_nexora_system_pshub_PspNativeCore_saveState(JNIEnv* env, jclass clazz, 
         auto fn = reinterpret_cast<SendMsgFn>(g_syms.fnSendMessage);
         jstring jk = env->NewStringUTF("savestate_save");
         jstring jv = env->NewStringUTF(std::to_string(safeSlot).c_str());
-        fn(env, clazz, jk, jv);
+        if (!jk || !jv || env->ExceptionCheck()) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (jk) env->DeleteLocalRef(jk);
+            if (jv) env->DeleteLocalRef(jv);
+            g_lastError = "Alokasi string JNI gagal saat menyimpan save state.";
+            return JNI_FALSE;
+        }
+        fn(env, resolveNativeAppClassLocked(env, clazz), jk, jv);
+        const bool threw = env->ExceptionCheck();
+        if (threw) env->ExceptionClear();
         env->DeleteLocalRef(jk);
         env->DeleteLocalRef(jv);
+        if (threw) {
+            g_lastError = "NativeApp.sendMessage(savestate_save) melempar exception JNI.";
+            return JNI_FALSE;
+        }
         return JNI_TRUE;
     }
     g_lastError = "Save state membutuhkan simbol NativeApp.sendMessage di libppsspp_jni.so.";
@@ -1107,9 +1240,22 @@ Java_com_nexora_system_pshub_PspNativeCore_loadState(JNIEnv* env, jclass clazz, 
         auto fn = reinterpret_cast<SendMsgFn>(g_syms.fnSendMessage);
         jstring jk = env->NewStringUTF("savestate_load");
         jstring jv = env->NewStringUTF(std::to_string(safeSlot).c_str());
-        fn(env, clazz, jk, jv);
+        if (!jk || !jv || env->ExceptionCheck()) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (jk) env->DeleteLocalRef(jk);
+            if (jv) env->DeleteLocalRef(jv);
+            g_lastError = "Alokasi string JNI gagal saat memuat save state.";
+            return JNI_FALSE;
+        }
+        fn(env, resolveNativeAppClassLocked(env, clazz), jk, jv);
+        const bool threw = env->ExceptionCheck();
+        if (threw) env->ExceptionClear();
         env->DeleteLocalRef(jk);
         env->DeleteLocalRef(jv);
+        if (threw) {
+            g_lastError = "NativeApp.sendMessage(savestate_load) melempar exception JNI.";
+            return JNI_FALSE;
+        }
         return JNI_TRUE;
     }
     g_lastError = "Load state membutuhkan simbol NativeApp.sendMessage di libppsspp_jni.so.";
@@ -1533,6 +1679,19 @@ object PspAssetsManager {
         return map
     }
 
+    private fun readExpectedSizeMap(assets: AssetManager): Map<String, Long> {
+        val obj = readManifestObject(assets) ?: return emptyMap()
+        val sizes = obj.optJSONObject("requiredAssetSizes") ?: return emptyMap()
+        val map = mutableMapOf<String, Long>()
+        val keys = sizes.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = sizes.optLong(k, -1L)
+            if (v > 0L) map[k] = v
+        }
+        return map
+    }
+
     private fun sha256Hex(file: File): String? {
         return runCatching {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -1644,6 +1803,7 @@ object PspAssetsManager {
         val topLevel = runCatching { assets.list(APK_ASSETS_ROOT)?.toSet().orEmpty() }
             .getOrDefault(emptySet())
         val expectedHashes = readExpectedSha256Map(assets)
+        val expectedSizes = readExpectedSizeMap(assets)
         val targetDir = getExtractDir(context)
         return REQUIRED_ASSET_FILES.map { fileName ->
             val inApk = fileName in topLevel && assetExistsAndNonEmptyInApk(assets, "$APK_ASSETS_ROOT/$fileName")
@@ -1652,7 +1812,9 @@ object PspAssetsManager {
             val readable = existsOnDisk && diskFile!!.canRead() && diskFile.length() > 0L
             val sizeBytes = if (existsOnDisk) diskFile!!.length() else 0L
             val expectedHash = expectedHashes[fileName]
-            val sha256Match = if (!readable) {
+            val expectedSize = expectedSizes[fileName]
+            val sizeMatch = expectedSize == null || sizeBytes == expectedSize
+            val sha256Match = if (!readable || !sizeMatch) {
                 false
             } else if (expectedHash == null) {
                 true
@@ -1660,16 +1822,17 @@ object PspAssetsManager {
                 sha256Hex(diskFile!!) == expectedHash
             }
             val status = when {
-                readable && inApk && sha256Match -> "ok"
-                readable && inApk && !sha256Match -> "error"
+                readable && inApk && sizeMatch && sha256Match -> "ok"
+                readable && inApk && (!sizeMatch || !sha256Match) -> "error"
                 readable && !inApk -> "warning"
                 inApk && !readable -> "warning"
                 else -> "error"
             }
             val note = when {
-                readable && inApk && sha256Match ->
-                    if (expectedHash != null) "Tersedia, SHA-256 cocok (\${sizeBytes} B)."
+                readable && inApk && sizeMatch && sha256Match ->
+                    if (expectedHash != null) "Tersedia, ukuran & SHA-256 cocok (\${sizeBytes} B)."
                     else "Tersedia di APK & terekstrak (\${sizeBytes} B)."
+                readable && inApk && !sizeMatch -> "Ukuran file tidak sesuai manifest (didapat \${sizeBytes} B, seharusnya \${expectedSize} B). Jalankan Repair PPSSPP."
                 readable && inApk && !sha256Match -> "Checksum SHA-256 tidak cocok (file rusak). Jalankan Repair PPSSPP."
                 inApk && !existsOnDisk -> "Ada di APK, belum diekstrak. Jalankan Repair PPSSPP."
                 inApk && !readable -> "File ada tapi kosong/tidak terbaca. Jalankan Repair PPSSPP."
@@ -1918,11 +2081,36 @@ object PspNativeBridge {
         val reason: String?,
         val technicalError: String?,
         val nativeLibDir: String?,
+        val apkBundledPpssppAbis: List<String> = emptyList(),
         val initSteps: List<InitStep>,
         val checkedAtMs: Long,
         val license: String,
         val upstreamRepo: String,
     )
+
+    // Reads lib/<abi>/libppsspp_jni.so entries directly from the installed APK ZIP
+    // so useLegacyPackaging=false (Android 10-15) accurately distinguishes LIBRARY_MISSING
+    // from cross-ABI INCOMPATIBLE installations.
+    fun inspectApkPpssppAbis(context: Context): List<String> {
+        val apkPath = context.applicationInfo?.sourceDir ?: return emptyList()
+        if (apkPath.isBlank()) return emptyList()
+        return runCatching {
+            java.util.zip.ZipFile(apkPath).use { zip ->
+                val found = mutableListOf<String>()
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val name = entries.nextElement().name
+                    if (name.startsWith("lib/") && name.endsWith("/libppsspp_jni.so")) {
+                        val abi = name.removePrefix("lib/").removeSuffix("/libppsspp_jni.so")
+                        if (abi.isNotBlank() && !abi.contains('/')) {
+                            found.add(abi)
+                        }
+                    }
+                }
+                found.distinct()
+            }
+        }.getOrDefault(emptyList())
+    }
 
     fun detectProcessAbi(): String {
         val abis = Build.SUPPORTED_ABIS?.toList().orEmpty()
@@ -2044,17 +2232,18 @@ object PspNativeBridge {
     }
 
     fun probeStatus(context: Context, forceRetry: Boolean = false): CoreStatus {
+        // Tahap 1: Device Detection
         val nativeLibDir = context.applicationInfo?.nativeLibraryDir
-        val processAbi = detectProcessAbi()
-
-        // Tahap 1: Load native library libppsspp_jni.so
-        val loaded = ensureCoreLoaded(forceRetry = forceRetry, nativeLibDir = nativeLibDir)
-
-        // Tahap 2: ABI compatibility check (hanya true jika library benar-benar dimuat & cocok)
-        val abiMatched = loaded && loadedAbi != null && loadedAbi == processAbi && processAbi in ALLOWED_ABIS
-
-        // Tahap 3: Load JNI Bridge (libnexora_native.so) & verifikasi simbol/kelas NativeApp
         val apkSourceDir = context.applicationInfo?.sourceDir
+        val apkBundledAbis = inspectApkPpssppAbis(context)
+
+        // Tahap 2: ABI Detection (prioritas arm64-v8a pada proses 64-bit)
+        val processAbi = detectProcessAbi()
+        val abiSupported = processAbi in ALLOWED_ABIS
+        val wrongAbiOnlyInApk = abiSupported && apkBundledAbis.isNotEmpty() && processAbi !in apkBundledAbis
+
+        // Tahap 3: Load JNI Bridge first & set nativeLibDir/apkSourceDir before probing libppsspp_jni.so
+        // so C++ dlopen can inspect uncompressed page-aligned base.apk!/lib/<abi>/libppsspp_jni.so.
         val bridgeLoaded = PspNativeCore.ensureBridgeLoaded(forceRetry = forceRetry)
         if (bridgeLoaded && !nativeLibDir.isNullOrBlank()) {
             runCatching { PspNativeCore.setNativeLibDir(nativeLibDir) }
@@ -2062,6 +2251,19 @@ object PspNativeBridge {
         if (bridgeLoaded && !apkSourceDir.isNullOrBlank()) {
             runCatching { PspNativeCore.setApkSourceDir(apkSourceDir) }
         }
+
+        // Native Library Verification (reject cross-ABI APK immediately without unsafe dlopen)
+        val loaded = if (wrongAbiOnlyInApk) {
+            loadAttempted = true
+            libraryLoaded = false
+            loadedAbi = null
+            loadError = "ABI mismatch: perangkat menggunakan $processAbi, tetapi APK hanya memuat libppsspp_jni.so untuk \${apkBundledAbis.joinToString(", ")}."
+            false
+        } else {
+            ensureCoreLoaded(forceRetry = forceRetry, nativeLibDir = nativeLibDir)
+        }
+        val abiMatched = loaded && loadedAbi != null && loadedAbi == processAbi && abiSupported
+
         val diagObj = if (bridgeLoaded) {
             runCatching {
                 val raw = if (forceRetry && !nativeLibDir.isNullOrBlank()) {
@@ -2074,24 +2276,29 @@ object PspNativeBridge {
         } else {
             null
         }
+
+        // Tahap 4: Asset Verification (LICENSE.TXT, ppge_atlas.zim, ui_atlas.zim, compat.ini)
+        val assetsStatus = PspAssetsManager.inspectAndExtract(context, forceReextract = forceRetry)
+        val assetsPresent = assetsStatus.apkAssetsPresent
+        val assetsExtracted = assetsStatus.extracted
+
+        // Tahap 5: JNI Initialization (org.ppsspp.ppsspp.NativeApp + JNI_OnLoad + NativeApp_* symbols)
         val bindingPresent = hasClass(PPSSPP_NATIVE_APP_CLASS)
         val embeddedActivity = hasClass(PPSSPP_EMBEDDED_ACTIVITY_CLASS)
         val jniSymbolsOk = diagObj?.optBoolean("jniFunctionsReady", false) ?: false
         val jniReady = bridgeLoaded && bindingPresent && jniSymbolsOk
 
-        // Tahap 4: Audit & ekstraksi assets resmi PPSSPP
-        val assetsStatus = PspAssetsManager.inspectAndExtract(context, forceReextract = forceRetry)
-        val assetsPresent = assetsStatus.apkAssetsPresent
-        val assetsExtracted = assetsStatus.extracted
-
-        // Tahap 5: Probe Renderer & Audio
+        // Tahap 6: Graphics Backend Initialization
         val vulkan = isVulkanSupported(context)
         val gles3 = isGles3Supported(context)
         val nativeRendererOk = diagObj?.optBoolean("rendererReady", vulkan || gles3) ?: (vulkan || gles3)
         val rendererReady = nativeRendererOk && (vulkan || gles3)
-        val audioBackend = diagObj?.optString("activeAudioBackend", "Auto") ?: "Auto"
 
-        // Tahap 6: Inisialisasi emulator core (hanya jika tahap 1-5 siap)
+        // Tahap 7: Audio Initialization
+        val audioBackend = diagObj?.optString("activeAudioBackend", "Auto") ?: "Auto"
+        val audioReady = audioBackend.isNotBlank() && audioBackend != "Unavailable" && audioBackend != "None"
+
+        // Tahap 8: PSP Core Initialization (hanya dijalankan jika tahap 1-6 lulus)
         var coreInitOk = false
         if (loaded && abiMatched && jniReady && assetsExtracted && rendererReady) {
             coreInitOk = runCatching {
@@ -2109,6 +2316,11 @@ object PspNativeBridge {
             coreInitialized = false
         }
 
+        // Tahap 9: Game Scanner Initialization (SAF storage check)
+        val store = runCatching { PsHubLibraryStore(context) }.getOrNull()
+        val lastTreeUri = store?.getLastTreeUri().orEmpty()
+        val scannerReady = store != null
+
         val freshDiag = if (bridgeLoaded && coreInitOk) {
             runCatching { JSONObject(PspNativeCore.getCoreDiagnosticsJson()) }.getOrNull() ?: diagObj
         } else {
@@ -2119,9 +2331,10 @@ object PspNativeBridge {
 
         val errCode = when {
             available -> null
+            wrongAbiOnlyInApk -> "abi_mismatch"
             !loaded -> {
                 val msg = (loadError ?: freshDiag?.optString("lastError").orEmpty()).lowercase()
-                if (msg.contains("elf class") || msg.contains("abi mismatch")) "abi_mismatch"
+                if (msg.contains("elf class") || msg.contains("abi mismatch") || msg.contains("not for this machine")) "abi_mismatch"
                 else "library_missing"
             }
             !abiMatched -> "abi_mismatch"
@@ -2149,7 +2362,7 @@ object PspNativeBridge {
             "library_missing" -> loadError ?: freshDiag?.optString("lastError")?.takeIf { it.isNotBlank() }
                 ?: "libppsspp_jni.so belum dikompilasi/dikemas ke lib/$processAbi/."
             "abi_mismatch" -> loadError
-                ?: "ABI mismatch: proses meminta $processAbi (\${if (Process.is64Bit()) "64-bit" else "32-bit"}), library dimuat: \${loadedAbi ?: "none"}."
+                ?: "ABI mismatch: proses meminta $processAbi (\${if (Process.is64Bit()) "64-bit" else "32-bit"}), library dimuat: \${loadedAbi ?: apkBundledAbis.joinToString(", ").ifBlank { "none" }}."
             "jni_failed" -> when {
                 !bridgeLoaded -> PspNativeCore.getBridgeLoadError() ?: "libnexora_native.so gagal dimuat."
                 !bindingPresent -> "Kelas org.ppsspp.ppsspp.NativeApp tidak ditemukan di DEX."
@@ -2165,29 +2378,55 @@ object PspNativeBridge {
 
         val steps = listOf(
             InitStep(
-                id = "native_lib",
-                label = "Load PPSSPP JNI",
-                status = if (loaded) "ok" else "missing",
-                detail = if (loaded) "libppsspp_jni.so dimuat ($loadedAbi)" else (loadError ?: "libppsspp_jni.so tidak ditemukan di APK"),
+                id = "device_detect",
+                label = "Device Detection",
+                status = "ok",
+                detail = "Android API \${Build.VERSION.SDK_INT} · \${if (Process.is64Bit()) "64-bit" else "32-bit"} process",
             ),
             InitStep(
                 id = "abi_match",
-                label = "ABI Match",
+                label = "ABI Detection",
                 status = when {
+                    !abiSupported || wrongAbiOnlyInApk -> "error"
                     abiMatched -> "ok"
                     !loaded -> "missing"
                     else -> "error"
                 },
                 detail = when {
+                    wrongAbiOnlyInApk -> "Mismatch: proses=$processAbi, APK=\${apkBundledAbis.joinToString(", ")}"
                     abiMatched -> "$processAbi (\${if (Process.is64Bit()) "64-bit" else "32-bit"}) cocok"
                     !loaded -> "Menunggu libppsspp_jni.so ($processAbi)"
                     else -> "Mismatch: proses=$processAbi, library=\${loadedAbi ?: "unknown"}"
                 },
             ),
             InitStep(
+                id = "native_lib",
+                label = "Native Library Verification",
+                status = if (loaded) "ok" else if (wrongAbiOnlyInApk) "error" else "missing",
+                detail = when {
+                    loaded -> "libppsspp_jni.so dimuat ($loadedAbi)"
+                    wrongAbiOnlyInApk -> "APK hanya berisi libppsspp_jni.so untuk: \${apkBundledAbis.joinToString(", ")}"
+                    else -> loadError ?: "libppsspp_jni.so tidak ditemukan di APK"
+                },
+            ),
+            InitStep(
+                id = "assets",
+                label = "Asset Verification",
+                status = when {
+                    assetsPresent && assetsExtracted -> "ok"
+                    !assetsPresent -> "missing"
+                    else -> "error"
+                },
+                detail = when {
+                    assetsPresent && assetsExtracted -> "\${assetsStatus.extractedFileCount} file diekstrak ke \${assetsStatus.extractPath}"
+                    assetsStatus.missingFiles.isNotEmpty() -> "File hilang/rusak: \${assetsStatus.missingFiles.joinToString(", ")}"
+                    else -> assetsStatus.error ?: "assets/ppsspp/ belum tersedia"
+                },
+            ),
+            InitStep(
                 id = "jni_bridge",
-                label = "JNI Bridge",
-                status = if (jniReady) "ok" else if (bridgeLoaded && !bindingPresent) "error" else "missing",
+                label = "JNI Initialization",
+                status = if (jniReady) "ok" else if (bridgeLoaded && (!bindingPresent || loaded)) "error" else "missing",
                 detail = when {
                     jniReady -> "libnexora_native.so + NativeApp + \${freshDiag?.optInt("jniNativeAppSymbols", 0) ?: 0} simbol siap"
                     !bridgeLoaded -> PspNativeCore.getBridgeLoadError() ?: "libnexora_native.so gagal dimuat"
@@ -2196,37 +2435,39 @@ object PspNativeBridge {
                 },
             ),
             InitStep(
-                id = "assets",
-                label = "Assets PPSSPP",
-                status = when {
-                    assetsPresent && assetsExtracted -> "ok"
-                    !assetsPresent -> "missing"
-                    else -> "error"
-                },
-                detail = when {
-                    assetsPresent && assetsExtracted -> "\${assetsStatus.extractedFileCount} file diekstrak ke \${assetsStatus.extractPath}"
-                    assetsStatus.missingFiles.isNotEmpty() -> "File hilang: \${assetsStatus.missingFiles.joinToString(", ")}"
-                    else -> assetsStatus.error ?: "assets/ppsspp/ belum tersedia"
-                },
-            ),
-            InitStep(
                 id = "renderer",
-                label = "Renderer",
+                label = "Graphics Backend Initialization",
                 status = if (rendererReady) "ok" else "error",
                 detail = if (rendererReady) {
-                    "Vulkan=\${if (vulkan) "Ya" else "Tidak"} · GLES3=\${if (gles3) "Ya" else "Tidak"} · Audio=$audioBackend"
+                    "Vulkan=\${if (vulkan) "Ya" else "Tidak"} · GLES3=\${if (gles3) "Ya" else "Tidak"}"
                 } else {
                     "Vulkan dan OpenGL ES 3.0 tidak tersedia"
                 },
             ),
             InitStep(
+                id = "audio_backend",
+                label = "Audio Initialization",
+                status = if (audioReady) "ok" else if (!loaded) "missing" else "error",
+                detail = if (audioReady) "Backend terdeteksi: $audioBackend" else "Audio backend belum tersedia ($audioBackend)",
+            ),
+            InitStep(
                 id = "core_init",
-                label = "Core Init",
+                label = "PSP Core Initialization",
                 status = if (coreInitOk) "ok" else if (loaded && assetsExtracted && jniReady) "error" else "missing",
                 detail = if (coreInitOk) {
                     "PPSSPP $PPSSPP_PINNED_VERSION terinisialisasi"
                 } else {
                     technicalError ?: "Menunggu seluruh komponen wajib siap"
+                },
+            ),
+            InitStep(
+                id = "game_scanner",
+                label = "Game Scanner Initialization",
+                status = if (scannerReady) "ok" else "error",
+                detail = when {
+                    !scannerReady -> "Penyimpanan scanner SAF tidak dapat diinisialisasi"
+                    lastTreeUri.isNotBlank() -> "SAF scanner siap (folder tersimpan tersedia)"
+                    else -> "SAF scanner siap — pilih folder ISO/CSO/PBP"
                 },
             ),
         )
@@ -2259,6 +2500,7 @@ object PspNativeBridge {
             reason = reason,
             technicalError = technicalError,
             nativeLibDir = nativeLibDir,
+            apkBundledPpssppAbis = apkBundledAbis,
             initSteps = steps,
             checkedAtMs = System.currentTimeMillis(),
             license = PPSSPP_LICENSE,
@@ -2316,6 +2558,7 @@ object PspNativeBridge {
             )
             .put("versionName", status.coreVersion)
             .put("supportedAbis", abiArr)
+            .put("apkBundledPpssppAbis", JSONArray(status.apkBundledPpssppAbis))
             .put("vulkanSupported", status.vulkanSupported)
             .put("gles3Supported", status.gles3Supported)
             .put("nativeLibLoaded", status.nativeLibLoaded)
@@ -4267,6 +4510,23 @@ verify_abi_so() {
         exit 1
       fi
     done
+    for opt_sym in \
+      "Java_org_ppsspp_ppsspp_NativeApp_key" \
+      "Java_org_ppsspp_ppsspp_NativeApp_axis" \
+      "Java_org_ppsspp_ppsspp_NativeApp_touch" \
+      "Java_org_ppsspp_ppsspp_NativeApp_audioInit" \
+      "Java_org_ppsspp_ppsspp_NativeApp_audioShutdown" \
+      "Java_org_ppsspp_ppsspp_NativeApp_displayInit" \
+      "Java_org_ppsspp_ppsspp_NativeApp_displayRender" \
+      "Java_org_ppsspp_ppsspp_NativeApp_backbufferResize" \
+      "Java_org_ppsspp_ppsspp_NativeApp_loadFile" \
+      "Java_org_ppsspp_ppsspp_NativeApp_queryConfig"; do
+      if grep -q "\$opt_sym" "\$SYM_REPORT"; then
+        echo "PASS: Simbol \$opt_sym tersedia (\$ABI)."
+      else
+        echo "WARN: Simbol opsional \$opt_sym tidak diekspor (\$ABI)."
+      fi
+    done
   fi
 
   local SHA
@@ -4332,6 +4592,11 @@ ASSET_SHA_PPGE="\$(sha256sum "\$PROJECT_DIR/app/src/main/assets/ppsspp/ppge_atla
 ASSET_SHA_UI="\$(sha256sum "\$PROJECT_DIR/app/src/main/assets/ppsspp/ui_atlas.zim" | awk '{print \$1}')"
 ASSET_SHA_COMPAT="\$(sha256sum "\$PROJECT_DIR/app/src/main/assets/ppsspp/compat.ini" | awk '{print \$1}')"
 
+ASSET_SIZE_LICENSE="\$(stat -c%s "\$PROJECT_DIR/app/src/main/assets/ppsspp/LICENSE.TXT" 2>/dev/null || wc -c < "\$PROJECT_DIR/app/src/main/assets/ppsspp/LICENSE.TXT")"
+ASSET_SIZE_PPGE="\$(stat -c%s "\$PROJECT_DIR/app/src/main/assets/ppsspp/ppge_atlas.zim" 2>/dev/null || wc -c < "\$PROJECT_DIR/app/src/main/assets/ppsspp/ppge_atlas.zim")"
+ASSET_SIZE_UI="\$(stat -c%s "\$PROJECT_DIR/app/src/main/assets/ppsspp/ui_atlas.zim" 2>/dev/null || wc -c < "\$PROJECT_DIR/app/src/main/assets/ppsspp/ui_atlas.zim")"
+ASSET_SIZE_COMPAT="\$(stat -c%s "\$PROJECT_DIR/app/src/main/assets/ppsspp/compat.ini" 2>/dev/null || wc -c < "\$PROJECT_DIR/app/src/main/assets/ppsspp/compat.ini")"
+
 cat > "\$PROJECT_DIR/app/src/main/assets/ppsspp/nexora_ppsspp_manifest.json" <<JSON
 {
   "repository": "\$PPSSPP_REPO",
@@ -4348,6 +4613,12 @@ cat > "\$PROJECT_DIR/app/src/main/assets/ppsspp/nexora_ppsspp_manifest.json" <<J
     "ppge_atlas.zim": "\$ASSET_SHA_PPGE",
     "ui_atlas.zim": "\$ASSET_SHA_UI",
     "compat.ini": "\$ASSET_SHA_COMPAT"
+  },
+  "requiredAssetSizes": {
+    "LICENSE.TXT": \$ASSET_SIZE_LICENSE,
+    "ppge_atlas.zim": \$ASSET_SIZE_PPGE,
+    "ui_atlas.zim": \$ASSET_SIZE_UI,
+    "compat.ini": \$ASSET_SIZE_COMPAT
   }
 }
 JSON
