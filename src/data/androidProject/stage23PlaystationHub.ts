@@ -571,7 +571,7 @@ Java_com_nexora_system_pshub_PspNativeCore_validateGameFdJson(
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nexora_system_pshub_PspNativeCore_initializeEmulator(
     JNIEnv* env,
-    jclass /*clazz*/,
+    jclass clazz,
     jstring dataDir,
     jstring assetsDir,
     jstring requestedAbi,
@@ -660,20 +660,39 @@ Java_com_nexora_system_pshub_PspNativeCore_initializeEmulator(
         jstring jCache = env->NewStringUTF(g_dataDir.c_str());
         jstring jBuild = env->NewStringUTF("v1.18.1");
         jstring jInstaller = env->NewStringUTF("com.nexora.desktop");
-        fn(env, clazz, jModel, 0, jLang, jApk, jData, jExt, jExtFiles, jLibDir, jAdditional, jCache, jBuild, 0, jInstaller);
-        env->DeleteLocalRef(jModel);
-        env->DeleteLocalRef(jLang);
-        env->DeleteLocalRef(jApk);
-        env->DeleteLocalRef(jData);
-        env->DeleteLocalRef(jExt);
-        env->DeleteLocalRef(jExtFiles);
-        env->DeleteLocalRef(jLibDir);
-        env->DeleteLocalRef(jAdditional);
-        env->DeleteLocalRef(jCache);
-        env->DeleteLocalRef(jBuild);
-        env->DeleteLocalRef(jInstaller);
-        if (env->ExceptionCheck()) {
+        const bool stringsAllocated =
+            jModel && jLang && jApk && jData && jExt && jExtFiles &&
+            jLibDir && jAdditional && jCache && jBuild && jInstaller &&
+            !env->ExceptionCheck();
+        bool initThrew = false;
+        if (stringsAllocated) {
+            fn(env, clazz, jModel, 0, jLang, jApk, jData, jExt, jExtFiles, jLibDir, jAdditional, jCache, jBuild, 0, jInstaller);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                initThrew = true;
+            }
+        } else if (env->ExceptionCheck()) {
             env->ExceptionClear();
+        }
+        if (jModel) env->DeleteLocalRef(jModel);
+        if (jLang) env->DeleteLocalRef(jLang);
+        if (jApk) env->DeleteLocalRef(jApk);
+        if (jData) env->DeleteLocalRef(jData);
+        if (jExt) env->DeleteLocalRef(jExt);
+        if (jExtFiles) env->DeleteLocalRef(jExtFiles);
+        if (jLibDir) env->DeleteLocalRef(jLibDir);
+        if (jAdditional) env->DeleteLocalRef(jAdditional);
+        if (jCache) env->DeleteLocalRef(jCache);
+        if (jBuild) env->DeleteLocalRef(jBuild);
+        if (jInstaller) env->DeleteLocalRef(jInstaller);
+        if (!stringsAllocated) {
+            g_errorCode = "core_init_failed";
+            g_lastError = "Alokasi string JNI gagal saat menyiapkan parameter NativeApp.init.";
+            g_state = CoreLifecycleState::LibraryLoaded;
+            LOGE("%s", g_lastError.c_str());
+            return JNI_FALSE;
+        }
+        if (initThrew) {
             g_errorCode = "core_init_failed";
             g_lastError = "NativeApp.init melempar exception JNI saat inisialisasi PPSSPP.";
             g_state = CoreLifecycleState::LibraryLoaded;
