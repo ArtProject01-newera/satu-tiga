@@ -86,7 +86,14 @@ export interface SetupComponentRow {
   sha256?: string;
   fileName?: string;
   required: boolean;
-  downloadStatus: 'Menunggu' | 'Siap Unduh' | 'Mengunduh' | 'Selesai' | 'Belum Tersedia' | 'Gagal';
+  downloadStatus:
+    | 'Menunggu'
+    | 'Siap Unduh'
+    | 'Mengunduh'
+    | 'Selesai'
+    | 'Host Driver'
+    | 'Belum Tersedia'
+    | 'Gagal';
   verifyStatus: 'Menunggu' | 'Memverifikasi' | 'Terverifikasi' | 'Gagal';
   installStatus: 'Belum Terpasang' | 'Memasang' | 'Terpasang' | 'Gagal';
   note: string;
@@ -829,6 +836,31 @@ export function buildSetupComponentRows(params: {
   };
 
   if (isArmv7) {
+    const hostGraphicsAvailable = Boolean(
+      params.selectedGraphicsLabel && params.selectedGraphicsLabel !== 'UNAVAILABLE'
+    );
+    const mesaRemote = manifestMap.get('mesa-fallback-armv7') ?? manifestMap.get('mesa-turnip-armv7');
+    const mesaRow: SetupComponentRow = mesaRemote?.downloadUrl
+      ? toRow(
+          'mesa-fallback-armv7',
+          'System Vulkan / OpenGL ES (ARMv7)',
+          'Menggunakan paket grafis ARMv7 kompatibel atau driver sistem perangkat.',
+          false
+        )
+      : {
+          id: 'mesa-fallback-armv7',
+          displayName: 'System Vulkan / OpenGL ES (ARMv7)',
+          version: hostGraphicsAvailable ? 'Host Driver' : 'Tidak Tersedia',
+          sizeBytes: null,
+          required: false,
+          downloadStatus: hostGraphicsAvailable ? 'Host Driver' : 'Gagal',
+          verifyStatus: hostGraphicsAvailable ? 'Terverifikasi' : 'Gagal',
+          installStatus: hostGraphicsAvailable ? 'Terpasang' : 'Gagal',
+          note: hostGraphicsAvailable
+            ? `Driver sistem Android aktif (${params.selectedGraphicsLabel}); Turnip dinonaktifkan otomatis dan tidak perlu unduhan arsip terpisah.`
+            : 'GPU perangkat tidak melaporkan backend Vulkan atau OpenGL ES 3.0+ yang kompatibel.',
+        };
+
     return [
       toRow(
         'wine-arm32',
@@ -842,22 +874,19 @@ export function buildSetupComponentRows(params: {
         'Hanya untuk translasi x86 32-bit ke ARMv7 (ELF32 EM_ARM=40). Box64 diblokir pada perangkat 32-bit.',
         false
       ),
-      toRow(
-        'mesa-fallback-armv7',
-        'System Vulkan / OpenGL ES (ARMv7)',
-        'Menggunakan driver Vulkan sistem atau OpenGL ES 3.0+ perangkat ARMv7 (Turnip dinonaktifkan).',
-        true
-      ),
+      mesaRow,
       {
         id: 'graphics-backend',
         displayName: 'Vulkan/OpenGL ES Backend',
-        version: 'Host Driver',
+        version: hostGraphicsAvailable ? 'Host Driver' : 'Tidak Tersedia',
         sizeBytes: null,
         required: true,
-        downloadStatus: 'Selesai',
-        verifyStatus: params.selectedGraphicsLabel && params.selectedGraphicsLabel !== 'UNAVAILABLE' ? 'Terverifikasi' : 'Menunggu',
-        installStatus: params.selectedGraphicsLabel && params.selectedGraphicsLabel !== 'UNAVAILABLE' ? 'Terpasang' : 'Belum Terpasang',
-        note: `Backend terpilih otomatis: ${params.selectedGraphicsLabel}`,
+        downloadStatus: hostGraphicsAvailable ? 'Host Driver' : 'Gagal',
+        verifyStatus: hostGraphicsAvailable ? 'Terverifikasi' : 'Gagal',
+        installStatus: hostGraphicsAvailable ? 'Terpasang' : 'Gagal',
+        note: hostGraphicsAvailable
+          ? `Backend terpilih otomatis: ${params.selectedGraphicsLabel}`
+          : 'Backend grafis sistem belum tersedia atau tidak kompatibel.',
       },
     ];
   }

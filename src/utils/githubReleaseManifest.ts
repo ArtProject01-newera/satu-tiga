@@ -475,6 +475,29 @@ export function findManifestAssetInRelease(
   return null;
 }
 
+export interface ManifestFetchOptions {
+  includePrereleases?: boolean;
+  maxRetries?: number;
+  retryDelayMs?: number;
+}
+
+function isRetryableManifestStatus(res: Response): boolean {
+  if (res.status >= 500 || res.status === 408) return true;
+  if (res.status === 429 && res.headers.get('x-ratelimit-remaining') !== '0') return true;
+  return false;
+}
+
+function isArm64AssetName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return (
+    lower === 'manifest.json' ||
+    lower === 'runtime-arm64.json' ||
+    lower.includes('arm64') ||
+    lower.includes('aarch64') ||
+    lower.startsWith('box64-')
+  );
+}
+
 /**
  * Fetches runtime-armv7.json / runtime-arm64.json / manifest.json directly from an HTTPS URL,
  * resolves the matching manifest asset from a GitHub Release API object, or dynamically scans
@@ -484,10 +507,40 @@ export function findManifestAssetInRelease(
 export async function fetchGitHubReleaseManifest(
   sourceUrl: string = RUNTIME_MANIFEST_CONFIG.releasesApiUrl,
   fetchImpl: typeof fetch = fetch,
-  targetAbi?: 'arm64-v8a' | 'armeabi-v7a'
+  targetAbi?: 'arm64-v8a' | 'armeabi-v7a',
+  options: ManifestFetchOptions = {}
 ): Promise<ManifestFetchResult> {
+  const includePrereleases = options.includePrereleases ?? true;
+  const maxRetries = Math.max(0, options.maxRetries ?? 2);
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 300);
   const lastCheckedAt = new Date().toISOString();
   const diagnostics: string[] = [];
+
+  const fetchWithRetry = async (url: string, label: string): Promise<Response> => {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+      try {
+        const res = await fetchImpl(url, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok && isRetryableManifestStatus(res) && attempt <= maxRetries) {
+          diagnostics.push(`Percobaan ${attempt} (${label}) HTTP ${res.status} — mencoba ulang...`);
+          await waitWithAbort(retryDelayMs * attempt);
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastError = err;
+        if (attempt > maxRetries) throw err;
+        const msg = err instanceof Error ? err.message : 'jaringan';
+        diagnostics.push(`Percobaan ${attempt} (${label}) gagal (${msg}) — mencoba ulang...`);
+        await waitWithAbort(retryDelayMs * attempt);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('Kesalahan jaringan tidak diketahui');
+  };
+
   const urlCheck = validateManifestHttpsUrl(sourceUrl);
   if (!urlCheck.valid || !urlCheck.url) {
     diagnostics.push(`URL ditolak: ${sourceUrl} (${urlCheck.reason})`);
@@ -584,10 +637,7 @@ export async function fetchGitHubReleaseManifest(
         errorMessage: assetCheck.reason,
       };
     }
-    const manifestRes = await fetchImpl(assetUrl, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
+    const manifestRes = await fetchWithRetry(assetUrl, expectedAssetLabel);
     const assetContentType = manifestRes.headers.get('content-type') || 'unknown';
     diagnostics.push(`Asset HTTP ${manifestRes.status} (Content-Type: ${assetContentType})`);
     if (manifestRes.status === 401 || manifestRes.status === 403) {
@@ -683,10 +733,7 @@ export async function fetchGitHubReleaseManifest(
   };
 
   try {
-    const res = await fetchImpl(targetUrl, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
+    const res = await fetchWithRetry(targetUrl, 'GitHub Releases API');
     const contentType = res.headers.get('content-type') || 'unknown';
     diagnostics.push(`HTTP ${res.status} (Content-Type: ${contentType})`);
 
@@ -761,7 +808,10 @@ export async function fetchGitHubReleaseManifest(
     // then fall back to newest non-draft prerelease if no stable release exists yet.
     if (Array.isArray(parsedTop.data)) {
       let skippedDrafts = 0;
+      let skippedPrereleases = 0;
       let skippedWithoutManifest = 0;
+      let arm64OnlyReleaseCount = 0;
+      const arm64OnlyTags: string[] = [];
       const scannedSummaries: string[] = [];
       const stableCandidates: ReleaseAssetMatch[] = [];
       const prereleaseCandidates: ReleaseAssetMatch[] = [];
@@ -774,6 +824,12 @@ export async function fetchGitHubReleaseManifest(
           if (scannedSummaries.length < 5) scannedSummaries.push(`${tag}[draft]`);
           continue;
         }
+        const isPre = releaseObj.prerelease === true;
+        if (isPre && !includePrereleases) {
+          skippedPrereleases += 1;
+          if (scannedSummaries.length < 5) scannedSummaries.push(`${tag}[prerelease-dilewati]`);
+          continue;
+        }
         const found = findManifestAssetInRelease(releaseObj, targetAbi);
         if (found) {
           if (found.prerelease) {
@@ -784,17 +840,32 @@ export async function fetchGitHubReleaseManifest(
           continue;
         }
         skippedWithoutManifest += 1;
-        const assetNames = Array.isArray(releaseObj.assets)
+        const rawAssetNames = Array.isArray(releaseObj.assets)
           ? releaseObj.assets
-              .map((a) => (a && typeof a === 'object' && typeof (a as Record<string, unknown>).name === 'string' ? String((a as Record<string, unknown>).name) : ''))
+              .map((a) =>
+                a && typeof a === 'object' && typeof (a as Record<string, unknown>).name === 'string'
+                  ? String((a as Record<string, unknown>).name)
+                  : ''
+              )
               .filter(Boolean)
-              .slice(0, 4)
           : [];
+        if (
+          targetAbi === 'armeabi-v7a' &&
+          rawAssetNames.length > 0 &&
+          rawAssetNames.some((n) => isArm64AssetName(n)) &&
+          !rawAssetNames.some((n) => /armv7|arm32|wine32|box86/i.test(n))
+        ) {
+          arm64OnlyReleaseCount += 1;
+          if (arm64OnlyTags.length < 5) arm64OnlyTags.push(tag);
+        }
+        const assetNames = rawAssetNames.slice(0, 4);
         if (scannedSummaries.length < 5) {
           scannedSummaries.push(`${tag}[assets:${assetNames.length > 0 ? assetNames.join(',') : 'kosong'}]`);
         }
       }
-      const orderedCandidates = [...stableCandidates, ...prereleaseCandidates];
+      const orderedCandidates = includePrereleases
+        ? [...stableCandidates, ...prereleaseCandidates]
+        : stableCandidates;
       let lastCandidateResult: ManifestFetchResult | null = null;
       for (const cand of orderedCandidates) {
         const result = await fetchAndValidateAsset(cand.assetUrl, cand.tagName, cand.prerelease, cand);
@@ -807,12 +878,21 @@ export async function fetchGitHubReleaseManifest(
         return lastCandidateResult;
       }
       diagnostics.push(
-        `Dipindai ${parsedTop.data.length} rilis (draft dilewati: ${skippedDrafts}, tanpa ${expectedAssetLabel}: ${skippedWithoutManifest}).`
+        `Dipindai ${parsedTop.data.length} rilis (draft dilewati: ${skippedDrafts}, prerelease dilewati: ${skippedPrereleases}, tanpa ${expectedAssetLabel}: ${skippedWithoutManifest}).`
       );
+      if (arm64OnlyReleaseCount > 0) {
+        diagnostics.push(
+          `Rilis publik hanya berisi artefak ARM64 (arm64-v8a): ${arm64OnlyTags.join(', ')}`
+        );
+      }
       if (scannedSummaries.length > 0) {
         diagnostics.push(`Ringkasan rilis teratas: ${scannedSummaries.join(' | ')}`);
       }
       const scannedHint = scannedSummaries.length > 0 ? ` Rilis teratas: ${scannedSummaries.join(', ')}.` : '';
+      const arm64OnlyHint =
+        targetAbi === 'armeabi-v7a' && arm64OnlyReleaseCount > 0
+          ? ` Ditemukan ${arm64OnlyReleaseCount} rilis publik (${arm64OnlyTags.join(', ')}), tetapi semuanya hanya berisi artefak ARM64 (arm64-v8a) — aset ARMv7 (runtime-armv7.json / wine32 / box86) belum diterbitkan oleh CI.`
+          : '';
       return {
         ok: false,
         manifest: null,
@@ -821,8 +901,9 @@ export async function fetchGitHubReleaseManifest(
         validationStatus: 'UNAVAILABLE',
         diagnostics,
         errorCode: 'NOT_FOUND',
-        errorMessage:
-          `Tidak ditemukan rilis GitHub terpublikasi (non-draft) yang menyertakan asset ${expectedAssetLabel}.${scannedHint}`,
+        errorMessage: arm64OnlyHint
+          ? `Belum ada aset ARMv7 pada GitHub Releases.${arm64OnlyHint}`
+          : `Tidak ditemukan rilis GitHub terpublikasi (non-draft) yang menyertakan asset ${expectedAssetLabel}.${scannedHint}`,
       };
     }
 

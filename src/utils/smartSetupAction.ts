@@ -92,9 +92,7 @@ export function resolveSmartSetupAction(input: {
 }): SmartSetupActionDescriptor {
   const targetAbi = input.targetAbi ?? 'arm64-v8a';
   const isArmv7 = targetAbi === 'armeabi-v7a';
-  const requiredCoreIds = isArmv7
-    ? (['wine-arm32', 'mesa-fallback-armv7'] as const)
-    : REQUIRED_CORE_IDS;
+  const requiredCoreIds = isArmv7 ? (['wine-arm32'] as const) : REQUIRED_CORE_IDS;
   const snap = input.nativeSnapshot;
   const rawState = snap?.state || 'NOT_INSTALLED';
   const verified = new Set(Array.isArray(snap?.verifiedComponentIds) ? snap.verifiedComponentIds : []);
@@ -136,8 +134,16 @@ export function resolveSmartSetupAction(input: {
   const hasArm64GraphicsBackend = ARM64_GRAPHICS_BACKEND_IDS.some(
     (id) => verified.has(id) || isValidatedState(id)
   );
+  const hasArmv7GraphicsBackend =
+    verified.has('mesa-fallback-armv7') ||
+    verified.has('mesa-turnip-armv7') ||
+    isValidatedState('mesa-fallback-armv7') ||
+    isValidatedState('mesa-turnip-armv7') ||
+    componentStates['mesa-fallback-armv7']?.status === 'SYSTEM' ||
+    Boolean(snap?.selectedGraphics && snap.selectedGraphics !== 'UNAVAILABLE');
   const allCoreVerified = isArmv7
-    ? requiredCoreIds.every((id) => verified.has(id) || isValidatedState(id))
+    ? requiredCoreIds.every((id) => verified.has(id) || isValidatedState(id)) &&
+      hasArmv7GraphicsBackend
     : requiredCoreIds.every((id) => verified.has(id) || isValidatedState(id)) &&
       hasArm64GraphicsBackend;
   const translatorValidated = isArmv7 ? true : input.box64Status === 'VALIDATED';
@@ -254,14 +260,31 @@ export function buildManagedRuntimeComponents(input: {
       {
         id: 'mesa-fallback-armv7',
         name: 'System Vulkan / OpenGL ES (ARMv7)',
-        roleLabel: '32-bit Graphics Fallback Driver',
-        version: extractComponentVersionFromLogs(snap, 'mesa-fallback-armv7'),
+        roleLabel: '32-bit Host Graphics Backend',
+        version:
+          snap?.selectedGraphics && snap.selectedGraphics !== 'UNAVAILABLE'
+            ? snap.selectedGraphics
+            : extractComponentVersionFromLogs(snap, 'mesa-fallback-armv7'),
         architecture: 'armeabi-v7a (Vulkan / GLES 3.0+)',
         license: 'MIT',
-        installStatus: statusFor('mesa-fallback-armv7'),
-        validationStatus: validationForNative('mesa-fallback-armv7'),
-        sourceNote: 'Driver grafis otomatis 32-bit untuk perangkat ARMv7.',
-        canDownloadIndividually: true,
+        installStatus:
+          failed.has('mesa-fallback-armv7')
+            ? 'ERROR'
+            : verified.has('mesa-fallback-armv7') ||
+                snap?.componentStates?.['mesa-fallback-armv7']?.status === 'SYSTEM' ||
+                Boolean(snap?.selectedGraphics && snap.selectedGraphics !== 'UNAVAILABLE')
+              ? 'INSTALLED'
+              : 'MISSING',
+        validationStatus:
+          failed.has('mesa-fallback-armv7')
+            ? 'INVALID'
+            : verified.has('mesa-fallback-armv7') ||
+                snap?.componentStates?.['mesa-fallback-armv7']?.status === 'SYSTEM' ||
+                Boolean(snap?.selectedGraphics && snap.selectedGraphics !== 'UNAVAILABLE')
+              ? 'VALIDATED'
+              : 'NEEDS_VALIDATION',
+        sourceNote: 'Menggunakan driver Vulkan sistem atau OpenGL ES 3.0+ perangkat ARMv7 (tidak perlu unduhan arsip terpisah).',
+        canDownloadIndividually: false,
         componentIdForBridge: 'mesa-fallback-armv7',
       },
       {

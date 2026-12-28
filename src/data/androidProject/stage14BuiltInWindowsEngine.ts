@@ -282,7 +282,7 @@ object RuntimeCatalog {
             license = "MIT",
             androidAbi = "armeabi-v7a",
             windowsTargetArch = "x86",
-            required = true,
+            required = false,
         ),
         RuntimeComponentSpec(
             id = "mesa-fallback-armv7",
@@ -293,7 +293,7 @@ object RuntimeCatalog {
             license = "MIT",
             androidAbi = "armeabi-v7a",
             windowsTargetArch = "all_d3d",
-            required = true,
+            required = false,
         ),
     )
 
@@ -2096,6 +2096,16 @@ class RuntimePackageManager(
             )
         }
 
+        val isSystemBackend = spec.id == "mesa-fallback" || spec.id == "mesa-fallback-armv7"
+        val hasDownloadableArchive = !spec.releaseArtifactUrl.isNullOrBlank() &&
+            spec.verifiedSha256?.trim()?.lowercase()?.let { integrityManager.isPlausibleSha256(it) } == true
+        if (isSystemBackend && !hasDownloadableArchive) {
+            return PackageAcquireResult.Unavailable(
+                spec.id,
+                "SYSTEM_HOST_DRIVER: '\${spec.name}' menggunakan driver Vulkan/OpenGL ES sistem Android (tidak memerlukan unduhan arsip terpisah).",
+            )
+        }
+
         val expectedHash: String = spec.verifiedSha256
             ?.trim()
             ?.lowercase()
@@ -2666,59 +2676,84 @@ class RuntimePackageManager(
         if (candidateNames.any { url.path.endsWith("/\$it", ignoreCase = true) }) {
             return@runCatching fetchOfficialManifest(url.toString(), targetAbi).getOrThrow()
         }
-        var currentUrl = url
-        var redirects = 0
-        val conn = run {
-            while (true) {
-                val c = (currentUrl.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 15_000
-                    readTimeout = 30_000
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                    setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-                    setRequestProperty("User-Agent", "NEXORA-Runtime-Manager/1.0")
-                    instanceFollowRedirects = false
-                }
-                val code = c.responseCode
-                if (code in listOf(301, 302, 303, 307, 308)) {
-                    val loc = c.getHeaderField("Location").orEmpty()
-                    c.disconnect()
-                    if (redirects >= 4 || loc.isBlank()) {
-                        throw SecurityException("Redirect tidak valid saat memeriksa GitHub Releases.")
+        var lastNetworkError: Throwable? = null
+        var body = ""
+        val maxManifestAttempts = 3
+        var manifestAttempt = 1
+        while (manifestAttempt <= maxManifestAttempts) {
+            var currentUrl = url
+            var redirects = 0
+            try {
+                val conn = run {
+                    while (true) {
+                        val c = (currentUrl.openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 15_000
+                            readTimeout = 30_000
+                            setRequestProperty("Accept", "application/vnd.github+json")
+                            setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                            setRequestProperty("User-Agent", "NEXORA-Runtime-Manager/1.0")
+                            instanceFollowRedirects = false
+                        }
+                        val code = c.responseCode
+                        if (code in listOf(301, 302, 303, 307, 308)) {
+                            val loc = c.getHeaderField("Location").orEmpty()
+                            c.disconnect()
+                            if (redirects >= 4 || loc.isBlank()) {
+                                throw SecurityException("Redirect tidak valid saat memeriksa GitHub Releases.")
+                            }
+                            currentUrl = validateOfficialHttpsUrl(URL(currentUrl, loc).toString()).getOrThrow()
+                            redirects++
+                            continue
+                        }
+                        return@run c
                     }
-                    currentUrl = validateOfficialHttpsUrl(URL(currentUrl, loc).toString()).getOrThrow()
-                    redirects++
-                    continue
+                    @Suppress("UNREACHABLE_CODE")
+                    error("unreachable")
                 }
-                return@run c
-            }
-            @Suppress("UNREACHABLE_CODE")
-            error("unreachable")
-        }
-        val body = try {
-            if (conn.responseCode == 401 || conn.responseCode == 403) {
-                val remaining = conn.getHeaderField("X-RateLimit-Remaining")
-                if (conn.responseCode == 403 && remaining == "0") {
-                    throw IllegalStateException("Batas permintaan GitHub API tercapai (HTTP 403, rate limit 0). Tunggu beberapa menit lalu coba Retry.")
+                val code = conn.responseCode
+                try {
+                    if (code == 401 || code == 403) {
+                        val remaining = conn.getHeaderField("X-RateLimit-Remaining")
+                        if (code == 403 && remaining == "0") {
+                            throw IllegalStateException("Batas permintaan GitHub API tercapai (HTTP 403, rate limit 0). Tunggu beberapa menit lalu coba Retry.")
+                        }
+                        throw IllegalStateException("Akses ditolak (HTTP \$code): repositori mungkin masih Private.")
+                    }
+                    if (code == 404) {
+                        throw IllegalStateException("Rilis atau \$primaryName belum ditemukan (HTTP 404).")
+                    }
+                    if ((code >= 500 || code == 408 || (code == 429 && conn.getHeaderField("X-RateLimit-Remaining") != "0")) && manifestAttempt < maxManifestAttempts) {
+                        lastNetworkError = IllegalStateException("HTTP \$code saat memeriksa GitHub Releases.")
+                        Thread.sleep(350L * manifestAttempt)
+                        manifestAttempt++
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        throw IllegalStateException("HTTP \$code saat memeriksa GitHub Releases.")
+                    }
+                    body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    lastNetworkError = null
+                    break
+                } finally {
+                    conn.disconnect()
                 }
-                throw IllegalStateException("Akses ditolak (HTTP \${conn.responseCode}): repositori mungkin masih Private.")
+            } catch (ioe: java.io.IOException) {
+                lastNetworkError = ioe
+                if (manifestAttempt >= maxManifestAttempts) throw ioe
+                Thread.sleep(350L * manifestAttempt)
+                manifestAttempt++
             }
-            if (conn.responseCode == 404) {
-                throw IllegalStateException("Rilis atau \$primaryName belum ditemukan (HTTP 404).")
-            }
-            if (conn.responseCode !in 200..299) {
-                throw IllegalStateException("HTTP \${conn.responseCode} saat memeriksa GitHub Releases.")
-            }
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } finally {
-            conn.disconnect()
         }
+        lastNetworkError?.let { throw it }
         val trimmed = body.trim()
         val releaseObj = if (trimmed.startsWith("[")) {
             val list = org.json.JSONArray(trimmed)
             var stableMatch: org.json.JSONObject? = null
             var prereleaseMatch: org.json.JSONObject? = null
             var skippedDrafts = 0
+            var arm64OnlyCount = 0
+            val arm64OnlyTags = mutableListOf<String>()
             val scannedTags = mutableListOf<String>()
             for (i in 0 until list.length()) {
                 val candidate = list.optJSONObject(i) ?: continue
@@ -2730,10 +2765,19 @@ class RuntimePackageManager(
                 }
                 val assets = candidate.optJSONArray("assets")
                 var hasManifest = false
+                var hasArm64OnlyAsset = false
+                var hasArmv7Asset = false
                 if (assets != null) {
                     for (j in 0 until assets.length()) {
                         val asset = assets.optJSONObject(j) ?: continue
                         val assetName = asset.optString("name")
+                        val lowerName = assetName.lowercase()
+                        if (lowerName == "manifest.json" || lowerName == "runtime-arm64.json" || lowerName.contains("arm64") || lowerName.contains("aarch64") || lowerName.startsWith("box64-")) {
+                            hasArm64OnlyAsset = true
+                        }
+                        if (lowerName.contains("armv7") || lowerName.contains("arm32") || lowerName.contains("wine32") || lowerName.contains("box86")) {
+                            hasArmv7Asset = true
+                        }
                         if (candidateNames.any { assetName.equals(it, ignoreCase = true) } &&
                             asset.optString("browser_download_url").isNotBlank()
                         ) {
@@ -2751,6 +2795,10 @@ class RuntimePackageManager(
                     }
                     continue
                 }
+                if (targetAbi.equals("armeabi-v7a", ignoreCase = true) && hasArm64OnlyAsset && !hasArmv7Asset) {
+                    arm64OnlyCount += 1
+                    if (arm64OnlyTags.size < 5) arm64OnlyTags.add(tag)
+                }
                 if (scannedTags.size < 5) {
                     val count = assets?.length() ?: 0
                     scannedTags.add("\$tag[\${count} asset]")
@@ -2758,8 +2806,15 @@ class RuntimePackageManager(
             }
             val matched = stableMatch ?: prereleaseMatch
             val summary = if (scannedTags.isNotEmpty()) " Rilis teratas: \${scannedTags.joinToString(", ")}." else ""
+            val arm64Hint = if (targetAbi.equals("armeabi-v7a", ignoreCase = true) && arm64OnlyCount > 0) {
+                " Ditemukan \$arm64OnlyCount rilis publik (\${arm64OnlyTags.joinToString(", ")}), tetapi semuanya hanya berisi artefak ARM64 (arm64-v8a) — aset ARMv7 (runtime-armv7.json / wine32 / box86) belum diterbitkan oleh CI."
+            } else ""
             matched ?: throw IllegalStateException(
-                "Tidak ada rilis GitHub (non-draft) yang menyertakan asset \${candidateNames.joinToString(" / ")} untuk ABI \$targetAbi (draft dilewati: \$skippedDrafts).\$summary"
+                if (arm64Hint.isNotEmpty()) {
+                    "Belum ada aset ARMv7 pada GitHub Releases.\$arm64Hint"
+                } else {
+                    "Tidak ada rilis GitHub (non-draft) yang menyertakan asset \${candidateNames.joinToString(" / ")} untuk ABI \$targetAbi (draft dilewati: \$skippedDrafts).\$summary"
+                }
             )
         } else {
             val json = org.json.JSONObject(trimmed)
@@ -2875,13 +2930,25 @@ class RuntimeHealthChecker(
     private val repository: BuiltInRuntimeRepository,
     private val integrityManager: RuntimeIntegrityManager,
 ) {
-    fun runChecks(requiredComponents: List<RuntimeComponentSpec>): HealthCheckReport {
+    fun runChecks(
+        requiredComponents: List<RuntimeComponentSpec>,
+        systemGraphicsAvailable: Boolean = true,
+    ): HealthCheckReport {
         val checked = mutableListOf<String>()
         val verified = mutableListOf<String>()
         val failures = mutableListOf<String>()
 
         for (comp in requiredComponents) {
             checked.add(comp.id)
+            val isSystemBackend = comp.id == "mesa-fallback" || comp.id == "mesa-fallback-armv7"
+            if (isSystemBackend && comp.releaseArtifactUrl.isNullOrBlank()) {
+                if (systemGraphicsAvailable) {
+                    verified.add(comp.id)
+                } else {
+                    failures.add("Driver grafis sistem '\${comp.name}' (Vulkan / OpenGL ES) tidak tersedia atau tidak kompatibel.")
+                }
+                continue
+            }
             val dir = repository.componentDir(comp.id)
             if (!dir.exists() || !dir.isDirectory) {
                 failures.add("Komponen inti '\${comp.name}' tidak ditemukan di filesDir.")
@@ -3273,7 +3340,10 @@ class RuntimeBootstrapper(
                 logs = logsCopy,
             )
         } else {
-            val health = healthChecker.runChecks(required)
+            val health = healthChecker.runChecks(
+                requiredComponents = required,
+                systemGraphicsAvailable = gfx != GraphicsBackendChoice.UNAVAILABLE,
+            )
             val persistedCoversRequired = required.all { persisted.verifiedComponentIds.contains(it.id) }
             if (health.healthy && persistedCoversRequired) {
                 BootstrapSnapshot(
@@ -3853,13 +3923,16 @@ class RuntimeBootstrapper(
                 "Manifest valid (HTTP 200): \${catalog.components.joinToString { "\${it.id}@\${it.version ?: "?"}" }}"
             )
         }
-        val required = catalog.components.filter { it.required }
+        val required = catalog.components.filter { comp ->
+            val isSystemBackend = comp.id == "mesa-fallback" || comp.id == "mesa-fallback-armv7"
+            comp.required && !(isSystemBackend && comp.releaseArtifactUrl.isNullOrBlank())
+        }
         val totalRequired = required.size
         val expectedTotalBytes = required.sumOf { (it.fileSizeBytes ?: 0L).coerceAtLeast(0L) }
         if (required.isEmpty()) {
             val fetchDetail = manifestFetchError?.let { " Detail manifest: \$it" } ?: ""
             val missingMsg = if (activeAbi == "armeabi-v7a") {
-                "RUNTIME_NOT_INSTALLED: Runtime ARMv7 32-bit (wine-arm32, box86-dynarec, ELF32 EM_ARM=40) belum tersedia di \$activeManifestName. Box64 & Wine ARM64 diblokir.\$fetchDetail"
+                "RUNTIME_NOT_INSTALLED: Runtime ARMv7 32-bit (wine-arm32 wajib, box86-dynarec opsional, ELF32 EM_ARM=40) belum tersedia di \$activeManifestName. Box64 & Wine ARM64 diblokir.\$fetchDetail"
             } else {
                 "RUNTIME_NOT_INSTALLED: Daftar komponen runtime wajib kosong atau belum tersedia di \$activeManifestName.\$fetchDetail"
             }
@@ -4083,7 +4156,10 @@ class RuntimeBootstrapper(
             detectedAbis = decision.detectedAbis,
             alternatives = decision.alternatives,
         )
-        val health = healthChecker.runChecks(required)
+        val health = healthChecker.runChecks(
+            requiredComponents = required,
+            systemGraphicsAvailable = decision.selectedGraphics != GraphicsBackendChoice.UNAVAILABLE,
+        )
         val usedBytes = packageManager.installedStorageBytes()
 
         return if (health.healthy) {

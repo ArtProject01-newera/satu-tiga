@@ -282,9 +282,36 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
       );
       setManifestStatus(result);
       if (result.ok && result.manifest) {
+        const fetchedManifest = result.manifest;
+        setDynamicManifest((prev) => {
+          const updatedComponents = prev.components.map((existing) => {
+            const match = fetchedManifest.components.find(
+              (rc) =>
+                rc.id === existing.id || getComponentAliases(existing.id).includes(rc.id)
+            );
+            if (!match) return existing;
+            return {
+              ...existing,
+              version: match.version || existing.version,
+              downloadUrl: match.downloadUrl || existing.downloadUrl,
+              fileSizeBytes: match.fileSizeBytes > 0 ? match.fileSizeBytes : existing.fileSizeBytes,
+              sha256: match.sha256 || existing.sha256,
+              availability: existing.availability,
+              availabilityLabel: fetchedManifest.prerelease
+                ? 'Rilis Prerelease Siap Unduh'
+                : 'Rilis GitHub Siap Unduh',
+            };
+          });
+          return {
+            ...prev,
+            manifestVersion: fetchedManifest.releaseTag || prev.manifestVersion,
+            publishedAt: fetchedManifest.publishedAt || prev.publishedAt,
+            components: updatedComponents,
+          };
+        });
         appendLog(
           'INFO',
-          `Manifest valid (${result.manifest.releaseTag ?? 'direct'}): ${result.manifest.components.length} komponen`
+          `Manifest valid (${fetchedManifest.releaseTag ?? 'direct'}${fetchedManifest.prerelease ? ' prerelease' : ''}): ${fetchedManifest.components.length} komponen`
         );
       } else {
         appendLog('ERROR', `Manifest gagal (${result.errorCode ?? 'ERROR'}): ${result.errorMessage ?? 'Tidak tersedia'}`);
@@ -465,7 +492,11 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
     void runHostPreflight().then((report) => {
       if (cancelled) return;
       setPreflight(report);
-      setSelfTestSuite((prev) => prev ?? runBrowserComponentTests(report, gpu, persisted.componentsInstalled));
+      setSelfTestSuite(
+        (prev) =>
+          prev ??
+          runBrowserComponentTests(report, gpu, persisted.componentsInstalled, activeRuntimeArch.activeAbi)
+      );
     });
 
     const handleRuntimeEvent = (event: Event) => {
@@ -531,10 +562,30 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
       return;
     }
 
+    if (componentId === 'mesa-fallback' || componentId === 'mesa-fallback-armv7') {
+      const backendLabel = autoGpu.selectedBackend || 'System Vulkan / OpenGL ES';
+      const remoteMesa = manifestStatus?.manifest?.components.find(
+        (c) => c.id === componentId || c.id === 'mesa-turnip-armv7'
+      );
+      if (!remoteMesa?.downloadUrl) {
+        const msg = `Backend grafis sistem (${backendLabel}) dikelola langsung oleh OS Android. Tidak diperlukan unduhan arsip terpisah selama GPU kompatibel.`;
+        setComponentActionError(null);
+        setStatusMessage(msg);
+        appendLog('INFO', msg);
+        return;
+      }
+    }
+
     appendLog('INFO', `Memeriksa ketersediaan artefak resmi untuk ${label} (${componentId})...`);
-    const hasRealUrl = Boolean(comp?.releaseArtifactUrl && /^https:\/\//i.test(comp.releaseArtifactUrl));
-    const hasRealSha = Boolean(comp?.verifiedSha256 && /^[0-9a-f]{64}$/i.test(comp.verifiedSha256) && !/^(.)\1{63}$/.test(comp.verifiedSha256));
-    const hasRealSize = Boolean(comp?.fileSizeBytes && comp.fileSizeBytes > 0);
+    const remoteMatch = manifestStatus?.manifest?.components.find(
+      (c) => c.id === componentId || getComponentAliases(componentId).includes(c.id)
+    );
+    const effectiveUrl = remoteMatch?.downloadUrl || comp?.releaseArtifactUrl || '';
+    const effectiveSha = remoteMatch?.sha256 || comp?.verifiedSha256 || '';
+    const effectiveSize = remoteMatch?.fileSizeBytes || comp?.fileSizeBytes || 0;
+    const hasRealUrl = Boolean(effectiveUrl && /^https:\/\//i.test(effectiveUrl));
+    const hasRealSha = Boolean(effectiveSha && /^[0-9a-f]{64}$/i.test(effectiveSha) && !/^(.)\1{63}$/.test(effectiveSha));
+    const hasRealSize = Boolean(effectiveSize && effectiveSize > 0);
     if (!hasRealUrl || !hasRealSha || !hasRealSize) {
       const reasons: string[] = [];
       if (!hasRealUrl) reasons.push('URL HTTPS resmi belum dirilis');
@@ -559,7 +610,7 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
       return;
     }
 
-    const previewMsg = `${label} memiliki metadata resmi (${formatBytes(comp!.fileSizeBytes!)}), namun eksekusi & ekstraksi binary ${activeRuntimeArch.activeAbi} hanya tersedia pada APK Android 10+ native.`;
+    const previewMsg = `${label} memiliki metadata resmi (${formatBytes(effectiveSize)}), namun eksekusi & ekstraksi binary ${activeRuntimeArch.activeAbi} hanya tersedia pada APK Android 10+ native.`;
     setComponentActionError(previewMsg);
     setStatusMessage(previewMsg);
     appendLog('WARN', previewMsg);
@@ -828,10 +879,7 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
     }
     if (isArmv7Mode) {
       for (const comp of activeEngineComponents) {
-        if (
-          (comp.id === 'wine-arm32' || comp.id === 'box86-dynarec' || comp.id === 'mesa-fallback-armv7') &&
-          !verifiedSet.has(comp.id)
-        ) {
+        if (comp.id === 'wine-arm32' && !verifiedSet.has(comp.id)) {
           ids.add(comp.id);
         }
       }

@@ -61,6 +61,7 @@ import {
   saveFirstLaunchMemory,
   type FirstLaunchMemory,
   type FirstLaunchStatus,
+  type SetupComponentRow,
   type SetupErrorInfo,
   type SetupStageItem,
   type SevenStepItem,
@@ -554,7 +555,10 @@ export function InitialSetupScreen({
           )
         );
         setFailedIds(brokenIds);
-        const categorized = categorizeSetupError(snap.message || 'Komponen runtime belum lengkap.');
+        const categorized = categorizeSetupError(
+          snap.message || 'Komponen runtime belum lengkap.',
+          activeAbiRef.current
+        );
         setErrorInfo(categorized);
         commitMemory({
           status: mapped,
@@ -717,7 +721,7 @@ export function InitialSetupScreen({
     );
     const mesa = res.manifest.components.find((c) =>
       isArmv7
-        ? c.id === 'mesa-fallback-armv7'
+        ? c.id === 'mesa-fallback-armv7' || c.id === 'mesa-turnip-armv7'
         : c.id === 'mesa-turnip-adreno' || c.id === 'mesa-turnip'
     );
     const dxvk = isArmv7 ? undefined : res.manifest.components.find((c) => c.id === 'dxvk-vulkan');
@@ -2087,7 +2091,29 @@ export function InitialSetupScreen({
                         </p>
                       </div>
                       <span className="text-[11px] font-mono text-sky-200/80 tabular-nums">
-                        {componentRows.filter((c) => c.installStatus === 'Terpasang').length}/{componentRows.length} terpasang
+                        {(() => {
+                          const isSystemRow = (c: SetupComponentRow) =>
+                            c.id === 'graphics-backend' ||
+                            c.id === 'mesa-fallback-armv7' ||
+                            c.id === 'mesa-fallback';
+                          const coreRows = componentRows.filter((c) => c.required && !isSystemRow(c));
+                          const sysRows = componentRows.filter((c) => isSystemRow(c));
+                          const optRows = componentRows.filter((c) => !c.required && !isSystemRow(c));
+                          const parts: string[] = [
+                            `Inti: ${coreRows.filter((c) => c.installStatus === 'Terpasang').length}/${coreRows.length}`,
+                          ];
+                          if (sysRows.length > 0) {
+                            parts.push(
+                              `Sistem: ${sysRows.filter((c) => c.installStatus === 'Terpasang').length}/${sysRows.length}`
+                            );
+                          }
+                          if (optRows.length > 0) {
+                            parts.push(
+                              `Opsional: ${optRows.filter((c) => c.installStatus === 'Terpasang').length}/${optRows.length}`
+                            );
+                          }
+                          return parts.join(' · ');
+                        })()}
                         {manifestVerifiedIds.length > 0 ? ` · ${manifestVerifiedIds.length} SHA-256 ok` : ''}
                       </span>
                     </div>
@@ -2108,6 +2134,9 @@ export function InitialSetupScreen({
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
                               {comp.id !== 'graphics-backend' &&
+                                comp.id !== 'mesa-fallback-armv7' &&
+                                comp.id !== 'mesa-fallback' &&
+                                comp.downloadStatus !== 'Host Driver' &&
                                 (comp.installStatus === 'Gagal' ||
                                   failedIds.includes(comp.id) ||
                                   snapshot?.missingRequired?.includes(comp.id)) &&

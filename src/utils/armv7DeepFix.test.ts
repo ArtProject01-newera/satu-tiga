@@ -17,10 +17,15 @@ import {
 } from './dynamicRuntimeManifest';
 import { fetchGitHubReleaseManifest } from './githubReleaseManifest';
 import {
+  buildSetupComponentRows,
   evaluateArchitectureBreakdown,
   getSetupStagesForAbi,
   resolveAutomaticRuntimeProfile,
 } from './firstLaunchSetup';
+import {
+  buildManagedRuntimeComponents,
+  resolveSmartSetupAction,
+} from './smartSetupAction';
 import { probeWindowsRuntimeAvailability } from './windowsInstaller';
 
 function makeElfHeader(elfClass: 1 | 2, machine: number): Uint8Array {
@@ -622,4 +627,218 @@ test('12. Release discovery prefers stable Published Release over newer prerelea
   assert.match(wf, /Gate check before GitHub Release upload/);
   assert.match(wf, /runtime-armv7-release-report/);
   assert.match(wf, /draft: false/);
+});
+
+test('ARMv7 setup rows treat compatible host graphics driver as Terpasang Host Driver and UNAVAILABLE as Gagal', () => {
+  const rowsOk = buildSetupComponentRows({
+    verifiedIds: [],
+    failedIds: ['mesa-fallback-armv7'],
+    selectedGraphicsLabel: 'OpenGL ES 3.0+ (System Host Driver)',
+    dxvkSupported: false,
+    targetAbi: 'armeabi-v7a',
+  });
+  const wineRow = rowsOk.find((r) => r.id === 'wine-arm32');
+  const box86Row = rowsOk.find((r) => r.id === 'box86-dynarec');
+  const mesaRow = rowsOk.find((r) => r.id === 'mesa-fallback-armv7');
+  const gfxRow = rowsOk.find((r) => r.id === 'graphics-backend');
+
+  assert.equal(wineRow?.required, true);
+  assert.equal(box86Row?.required, false);
+  assert.equal(mesaRow?.required, false);
+  assert.equal(mesaRow?.downloadStatus, 'Host Driver');
+  assert.equal(mesaRow?.verifyStatus, 'Terverifikasi');
+  assert.equal(mesaRow?.installStatus, 'Terpasang');
+  assert.equal(gfxRow?.installStatus, 'Terpasang');
+
+  const rowsFail = buildSetupComponentRows({
+    verifiedIds: [],
+    failedIds: [],
+    selectedGraphicsLabel: 'UNAVAILABLE',
+    dxvkSupported: false,
+    targetAbi: 'armeabi-v7a',
+  });
+  assert.equal(rowsFail.find((r) => r.id === 'mesa-fallback-armv7')?.installStatus, 'Gagal');
+  assert.equal(rowsFail.find((r) => r.id === 'graphics-backend')?.installStatus, 'Gagal');
+});
+
+test('isManifestInstallReady skips host system backend mesa-fallback-armv7 when wine-arm32 is valid', () => {
+  const validArmv7Manifest: DynamicRuntimeManifest = {
+    schemaVersion: 2,
+    runtimeName: 'NEXORA ARMv7',
+    architecture: 'armeabi-v7a',
+    bitness: 32,
+    manifestVersion: '2.0.0',
+    manifestFile: 'runtime-armv7.json',
+    minSdk: 29,
+    publishedAt: '2026-12-28T00:00:00Z',
+    repository: 'ArtProject01-newera/satu-tiga',
+    compatibilityRequirements: {
+      minAndroidApi: 29,
+      requiredAbi: 'armeabi-v7a',
+      processBitness: '32-bit',
+      elfClass: 'ELF32',
+      elfMachine: 'EM_ARM',
+      elfMachineId: 40,
+      pageAlignmentBytes: 4096,
+      requiresBox64: false,
+      notes: 'Khusus ARMv7 32-bit',
+    },
+    components: [
+      {
+        id: 'wine-arm32',
+        name: 'Wine 32-bit',
+        category: 'Wine Engine',
+        role: 'wine_layer',
+        architecture: 'armeabi-v7a',
+        windowsTargetArch: 'x86',
+        version: '9.22',
+        downloadUrl: 'https://github.com/ArtProject01-newera/satu-tiga/releases/download/runtime-armv7-v1.0.0/wine32.tar.xz',
+        fileSizeBytes: 123456,
+        sha256: '0123456789abcdef'.repeat(4),
+        dependencies: ['mesa-fallback-armv7'],
+        license: 'LGPL-2.1',
+        upstreamProject: 'WineHQ',
+        upstreamRepoUrl: 'https://gitlab.winehq.org/wine/wine',
+        required: true,
+        bundledInBuild: false,
+        availability: 'validation_required',
+        availabilityLabel: 'Siap Unduh',
+        compatibilityRequirements: {
+          abi: 'armeabi-v7a',
+          elfClass: 'ELF32',
+          elfMachineId: 40,
+          minAndroidApi: 29,
+        },
+        summary: 'Wine 32-bit ARMv7',
+        complianceNote: 'LGPL-2.1',
+      },
+      {
+        id: 'mesa-fallback-armv7',
+        name: 'System Vulkan / OpenGL ES',
+        category: 'Mesa OpenGL ES',
+        role: 'graphics_mesa_fallback',
+        architecture: 'armeabi-v7a',
+        windowsTargetArch: 'all_d3d',
+        version: null,
+        downloadUrl: null,
+        fileSizeBytes: null,
+        sha256: null,
+        dependencies: [],
+        license: 'MIT',
+        upstreamProject: 'Mesa 3D',
+        upstreamRepoUrl: 'https://gitlab.freedesktop.org/mesa/mesa',
+        required: true,
+        bundledInBuild: false,
+        availability: 'source_configured_not_bundled',
+        availabilityLabel: 'Driver Sistem',
+        compatibilityRequirements: {
+          abi: 'armeabi-v7a',
+          elfClass: 'ELF32',
+          elfMachineId: 40,
+          minAndroidApi: 29,
+        },
+        summary: 'Backend grafis sistem Android',
+        complianceNote: 'MIT',
+      },
+    ],
+  };
+
+  assert.equal(isManifestInstallReady(validArmv7Manifest), true);
+  const missingWine = {
+    ...validArmv7Manifest,
+    components: validArmv7Manifest.components.map((c) =>
+      c.id === 'wine-arm32' ? { ...c, downloadUrl: null, sha256: null, fileSizeBytes: null } : c
+    ),
+  };
+  assert.equal(isManifestInstallReady(missingWine), false);
+});
+
+test('fetchGitHubReleaseManifest retries transient HTTP 503, skips prereleases when disabled, and flags ARM64-only releases', async () => {
+  const listUrl = 'https://api.github.com/repos/ArtProject01-newera/satu-tiga/releases?per_page=100';
+  let attempts = 0;
+  const mockFetch = (async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      return new Response('Service Unavailable', { status: 503 });
+    }
+    return new Response(
+      JSON.stringify([
+        {
+          tag_name: 'v1.0.0-runtime',
+          draft: false,
+          prerelease: true,
+          assets: [
+            { name: 'manifest.json', browser_download_url: 'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v1.0.0-runtime/manifest.json' },
+            { name: 'wine-wine-9.22-android-arm64-bionic.tar.xz', browser_download_url: 'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v1.0.0-runtime/wine-wine-9.22-android-arm64-bionic.tar.xz' },
+            { name: 'box64-v0.4.4-android-arm64-bionic.tar.xz', browser_download_url: 'https://github.com/ArtProject01-newera/satu-tiga/releases/download/v1.0.0-runtime/box64-v0.4.4-android-arm64-bionic.tar.xz' },
+          ],
+        },
+      ]),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const res = await fetchGitHubReleaseManifest(listUrl, mockFetch, 'armeabi-v7a', {
+    maxRetries: 2,
+    retryDelayMs: 0,
+  });
+  assert.equal(attempts, 2);
+  assert.equal(res.ok, false);
+  assert.equal(res.errorCode, 'NOT_FOUND');
+  assert.match(res.errorMessage ?? '', /ARM64/i);
+  assert.match(res.errorMessage ?? '', /v1\.0\.0-runtime/);
+
+  const noPreRes = await fetchGitHubReleaseManifest(listUrl, mockFetch, 'armeabi-v7a', {
+    includePrereleases: false,
+    maxRetries: 0,
+    retryDelayMs: 0,
+  });
+  assert.equal(noPreRes.ok, false);
+  assert.ok((noPreRes.diagnostics ?? []).some((d) => d.includes('prerelease dilewati: 1')));
+});
+
+test('ARMv7 smartSetupAction and Kotlin engine accept host graphics driver without requiring separate tarball', () => {
+  const action = resolveSmartSetupAction({
+    bridgeAvailable: true,
+    targetAbi: 'armeabi-v7a',
+    box64Status: 'NOT_APPLICABLE' as never,
+    nativeSnapshot: {
+      state: 'READY',
+      canOpenRuntime: true,
+      selectedGraphics: 'OPENGLES_FALLBACK',
+      verifiedComponentIds: ['wine-arm32'],
+      failedComponentIds: [],
+      componentStates: {
+        'wine-arm32': { status: 'INSTALLED', validationStatus: 'VALIDATED' },
+        'mesa-fallback-armv7': { status: 'SYSTEM', validationStatus: 'SYSTEM' },
+      },
+    } as never,
+  });
+  assert.equal(action.state, 'READY_MANAGED');
+
+  const managed = buildManagedRuntimeComponents({
+    targetAbi: 'armeabi-v7a',
+    box64Status: 'NOT_APPLICABLE' as never,
+    box64Version: null,
+    nativeSnapshot: {
+      state: 'NOT_INSTALLED',
+      selectedGraphics: 'OPENGLES_FALLBACK',
+      verifiedComponentIds: [],
+      failedComponentIds: [],
+      componentStates: {
+        'mesa-fallback-armv7': { status: 'SYSTEM', validationStatus: 'SYSTEM' },
+      },
+    } as never,
+  });
+  const mesaManaged = managed.find((c) => c.id === 'mesa-fallback-armv7');
+  assert.equal(mesaManaged?.canDownloadIndividually, false);
+  assert.equal(mesaManaged?.installStatus, 'INSTALLED');
+  assert.equal(mesaManaged?.validationStatus, 'VALIDATED');
+
+  const kt = fs.readFileSync(path.resolve('src/data/androidProject/stage14BuiltInWindowsEngine.ts'), 'utf8');
+  assert.match(kt, /id = "box86-dynarec"[\s\S]{0,420}required = false/);
+  assert.match(kt, /id = "mesa-fallback-armv7"[\s\S]{0,420}required = false/);
+  assert.match(kt, /SYSTEM_HOST_DRIVER/);
+  assert.match(kt, /systemGraphicsAvailable: Boolean = true/);
+  assert.match(kt, /hasArm64OnlyAsset && !hasArmv7Asset/);
 });

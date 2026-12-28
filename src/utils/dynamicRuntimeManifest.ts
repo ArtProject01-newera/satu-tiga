@@ -441,10 +441,10 @@ const ARMV7_EMBEDDED_MANIFEST: DynamicRuntimeManifest = {
       license: 'MIT',
       upstreamProject: 'Mesa 3D / Android Vulkan-GLES',
       upstreamRepoUrl: 'https://gitlab.freedesktop.org/mesa/mesa',
-      required: true,
+      required: false,
       bundledInBuild: false,
       availability: 'source_configured_not_bundled',
-      availabilityLabel: 'Fallback Otomatis ARMv7',
+      availabilityLabel: 'Driver Sistem / Fallback Otomatis',
       compatibilityRequirements: {
         abi: 'armeabi-v7a',
         elfClass: 'ELF32',
@@ -452,7 +452,7 @@ const ARMV7_EMBEDDED_MANIFEST: DynamicRuntimeManifest = {
         minAndroidApi: 29,
       },
       summary:
-        'Backend grafis otomatis 32-bit memakai Vulkan sistem Android atau fallback OpenGL ES 3.0+ sesuai kemampuan GPU perangkat ARMv7.',
+        'Backend grafis otomatis 32-bit memakai Vulkan sistem Android atau fallback OpenGL ES 3.0+ perangkat ARMv7 (tidak memerlukan unduhan arsip terpisah bila Host Driver kompatibel).',
       complianceNote: 'MIT License untuk komponen Mesa bila dibundel.',
     },
   ],
@@ -951,7 +951,9 @@ export function isManifestInstallReady(manifest: DynamicRuntimeManifest | null |
   if (!manifest || !Array.isArray(manifest.components) || manifest.components.length === 0) {
     return false;
   }
-  const required = manifest.components.filter((c) => c.required && !c.onlyWhenNeeded);
+  const required = manifest.components.filter(
+    (c) => c.required && !c.onlyWhenNeeded && !SYSTEM_BACKEND_COMPONENT_IDS.has(c.id)
+  );
   if (required.length === 0) return false;
   return required.every(isManifestComponentInstallReady);
 }
