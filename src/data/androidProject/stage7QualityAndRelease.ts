@@ -324,8 +324,16 @@ if [ -n "$READELF_BIN" ]; then
       echo "ELF OK: $(basename "$so") ($SO_BYTES bytes) -> ELF32 ARM"
     fi
     DYN=$("$READELF_BIN" -d "$so")
+    if grep -qE "TEXTREL" <<< "$DYN"; then
+      echo "ERROR: Library $(basename "$so") memiliki DT_TEXTREL/DF_TEXTREL (non-PIC) — ditolak Android!" >&2
+      exit 1
+    fi
     if grep -qE "libc\\.so\\.6|ld-linux" <<< "$DYN"; then
       echo "ERROR: Library $(basename "$so") menautkan glibc (libc.so.6/ld-linux) yang tidak kompatibel dengan Android Bionic!" >&2
+      exit 1
+    fi
+    if [ "$(basename "$so")" = "libppsspp_jni.so" ] && grep -q "libc++_shared.so" <<< "$DYN"; then
+      echo "ERROR: libppsspp_jni.so menautkan libc++_shared.so (harus menggunakan ANDROID_STL=c++_static)!" >&2
       exit 1
     fi
     if [ "$EXPECTED_ABI" = "armeabi-v7a" ] && grep -q "/system/lib64" <<< "$DYN"; then

@@ -87,11 +87,11 @@ jobs:
           echo "layout=$LAYOUT" >> "$GITHUB_OUTPUT"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Install native build dependencies (ninja-build, pkg-config)
+      - name: Install native build dependencies (ninja-build, pkg-config, yasm, nasm, make)
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ninja-build pkg-config
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config yasm nasm make
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -183,41 +183,141 @@ jobs:
                   print(f"PASS: {src} jsonEscape() ({len(expected)}/{len(expected)} cases including quotes, backslash, newline, tab, control chars, UTF-8)")
           PY
 
-      - name: Cache official PPSSPP source & submodules
+      - name: Cache official PPSSPP source & submodules (v2 clean source only)
         uses: actions/cache@v4
         with:
           path: /tmp/nexora-ppsspp-src
-          key: ppsspp-src-${{ inputs.ppsspp_ref || 'v1.18.1' }}
+          key: ppsspp-src-v2-${{ inputs.ppsspp_ref || 'v1.18.1' }}-submodules
 
-      - name: Build official PPSSPP native libraries (arm64-v8a & armeabi-v7a)
+      - name: Cache FFmpeg PIC static archives — ARM64 (arm64-v8a)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/nexora-ppsspp-ffmpeg-cache/arm64-v8a
+          key: ppsspp-ffmpeg-pic-v2-${{ inputs.ppsspp_ref || 'v1.18.1' }}-ndk27.2.12479018-api29-arm64-v8a-${{ hashFiles('scripts/build_ppsspp_android.sh', 'src/data/androidProject/stage23PlaystationHub.ts') }}
+
+      - name: Cache FFmpeg PIC static archives — ARMv7 (armeabi-v7a)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/nexora-ppsspp-ffmpeg-cache/armeabi-v7a
+          key: ppsspp-ffmpeg-pic-v2-${{ inputs.ppsspp_ref || 'v1.18.1' }}-ndk27.2.12479018-api29-armeabi-v7a-${{ hashFiles('scripts/build_ppsspp_android.sh', 'src/data/androidProject/stage23PlaystationHub.ts') }}
+
+      - name: Checkout & verify pinned PPSSPP source and submodules
+        id: prepare_ppsspp
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          PPSSPP_WORK_DIR: /tmp/nexora-ppsspp-src
+          PPSSPP_BUILD_ROOT: /tmp/nexora-ppsspp-build
+          FFMPEG_CACHE_DIR: /tmp/nexora-ppsspp-ffmpeg-cache
+          PPSSPP_REPORT_DIR: ${{ github.workspace }}/psp-artifacts/reports
+          PPSSPP_BUILD_MODE: prepare
+        run: |
+          set -euo pipefail
+          PPSSPP_REF="${{ inputs.ppsspp_ref || 'v1.18.1' }}"
+          chmod +x "$PROJECT_DIR/scripts/build_ppsspp_android.sh"
+          bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "$PPSSPP_REF" "all" 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-prepare.log"
+
+      - name: Build FFmpeg PIC static libraries — ARM64 (arm64-v8a)
+        id: build_ffmpeg_arm64
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          PPSSPP_WORK_DIR: /tmp/nexora-ppsspp-src
+          PPSSPP_BUILD_ROOT: /tmp/nexora-ppsspp-build
+          FFMPEG_CACHE_DIR: /tmp/nexora-ppsspp-ffmpeg-cache
+          PPSSPP_REPORT_DIR: ${{ github.workspace }}/psp-artifacts/reports
+          PPSSPP_BUILD_MODE: ffmpeg
+          REQUIRE_ARM64: "1"
+        run: |
+          set -euo pipefail
+          PPSSPP_REF="${{ inputs.ppsspp_ref || 'v1.18.1' }}"
+          bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "$PPSSPP_REF" "arm64-v8a" 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/ffmpeg-pic-arm64.log"
+
+      - name: Build FFmpeg PIC static libraries — ARMv7 (armeabi-v7a)
+        id: build_ffmpeg_armv7
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          PPSSPP_WORK_DIR: /tmp/nexora-ppsspp-src
+          PPSSPP_BUILD_ROOT: /tmp/nexora-ppsspp-build
+          FFMPEG_CACHE_DIR: /tmp/nexora-ppsspp-ffmpeg-cache
+          PPSSPP_REPORT_DIR: ${{ github.workspace }}/psp-artifacts/reports
+          PPSSPP_BUILD_MODE: ffmpeg
+          REQUIRE_ARMV7: "1"
+        run: |
+          set -euo pipefail
+          PPSSPP_REF="${{ inputs.ppsspp_ref || 'v1.18.1' }}"
+          bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "$PPSSPP_REF" "armeabi-v7a" 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/ffmpeg-pic-armv7.log"
+
+      - name: Build PPSSPP Native Core — ARM64 (arm64-v8a)
+        id: build_ppsspp_arm64
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          PPSSPP_WORK_DIR: /tmp/nexora-ppsspp-src
+          PPSSPP_BUILD_ROOT: /tmp/nexora-ppsspp-build
+          FFMPEG_CACHE_DIR: /tmp/nexora-ppsspp-ffmpeg-cache
+          PPSSPP_REPORT_DIR: ${{ github.workspace }}/psp-artifacts/reports
+          PPSSPP_BUILD_MODE: ppsspp
+          REQUIRE_ARM64: "1"
+        run: |
+          set -euo pipefail
+          PPSSPP_REF="${{ inputs.ppsspp_ref || 'v1.18.1' }}"
+          bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "$PPSSPP_REF" "arm64-v8a" 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-cmake-build-arm64.log"
+
+      - name: Build PPSSPP Native Core — ARMv7 (armeabi-v7a)
+        id: build_ppsspp_armv7
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          PPSSPP_WORK_DIR: /tmp/nexora-ppsspp-src
+          PPSSPP_BUILD_ROOT: /tmp/nexora-ppsspp-build
+          FFMPEG_CACHE_DIR: /tmp/nexora-ppsspp-ffmpeg-cache
+          PPSSPP_REPORT_DIR: ${{ github.workspace }}/psp-artifacts/reports
+          PPSSPP_BUILD_MODE: ppsspp
+          REQUIRE_ARMV7: "1"
+        run: |
+          set -euo pipefail
+          PPSSPP_REF="${{ inputs.ppsspp_ref || 'v1.18.1' }}"
+          bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "$PPSSPP_REF" "armeabi-v7a" 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-cmake-build-armv7.log"
+
+      - name: Validate dual-ABI PPSSPP JNI libraries, stage assets & emit manifest
         id: build_ppsspp
         shell: bash
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
           PPSSPP_WORK_DIR: /tmp/nexora-ppsspp-src
+          PPSSPP_BUILD_ROOT: /tmp/nexora-ppsspp-build
+          FFMPEG_CACHE_DIR: /tmp/nexora-ppsspp-ffmpeg-cache
           PPSSPP_REPORT_DIR: ${{ github.workspace }}/psp-artifacts/reports
+          PPSSPP_BUILD_MODE: verify
           REQUIRE_ARM64: "1"
+          REQUIRE_ARMV7: "1"
         run: |
           set -euo pipefail
           PPSSPP_REF="${{ inputs.ppsspp_ref || 'v1.18.1' }}"
-          bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "$PPSSPP_REF" 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-cmake-build.log"
+          bash "$PROJECT_DIR/scripts/build_ppsspp_android.sh" "$PROJECT_DIR" "$PPSSPP_REF" "all" 2>&1 | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-verify.log"
           MANIFEST="$GITHUB_WORKSPACE/psp-artifacts/reports/ppsspp-build-manifest.json"
           test -s "$MANIFEST"
           ARM64_STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("arm64Status","UNSUPPORTED"))' "$MANIFEST")"
           ARMV7_STATUS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("armv7Status","UNSUPPORTED"))' "$MANIFEST")"
+          PPSSPP_COMMIT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("commit","unknown"))' "$MANIFEST")"
+          FFMPEG_COMMIT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ffmpegCommit","unknown"))' "$MANIFEST")"
+          FFMPEG_ARM64_ASM="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ffmpegArm64AsmMode","unknown"))' "$MANIFEST")"
+          FFMPEG_ARMV7_ASM="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ffmpegArmv7AsmMode","unknown"))' "$MANIFEST")"
           echo "arm64_status=$ARM64_STATUS" >> "$GITHUB_OUTPUT"
           echo "armv7_status=$ARMV7_STATUS" >> "$GITHUB_OUTPUT"
+          echo "ppsspp_commit=$PPSSPP_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg_commit=$FFMPEG_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg_arm64_asm=$FFMPEG_ARM64_ASM" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg_armv7_asm=$FFMPEG_ARMV7_ASM" >> "$GITHUB_OUTPUT"
           echo "PPSSPP ABI Build Status: arm64-v8a=$ARM64_STATUS armeabi-v7a=$ARMV7_STATUS"
-          if [ "$ARM64_STATUS" = "BUILT" ]; then
-            test -s "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
-          fi
-          if [ "$ARMV7_STATUS" = "BUILT" ]; then
-            test -s "$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
-          fi
-          if [ "$ARM64_STATUS" != "BUILT" ] && [ "$ARMV7_STATUS" != "BUILT" ]; then
-            echo "ERROR: Neither arm64-v8a nor armeabi-v7a libppsspp_jni.so was built!" >&2
+          if [ "$ARM64_STATUS" != "BUILT" ] || [ "$ARMV7_STATUS" != "BUILT" ]; then
+            echo "ERROR: Kedua ABI libppsspp_jni.so (arm64-v8a & armeabi-v7a) wajib BUILT sebelum APK dibuat!" >&2
             exit 1
           fi
+          test -s "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
+          test -s "$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
           for REQ_ASSET in LICENSE.TXT ppge_atlas.zim ui_atlas.zim compat.ini nexora_ppsspp_manifest.json; do
             test -s "$PROJECT_DIR/app/src/main/assets/ppsspp/$REQ_ASSET"
           done
@@ -345,7 +445,8 @@ jobs:
             fi
             bash scripts/verify_apk_arm64.sh "$DEBUG_ARM64" false "arm64-v8a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-arm64.txt"
           else
-            echo "INFO: arm64-v8a PPSSPP marked UNSUPPORTED; skipping ARM64 APK packaging."
+            echo "ERROR: arm64-v8a PPSSPP belum BUILT; build Debug APK dihentikan!" >&2
+            exit 1
           fi
           if [ "$ARMV7_STATUS" = "BUILT" ]; then
             test -s "$DEBUG_ARM32"
@@ -361,7 +462,8 @@ jobs:
             fi
             bash scripts/verify_apk_arm64.sh "$DEBUG_ARM32" false "armeabi-v7a" true | tee "$GITHUB_WORKSPACE/psp-artifacts/reports/abi-debug-armv7.txt"
           else
-            echo "INFO: armeabi-v7a PPSSPP marked UNSUPPORTED; skipping ARMv7 APK packaging."
+            echo "ERROR: armeabi-v7a PPSSPP belum BUILT; build Debug APK dihentikan!" >&2
+            exit 1
           fi
 
       - name: Decode Release Keystore from GitHub Secrets (if configured)
@@ -455,6 +557,13 @@ jobs:
             echo "Pinned ref: ${{ inputs.ppsspp_ref || 'v1.18.1' }}"
             echo "License: GPL-2.0-or-later"
             echo "JSON escaping tests: ${{ steps.json_escape_tests.outcome }}"
+            echo "PPSSPP source prepare outcome: ${{ steps.prepare_ppsspp.outcome }}"
+            echo "PPSSPP resolved commit: ${{ steps.build_ppsspp.outputs.ppsspp_commit || 'unknown' }}"
+            echo "FFmpeg submodule commit: ${{ steps.build_ppsspp.outputs.ffmpeg_commit || 'unknown' }}"
+            echo "FFmpeg PIC ARM64 outcome: ${{ steps.build_ffmpeg_arm64.outcome }} (asm_mode=${{ steps.build_ppsspp.outputs.ffmpeg_arm64_asm || 'unknown' }})"
+            echo "FFmpeg PIC ARMv7 outcome: ${{ steps.build_ffmpeg_armv7.outcome }} (asm_mode=${{ steps.build_ppsspp.outputs.ffmpeg_armv7_asm || 'unknown' }})"
+            echo "PPSSPP JNI ARM64 outcome: ${{ steps.build_ppsspp_arm64.outcome }}"
+            echo "PPSSPP JNI ARMv7 outcome: ${{ steps.build_ppsspp_armv7.outcome }}"
             echo "PPSSPP native build outcome: ${{ steps.build_ppsspp.outcome }}"
             echo "PPSSPP ARM64 (arm64-v8a) status: ${{ steps.build_ppsspp.outputs.arm64_status || 'UNSUPPORTED' }}"
             echo "PPSSPP ARMv7 (armeabi-v7a) status: ${{ steps.build_ppsspp.outputs.armv7_status || 'UNSUPPORTED' }}"

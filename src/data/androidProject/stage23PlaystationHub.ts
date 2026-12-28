@@ -4303,366 +4303,1172 @@ class PspEmulatorActivity : ComponentActivity(), SurfaceHolder.Callback {
     module: 'scripts',
     language: 'bash',
     description:
-      'Skrip build CI resmi untuk mengambil source PPSSPP ter-pin (hrydgard/ppsspp + seluruh submodules), mengompilasi libppsspp_jni.so untuk arm64-v8a & armeabi-v7a dengan NDK r27c + CMake 3.22.1, memverifikasi simbol JNI_OnLoad/NativeApp serta ELF ABI, dan mengemas aset runtime GPL-2.0-or-later.',
+      'Skrip build CI resmi untuk mengambil source PPSSPP ter-pin (hrydgard/ppsspp peeled commit + seluruh submodules), membangun ulang FFmpeg static PIC dari source untuk arm64-v8a & armeabi-v7a dengan NDK r27c (probe ld.lld -Wl,-z,text tanpa TEXTREL), mengompilasi libppsspp_jni.so dengan CMake 3.22.1, memverifikasi simbol JNI/ELF/DT_NEEDED, dan mengemas aset runtime GPL-2.0-or-later.',
     content: `#!/usr/bin/env bash
 set -euo pipefail
 
-# Build resmi PPSSPP native core (GPL-2.0-or-later) untuk NEXORA Android.
-# Wajib dijalankan pada host Linux dengan Android NDK r27c + CMake 3.22.1 + git.
+# Build resmi PPSSPP native core (GPL-2.0-or-later) + FFmpeg PIC untuk NEXORA Android.
+# Wajib dijalankan pada host Linux dengan Android NDK r27c + CMake 3.22.1 + git + make.
 # TIDAK mengemas game komersial, ISO/CSO, atau file BIOS apa pun.
+#
+# Mode eksekusi (PPSSPP_BUILD_MODE):
+#   full    (default) : prepare -> ffmpeg (ABI) -> ppsspp (ABI) -> verify & stage assets
+#   prepare           : clone/update PPSSPP (peeled commit) & sync/init seluruh submodule
+#   ffmpeg            : bangun/validasi FFmpeg static PIC untuk TARGET_ABI (arm64-v8a|armeabi-v7a|all)
+#   ppsspp            : pasang FFmpeg PIC tervalidasi, build libppsspp_jni.so untuk TARGET_ABI
+#   verify            : validasi ELF/TEXTREL/NEEDED/JNI, stage assets, tulis manifest JSON
 
 PROJECT_DIR="\${1:?Usage: build_ppsspp_android.sh <PROJECT_DIR> [PPSSPP_REF] [TARGET_ABI]}"
 PPSSPP_REF="\${2:-v1.18.1}"
 TARGET_ABI="\${3:-all}"
+PPSSPP_BUILD_MODE="\${PPSSPP_BUILD_MODE:-full}"
 PPSSPP_REPO="https://github.com/hrydgard/ppsspp.git"
+PPSSPP_EXPECTED_COMMIT="\${PPSSPP_EXPECTED_COMMIT:-}"
 WORK_DIR="\${PPSSPP_WORK_DIR:-/tmp/nexora-ppsspp-src}"
+BUILD_ROOT="\${PPSSPP_BUILD_ROOT:-/tmp/nexora-ppsspp-build}"
+FFMPEG_CACHE_DIR="\${FFMPEG_CACHE_DIR:-/tmp/nexora-ppsspp-ffmpeg-cache}"
 OUT_REPORT_DIR="\${PPSSPP_REPORT_DIR:-\${PROJECT_DIR}/build/ppsspp-reports}"
+STATE_DIR="\${BUILD_ROOT}/state"
+FORCE_REBUILD_FFMPEG="\${FORCE_REBUILD_FFMPEG:-0}"
+REQUIRE_ARM64="\${REQUIRE_ARM64:-1}"
+REQUIRE_ARMV7="\${REQUIRE_ARMV7:-0}"
+ANDROID_API="\${ANDROID_API:-29}"
 
-NDK_HOME="\${ANDROID_NDK_HOME:-\${ANDROID_HOME:-}/ndk/27.2.12479018}"
+NDK_VERSION_EXPECTED="27.2.12479018"
+NDK_HOME="\${ANDROID_NDK_HOME:-\${ANDROID_HOME:-}/ndk/\${NDK_VERSION_EXPECTED}}"
 CMAKE_BIN="\${CMAKE_BIN:-\${ANDROID_HOME:-}/cmake/3.22.1/bin/cmake}"
 NINJA_BIN="\${NINJA_BIN:-\${ANDROID_HOME:-}/cmake/3.22.1/bin/ninja}"
+LLVM_TOOLCHAIN="\${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64"
+LLVM_BIN="\${LLVM_TOOLCHAIN}/bin"
+NDK_SYSROOT="\${LLVM_TOOLCHAIN}/sysroot"
 
-if [ ! -d "\$NDK_HOME" ]; then
-  echo "ERROR: Android NDK r27c tidak ditemukan di \$NDK_HOME" >&2
+if [ ! -d "$NDK_HOME" ]; then
+  echo "ERROR: Android NDK r27c tidak ditemukan di $NDK_HOME" >&2
   exit 1
 fi
-if [ ! -x "\$CMAKE_BIN" ]; then
-  CMAKE_BIN="\$(command -v cmake || true)"
+if [ ! -d "$LLVM_BIN" ] || [ ! -d "$NDK_SYSROOT" ]; then
+  echo "ERROR: Toolchain LLVM / sysroot NDK tidak lengkap di $LLVM_TOOLCHAIN" >&2
+  exit 1
 fi
-if [ -z "\$CMAKE_BIN" ]; then
+if [ ! -x "$CMAKE_BIN" ]; then
+  CMAKE_BIN="$(command -v cmake || true)"
+fi
+if [ -z "$CMAKE_BIN" ]; then
   echo "ERROR: CMake 3.22.1 tidak ditemukan." >&2
   exit 1
 fi
-if [ ! -x "\$NINJA_BIN" ]; then
-  NINJA_BIN="\$(command -v ninja || true)"
+if [ ! -x "$NINJA_BIN" ]; then
+  NINJA_BIN="$(command -v ninja || true)"
 fi
 
-mkdir -p "\$OUT_REPORT_DIR" "\$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a" "\$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a" "\$PROJECT_DIR/app/src/main/assets/ppsspp"
+READELF="\${LLVM_BIN}/llvm-readelf"
+LLVM_NM="\${LLVM_BIN}/llvm-nm"
+LLVM_AR="\${LLVM_BIN}/llvm-ar"
+LLVM_RANLIB="\${LLVM_BIN}/llvm-ranlib"
+LLVM_STRIP="\${LLVM_BIN}/llvm-strip"
+MAKE_BIN="$(command -v make || true)"
 
-if [ ! -d "\$WORK_DIR/.git" ]; then
-  echo "==> Cloning official PPSSPP (\$PPSSPP_REF)..."
-  git clone --branch "\$PPSSPP_REF" --depth 1 "\$PPSSPP_REPO" "\$WORK_DIR"
-else
-  echo "==> Updating cached PPSSPP source to \$PPSSPP_REF..."
-  git -C "\$WORK_DIR" fetch --depth 1 origin "refs/tags/\$PPSSPP_REF:refs/tags/\$PPSSPP_REF" || git -C "\$WORK_DIR" fetch origin
-  git -C "\$WORK_DIR" checkout --force "\$PPSSPP_REF"
-fi
-
-echo "==> Initializing all PPSSPP git submodules (shallow first, fallback to full)..."
-git -C "\$WORK_DIR" submodule sync --recursive
-if ! git -C "\$WORK_DIR" submodule update --init --recursive --depth 1; then
-  echo "WARN: Shallow submodule update gagal (non-tip commit), mengulang penuh..."
-  git -C "\$WORK_DIR" submodule update --init --recursive
-fi
-
-# Pastikan submodule kritis tersedia sebelum CMake berjalan
-for req_dir in "ext/glslang" "ext/SPIRV-Cross" "ext/armips" "ffmpeg"; do
-  if [ ! -d "\$WORK_DIR/\$req_dir" ] || [ -z "\$(ls -A "\$WORK_DIR/\$req_dir" 2>/dev/null || true)" ]; then
-    echo "ERROR: Submodule wajib PPSSPP kosong atau hilang: \$req_dir" >&2
+for tool in "$READELF" "$LLVM_NM" "$LLVM_AR" "$LLVM_RANLIB" "$LLVM_STRIP"; do
+  if [ ! -x "$tool" ]; then
+    echo "ERROR: Tool NDK wajib tidak ditemukan: $tool" >&2
     exit 1
   fi
 done
 
-PPSSPP_COMMIT="\$(git -C "\$WORK_DIR" rev-parse HEAD)"
-echo "PPSSPP pinned ref=\$PPSSPP_REF commit=\$PPSSPP_COMMIT"
+case "$TARGET_ABI" in
+  all|arm64-v8a|armeabi-v7a) ;;
+  *)
+    echo "ERROR: TARGET_ABI tidak valid: $TARGET_ABI (gunakan all, arm64-v8a, atau armeabi-v7a)" >&2
+    exit 1
+    ;;
+esac
 
-READELF="\${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-LLVM_NM="\${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
-LLVM_STRIP="\${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+case "$PPSSPP_BUILD_MODE" in
+  full|prepare|ffmpeg|ppsspp|verify) ;;
+  *)
+    echo "ERROR: PPSSPP_BUILD_MODE tidak valid: $PPSSPP_BUILD_MODE" >&2
+    exit 1
+    ;;
+esac
 
-build_abi() {
-  local ABI="\$1"
-  local BUILD_DIR="\${WORK_DIR}/build-nexora-\${ABI}"
-  local LD_ALIGN_FLAG="-Wl,-z,max-page-size=4096"
-  if [ "\$ABI" = "arm64-v8a" ]; then
-    LD_ALIGN_FLAG="-Wl,-z,max-page-size=16384"
+NDK_VERSION="$NDK_VERSION_EXPECTED"
+if [ -f "$NDK_HOME/source.properties" ]; then
+  DETECTED_NDK="$(grep -m1 '^Pkg.Revision' "$NDK_HOME/source.properties" | cut -d= -f2- | tr -d '[:space:]' || true)"
+  if [ -n "$DETECTED_NDK" ]; then
+    NDK_VERSION="$DETECTED_NDK"
+  fi
+fi
+
+mkdir -p \\
+  "$OUT_REPORT_DIR" \\
+  "$BUILD_ROOT" \\
+  "$FFMPEG_CACHE_DIR" \\
+  "$STATE_DIR" \\
+  "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a" \\
+  "$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a" \\
+  "$PROJECT_DIR/app/src/main/assets/ppsspp"
+
+REQUIRED_FFMPEG_LIBS=(
+  "libavcodec.a"
+  "libavformat.a"
+  "libavutil.a"
+  "libswresample.a"
+  "libswscale.a"
+)
+
+file_size_bytes() {
+  stat -c%s "$1" 2>/dev/null || wc -c < "$1"
+}
+
+resolve_abi_triplet() {
+  local ABI="$1"
+  if [ "$ABI" = "arm64-v8a" ]; then
+    echo "aarch64-linux-android"
+  else
+    echo "armv7a-linux-androideabi"
+  fi
+}
+
+resolve_abi_clang_prefix() {
+  local ABI="$1"
+  if [ "$ABI" = "arm64-v8a" ]; then
+    echo "aarch64-linux-android\${ANDROID_API}"
+  else
+    echo "armv7a-linux-androideabi\${ANDROID_API}"
+  fi
+}
+
+# Tentukan nama subdirektori FFmpeg Android yang dibaca oleh CMakeLists.txt PPSSPP.
+# PPSSPP v1.18.1 umumnya memakai ffmpeg/android/arm64 dan ffmpeg/android/armv7 (atau arm).
+detect_ppsspp_ffmpeg_subdirs() {
+  local ABI="$1"
+  local FOUND=()
+  local CANDIDATES=()
+  if [ "$ABI" = "arm64-v8a" ]; then
+    CANDIDATES=("arm64" "arm64-v8a" "aarch64")
+  else
+    CANDIDATES=("armv7" "armeabi-v7a" "arm")
   fi
 
-  echo "==> Configuring PPSSPP for ABI=\$ABI (minSdk 29, Vulkan + OpenGL ES 3.0)..."
-  local GENERATOR_ARGS=()
-  if [ -n "\$NINJA_BIN" ]; then
-    GENERATOR_ARGS=(-G "Ninja" "-DCMAKE_MAKE_PROGRAM=\$NINJA_BIN")
+  local CMAKE_FILE="$WORK_DIR/CMakeLists.txt"
+  for cand in "\${CANDIDATES[@]}"; do
+    if [ -d "$WORK_DIR/ffmpeg/android/$cand" ]; then
+      FOUND+=("$cand")
+    elif [ -f "$CMAKE_FILE" ] && grep -qE "ffmpeg/android/\${cand}(/|\\")" "$CMAKE_FILE"; then
+      FOUND+=("$cand")
+    fi
+  done
+
+  if [ "\${#FOUND[@]}" -eq 0 ]; then
+    if [ "$ABI" = "arm64-v8a" ]; then
+      FOUND=("arm64")
+    else
+      FOUND=("armv7")
+    fi
   fi
 
-  "\$CMAKE_BIN" -S "\$WORK_DIR" -B "\$BUILD_DIR" \
-    "\${GENERATOR_ARGS[@]}" \
-    -DCMAKE_TOOLCHAIN_FILE="\$NDK_HOME/build/cmake/android.toolchain.cmake" \
-    -DANDROID=ON \
-    -DANDROID_ABI="\$ABI" \
-    -DANDROID_PLATFORM=android-29 \
-    -DANDROID_STL=c++_static \
-    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_SHARED_LINKER_FLAGS_INIT="\$LD_ALIGN_FLAG" \
-    -DCMAKE_SHARED_LINKER_FLAGS="\$LD_ALIGN_FLAG" \
-    -DUSING_QT_UI=OFF \
-    -DUSING_FBDEV=OFF \
-    -DUSING_X11_VULKAN=OFF \
-    -DUSING_EGL=ON \
-    -DBUILD_TESTING=OFF \
-    -DVULKAN=ON \
-    -DOPENGLES=ON \
-    -DUSING_GLES2=ON \
-    -DHEADLESS=OFF \
-    -DUNITTEST=OFF
+  printf '%s\\n' "\${FOUND[@]}" | awk '!seen[$0]++'
+}
 
-  echo "==> Compiling ppsspp_jni for ABI=\$ABI..."
-  "\$CMAKE_BIN" --build "\$BUILD_DIR" --target ppsspp_jni --parallel "\$(nproc)"
+resolve_ppsspp_source_metadata() {
+  if [ ! -d "$WORK_DIR/.git" ]; then
+    echo "ERROR: Source PPSSPP belum tersedia di $WORK_DIR (jalankan mode prepare terlebih dahulu)." >&2
+    exit 1
+  fi
+  PPSSPP_COMMIT="$(git -C "$WORK_DIR" rev-parse --verify "HEAD^{commit}")"
+  if [ -d "$WORK_DIR/ffmpeg/.git" ] || [ -f "$WORK_DIR/ffmpeg/.git" ]; then
+    FFMPEG_COMMIT="$(git -C "$WORK_DIR/ffmpeg" rev-parse --verify "HEAD^{commit}")"
+  else
+    FFMPEG_COMMIT="unknown"
+  fi
+}
 
-  local SO_FILE
-  SO_FILE="\$(find "\$BUILD_DIR" -name "libppsspp_jni.so" -type f | head -n1 || true)"
-  if [ -z "\$SO_FILE" ] || [ ! -s "\$SO_FILE" ]; then
-    echo "ERROR: libppsspp_jni.so tidak dihasilkan untuk ABI \$ABI" >&2
-    return 1
+prepare_ppsspp_source() {
+  echo "==> Preparing official PPSSPP source (ref=$PPSSPP_REF)..."
+  if [ ! -d "$WORK_DIR/.git" ]; then
+    rm -rf "$WORK_DIR"
+    mkdir -p "$WORK_DIR"
+    if ! git clone --branch "$PPSSPP_REF" --depth 1 "$PPSSPP_REPO" "$WORK_DIR"; then
+      echo "INFO: Clone shallow tag/branch gagal untuk $PPSSPP_REF, melakukan init + fetch terarah..."
+      rm -rf "$WORK_DIR"
+      mkdir -p "$WORK_DIR"
+      git -C "$WORK_DIR" init
+      git -C "$WORK_DIR" remote add origin "$PPSSPP_REPO"
+      git -C "$WORK_DIR" fetch --force --tags origin "$PPSSPP_REF" || git -C "$WORK_DIR" fetch --force --tags origin
+    fi
+  else
+    echo "==> Refreshing cached PPSSPP source to ref=$PPSSPP_REF..."
+    git -C "$WORK_DIR" remote set-url origin "$PPSSPP_REPO"
+    if [[ "$PPSSPP_REF" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+      git -C "$WORK_DIR" fetch --force origin "$PPSSPP_REF" || git -C "$WORK_DIR" fetch --force --tags origin
+    else
+      # Fetch tag/branch secara eksplisit lalu kupas annotated tag ke commit object (menghindari warning 'is not a commit!')
+      if ! git -C "$WORK_DIR" fetch --force --depth 1 origin "refs/tags/\${PPSSPP_REF}:refs/tags/\${PPSSPP_REF}"; then
+        git -C "$WORK_DIR" fetch --force --tags origin
+      fi
+    fi
   fi
 
-  local DEST_SO="\$PROJECT_DIR/app/src/main/jniLibs/\$ABI/libppsspp_jni.so"
-  cp "\$SO_FILE" "\$DEST_SO"
-  if [ -x "\$LLVM_STRIP" ]; then
-    "\$LLVM_STRIP" --strip-unneeded "\$DEST_SO" || true
+  # Pastikan ref/tag dikupas ke SHA commit sejati (annotated tag -> commit^{commit})
+  local RESOLVED_COMMIT=""
+  if RESOLVED_COMMIT="$(git -C "$WORK_DIR" rev-parse --verify "refs/tags/\${PPSSPP_REF}^{commit}" 2>/dev/null)"; then
+    :
+  elif RESOLVED_COMMIT="$(git -C "$WORK_DIR" rev-parse --verify "\${PPSSPP_REF}^{commit}" 2>/dev/null)"; then
+    :
+  else
+    echo "INFO: Ref $PPSSPP_REF belum ter-resolve pada shallow clone, mengambil riwayat tags lengkap..."
+    git -C "$WORK_DIR" fetch --force --tags origin
+    RESOLVED_COMMIT="$(git -C "$WORK_DIR" rev-parse --verify "\${PPSSPP_REF}^{commit}")"
   fi
-  local SO_SIZE
-  SO_SIZE="\$(stat -c%s "\$DEST_SO" 2>/dev/null || wc -c < "\$DEST_SO")"
-  if [ "\$SO_SIZE" -lt 102400 ]; then
-    echo "ERROR: libppsspp_jni.so (\$ABI) terlalu kecil (\$SO_SIZE B) — dicurigai stub/kosong!" >&2
-    rm -f "\$DEST_SO"
-    return 1
+
+  local OBJ_TYPE
+  OBJ_TYPE="$(git -C "$WORK_DIR" cat-file -t "$RESOLVED_COMMIT")"
+  if [ "$OBJ_TYPE" != "commit" ]; then
+    echo "ERROR: Resolved ref $PPSSPP_REF ($RESOLVED_COMMIT) bertipe '$OBJ_TYPE', bukan commit!" >&2
+    exit 1
   fi
-  echo "Staged libppsspp_jni.so for \$ABI: \$(ls -lh "\$DEST_SO")"
+
+  if [ -n "$PPSSPP_EXPECTED_COMMIT" ] && [ "$RESOLVED_COMMIT" != "$PPSSPP_EXPECTED_COMMIT" ]; then
+    echo "ERROR: Commit PPSSPP mismatch! Expected $PPSSPP_EXPECTED_COMMIT, got $RESOLVED_COMMIT" >&2
+    exit 1
+  fi
+
+  git -C "$WORK_DIR" checkout --detach --force "$RESOLVED_COMMIT"
+
+  # Bersihkan sisa build out-of-date di dalam source tree (jika ada dari cache v1 lama)
+  rm -rf "$WORK_DIR"/build-nexora-* "$WORK_DIR"/ffmpeg-build-*
+
+  echo "==> Initializing all PPSSPP git submodules (reproducible pinned revisions)..."
+  git -C "$WORK_DIR" submodule sync --recursive
+  if ! git -C "$WORK_DIR" submodule update --init --recursive --depth 1; then
+    echo "WARN: Shallow submodule update gagal (non-tip commit), mengulang penuh..."
+    git -C "$WORK_DIR" submodule update --init --recursive
+  fi
+
+  # Pastikan submodule kritis tersedia sebelum FFmpeg/CMake berjalan
+  for req_dir in "ext/glslang" "ext/SPIRV-Cross" "ext/armips" "ffmpeg"; do
+    if [ ! -d "$WORK_DIR/$req_dir" ] || [ -z "$(ls -A "$WORK_DIR/$req_dir" 2>/dev/null || true)" ]; then
+      echo "ERROR: Submodule wajib PPSSPP kosong atau hilang: $req_dir" >&2
+      exit 1
+    fi
+  done
+
+  if [ ! -x "$WORK_DIR/ffmpeg/configure" ]; then
+    echo "ERROR: $WORK_DIR/ffmpeg/configure tidak ditemukan atau tidak executable!" >&2
+    exit 1
+  fi
+
+  # Catat status prebuilt FFmpeg bawaan submodule untuk laporan audit
+  resolve_ppsspp_source_metadata
+  echo "PPSSPP pinned ref=$PPSSPP_REF resolvedCommit=$PPSSPP_COMMIT ffmpegCommit=$FFMPEG_COMMIT"
+  echo "PPSSPP_COMMIT=$PPSSPP_COMMIT" > "$STATE_DIR/source-meta.env"
+  echo "FFMPEG_COMMIT=$FFMPEG_COMMIT" >> "$STATE_DIR/source-meta.env"
+  echo "PPSSPP_REF=$PPSSPP_REF" >> "$STATE_DIR/source-meta.env"
+
+  {
+    echo "PPSSPP_REF=$PPSSPP_REF"
+    echo "PPSSPP_COMMIT=$PPSSPP_COMMIT"
+    echo "FFMPEG_COMMIT=$FFMPEG_COMMIT"
+    echo "Submodule ffmpeg status:"
+    git -C "$WORK_DIR" submodule status ffmpeg || true
+    echo "Detected prebuilt FFmpeg dirs:"
+    find "$WORK_DIR/ffmpeg/android" -maxdepth 3 -name "libavcodec.a" -exec ls -lh {} + 2>/dev/null || echo "(none)"
+  } | tee "$OUT_REPORT_DIR/ppsspp-source-audit.txt"
+}
+
+# Ekstrak flag komponen (--enable-decoder/demuxer/parser/bsf/protocol/muxer/encoder) dari skrip resmi
+# PPSSPP di submodule ffmpeg agar set codec multimedia PSP (ATRAC3/3+, H.264, AAC, MP3, PSMF, dll.)
+# tetap 100% sinkron dengan versi PPSSPP yang di-checkout.
+collect_ppsspp_ffmpeg_component_flags() {
+  local FFMPEG_SRC="$WORK_DIR/ffmpeg"
+  local REF_SCRIPT=""
+  for cand in \\
+    "$FFMPEG_SRC/android_arm64-v8a.sh" \\
+    "$FFMPEG_SRC/android_armv7.sh" \\
+    "$FFMPEG_SRC/android_arm.sh" \\
+    "$FFMPEG_SRC/android.sh" \\
+    "$FFMPEG_SRC/linux_x86-64.sh"; do
+    if [ -f "$cand" ]; then
+      REF_SCRIPT="$cand"
+      break
+    fi
+  done
+
+  local EXTRACTED=""
+  if [ -n "$REF_SCRIPT" ]; then
+    EXTRACTED="$(python3 - "$REF_SCRIPT" <<'PY'
+import re, sys
+text = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
+# Gabungkan line continuation
+text = re.sub(r"\\\\\\r?\\n", " ", text)
+flags = []
+seen = set()
+# Ambil hanya flag komponen multimedia/codec (JANGAN ambil toolchain, arch, prefix, atau flag non-PIC)
+allowed_re = re.compile(
+    r"^--(?:enable|disable)-(?:"
+    r"decoder|encoder|demuxer|muxer|parser|bsf|protocol|indev|outdev|hwaccel|filter|"
+    r"everything|decoders|encoders|demuxers|muxers|parsers|bsfs|protocols|indevs|outdevs|hwaccels|filters|"
+    r"avcodec|avformat|avutil|swresample|swscale|avdevice|avfilter|postproc|"
+    r"network|pthreads|zlib|small|runtime-cpudetect|safe-bitstream-reader|"
+    r"gpl|nonfree|version3|error-resilience"
+    r")(?:=.*)?$"
+)
+for tok in re.findall(r"--[a-zA-Z0-9_.,=+-]+", text):
+    # Normalkan nilai yang memakai koma atau nama codec
+    if allowed_re.match(tok) and tok not in seen:
+        seen.add(tok)
+        flags.append(tok)
+print("\\n".join(flags))
+PY
+)"
+  fi
+
+  if [ -n "$EXTRACTED" ] && printf '%s\\n' "$EXTRACTED" | grep -qE "enable-decoder=.*(h264|atrac|aac)|enable-avcodec"; then
+    printf '%s\\n' "$EXTRACTED"
+    return 0
+  fi
+
+  # Fallback komprehensif khusus PSP PPSSPP (jika skrip referensi submodule tidak mengandung flag codec standar)
+  cat <<'FLAGS'
+--disable-everything
+--enable-avcodec
+--enable-avformat
+--enable-avutil
+--enable-swresample
+--enable-swscale
+--disable-avdevice
+--disable-avfilter
+--disable-postproc
+--disable-network
+--enable-pthreads
+--enable-decoder=h264
+--enable-decoder=atrac3
+--enable-decoder=atrac3p
+--enable-decoder=atrac3al
+--enable-decoder=atrac3pal
+--enable-decoder=aac
+--enable-decoder=aac_latm
+--enable-decoder=mp3
+--enable-decoder=mp3float
+--enable-decoder=mp3adu
+--enable-decoder=mp3adufloat
+--enable-decoder=mp3on4
+--enable-decoder=mp3on4float
+--enable-decoder=mpeg1video
+--enable-decoder=mpeg2video
+--enable-decoder=mpeg4
+--enable-decoder=mjpeg
+--enable-decoder=mjpegb
+--enable-decoder=pcm_s16le
+--enable-decoder=pcm_s16be
+--enable-decoder=pcm_s16le_planar
+--enable-decoder=pcm_u8
+--enable-decoder=pcm_f32le
+--enable-decoder=adpcm_psx
+--enable-decoder=rawvideo
+--enable-parser=h264
+--enable-parser=aac
+--enable-parser=aac_latm
+--enable-parser=mpegaudio
+--enable-parser=mpegvideo
+--enable-parser=mpeg4video
+--enable-parser=mjpeg
+--enable-demuxer=mpegps
+--enable-demuxer=mpegvideo
+--enable-demuxer=h264
+--enable-demuxer=aac
+--enable-demuxer=mp3
+--enable-demuxer=wav
+--enable-demuxer=oma
+--enable-demuxer=mov
+--enable-demuxer=mjpeg
+--enable-demuxer=rawvideo
+--enable-demuxer=image2
+--enable-demuxer=avi
+--enable-demuxer=matroska
+--enable-bsf=h264_mp4toannexb
+--enable-bsf=aac_adtstoasc
+--enable-bsf=mjpeg2jpeg
+--enable-protocol=file
+--enable-protocol=pipe
+--enable-protocol=data
+FLAGS
+}
+
+# Verifikasi arsitektur ELF seluruh object di dalam 5 static archive FFmpeg (tanpa kontaminasi lintas-ABI).
+verify_ffmpeg_archives_elf() {
+  local ABI="$1"
+  local LIB_DIR="$2"
+  local EXPECTED_CLASS="ELF64"
+  local EXPECTED_MACHINE="AArch64"
+  if [ "$ABI" = "armeabi-v7a" ]; then
+    EXPECTED_CLASS="ELF32"
+    EXPECTED_MACHINE="ARM"
+  fi
+
+  for lib_name in "\${REQUIRED_FFMPEG_LIBS[@]}"; do
+    local LIB_PATH="\${LIB_DIR}/\${lib_name}"
+    if [ ! -s "$LIB_PATH" ]; then
+      echo "ERROR: Archive FFmpeg hilang atau kosong: $LIB_PATH" >&2
+      return 1
+    fi
+    local TMP_HDR
+    TMP_HDR="$("$READELF" -h "$LIB_PATH" 2>&1 || true)"
+    local OBJ_COUNT
+    OBJ_COUNT="$(printf '%s\\n' "$TMP_HDR" | grep -c "^File:" || true)"
+    if [ "$OBJ_COUNT" -lt 1 ]; then
+      echo "ERROR: Archive FFmpeg tidak berisi object ELF valid: $LIB_PATH" >&2
+      return 1
+    fi
+    local CLASS_COUNT
+    CLASS_COUNT="$(printf '%s\\n' "$TMP_HDR" | grep -c "Class:[[:space:]]*\${EXPECTED_CLASS}$" || true)"
+    local MACH_COUNT
+    MACH_COUNT="$(printf '%s\\n' "$TMP_HDR" | grep -c "Machine:[[:space:]]*\${EXPECTED_MACHINE}$" || true)"
+    if [ "$CLASS_COUNT" -ne "$OBJ_COUNT" ] || [ "$MACH_COUNT" -ne "$OBJ_COUNT" ]; then
+      echo "ERROR: Kontaminasi ABI terdeteksi di $LIB_PATH (diharapkan $OBJ_COUNT x $EXPECTED_CLASS/$EXPECTED_MACHINE, ditemukan class=$CLASS_COUNT machine=$MACH_COUNT)!" >&2
+      return 1
+    fi
+    echo "ELF ARCHIVE OK: $lib_name ($OBJ_COUNT objects -> $EXPECTED_CLASS $EXPECTED_MACHINE)"
+  done
   return 0
 }
 
-ARM64_STATUS="SKIPPED"
-ARMV7_STATUS="SKIPPED"
-UNSUPPORTED_ABIS_JSON="[]"
-REQUIRE_ARM64="\${REQUIRE_ARM64:-0}"
+# Probe linker ld.lld NYATA (-shared -Wl,-z,text --whole-archive) untuk memastikan seluruh object C & ASM
+# di dalam static archive FFmpeg bebas dari relokasi non-PIC (R_AARCH64_ADR_PREL_PG_HI21 / TEXTREL).
+probe_ffmpeg_pic_with_lld() {
+  local ABI="$1"
+  local LIB_DIR="$2"
+  local PROBE_LOG="$3"
+  local CC_BIN="\${LLVM_BIN}/$(resolve_abi_clang_prefix "$ABI")-clang"
+  local PROBE_SO="\${BUILD_ROOT}/pic-probe-\${ABI}.so"
+  rm -f "$PROBE_SO"
 
-if [ "\$TARGET_ABI" = "all" ] || [ "\$TARGET_ABI" = "arm64-v8a" ]; then
-  if build_abi "arm64-v8a"; then
-    ARM64_STATUS="BUILT"
+  local MAX_PAGE="4096"
+  if [ "$ABI" = "arm64-v8a" ]; then
+    MAX_PAGE="16384"
+  fi
+
+  local ARCHIVE_ARGS=()
+  for lib_name in "\${REQUIRED_FFMPEG_LIBS[@]}"; do
+    ARCHIVE_ARGS+=("\${LIB_DIR}/\${lib_name}")
+  done
+
+  echo "==> Running ld.lld -shared -Wl,-z,text PIC probe on FFmpeg archives ($ABI)..."
+  set +e
+  "$CC_BIN" \\
+    --sysroot="$NDK_SYSROOT" \\
+    -shared \\
+    -fPIC \\
+    -fuse-ld=lld \\
+    -Wl,-z,text \\
+    -Wl,-z,noexecstack \\
+    -Wl,-z,max-page-size="$MAX_PAGE" \\
+    -Wl,--unresolved-symbols=ignore-all \\
+    -Wl,--whole-archive \\
+    "\${ARCHIVE_ARGS[@]}" \\
+    -Wl,--no-whole-archive \\
+    -lm -latomic \\
+    -o "$PROBE_SO" >"$PROBE_LOG" 2>&1
+  local LINK_RC=$?
+  set -e
+
+  if [ "$LINK_RC" -ne 0 ] || [ ! -s "$PROBE_SO" ]; then
+    echo "FAIL: ld.lld PIC probe gagal untuk FFmpeg ($ABI, exit=$LINK_RC):" >&2
+    cat "$PROBE_LOG" >&2
+    rm -f "$PROBE_SO"
+    return 1
+  fi
+
+  if grep -iE "R_AARCH64_ADR_PREL_PG_HI21|recompile with -fPIC|can't create dynamic relocation|text relocation" "$PROBE_LOG"; then
+    echo "FAIL: Ditemukan error/warning relokasi non-PIC pada probe FFmpeg ($ABI)!" >&2
+    rm -f "$PROBE_SO"
+    return 1
+  fi
+
+  local DYN_DUMP
+  DYN_DUMP="$("$READELF" -d "$PROBE_SO")"
+  if printf '%s\\n' "$DYN_DUMP" | grep -qE "TEXTREL"; then
+    echo "FAIL: Ditemukan DT_TEXTREL/DF_TEXTREL pada hasil probe FFmpeg ($ABI)!" >&2
+    rm -f "$PROBE_SO"
+    return 1
+  fi
+
+  rm -f "$PROBE_SO"
+  echo "PASS: FFmpeg PIC ld.lld probe bersih tanpa TEXTREL ($ABI)." | tee -a "$PROBE_LOG"
+  return 0
+}
+
+ffmpeg_cache_is_valid() {
+  local ABI="$1"
+  local PREFIX="\${FFMPEG_CACHE_DIR}/\${ABI}"
+  local STAMP="\${PREFIX}/.nexora-ffmpeg-pic-stamp"
+  if [ "$FORCE_REBUILD_FFMPEG" = "1" ]; then
+    return 1
+  fi
+  if [ ! -f "$STAMP" ] || [ ! -f "\${PREFIX}/.sha256sums" ]; then
+    return 1
+  fi
+  grep -qx "ABI=\${ABI}" "$STAMP" || return 1
+  grep -qx "PIC=1" "$STAMP" || return 1
+  grep -qx "NDK_VERSION=\${NDK_VERSION}" "$STAMP" || return 1
+  grep -qx "ANDROID_API=\${ANDROID_API}" "$STAMP" || return 1
+  grep -qx "PPSSPP_COMMIT=\${PPSSPP_COMMIT}" "$STAMP" || return 1
+  grep -qx "FFMPEG_COMMIT=\${FFMPEG_COMMIT}" "$STAMP" || return 1
+  (cd "\${PREFIX}/lib" && sha256sum -c "\${PREFIX}/.sha256sums" >/dev/null 2>&1) || return 1
+  verify_ffmpeg_archives_elf "$ABI" "\${PREFIX}/lib" >/dev/null 2>&1 || return 1
+  probe_ffmpeg_pic_with_lld "$ABI" "\${PREFIX}/lib" "\${OUT_REPORT_DIR}/ffmpeg-pic-probe-\${ABI}.log" >/dev/null 2>&1 || return 1
+  return 0
+}
+
+build_ffmpeg_once() {
+  local ABI="$1"
+  local ASM_MODE="$2" # "asm" atau "no-asm"
+  local PREFIX="\${FFMPEG_CACHE_DIR}/\${ABI}"
+  local FFMPEG_BUILD_DIR="\${BUILD_ROOT}/ffmpeg-build-\${ABI}"
+  local FFMPEG_SRC="$WORK_DIR/ffmpeg"
+  local CFG_LOG="\${OUT_REPORT_DIR}/ffmpeg-configure-\${ABI}-\${ASM_MODE}.log"
+  local BUILD_LOG="\${OUT_REPORT_DIR}/ffmpeg-build-\${ABI}-\${ASM_MODE}.log"
+
+  rm -rf "$FFMPEG_BUILD_DIR" "$PREFIX"
+  mkdir -p "$FFMPEG_BUILD_DIR" "$PREFIX"
+
+  local CC_BIN="\${LLVM_BIN}/$(resolve_abi_clang_prefix "$ABI")-clang"
+  local CXX_BIN="\${LLVM_BIN}/$(resolve_abi_clang_prefix "$ABI")-clang++"
+  if [ ! -x "$CC_BIN" ]; then
+    echo "ERROR: Compiler NDK tidak ditemukan: $CC_BIN" >&2
+    return 1
+  fi
+
+  local ARCH_FLAGS=()
+  local EXTRA_CFLAGS=""
+  local EXTRA_ASFLAGS=""
+  local EXTRA_LDFLAGS=""
+
+  if [ "$ABI" = "arm64-v8a" ]; then
+    ARCH_FLAGS=(--arch=aarch64 --cpu=armv8-a)
+    EXTRA_CFLAGS="-O2 -fPIC -DPIC -DANDROID -D__ANDROID_API__=\${ANDROID_API} -fno-strict-aliasing -fstack-protector-strong"
+    EXTRA_ASFLAGS="-fPIC -DPIC"
+    EXTRA_LDFLAGS="-Wl,-z,noexecstack -Wl,-z,max-page-size=16384"
   else
-    ARM64_STATUS="UNSUPPORTED"
-    rm -f "\$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
-    if [ "\$TARGET_ABI" = "arm64-v8a" ] || [ "\$REQUIRE_ARM64" = "1" ]; then
-      echo "ERROR: Build wajib arm64-v8a libppsspp_jni.so gagal (tidak boleh melanjutkan tanpa PSP Core ARM64)." >&2
-      exit 1
+    ARCH_FLAGS=(--arch=arm --cpu=armv7-a --enable-neon --disable-thumb)
+    EXTRA_CFLAGS="-O2 -fPIC -DPIC -march=armv7-a -mfloat-abi=softfp -mfpu=neon -marm -DANDROID -D__ANDROID_API__=\${ANDROID_API} -D_FILE_OFFSET_BITS=64 -fno-strict-aliasing -fstack-protector-strong"
+    EXTRA_ASFLAGS="-fPIC -DPIC -march=armv7-a -mfloat-abi=softfp -mfpu=neon -marm"
+    EXTRA_LDFLAGS="-Wl,-z,noexecstack -Wl,-z,max-page-size=4096"
+  fi
+
+  local CFG_HELP=""
+  CFG_HELP="$("$FFMPEG_SRC/configure" --help 2>/dev/null || true)"
+
+  local OPTIONAL_DISABLE_FLAGS=()
+  for opt_flag in \\
+    --disable-htmlpages \\
+    --disable-manpages \\
+    --disable-podpages \\
+    --disable-txtpages \\
+    --disable-symver \\
+    --disable-avdevice \\
+    --disable-avfilter \\
+    --disable-postproc \\
+    --disable-vulkan \\
+    --disable-cuda-llvm \\
+    --disable-libxcb \\
+    --disable-xlib \\
+    --disable-sdl2 \\
+    --disable-vaapi \\
+    --disable-vdpau \\
+    --disable-iconv \\
+    --disable-bzlib \\
+    --disable-lzma; do
+    if printf '%s\\n' "$CFG_HELP" | grep -qF -- "$opt_flag"; then
+      OPTIONAL_DISABLE_FLAGS+=("$opt_flag")
+    fi
+  done
+
+  local ASM_FLAGS=()
+  if [ "$ASM_MODE" = "no-asm" ]; then
+    ASM_FLAGS=(--disable-asm)
+    if printf '%s\\n' "$CFG_HELP" | grep -qF -- "--disable-inline-asm"; then
+      ASM_FLAGS+=(--disable-inline-asm)
     fi
   fi
-fi
-if [ "\$TARGET_ABI" = "all" ] || [ "\$TARGET_ABI" = "armeabi-v7a" ]; then
-  if build_abi "armeabi-v7a"; then
-    ARMV7_STATUS="BUILT"
+
+  local COMPONENT_FLAGS=()
+  while IFS= read -r line; do
+    [ -n "$line" ] && COMPONENT_FLAGS+=("$line")
+  done < <(collect_ppsspp_ffmpeg_component_flags)
+
+  echo "==> Configuring FFmpeg PIC ($ABI, mode=$ASM_MODE, NDK=$NDK_VERSION, API=$ANDROID_API)..."
+  (
+    cd "$FFMPEG_BUILD_DIR"
+    "$FFMPEG_SRC/configure" \\
+      --prefix="$PREFIX" \\
+      --enable-cross-compile \\
+      --target-os=android \\
+      --sysroot="$NDK_SYSROOT" \\
+      --cc="$CC_BIN" \\
+      --cxx="$CXX_BIN" \\
+      --ld="$CC_BIN" \\
+      --ar="$LLVM_AR" \\
+      --ranlib="$LLVM_RANLIB" \\
+      --nm="$LLVM_NM" \\
+      --strip="$LLVM_STRIP" \\
+      --enable-pic \\
+      --enable-static \\
+      --disable-shared \\
+      --disable-programs \\
+      --disable-doc \\
+      --disable-debug \\
+      "\${OPTIONAL_DISABLE_FLAGS[@]}" \\
+      "\${ARCH_FLAGS[@]}" \\
+      "\${ASM_FLAGS[@]}" \\
+      "\${COMPONENT_FLAGS[@]}" \\
+      --extra-cflags="$EXTRA_CFLAGS" \\
+      --extra-asflags="$EXTRA_ASFLAGS" \\
+      --extra-ldflags="$EXTRA_LDFLAGS" \\
+      --extra-libs="-latomic -lm"
+  ) >"$CFG_LOG" 2>&1 || {
+    echo "ERROR: FFmpeg configure gagal ($ABI, mode=$ASM_MODE). Tail log:" >&2
+    tail -n 60 "$CFG_LOG" >&2
+    return 1
+  }
+
+  # Pastikan config.mak benar-benar mengaktifkan CONFIG_PIC=yes dan SHARED=tidak
+  if [ -f "$FFMPEG_BUILD_DIR/ffbuild/config.mak" ]; then
+    grep -q "^CONFIG_PIC=yes" "$FFMPEG_BUILD_DIR/ffbuild/config.mak" || {
+      echo "ERROR: CONFIG_PIC=yes tidak aktif di ffbuild/config.mak ($ABI)!" >&2
+      return 1
+    }
+    echo "PASS: CONFIG_PIC=yes terkonfirmasi di ffbuild/config.mak ($ABI, mode=$ASM_MODE)."
+  elif [ -f "$FFMPEG_BUILD_DIR/config.mak" ]; then
+    grep -q "^CONFIG_PIC=yes" "$FFMPEG_BUILD_DIR/config.mak" || {
+      echo "ERROR: CONFIG_PIC=yes tidak aktif di config.mak ($ABI)!" >&2
+      return 1
+    }
+    echo "PASS: CONFIG_PIC=yes terkonfirmasi di config.mak ($ABI, mode=$ASM_MODE)."
+  fi
+
+  echo "==> Building & installing FFmpeg PIC ($ABI, mode=$ASM_MODE)..."
+  "$MAKE_BIN" -C "$FFMPEG_BUILD_DIR" -j"$(nproc)" >"$BUILD_LOG" 2>&1 || {
+    echo "ERROR: FFmpeg make gagal ($ABI, mode=$ASM_MODE). Tail log:" >&2
+    tail -n 80 "$BUILD_LOG" >&2
+    return 1
+  }
+  "$MAKE_BIN" -C "$FFMPEG_BUILD_DIR" install >>"$BUILD_LOG" 2>&1 || {
+    echo "ERROR: FFmpeg make install gagal ($ABI, mode=$ASM_MODE). Tail log:" >&2
+    tail -n 40 "$BUILD_LOG" >&2
+    return 1
+  }
+
+  verify_ffmpeg_archives_elf "$ABI" "\${PREFIX}/lib"
+  probe_ffmpeg_pic_with_lld "$ABI" "\${PREFIX}/lib" "\${OUT_REPORT_DIR}/ffmpeg-pic-probe-\${ABI}.log"
+  return 0
+}
+
+build_ffmpeg_pic_for_abi() {
+  local ABI="$1"
+  local PREFIX="\${FFMPEG_CACHE_DIR}/\${ABI}"
+  local STAMP="\${PREFIX}/.nexora-ffmpeg-pic-stamp"
+
+  if [ -z "$MAKE_BIN" ]; then
+    echo "ERROR: GNU make tidak ditemukan (wajib untuk membangun FFmpeg dari source)." >&2
+    exit 1
+  fi
+
+  if ffmpeg_cache_is_valid "$ABI"; then
+    echo "CACHE HIT (validated PIC): Menggunakan ulang FFmpeg PIC untuk $ABI dari $PREFIX"
+    cp "$STAMP" "\${OUT_REPORT_DIR}/ffmpeg-stamp-\${ABI}.txt"
+    return 0
+  fi
+
+  echo "==> Cache miss atau invalid — membangun ulang FFmpeg PIC untuk $ABI dari source..."
+  local ASM_MODE_USED=""
+  if build_ffmpeg_once "$ABI" "asm"; then
+    ASM_MODE_USED="asm"
   else
-    ARMV7_STATUS="UNSUPPORTED"
-    rm -f "\$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
-    if [ "\$TARGET_ABI" = "armeabi-v7a" ]; then
-      echo "ERROR: Build tunggal armeabi-v7a gagal." >&2
-      exit 1
+    echo "WARN: FFmpeg PIC ($ABI) dengan hand-written asm gagal pada toolchain/probe NDK r27c."
+    echo "WARN: Membangun ulang FFmpeg PIC ($ABI) dengan --enable-pic --disable-asm (seluruh codec multimedia tetap aktif, TANPA -Wl,-z,notext)."
+    if build_ffmpeg_once "$ABI" "no-asm"; then
+      ASM_MODE_USED="no-asm"
+    else
+      echo "ERROR: Build FFmpeg PIC gagal untuk ABI $ABI baik dengan asm maupun no-asm!" >&2
+      return 1
     fi
   fi
-fi
 
-if [ "\$ARM64_STATUS" != "BUILT" ] && [ "\$ARMV7_STATUS" != "BUILT" ]; then
-  echo "ERROR: Tidak ada ABI PPSSPP yang berhasil dikompilasi (arm64=\$ARM64_STATUS, armv7=\$ARMV7_STATUS)." >&2
-  exit 1
-fi
+  (cd "\${PREFIX}/lib" && sha256sum "\${REQUIRED_FFMPEG_LIBS[@]}" > "\${PREFIX}/.sha256sums")
+  cat > "$STAMP" <<STAMP
+ABI=\${ABI}
+PIC=1
+ASM_MODE=\${ASM_MODE_USED}
+NDK_VERSION=\${NDK_VERSION}
+ANDROID_API=\${ANDROID_API}
+PPSSPP_COMMIT=\${PPSSPP_COMMIT}
+FFMPEG_COMMIT=\${FFMPEG_COMMIT}
+BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+STAMP
+  cp "$STAMP" "\${OUT_REPORT_DIR}/ffmpeg-stamp-\${ABI}.txt"
+  echo "PASS: FFmpeg PIC ($ABI, asm=\${ASM_MODE_USED}) tervalidasi & distamp."
+  return 0
+}
 
-ARM64_SO="\$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
-ARM32_SO="\$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
+install_ffmpeg_into_ppsspp_tree() {
+  local ABI="$1"
+  local PREFIX="\${FFMPEG_CACHE_DIR}/\${ABI}"
+  if [ ! -f "\${PREFIX}/.nexora-ffmpeg-pic-stamp" ]; then
+    echo "ERROR: FFmpeg PIC untuk $ABI belum dibangun/tervalidasi di $PREFIX!" >&2
+    exit 1
+  fi
+  verify_ffmpeg_archives_elf "$ABI" "\${PREFIX}/lib" >&2
 
-# Validasi ELF header, NEEDED libs (tanpa glibc / lib64 di 32-bit / libc++_shared), & simbol JNI
-SHA64=""
-SHA32=""
-SYM_COUNT_64=0
-SYM_COUNT_32=0
+  local SUBDIRS=()
+  while IFS= read -r s; do
+    [ -n "$s" ] && SUBDIRS+=("$s")
+  done < <(detect_ppsspp_ffmpeg_subdirs "$ABI")
+
+  for sub in "\${SUBDIRS[@]}"; do
+    local DEST="$WORK_DIR/ffmpeg/android/$sub"
+    echo "==> Replacing prebuilt FFmpeg at $DEST with newly built PIC FFmpeg ($ABI)..." >&2
+    rm -rf "$DEST/lib" "$DEST/include"
+    mkdir -p "$DEST/lib" "$DEST/include"
+    cp -a "\${PREFIX}/lib/." "$DEST/lib/"
+    cp -a "\${PREFIX}/include/." "$DEST/include/"
+    cp "\${PREFIX}/.nexora-ffmpeg-pic-stamp" "$DEST/.nexora-ffmpeg-pic-stamp"
+    # Pastikan checksum persis sama dengan hasil build PIC baru
+    (cd "$DEST/lib" && sha256sum -c "\${PREFIX}/.sha256sums" >/dev/null)
+  done
+  printf '%s\\n' "\${SUBDIRS[0]}"
+}
+
+build_ppsspp_for_abi() {
+  local ABI="$1"
+  local PRIMARY_FFMPEG_SUBDIR
+  PRIMARY_FFMPEG_SUBDIR="$(install_ffmpeg_into_ppsspp_tree "$ABI")"
+  local FFMPEG_TARGET_DIR="$WORK_DIR/ffmpeg/android/$PRIMARY_FFMPEG_SUBDIR"
+
+  # Selalu hapus build dir lama agar CMakeCache.txt tidak pernah mengacu ke prebuilt non-PIC lama
+  local BUILD_DIR="\${BUILD_ROOT}/ppsspp-\${ABI}"
+  rm -rf "$BUILD_DIR"
+
+  local LD_ALIGN_FLAG="-Wl,-z,max-page-size=4096"
+  if [ "$ABI" = "arm64-v8a" ]; then
+    LD_ALIGN_FLAG="-Wl,-z,max-page-size=16384"
+  fi
+  local LINK_FLAGS="\${LD_ALIGN_FLAG} -Wl,-z,text -Wl,-z,noexecstack"
+
+  echo "==> Configuring PPSSPP for ABI=$ABI (minSdk $ANDROID_API, Vulkan + OpenGL ES 3.0, FFmpeg PIC=$FFMPEG_TARGET_DIR)..."
+  local GENERATOR_ARGS=()
+  if [ -n "$NINJA_BIN" ]; then
+    GENERATOR_ARGS=(-G "Ninja" "-DCMAKE_MAKE_PROGRAM=$NINJA_BIN")
+  fi
+
+  local CFG_LOG="\${OUT_REPORT_DIR}/ppsspp-cmake-configure-\${ABI}.log"
+  local BLD_LOG="\${OUT_REPORT_DIR}/ppsspp-cmake-build-\${ABI}.log"
+
+  "$CMAKE_BIN" -S "$WORK_DIR" -B "$BUILD_DIR" \\
+    "\${GENERATOR_ARGS[@]}" \\
+    -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \\
+    -DANDROID=ON \\
+    -DANDROID_ABI="$ABI" \\
+    -DANDROID_PLATFORM="android-\${ANDROID_API}" \\
+    -DANDROID_STL=c++_static \\
+    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \\
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \\
+    -DCMAKE_BUILD_TYPE=Release \\
+    -DCMAKE_SHARED_LINKER_FLAGS_INIT="$LINK_FLAGS" \\
+    -DCMAKE_SHARED_LINKER_FLAGS="$LINK_FLAGS" \\
+    -DUSE_FFMPEG=ON \\
+    -DUSE_SYSTEM_FFMPEG=OFF \\
+    -DUSING_QT_UI=OFF \\
+    -DUSING_FBDEV=OFF \\
+    -DUSING_X11_VULKAN=OFF \\
+    -DUSING_EGL=ON \\
+    -DBUILD_TESTING=OFF \\
+    -DVULKAN=ON \\
+    -DOPENGLES=ON \\
+    -DUSING_GLES2=ON \\
+    -DHEADLESS=OFF \\
+    -DUNITTEST=OFF 2>&1 | tee "$CFG_LOG"
+
+  # Pastikan CMake memilih FFmpeg PIC baru kita (bukan /usr/lib atau ABI lawan)
+  local LINK_AUDIT="\${OUT_REPORT_DIR}/ffmpeg-link-check-\${ABI}.txt"
+  {
+    echo "Expected FFmpeg dir: $FFMPEG_TARGET_DIR"
+    if [ -f "$BUILD_DIR/build.ninja" ]; then
+      grep -oE "[^[:space:]]*libavcodec\\.a" "$BUILD_DIR/build.ninja" | sort -u || true
+    fi
+    grep -E "FFMPEG|libavcodec" "$BUILD_DIR/CMakeCache.txt" || true
+  } > "$LINK_AUDIT"
+  cat "$LINK_AUDIT"
+
+  if [ -f "$BUILD_DIR/build.ninja" ]; then
+    local MATCHED_AVCODEC
+    MATCHED_AVCODEC="$(grep -oE "[^[:space:]]*libavcodec\\.a" "$BUILD_DIR/build.ninja" | sort -u || true)"
+    if [ -z "$MATCHED_AVCODEC" ]; then
+      echo "ERROR: CMake/Ninja tidak menautkan libavcodec.a untuk ABI $ABI (FFmpeg tidak boleh hilang)!" >&2
+      return 1
+    fi
+    if ! printf '%s\\n' "$MATCHED_AVCODEC" | grep -qF "ffmpeg/android/\${PRIMARY_FFMPEG_SUBDIR}/lib/libavcodec.a"; then
+      echo "ERROR: CMake memilih path libavcodec.a yang salah untuk $ABI: $MATCHED_AVCODEC" >&2
+      return 1
+    fi
+  fi
+
+  echo "==> Compiling ppsspp_jni for ABI=$ABI..."
+  "$CMAKE_BIN" --build "$BUILD_DIR" --target ppsspp_jni --parallel "$(nproc)" 2>&1 | tee "$BLD_LOG"
+
+  local SO_FILE
+  SO_FILE="$(find "$BUILD_DIR" -name "libppsspp_jni.so" -type f | head -n1 || true)"
+  if [ -z "$SO_FILE" ] || [ ! -s "$SO_FILE" ]; then
+    echo "ERROR: libppsspp_jni.so tidak dihasilkan untuk ABI $ABI" >&2
+    return 1
+  fi
+
+  local DEST_SO="$PROJECT_DIR/app/src/main/jniLibs/$ABI/libppsspp_jni.so"
+  cp "$SO_FILE" "$DEST_SO"
+  "$LLVM_STRIP" --strip-unneeded "$DEST_SO" || true
+  local SO_SIZE
+  SO_SIZE="$(file_size_bytes "$DEST_SO")"
+  if [ "$SO_SIZE" -lt 102400 ]; then
+    echo "ERROR: libppsspp_jni.so ($ABI) terlalu kecil ($SO_SIZE B) — dicurigai stub/kosong!" >&2
+    rm -f "$DEST_SO"
+    return 1
+  fi
+  echo "Staged libppsspp_jni.so for $ABI: $(ls -lh "$DEST_SO")"
+  return 0
+}
 
 verify_abi_so() {
-  local ABI="\$1"
-  local SO_PATH="\$2"
-  local ELF_REPORT="\$OUT_REPORT_DIR/elf-ppsspp-\$ABI.txt"
-  local NEEDED_REPORT="\$OUT_REPORT_DIR/needed-ppsspp-\$ABI.txt"
-  local SYM_REPORT="\$OUT_REPORT_DIR/jni-symbols-\$ABI.txt"
+  local ABI="$1"
+  local SO_PATH="$2"
+  local ELF_REPORT="$OUT_REPORT_DIR/elf-ppsspp-$ABI.txt"
+  local NEEDED_REPORT="$OUT_REPORT_DIR/needed-ppsspp-$ABI.txt"
+  local SYM_REPORT="$OUT_REPORT_DIR/jni-symbols-$ABI.txt"
 
-  test -s "\$SO_PATH"
-  "\$READELF" -h "\$SO_PATH" > "\$ELF_REPORT"
-  "\$READELF" -d "\$SO_PATH" > "\$NEEDED_REPORT"
+  test -s "$SO_PATH"
+  local SO_SIZE
+  SO_SIZE="$(file_size_bytes "$SO_PATH")"
+  if [ "$SO_SIZE" -lt 102400 ]; then
+    echo "ERROR: libppsspp_jni.so ($ABI) terlalu kecil ($SO_SIZE B)!" >&2
+    exit 1
+  fi
 
-  if [ "\$ABI" = "arm64-v8a" ]; then
-    grep -q "ELF64" "\$ELF_REPORT"
-    grep -q "AArch64" "\$ELF_REPORT"
+  "$READELF" -h "$SO_PATH" > "$ELF_REPORT"
+  "$READELF" -d "$SO_PATH" > "$NEEDED_REPORT"
+
+  if [ "$ABI" = "arm64-v8a" ]; then
+    grep -q "ELF64" "$ELF_REPORT"
+    grep -q "AArch64" "$ELF_REPORT"
   else
-    grep -q "ELF32" "\$ELF_REPORT"
-    grep -qE "Machine:[[:space:]]+ARM$" "\$ELF_REPORT"
-    if grep -q "/system/lib64" "\$NEEDED_REPORT"; then
+    grep -q "ELF32" "$ELF_REPORT"
+    grep -qE "Machine:[[:space:]]+ARM$" "$ELF_REPORT"
+    if grep -q "/system/lib64" "$NEEDED_REPORT"; then
       echo "ERROR: libppsspp_jni.so ARMv7 mereferensikan /system/lib64!" >&2
       exit 1
     fi
   fi
 
-  if grep -qE "libc\\.so\\.6|ld-linux" "\$NEEDED_REPORT"; then
-    echo "ERROR: libppsspp_jni.so (\$ABI) menautkan glibc non-Android!" >&2
+  if grep -qE "TEXTREL" "$NEEDED_REPORT"; then
+    echo "ERROR: libppsspp_jni.so ($ABI) masih memiliki DT_TEXTREL / DF_TEXTREL (non-PIC)!" >&2
     exit 1
   fi
-  if grep -q "libc++_shared.so" "\$NEEDED_REPORT"; then
-    echo "ERROR: libppsspp_jni.so (\$ABI) masih menautkan libc++_shared.so (gunakan ANDROID_STL=c++_static)!" >&2
+  if grep -qE "libc\\.so\\.6|ld-linux" "$NEEDED_REPORT"; then
+    echo "ERROR: libppsspp_jni.so ($ABI) menautkan glibc non-Android!" >&2
+    exit 1
+  fi
+  if grep -q "libc++_shared.so" "$NEEDED_REPORT"; then
+    echo "ERROR: libppsspp_jni.so ($ABI) masih menautkan libc++_shared.so (gunakan ANDROID_STL=c++_static)!" >&2
     exit 1
   fi
 
-  # Pastikan seluruh DT_NEEDED adalah library sistem Android Bionic yang dikenal
-  grep "NEEDED" "\$NEEDED_REPORT" || true
+  # Pastikan seluruh DT_NEEDED adalah library sistem Android Bionic yang dikenal (tanpa dependency native hilang)
+  local NEEDED_LIBS
+  NEEDED_LIBS="$(grep "NEEDED" "$NEEDED_REPORT" | sed -nE 's/.*\\[([^]]+)\\].*/\\1/p' || true)"
+  echo "DT_NEEDED ($ABI): $(printf '%s' "$NEEDED_LIBS" | tr '\\n' ' ')"
+  for dep in $NEEDED_LIBS; do
+    case "$dep" in
+      liblog.so|libdl.so|libm.so|libc.so|libandroid.so|libEGL.so|libGLESv2.so|libGLESv3.so|libOpenSLES.so|libz.so|libaaudio.so|libvulkan.so|libjnigraphics.so|libmediandk.so|libcamera2ndk.so|libnativewindow.so|libsync.so)
+        ;;
+      *)
+        echo "ERROR: Dependency DT_NEEDED tidak dikenal / non-system pada libppsspp_jni.so ($ABI): $dep" >&2
+        exit 1
+        ;;
+    esac
+  done
 
   local SYM_COUNT=0
-  if [ -x "\$LLVM_NM" ]; then
-    "\$LLVM_NM" -D --defined-only "\$SO_PATH" | grep -E "JNI_OnLoad|Java_org_ppsspp_ppsspp_NativeApp_" > "\$SYM_REPORT" || true
-    SYM_COUNT="\$(wc -l < "\$SYM_REPORT" | tr -d ' ')"
-    for req_sym in \
-      "JNI_OnLoad" \
-      "Java_org_ppsspp_ppsspp_NativeApp_init" \
-      "Java_org_ppsspp_ppsspp_NativeApp_shutdown" \
-      "Java_org_ppsspp_ppsspp_NativeApp_pause" \
-      "Java_org_ppsspp_ppsspp_NativeApp_resume" \
-      "Java_org_ppsspp_ppsspp_NativeApp_sendMessage"; do
-      if ! grep -q "\$req_sym" "\$SYM_REPORT"; then
-        echo "ERROR: Simbol wajib \$req_sym tidak ditemukan di libppsspp_jni.so (\$ABI)!" >&2
-        exit 1
-      fi
-    done
-    for opt_sym in \
-      "Java_org_ppsspp_ppsspp_NativeApp_key" \
-      "Java_org_ppsspp_ppsspp_NativeApp_axis" \
-      "Java_org_ppsspp_ppsspp_NativeApp_touch" \
-      "Java_org_ppsspp_ppsspp_NativeApp_audioInit" \
-      "Java_org_ppsspp_ppsspp_NativeApp_audioShutdown" \
-      "Java_org_ppsspp_ppsspp_NativeApp_displayInit" \
-      "Java_org_ppsspp_ppsspp_NativeApp_displayRender" \
-      "Java_org_ppsspp_ppsspp_NativeApp_backbufferResize" \
-      "Java_org_ppsspp_ppsspp_NativeApp_loadFile" \
-      "Java_org_ppsspp_ppsspp_NativeApp_queryConfig"; do
-      if grep -q "\$opt_sym" "\$SYM_REPORT"; then
-        echo "PASS: Simbol \$opt_sym tersedia (\$ABI)."
-      else
-        echo "WARN: Simbol opsional \$opt_sym tidak diekspor (\$ABI)."
-      fi
-    done
-  fi
+  "$LLVM_NM" -D --defined-only "$SO_PATH" | grep -E "JNI_OnLoad|Java_org_ppsspp_ppsspp_NativeApp_" > "$SYM_REPORT" || true
+  SYM_COUNT="$(wc -l < "$SYM_REPORT" | tr -d ' ')"
+  for req_sym in \\
+    "JNI_OnLoad" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_init" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_shutdown" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_pause" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_resume" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_sendMessage"; do
+    if ! grep -q "$req_sym" "$SYM_REPORT"; then
+      echo "ERROR: Simbol wajib $req_sym tidak ditemukan di libppsspp_jni.so ($ABI)!" >&2
+      exit 1
+    fi
+  done
+  for opt_sym in \\
+    "Java_org_ppsspp_ppsspp_NativeApp_key" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_axis" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_touch" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_audioInit" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_audioShutdown" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_displayInit" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_displayRender" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_backbufferResize" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_loadFile" \\
+    "Java_org_ppsspp_ppsspp_NativeApp_queryConfig"; do
+    if grep -q "$opt_sym" "$SYM_REPORT"; then
+      echo "PASS: Simbol $opt_sym tersedia ($ABI)."
+    else
+      echo "WARN: Simbol opsional $opt_sym tidak diekspor ($ABI)."
+    fi
+  done
 
   local SHA
-  SHA="\$(sha256sum "\$SO_PATH" | awk '{print \$1}')"
-  if [ "\$ABI" = "arm64-v8a" ]; then
-    SHA64="\$SHA"
-    SYM_COUNT_64="\$SYM_COUNT"
+  SHA="$(sha256sum "$SO_PATH" | awk '{print $1}')"
+  if [ "$ABI" = "arm64-v8a" ]; then
+    SHA64="$SHA"
+    SYM_COUNT_64="$SYM_COUNT"
   else
-    SHA32="\$SHA"
-    SYM_COUNT_32="\$SYM_COUNT"
+    SHA32="$SHA"
+    SYM_COUNT_32="$SYM_COUNT"
   fi
 }
 
-if [ "\$ARM64_STATUS" = "BUILT" ]; then
-  verify_abi_so "arm64-v8a" "\$ARM64_SO"
-fi
-if [ "\$ARMV7_STATUS" = "BUILT" ]; then
-  verify_abi_so "armeabi-v7a" "\$ARM32_SO"
-fi
-if [ "\$ARM64_STATUS" = "BUILT" ] && [ "\$ARMV7_STATUS" = "BUILT" ] && [ "\$SHA64" = "\$SHA32" ]; then
-  echo "ERROR: libppsspp_jni.so untuk arm64-v8a dan armeabi-v7a identik!" >&2
-  exit 1
-fi
-
-UNSUPPORTED_LIST=""
-if [ "\$ARM64_STATUS" = "UNSUPPORTED" ]; then
-  UNSUPPORTED_LIST="\\"arm64-v8a\\""
-fi
-if [ "\$ARMV7_STATUS" = "UNSUPPORTED" ]; then
-  if [ -n "\$UNSUPPORTED_LIST" ]; then
-    UNSUPPORTED_LIST="\${UNSUPPORTED_LIST}, \\"armeabi-v7a\\""
-  else
-    UNSUPPORTED_LIST="\\"armeabi-v7a\\""
+stage_assets_and_write_manifests() {
+  local ARM64_STATUS="$1"
+  local ARMV7_STATUS="$2"
+  local FFMPEG_ARM64_ASM="none"
+  local FFMPEG_ARMV7_ASM="none"
+  if [ -f "\${FFMPEG_CACHE_DIR}/arm64-v8a/.nexora-ffmpeg-pic-stamp" ]; then
+    FFMPEG_ARM64_ASM="$(grep -m1 '^ASM_MODE=' "\${FFMPEG_CACHE_DIR}/arm64-v8a/.nexora-ffmpeg-pic-stamp" | cut -d= -f2- || echo "none")"
   fi
-fi
-UNSUPPORTED_ABIS_JSON="[\${UNSUPPORTED_LIST}]"
+  if [ -f "\${FFMPEG_CACHE_DIR}/armeabi-v7a/.nexora-ffmpeg-pic-stamp" ]; then
+    FFMPEG_ARMV7_ASM="$(grep -m1 '^ASM_MODE=' "\${FFMPEG_CACHE_DIR}/armeabi-v7a/.nexora-ffmpeg-pic-stamp" | cut -d= -f2- || echo "none")"
+  fi
 
-# Salin runtime assets resmi PPSSPP (tanpa file game/BIOS)
-rm -rf "\$PROJECT_DIR/app/src/main/assets/ppsspp"
-mkdir -p "\$PROJECT_DIR/app/src/main/assets/ppsspp"
-cp -R "\$WORK_DIR/assets/." "\$PROJECT_DIR/app/src/main/assets/ppsspp/"
+  local UNSUPPORTED_LIST=""
+  if [ "$ARM64_STATUS" = "UNSUPPORTED" ]; then
+    UNSUPPORTED_LIST="\\"arm64-v8a\\""
+  fi
+  if [ "$ARMV7_STATUS" = "UNSUPPORTED" ]; then
+    if [ -n "$UNSUPPORTED_LIST" ]; then
+      UNSUPPORTED_LIST="\${UNSUPPORTED_LIST}, \\"armeabi-v7a\\""
+    else
+      UNSUPPORTED_LIST="\\"armeabi-v7a\\""
+    fi
+  fi
+  local UNSUPPORTED_ABIS_JSON="[\${UNSUPPORTED_LIST}]"
 
-if find "\$PROJECT_DIR/app/src/main/assets/ppsspp" \\( -iname "*.iso" -o -iname "*.cso" -o -iname "*.pbp" -o -iname "*bios*" \\) | grep -q .; then
-  echo "ERROR: Terdeteksi file game/BIOS terlarang di dalam aset PPSSPP!" >&2
-  exit 1
-fi
+  # Salin runtime assets resmi PPSSPP (tanpa file game/BIOS)
+  rm -rf "$PROJECT_DIR/app/src/main/assets/ppsspp"
+  mkdir -p "$PROJECT_DIR/app/src/main/assets/ppsspp"
+  cp -R "$WORK_DIR/assets/." "$PROJECT_DIR/app/src/main/assets/ppsspp/"
 
-if [ -f "\$WORK_DIR/LICENSE.TXT" ]; then
-  cp "\$WORK_DIR/LICENSE.TXT" "\$OUT_REPORT_DIR/PPSSPP_LICENSE.TXT"
-  cp "\$WORK_DIR/LICENSE.TXT" "\$PROJECT_DIR/app/src/main/assets/ppsspp/LICENSE.TXT"
-fi
-
-# Pastikan seluruh assets wajib resmi PPSSPP benar-benar tersedia & non-kosong
-for req_asset in "LICENSE.TXT" "ppge_atlas.zim" "ui_atlas.zim" "compat.ini"; do
-  if [ ! -s "\$PROJECT_DIR/app/src/main/assets/ppsspp/\$req_asset" ]; then
-    echo "ERROR: Asset wajib PPSSPP tidak ditemukan atau kosong: assets/ppsspp/\$req_asset" >&2
+  if find "$PROJECT_DIR/app/src/main/assets/ppsspp" \\( -iname "*.iso" -o -iname "*.cso" -o -iname "*.pbp" -o -iname "*bios*" \\) | grep -q .; then
+    echo "ERROR: Terdeteksi file game/BIOS terlarang di dalam aset PPSSPP!" >&2
     exit 1
   fi
-done
 
-ASSET_SHA_LICENSE="\$(sha256sum "\$PROJECT_DIR/app/src/main/assets/ppsspp/LICENSE.TXT" | awk '{print \$1}')"
-ASSET_SHA_PPGE="\$(sha256sum "\$PROJECT_DIR/app/src/main/assets/ppsspp/ppge_atlas.zim" | awk '{print \$1}')"
-ASSET_SHA_UI="\$(sha256sum "\$PROJECT_DIR/app/src/main/assets/ppsspp/ui_atlas.zim" | awk '{print \$1}')"
-ASSET_SHA_COMPAT="\$(sha256sum "\$PROJECT_DIR/app/src/main/assets/ppsspp/compat.ini" | awk '{print \$1}')"
+  if [ -f "$WORK_DIR/LICENSE.TXT" ]; then
+    cp "$WORK_DIR/LICENSE.TXT" "$OUT_REPORT_DIR/PPSSPP_LICENSE.TXT"
+    cp "$WORK_DIR/LICENSE.TXT" "$PROJECT_DIR/app/src/main/assets/ppsspp/LICENSE.TXT"
+  fi
 
-ASSET_SIZE_LICENSE="\$(stat -c%s "\$PROJECT_DIR/app/src/main/assets/ppsspp/LICENSE.TXT" 2>/dev/null || wc -c < "\$PROJECT_DIR/app/src/main/assets/ppsspp/LICENSE.TXT")"
-ASSET_SIZE_PPGE="\$(stat -c%s "\$PROJECT_DIR/app/src/main/assets/ppsspp/ppge_atlas.zim" 2>/dev/null || wc -c < "\$PROJECT_DIR/app/src/main/assets/ppsspp/ppge_atlas.zim")"
-ASSET_SIZE_UI="\$(stat -c%s "\$PROJECT_DIR/app/src/main/assets/ppsspp/ui_atlas.zim" 2>/dev/null || wc -c < "\$PROJECT_DIR/app/src/main/assets/ppsspp/ui_atlas.zim")"
-ASSET_SIZE_COMPAT="\$(stat -c%s "\$PROJECT_DIR/app/src/main/assets/ppsspp/compat.ini" 2>/dev/null || wc -c < "\$PROJECT_DIR/app/src/main/assets/ppsspp/compat.ini")"
+  # Pastikan seluruh assets wajib resmi PPSSPP benar-benar tersedia & non-kosong
+  for req_asset in "LICENSE.TXT" "ppge_atlas.zim" "ui_atlas.zim" "compat.ini"; do
+    if [ ! -s "$PROJECT_DIR/app/src/main/assets/ppsspp/$req_asset" ]; then
+      echo "ERROR: Asset wajib PPSSPP tidak ditemukan atau kosong: assets/ppsspp/$req_asset" >&2
+      exit 1
+    fi
+  done
 
-cat > "\$PROJECT_DIR/app/src/main/assets/ppsspp/nexora_ppsspp_manifest.json" <<JSON
+  local ASSET_SHA_LICENSE ASSET_SHA_PPGE ASSET_SHA_UI ASSET_SHA_COMPAT
+  ASSET_SHA_LICENSE="$(sha256sum "$PROJECT_DIR/app/src/main/assets/ppsspp/LICENSE.TXT" | awk '{print $1}')"
+  ASSET_SHA_PPGE="$(sha256sum "$PROJECT_DIR/app/src/main/assets/ppsspp/ppge_atlas.zim" | awk '{print $1}')"
+  ASSET_SHA_UI="$(sha256sum "$PROJECT_DIR/app/src/main/assets/ppsspp/ui_atlas.zim" | awk '{print $1}')"
+  ASSET_SHA_COMPAT="$(sha256sum "$PROJECT_DIR/app/src/main/assets/ppsspp/compat.ini" | awk '{print $1}')"
+
+  local ASSET_SIZE_LICENSE ASSET_SIZE_PPGE ASSET_SIZE_UI ASSET_SIZE_COMPAT
+  ASSET_SIZE_LICENSE="$(file_size_bytes "$PROJECT_DIR/app/src/main/assets/ppsspp/LICENSE.TXT")"
+  ASSET_SIZE_PPGE="$(file_size_bytes "$PROJECT_DIR/app/src/main/assets/ppsspp/ppge_atlas.zim")"
+  ASSET_SIZE_UI="$(file_size_bytes "$PROJECT_DIR/app/src/main/assets/ppsspp/ui_atlas.zim")"
+  ASSET_SIZE_COMPAT="$(file_size_bytes "$PROJECT_DIR/app/src/main/assets/ppsspp/compat.ini")"
+
+  cat > "$PROJECT_DIR/app/src/main/assets/ppsspp/nexora_ppsspp_manifest.json" <<JSON
 {
-  "repository": "\$PPSSPP_REPO",
-  "pinnedRef": "\$PPSSPP_REF",
-  "commit": "\$PPSSPP_COMMIT",
+  "repository": "$PPSSPP_REPO",
+  "pinnedRef": "$PPSSPP_REF",
+  "commit": "$PPSSPP_COMMIT",
+  "ffmpegCommit": "$FFMPEG_COMMIT",
+  "ffmpegPic": true,
+  "ffmpegArm64AsmMode": "$FFMPEG_ARM64_ASM",
+  "ffmpegArmv7AsmMode": "$FFMPEG_ARMV7_ASM",
   "license": "GPL-2.0-or-later",
   "stl": "c++_static",
-  "minSdk": 29,
-  "arm64Status": "\$ARM64_STATUS",
-  "armv7Status": "\$ARMV7_STATUS",
-  "unsupportedAbis": \$UNSUPPORTED_ABIS_JSON,
+  "minSdk": $ANDROID_API,
+  "arm64Status": "$ARM64_STATUS",
+  "armv7Status": "$ARMV7_STATUS",
+  "unsupportedAbis": $UNSUPPORTED_ABIS_JSON,
   "requiredAssets": {
-    "LICENSE.TXT": "\$ASSET_SHA_LICENSE",
-    "ppge_atlas.zim": "\$ASSET_SHA_PPGE",
-    "ui_atlas.zim": "\$ASSET_SHA_UI",
-    "compat.ini": "\$ASSET_SHA_COMPAT"
+    "LICENSE.TXT": "$ASSET_SHA_LICENSE",
+    "ppge_atlas.zim": "$ASSET_SHA_PPGE",
+    "ui_atlas.zim": "$ASSET_SHA_UI",
+    "compat.ini": "$ASSET_SHA_COMPAT"
   },
   "requiredAssetSizes": {
-    "LICENSE.TXT": \$ASSET_SIZE_LICENSE,
-    "ppge_atlas.zim": \$ASSET_SIZE_PPGE,
-    "ui_atlas.zim": \$ASSET_SIZE_UI,
-    "compat.ini": \$ASSET_SIZE_COMPAT
+    "LICENSE.TXT": $ASSET_SIZE_LICENSE,
+    "ppge_atlas.zim": $ASSET_SIZE_PPGE,
+    "ui_atlas.zim": $ASSET_SIZE_UI,
+    "compat.ini": $ASSET_SIZE_COMPAT
   }
 }
 JSON
 
-cat > "\$OUT_REPORT_DIR/ppsspp-build-manifest.json" <<JSON
+  cat > "$OUT_REPORT_DIR/ppsspp-build-manifest.json" <<JSON
 {
-  "repository": "\$PPSSPP_REPO",
-  "pinnedRef": "\$PPSSPP_REF",
-  "commit": "\$PPSSPP_COMMIT",
+  "repository": "$PPSSPP_REPO",
+  "pinnedRef": "$PPSSPP_REF",
+  "commit": "$PPSSPP_COMMIT",
+  "ffmpegCommit": "$FFMPEG_COMMIT",
+  "ffmpegPicVerified": true,
+  "ffmpegArm64AsmMode": "$FFMPEG_ARM64_ASM",
+  "ffmpegArmv7AsmMode": "$FFMPEG_ARMV7_ASM",
   "license": "GPL-2.0-or-later",
   "stl": "c++_static",
-  "minSdk": 29,
-  "ndk": "27.2.12479018",
+  "minSdk": $ANDROID_API,
+  "ndk": "$NDK_VERSION",
   "cmake": "3.22.1",
-  "targetAbi": "\$TARGET_ABI",
-  "arm64Status": "\$ARM64_STATUS",
-  "armv7Status": "\$ARMV7_STATUS",
-  "unsupportedAbis": \$UNSUPPORTED_ABIS_JSON,
-  "arm64Sha256": "\$SHA64",
-  "armv7Sha256": "\$SHA32",
-  "arm64JniSymbols": \$SYM_COUNT_64,
-  "armv7JniSymbols": \$SYM_COUNT_32,
+  "targetAbi": "$TARGET_ABI",
+  "arm64Status": "$ARM64_STATUS",
+  "armv7Status": "$ARMV7_STATUS",
+  "unsupportedAbis": $UNSUPPORTED_ABIS_JSON,
+  "arm64Sha256": "$SHA64",
+  "armv7Sha256": "$SHA32",
+  "arm64JniSymbols": $SYM_COUNT_64,
+  "armv7JniSymbols": $SYM_COUNT_32,
   "distinctAbis": true
 }
 JSON
 
-echo "PASS: PPSSPP native core staged cleanly (ref=\$PPSSPP_REF commit=\$PPSSPP_COMMIT arm64=\$ARM64_STATUS armv7=\$ARMV7_STATUS jni64=\$SYM_COUNT_64 jni32=\$SYM_COUNT_32)."
+  echo "PASS: PPSSPP native core staged cleanly (ref=$PPSSPP_REF commit=$PPSSPP_COMMIT ffmpeg=$FFMPEG_COMMIT arm64=$ARM64_STATUS armv7=$ARMV7_STATUS jni64=$SYM_COUNT_64 jni32=$SYM_COUNT_32)."
+}
+
+# === Eksekusi Mode ===
+PPSSPP_COMMIT=""
+FFMPEG_COMMIT=""
+ARM64_STATUS="SKIPPED"
+ARMV7_STATUS="SKIPPED"
+SHA64=""
+SHA32=""
+SYM_COUNT_64=0
+SYM_COUNT_32=0
+
+if [ "$PPSSPP_BUILD_MODE" = "prepare" ]; then
+  prepare_ppsspp_source
+  exit 0
+fi
+
+if [ "$PPSSPP_BUILD_MODE" = "full" ]; then
+  prepare_ppsspp_source
+else
+  resolve_ppsspp_source_metadata
+fi
+
+if [ "$PPSSPP_BUILD_MODE" = "ffmpeg" ]; then
+  if [ "$TARGET_ABI" = "all" ] || [ "$TARGET_ABI" = "arm64-v8a" ]; then
+    build_ffmpeg_pic_for_abi "arm64-v8a"
+  fi
+  if [ "$TARGET_ABI" = "all" ] || [ "$TARGET_ABI" = "armeabi-v7a" ]; then
+    build_ffmpeg_pic_for_abi "armeabi-v7a"
+  fi
+  exit 0
+fi
+
+if [ "$PPSSPP_BUILD_MODE" = "full" ] || [ "$PPSSPP_BUILD_MODE" = "ppsspp" ]; then
+  if [ "$TARGET_ABI" = "all" ] || [ "$TARGET_ABI" = "arm64-v8a" ]; then
+    if [ "$PPSSPP_BUILD_MODE" = "full" ]; then
+      build_ffmpeg_pic_for_abi "arm64-v8a"
+    fi
+    if build_ppsspp_for_abi "arm64-v8a"; then
+      ARM64_STATUS="BUILT"
+    else
+      ARM64_STATUS="UNSUPPORTED"
+      rm -f "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
+      if [ "$TARGET_ABI" = "arm64-v8a" ] || [ "$REQUIRE_ARM64" = "1" ]; then
+        echo "ERROR: Build wajib arm64-v8a libppsspp_jni.so gagal (tidak boleh melanjutkan tanpa PSP Core ARM64)." >&2
+        exit 1
+      fi
+    fi
+  fi
+  if [ "$TARGET_ABI" = "all" ] || [ "$TARGET_ABI" = "armeabi-v7a" ]; then
+    if [ "$PPSSPP_BUILD_MODE" = "full" ]; then
+      build_ffmpeg_pic_for_abi "armeabi-v7a"
+    fi
+    if build_ppsspp_for_abi "armeabi-v7a"; then
+      ARMV7_STATUS="BUILT"
+    else
+      ARMV7_STATUS="UNSUPPORTED"
+      rm -f "$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
+      if [ "$TARGET_ABI" = "armeabi-v7a" ] || [ "$REQUIRE_ARMV7" = "1" ]; then
+        echo "ERROR: Build wajib armeabi-v7a libppsspp_jni.so gagal (tidak boleh melanjutkan tanpa PSP Core ARMv7)." >&2
+        exit 1
+      fi
+    fi
+  fi
+  if [ "$PPSSPP_BUILD_MODE" = "ppsspp" ]; then
+    if [ "$TARGET_ABI" = "arm64-v8a" ]; then
+      verify_abi_so "arm64-v8a" "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
+    elif [ "$TARGET_ABI" = "armeabi-v7a" ]; then
+      verify_abi_so "armeabi-v7a" "$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
+    fi
+    exit 0
+  fi
+fi
+
+ARM64_SO="$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libppsspp_jni.so"
+ARM32_SO="$PROJECT_DIR/app/src/main/jniLibs/armeabi-v7a/libppsspp_jni.so"
+
+if [ "$PPSSPP_BUILD_MODE" = "verify" ]; then
+  if [ -s "$ARM64_SO" ]; then
+    ARM64_STATUS="BUILT"
+  elif [ "$REQUIRE_ARM64" = "1" ]; then
+    echo "ERROR: libppsspp_jni.so arm64-v8a tidak ditemukan saat verifikasi!" >&2
+    exit 1
+  else
+    ARM64_STATUS="UNSUPPORTED"
+  fi
+  if [ -s "$ARM32_SO" ]; then
+    ARMV7_STATUS="BUILT"
+  elif [ "$REQUIRE_ARMV7" = "1" ]; then
+    echo "ERROR: libppsspp_jni.so armeabi-v7a tidak ditemukan saat verifikasi!" >&2
+    exit 1
+  else
+    ARMV7_STATUS="UNSUPPORTED"
+  fi
+fi
+
+if [ "$ARM64_STATUS" != "BUILT" ] && [ "$ARMV7_STATUS" != "BUILT" ]; then
+  echo "ERROR: Tidak ada ABI PPSSPP yang berhasil dikompilasi (arm64=$ARM64_STATUS, armv7=$ARMV7_STATUS)." >&2
+  exit 1
+fi
+
+if [ "$ARM64_STATUS" = "BUILT" ]; then
+  verify_abi_so "arm64-v8a" "$ARM64_SO"
+fi
+if [ "$ARMV7_STATUS" = "BUILT" ]; then
+  verify_abi_so "armeabi-v7a" "$ARM32_SO"
+fi
+if [ "$ARM64_STATUS" = "BUILT" ] && [ "$ARMV7_STATUS" = "BUILT" ] && [ "$SHA64" = "$SHA32" ]; then
+  echo "ERROR: libppsspp_jni.so untuk arm64-v8a dan armeabi-v7a identik!" >&2
+  exit 1
+fi
+
+stage_assets_and_write_manifests "$ARM64_STATUS" "$ARMV7_STATUS"
 `,
   },
 ];
