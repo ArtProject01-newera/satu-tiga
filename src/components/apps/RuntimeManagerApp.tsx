@@ -900,7 +900,9 @@ export function RuntimeManagerApp({ onOpenSourceFile, onOpenSettings }: RuntimeM
       ? deviceReport.supportedAbis.join(', ')
       : nativeSnapshot?.detectedAbis?.length
         ? nativeSnapshot.detectedAbis.join(', ')
-        : preflight?.abiDetected || 'Belum dipindai';
+        : preflight?.abiDetected && preflight.abiDetected !== 'unknown'
+          ? preflight.abiDetected
+          : 'UNKNOWN (perlu pemeriksaan ulang)';
 
   const isLowMemory = Boolean(nativeSnapshot?.lowMemoryMode || deviceReport?.lowMemoryMode);
 

@@ -127,14 +127,14 @@ export const FIRST_LAUNCH_STORAGE_KEY = 'nexora.initial.setup.v1';
 export function getSetupStagesForAbi(abi: 'arm64-v8a' | 'armeabi-v7a'): SetupStageItem[] {
   if (abi === 'armeabi-v7a') {
     return [
-      { id: 1, label: 'Device Detection', status: 'pending', detail: 'Memeriksa CPU, OS, proses (32-bit/64-bit), ABI, GPU, Vulkan & OpenGL ES' },
-      { id: 2, label: 'Download Wine Runtime', status: 'pending', detail: 'Menunggu artefak Wine 32-bit (armeabi-v7a) resmi' },
-      { id: 3, label: 'Download Box86 Runtime', status: 'pending', detail: 'Menunggu artefak Box86 32-bit (opsional — untuk Windows x86 32-bit)' },
-      { id: 4, label: 'Setup Graphics Backend', status: 'pending', detail: 'Vulkan sistem / OpenGL ES 3.0+ (ARMv7)' },
-      { id: 5, label: 'Configure Environment', status: 'pending', detail: 'Menyiapkan prefix Win32 terisolasi & variabel lingkungan ARMv7' },
-      { id: 6, label: 'Verify Components', status: 'pending', detail: 'Validasi integritas SHA-256 & ELF32 ARM (EM_ARM=40)' },
-      { id: 7, label: 'Initialize NEXORA', status: 'pending', detail: 'Memuat konfigurasi runtime ARMv7 & uji integrasi' },
-      { id: 8, label: 'Installation Complete', status: 'pending', detail: 'Menunggu artefak ARMv7 32-bit resmi terverifikasi' },
+      { id: 1, label: 'Deteksi Perangkat', status: 'pending', detail: 'Memeriksa CPU, OS, Process.is64Bit(), SUPPORTED_ABIS, penyimpanan & GPU ARMv7' },
+      { id: 2, label: 'Download Runtime ARM32', status: 'pending', detail: 'Mengunduh Wine 32-bit (wajib) & Box86 (opsional) dengan resume HTTP Range' },
+      { id: 3, label: 'Verifikasi SHA-256 & Ekstrak', status: 'pending', detail: 'Validasi checksum SHA-256 arsip lalu ekstrak aman ke direktori internal' },
+      { id: 4, label: 'Periksa ELF32', status: 'pending', detail: 'Memastikan binary berformat ELF32 ARM (EM_ARM=40) & kompatibel Android Bionic' },
+      { id: 5, label: 'Konfigurasi Wine', status: 'pending', detail: 'Menyiapkan prefix Win32 terisolasi & variabel lingkungan Wine ARM32' },
+      { id: 6, label: 'Konfigurasi Box86', status: 'pending', detail: 'Mengonfigurasi Box86 opsional (khusus translasi x86 32-bit bila tersedia)' },
+      { id: 7, label: 'Konfigurasi Grafis & Tes Runtime', status: 'pending', detail: 'Vulkan sistem / OpenGL ES 3.0+ (ARMv7) & uji integrasi runtime' },
+      { id: 8, label: 'Selesai', status: 'pending', detail: 'Menunggu artefak ARMv7 32-bit resmi lolos seluruh verifikasi' },
     ];
   }
   return [
@@ -345,8 +345,11 @@ export function evaluateArchitectureBreakdown(params: {
         hasArm64Abi && isProcessArm32
           ? 'Proses aplikasi 32-bit terdeteksi; otomatis memilih runtime ARMv7 (armeabi-v7a, Wine Win32 + Box86).'
           : 'Perangkat ARMv7 32-bit (armeabi-v7a) didukung. Memilih runtime Wine 32-bit + Box86 (ELF32 EM_ARM=40, tanpa ARM64).';
+    } else if (authoritativeAbis.length === 0) {
+      reason = 'UNKNOWN: Data Build.SUPPORTED_ABIS kosong — lakukan pemeriksaan ulang melalui Android Native Bridge tanpa mengasumsikan ARM64.';
+      warnings.push('ABI perangkat UNKNOWN (SUPPORTED_ABIS kosong); deteksi ulang diperlukan.');
     } else {
-      reason = `INCOMPATIBLE: Perangkat hanya melaporkan ABI [${authoritativeAbis.join(', ') || 'unknown'}] tanpa arm64-v8a maupun armeabi-v7a.`;
+      reason = `INCOMPATIBLE: Perangkat hanya melaporkan ABI [${authoritativeAbis.join(', ')}] tanpa arm64-v8a maupun armeabi-v7a.`;
     }
 
     return {
@@ -1129,6 +1132,17 @@ export function resolveAutomaticRuntimeProfile(params: {
     };
   }
 
+  const abiDetectedBadge =
+    selectedRuntimeAbi === 'armeabi-v7a'
+      ? isNative
+        ? 'ARMv7 Detected'
+        : 'ARMv7 Hint'
+      : selectedRuntimeAbi === 'arm64-v8a'
+        ? isNative
+          ? 'ARM64 Detected'
+          : 'ARM64 Hint'
+        : 'ABI Unknown';
+
   if (snapIsMissing && !isRuntimeSnapshotReady(snapshot)) {
     return {
       deviceAbiLabel,
@@ -1138,12 +1152,12 @@ export function resolveAutomaticRuntimeProfile(params: {
       runtimeVersionLabel,
       processBitnessLabel,
       compatibilityKind: 'runtime_missing',
-      compatibilityTitle: 'Runtime Belum Tersedia',
+      compatibilityTitle: 'Runtime Missing',
       compatibilityDescription:
         abiMismatchNotice ||
-        `Perangkat kompatibel (${selectedRuntimeAbi === 'armeabi-v7a' ? 'ARMv7' : 'ARM64'}), namun paket runtime resmi belum terpasang atau belum dirilis.`,
+        `${abiDetectedBadge} — perangkat kompatibel, namun paket runtime resmi belum terpasang atau belum dirilis (belum Runtime Ready).`,
       abiMismatchNotice,
-      detectionBadgeLabel: isNative ? 'Deteksi Selesai' : 'Browser Hint',
+      detectionBadgeLabel: abiDetectedBadge,
     };
   }
 
@@ -1155,14 +1169,14 @@ export function resolveAutomaticRuntimeProfile(params: {
     runtimeVersionLabel,
     processBitnessLabel,
     compatibilityKind: 'compatible',
-    compatibilityTitle: 'Kompatibel',
+    compatibilityTitle: isNative ? 'Kompatibel (Belum Terpasang)' : 'Perlu Verifikasi Android',
     compatibilityDescription:
       abiMismatchNotice ||
       (selectedRuntimeAbi === 'armeabi-v7a'
-        ? 'Perangkat kompatibel dengan profil ARMv7 32-bit (Wine Win32 + Box86).'
+        ? 'Perangkat terdeteksi ARMv7 32-bit (Wine Win32 wajib; Box86 opsional untuk x86). Tidak otomatis Runtime Ready sebelum artefak terverifikasi.'
         : 'Perangkat Anda mendukung profil ARM64-v8a (Wine ARM64 + Box64).'),
     abiMismatchNotice,
-    detectionBadgeLabel: isNative ? 'Deteksi Selesai' : 'Siap Verifikasi',
+    detectionBadgeLabel: abiDetectedBadge,
   };
 }
 

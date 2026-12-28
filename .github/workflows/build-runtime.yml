@@ -23,7 +23,7 @@ on:
         type: boolean
         default: true
       publish_release:
-        description: "Publikasikan arsip & manifest ARM64 ke GitHub Releases (selalu otomatis pada push tag v*)"
+        description: "Publikasikan arsip & manifest ARM64 + ARMv7 ke GitHub Releases (selalu otomatis pada push tag v*)"
         required: false
         type: boolean
         default: true
@@ -1229,6 +1229,7 @@ jobs:
         with:
           tag_name: ${{ steps.tag.outputs.value }}
           name: "NEXORA Runtime ${{ steps.tag.outputs.value }}"
+          draft: false
           prerelease: true
           generate_release_notes: true
           fail_on_unmatched_files: true
@@ -2171,23 +2172,48 @@ jobs:
           tag = os.environ["RELEASE_TAG"]
           base_url = f"https://github.com/{repo}/releases/download/{urllib.parse.quote(tag, safe='')}"
           expected_ids = {"box86-dynarec", "wine-arm32", "mesa-turnip-armv7"}
+          forbidden_tokens = ("box64", "wine-arm64", "arm64-v8a", "aarch64", "x86_64")
           dep_map = {
               "wine-arm32": [],
               "box86-dynarec": ["wine-arm32"],
               "mesa-turnip-armv7": [],
+          }
+          policy_map = {
+              "wine-arm32": {
+                  "role": "wine_layer",
+                  "category": "Wine Engine",
+                  "required": True,
+                  "onlyWhenNeeded": False,
+              },
+              "box86-dynarec": {
+                  "role": "cpu_translation_x86",
+                  "category": "CPU Translator",
+                  "required": False,
+                  "onlyWhenNeeded": True,
+              },
+              "mesa-turnip-armv7": {
+                  "role": "graphics_mesa_turnip",
+                  "category": "Mesa Turnip Vulkan (Adreno)",
+                  "required": False,
+                  "onlyWhenNeeded": True,
+              },
           }
           found_ids = set()
           components = []
           for meta_path in sorted(glob.glob("*.meta.json")):
               with open(meta_path, "r", encoding="utf-8") as f:
                   meta = json.load(f)
-              cid = meta["id"]
-              abi = meta.get("androidAbi") or meta.get("architecture")
+              cid = str(meta["id"]).strip()
+              abi = str(meta.get("androidAbi") or meta.get("architecture") or "").strip()
+              fname = str(meta["fileName"]).strip()
               if abi != "armeabi-v7a":
                   raise SystemExit(f"ERROR: Kontaminasi non-ARMv7 terdeteksi pada manifest ARMv7: {cid} ({abi})")
+              probe_text = f"{cid} {fname} {abi}".lower()
+              for tok in forbidden_tokens:
+                  if tok in probe_text:
+                      raise SystemExit(f"ERROR: Kontaminasi ARM64/x86_64 ({tok}) terdeteksi pada artefak ARMv7: {cid} / {fname}")
               if meta.get("verificationStatus") != "VERIFIED":
                   raise SystemExit(f"ERROR: Komponen ARMv7 belum terverifikasi: {cid} ({meta.get('verificationStatus')})")
-              fname = meta["fileName"]
               if not os.path.isfile(fname) or os.path.getsize(fname) <= 0:
                   raise SystemExit(f"ERROR: Arsip ARMv7 hilang/kosong: {fname}")
               h = hashlib.sha256()
@@ -2195,29 +2221,46 @@ jobs:
                   for chunk in iter(lambda: af.read(1024 * 1024), b""):
                       h.update(chunk)
               actual_sha = h.hexdigest()
-              meta_sha = meta.get("sha256")
+              meta_sha = str(meta.get("sha256") or "")
               if not meta_sha or meta_sha.lower() != actual_sha.lower():
                   raise SystemExit(f"ERROR: SHA-256 mismatch/missing untuk ARMv7 {cid} ({fname}): meta={meta_sha}, actual={actual_sha}")
+              policy = policy_map.get(cid, {"role": "native_dependency", "category": "Native Dependency", "required": True, "onlyWhenNeeded": False})
               found_ids.add(cid)
               components.append({
                   "id": cid,
                   "name": meta["name"],
+                  "category": policy["category"],
+                  "role": policy["role"],
                   "version": meta["version"],
                   "architecture": "armeabi-v7a",
                   "androidAbi": "armeabi-v7a",
                   "minAndroidApi": 29,
                   "target": meta.get("target"),
                   "license": meta.get("license"),
+                  "required": policy["required"],
+                  "onlyWhenNeeded": policy["onlyWhenNeeded"],
+                  "availability": "verified_release",
                   "fileName": fname,
                   "fileSizeBytes": os.path.getsize(fname),
                   "downloadUrl": f"{base_url}/{urllib.parse.quote(fname, safe='')}",
                   "sha256": actual_sha,
                   "dependencies": dep_map.get(cid, meta.get("dependencies", [])),
+                  "compatibilityRequirements": {
+                      "abi": "armeabi-v7a",
+                      "elfClass": "ELF32",
+                      "elfMachine": "EM_ARM",
+                      "elfMachineId": 40,
+                      "minAndroidApi": 29,
+                  },
                   "verificationStatus": "VERIFIED",
               })
           missing = expected_ids - found_ids
           if missing:
               raise SystemExit(f"ERROR: Komponen ARMv7 wajib belum lengkap: {sorted(missing)}")
+          for comp in components:
+              for dep in comp.get("dependencies", []):
+                  if dep not in found_ids:
+                      raise SystemExit(f"ERROR: Dependensi ARMv7 hilang: {comp['id']} membutuhkan {dep}")
           manifest = {
               "schemaVersion": 2,
               "runtimeName": "NEXORA Windows Runtime (ARMv7 32-bit)",
@@ -2269,6 +2312,7 @@ jobs:
         with:
           tag_name: ${{ steps.tag_armv7.outputs.value }}
           name: "NEXORA Runtime ${{ steps.tag_armv7.outputs.value }}"
+          draft: false
           prerelease: true
           generate_release_notes: true
           fail_on_unmatched_files: true

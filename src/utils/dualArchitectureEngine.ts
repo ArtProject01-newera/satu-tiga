@@ -64,6 +64,7 @@ export interface DeviceDetectionSummary {
   supportedAbis: string[];
   supported64BitAbis: string[];
   supported32BitAbis: string[];
+  abiUnknown?: boolean;
   androidOsIs64Bit: boolean;
   appProcessIs64Bit: boolean;
   appProcessAbi: string;
@@ -106,10 +107,18 @@ export interface RuntimeVerificationResult {
   reason: string;
 }
 
-export function requiredRuntimeComponentsForAbi(abi: RuntimeTargetAbi): string[] {
-  return abi === 'arm64-v8a'
-    ? ['wine-arm64', 'box64-dynarec']
-    : ['wine-arm32', 'box86-dynarec'];
+export function requiredRuntimeComponentsForAbi(
+  abi: RuntimeTargetAbi,
+  options?: { includeOptionalBox86?: boolean }
+): string[] {
+  if (abi === 'arm64-v8a') {
+    return ['wine-arm64', 'box64-dynarec'];
+  }
+  // Box86 is conditional on ARMv7 (onlyWhenNeeded for x86 PE translation).
+  if (options?.includeOptionalBox86 === false) {
+    return ['wine-arm32'];
+  }
+  return ['wine-arm32', 'box86-dynarec'];
 }
 
 export function isElfHeaderValidForAbi(header: Uint8Array, abi: RuntimeTargetAbi): boolean {
@@ -194,14 +203,25 @@ export function evaluateGraphicsBackend(input: {
 
 export function detectDeviceCapabilities(input: DeviceDetectionInput): DeviceDetectionSummary {
   const cpuLower = input.hardwareCpuArch.toLowerCase();
-  const cpuIsArm64 = cpuLower.includes('aarch64') || cpuLower.includes('arm64') || cpuLower.includes('armv8');
+  // armv8l denotes 32-bit userspace on ARMv8 hardware, so never classify it as 64-bit ARM64 CPU/ABI.
+  const cpuIsArm64 =
+    cpuLower.includes('aarch64') ||
+    cpuLower.includes('arm64') ||
+    cpuLower.includes('armv9') ||
+    (cpuLower.includes('armv8') && !cpuLower.includes('armv8l'));
   const supportedAbis = Array.from(new Set(input.supportedAbis.map((s) => s.trim()).filter(Boolean)));
   const supported64BitAbis = Array.from(new Set(input.supported64BitAbis.map((s) => s.trim()).filter(Boolean)));
   const supported32BitAbis = Array.from(new Set(input.supported32BitAbis.map((s) => s.trim()).filter(Boolean)));
+  const abiUnknown =
+    supportedAbis.length === 0 &&
+    supported64BitAbis.length === 0 &&
+    supported32BitAbis.length === 0;
   const androidOsIs64Bit = supported64BitAbis.length > 0;
   const warnings: string[] = [];
 
-  if (cpuIsArm64 && !androidOsIs64Bit) {
+  if (abiUnknown) {
+    warnings.push('UNKNOWN: Data Build.SUPPORTED_ABIS kosong; lakukan pemeriksaan ulang ABI melalui Android Native Bridge.');
+  } else if (cpuIsArm64 && !androidOsIs64Bit) {
     warnings.push('CPU mendukung ARM64 tetapi OS Android berjalan 32-bit; runtime ARM64 diblokir.');
   }
   if (androidOsIs64Bit && !input.appProcessIs64Bit) {
@@ -225,6 +245,7 @@ export function detectDeviceCapabilities(input: DeviceDetectionInput): DeviceDet
     supportedAbis,
     supported64BitAbis,
     supported32BitAbis,
+    abiUnknown,
     androidOsIs64Bit,
     appProcessIs64Bit: input.appProcessIs64Bit,
     appProcessAbi: input.appProcessAbi,
@@ -244,7 +265,14 @@ export function evaluateDualArchitecture(
   const supportsArm64 =
     device.supportedAbis.some((abi) => abi.toLowerCase() === 'arm64-v8a') &&
     device.supported64BitAbis.some((abi) => abi.toLowerCase() === 'arm64-v8a');
-  const supportsArmv7 = device.supportedAbis.some((abi) => abi.toLowerCase() === 'armeabi-v7a');
+  const supportsArmv7 =
+    device.supportedAbis.some((abi) => abi.toLowerCase() === 'armeabi-v7a') ||
+    device.supported32BitAbis.some((abi) => abi.toLowerCase() === 'armeabi-v7a');
+  const abiIsEmpty =
+    Boolean(device.abiUnknown) ||
+    (device.supportedAbis.length === 0 &&
+      device.supported64BitAbis.length === 0 &&
+      device.supported32BitAbis.length === 0);
   const apiLevelOk = device.androidApiLevel === 0 || device.androidApiLevel >= 29;
   const nativeBitnessOk = !device.nativeLibraryLoaded || device.nativeElfValidForProcess;
   const canSwitchToArm64 =
@@ -268,6 +296,19 @@ export function evaluateDualArchitecture(
   }
 
   if (compatibleAbis.length === 0) {
+    if (abiIsEmpty) {
+      return {
+        status: 'UNSUPPORTED_ARCHITECTURE',
+        selectedAbi: null,
+        mode,
+        compatibleAbis: [],
+        canSwitchToArm64: false,
+        canSwitchToArmv7: false,
+        reason: 'UNKNOWN: Data ABI perangkat kosong (SUPPORTED_ABIS tidak terbaca). Lakukan deteksi ulang tanpa mengasumsikan ARM64.',
+        warnings,
+        blockedReason: 'UNKNOWN_ABI',
+      };
+    }
     return {
       status: 'UNSUPPORTED_ARCHITECTURE',
       selectedAbi: null,

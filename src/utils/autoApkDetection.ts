@@ -132,11 +132,12 @@ function hasAbi(list: string[], target: string): boolean {
 
 function isArm64CpuName(arch: string): boolean {
   const lower = arch.toLowerCase();
+  // armv8l is 32-bit ARM userspace on ARMv8 silicon, never ARM64.
   return (
     lower.includes('arm64') ||
     lower.includes('aarch64') ||
-    lower.includes('armv8') ||
-    lower.includes('armv9')
+    lower.includes('armv9') ||
+    (lower.includes('armv8') && !lower.includes('armv8l'))
   );
 }
 
@@ -187,13 +188,20 @@ export function evaluateAutoApkSelection(
     hasAbi(supportedAbis, 'armeabi-v7a') ||
     hasAbi(supported32BitAbis, 'armeabi-v7a');
 
+  const allAbisEmpty =
+    supportedAbis.length === 0 &&
+    supported32BitAbis.length === 0 &&
+    supported64BitAbis.length === 0;
   const androidOsIs64Bit = supported64BitAbis.length > 0 && osSupportsArm64;
   const androidOsBitness: '64-bit' | '32-bit' | 'Unknown' =
-    input.source === 'browser_preview' && supportedAbis.length === 0
+    allAbisEmpty
       ? 'Unknown'
       : androidOsIs64Bit
         ? '64-bit'
         : '32-bit';
+  if (allAbisEmpty) {
+    warnings.push('UNKNOWN: Data Build.SUPPORTED_ABIS kosong — lakukan pemeriksaan ulang ABI perangkat.');
+  }
 
   const cpuArchitectureLabel = formatCpuArchitectureLabel(
     input.hardwareCpuArch,

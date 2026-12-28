@@ -19,7 +19,7 @@ export interface ActualRuntimeArchitecture {
   supportedAbis: string[];
   supported32BitAbis: string[];
   supported64BitAbis: string[];
-  shortLabel: 'ARM64 64-bit' | 'ARMv7 32-bit' | 'Tidak Didukung';
+  shortLabel: 'ARM64 64-bit' | 'ARMv7 32-bit' | 'UNKNOWN' | 'Tidak Didukung';
   bottomBarLabel: string;
   manifestFileName: 'runtime-arm64.json' | 'runtime-armv7.json';
   selectedRuntimeName: string;
@@ -522,8 +522,12 @@ export function resolveActualRuntimeArchitecture(
   const osSupports64Bit =
     hasAbi(supported64BitAbis, 'arm64-v8a') ||
     (hasAbi(supportedAbis, 'arm64-v8a') && supported64BitAbis.length > 0);
+  const allAbisEmpty =
+    supportedAbis.length === 0 &&
+    supported32BitAbis.length === 0 &&
+    supported64BitAbis.length === 0;
   const androidOsBitness: RuntimeBitnessLabel =
-    source === 'browser_preview' && supportedAbis.length === 0
+    allAbisEmpty
       ? 'Unknown'
       : osSupports64Bit
         ? '64-bit'
@@ -548,7 +552,7 @@ export function resolveActualRuntimeArchitecture(
       ? '64-bit'
       : explicitProcess64 === false
         ? '32-bit'
-        : source === 'browser_preview' && supportedAbis.length === 0
+        : allAbisEmpty
           ? 'Unknown'
           : hasAbi(supportedAbis, 'armeabi-v7a') && !osSupports64Bit
             ? '32-bit'
@@ -581,17 +585,23 @@ export function resolveActualRuntimeArchitecture(
       nativeRuntimeArch = 'unsupported';
     }
   } else {
-    // Browser preview hint only — never assumes ARM64 when host hints ARMv7/32-bit.
-    if (lowerHw.includes('armv7') || lowerHw.includes('armeabi-v7a') || lowerHw.includes('arm32')) {
+    // Browser preview hint only — never coerce unknown ABI to ARM64.
+    if (
+      lowerHw.includes('armv7') ||
+      lowerHw.includes('armv8l') ||
+      lowerHw.includes('armeabi-v7a') ||
+      lowerHw.includes('arm32')
+    ) {
       nativeRuntimeArch = 'armeabi-v7a';
     } else if (
       lowerHw.includes('aarch64') ||
       lowerHw.includes('arm64') ||
-      lowerHw.includes('armv8')
+      lowerHw.includes('armv9') ||
+      (lowerHw.includes('armv8') && !lowerHw.includes('armv8l'))
     ) {
       nativeRuntimeArch = 'arm64-v8a';
     } else {
-      nativeRuntimeArch = 'arm64-v8a';
+      nativeRuntimeArch = 'unsupported';
     }
   }
 
@@ -600,15 +610,21 @@ export function resolveActualRuntimeArchitecture(
   const manifestFileName = getManifestPathForAbi(activeAbi);
   const shortLabel =
     nativeRuntimeArch === 'unsupported'
-      ? 'Tidak Didukung'
+      ? allAbisEmpty
+        ? 'UNKNOWN'
+        : 'Tidak Didukung'
       : activeAbi === 'armeabi-v7a'
         ? 'ARMv7 32-bit'
         : 'ARM64 64-bit';
 
   const selectedRuntimeName =
-    activeAbi === 'armeabi-v7a'
-      ? 'NEXORA ARMv7 32-bit Runtime (Wine 32-bit / Box86 opsional)'
-      : 'NEXORA ARM64 64-bit Runtime (Wine ARM64 / Box64)';
+    nativeRuntimeArch === 'unsupported'
+      ? allAbisEmpty
+        ? 'ABI Belum Terdeteksi (UNKNOWN — perlu pemeriksaan ulang)'
+        : 'Tidak Didukung'
+      : activeAbi === 'armeabi-v7a'
+        ? 'NEXORA ARMv7 32-bit Runtime (Wine 32-bit / Box86 opsional)'
+        : 'NEXORA ARM64 64-bit Runtime (Wine ARM64 / Box64)';
 
   const componentCompatibilitySummary =
     activeAbi === 'armeabi-v7a'
@@ -679,8 +695,8 @@ export function detectActualRuntimeArchitecture(
     const platform = typeof navigator !== 'undefined' ? navigator.platform : '';
     const combined = `${platform} ${ua}`;
     let hint = platform || 'browser-preview';
-    if (/armv7|armeabi-v7a|arm32/i.test(combined)) hint = 'armeabi-v7a';
-    else if (/aarch64|arm64|armv8/i.test(combined)) hint = 'arm64-v8a';
+    if (/armv7|armv8l|armeabi-v7a|arm32/i.test(combined)) hint = 'armeabi-v7a';
+    else if (/aarch64|arm64|armv9|armv8(?!l)/i.test(combined)) hint = 'arm64-v8a';
     parsed = {
       hardwareCpuArch: hint,
       supportedAbis: [],
@@ -750,11 +766,21 @@ export function isComponentCompatibleWithAbi(
   component: Pick<DynamicRuntimeComponent, 'id' | 'name' | 'role' | 'architecture'>,
   targetAbi: DynamicRuntimeAbi
 ): { compatible: boolean; reason: string } {
-  if (targetAbi === 'armeabi-v7a' && isBox64Component(component)) {
-    return {
-      compatible: false,
-      reason: 'Box64 (x86_64 → ARM64) tidak kompatibel dengan APK/runtime ARMv7 32-bit.',
-    };
+  if (targetAbi === 'armeabi-v7a') {
+    const idLower = String(component.id ?? '').toLowerCase();
+    const nameLower = String(component.name ?? '').toLowerCase();
+    if (isBox64Component(component)) {
+      return {
+        compatible: false,
+        reason: 'Box64 (x86_64 → ARM64) tidak kompatibel dengan APK/runtime ARMv7 32-bit.',
+      };
+    }
+    if (idLower.includes('wine-arm64') || nameLower.includes('wine arm64') || idLower.includes('arm64')) {
+      return {
+        compatible: false,
+        reason: 'Komponen ARM64 tidak pernah boleh dimuat pada APK/runtime ARMv7 32-bit.',
+      };
+    }
   }
   if (component.architecture !== targetAbi) {
     return {
@@ -821,6 +847,23 @@ export function parseAndFilterDynamicManifest(
       continue;
     }
 
+    const rawUrl = typeof c.downloadUrl === 'string' && c.downloadUrl.trim() ? c.downloadUrl.trim() : null;
+    if (rawUrl !== null && !rawUrl.toLowerCase().startsWith('https://')) {
+      rejectedComponents.push({
+        id,
+        reason: 'URL unduhan komponen wajib menggunakan HTTPS.',
+      });
+      continue;
+    }
+    const rawSha = typeof c.sha256 === 'string' && c.sha256.trim() ? c.sha256.trim().toLowerCase() : null;
+    if (rawSha !== null && (!/^[0-9a-f]{64}$/.test(rawSha) || new Set(rawSha).size <= 1)) {
+      rejectedComponents.push({
+        id,
+        reason: 'Checksum SHA-256 tidak valid atau merupakan placeholder.',
+      });
+      continue;
+    }
+
     accepted.push({
       id,
       name,
@@ -881,6 +924,36 @@ export function parseAndFilterDynamicManifest(
     error: null,
     sourceUrl,
   };
+}
+
+/**
+ * Honestly checks whether a single manifest component has complete downloadable metadata.
+ * Entries with null downloadUrl, sha256, or fileSizeBytes are catalog placeholders only.
+ */
+export function isManifestComponentInstallReady(comp: DynamicRuntimeComponent): boolean {
+  const hasHttpsUrl =
+    typeof comp.downloadUrl === 'string' && comp.downloadUrl.toLowerCase().startsWith('https://');
+  const hasValidSha =
+    typeof comp.sha256 === 'string' &&
+    /^[0-9a-f]{64}$/i.test(comp.sha256) &&
+    new Set(comp.sha256.toLowerCase()).size > 1;
+  const hasSize =
+    typeof comp.fileSizeBytes === 'number' &&
+    Number.isFinite(comp.fileSizeBytes) &&
+    comp.fileSizeBytes > 0;
+  return hasHttpsUrl && hasValidSha && hasSize;
+}
+
+/**
+ * Checks whether all required (non-optional) components in a manifest are genuinely install-ready.
+ */
+export function isManifestInstallReady(manifest: DynamicRuntimeManifest | null | undefined): boolean {
+  if (!manifest || !Array.isArray(manifest.components) || manifest.components.length === 0) {
+    return false;
+  }
+  const required = manifest.components.filter((c) => c.required && !c.onlyWhenNeeded);
+  if (required.length === 0) return false;
+  return required.every(isManifestComponentInstallReady);
 }
 
 /**

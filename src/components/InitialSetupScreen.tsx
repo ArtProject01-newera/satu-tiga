@@ -133,32 +133,32 @@ const STATUS_BADGE: Record<FirstLaunchStatus, { label: string; cls: string; icon
     icon: 'warn',
   },
   DOWNLOADING: {
-    label: 'Downloading',
+    label: 'Runtime Downloading',
     cls: 'bg-cyan-500/20 text-cyan-100 border-cyan-300/50',
     icon: 'busy',
   },
   DOWNLOAD_FAILED: {
-    label: 'Installation Failed',
+    label: 'Runtime Failed',
     cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
   INSTALLING: {
-    label: 'Installing',
+    label: 'Runtime Installing',
     cls: 'bg-indigo-500/25 text-indigo-100 border-indigo-300/50',
     icon: 'busy',
   },
   INSTALLATION_FAILED: {
-    label: 'Installation Failed',
+    label: 'Runtime Failed',
     cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
   VERIFYING: {
-    label: 'Verifying',
+    label: 'Runtime Verifying',
     cls: 'bg-violet-500/24 text-violet-100 border-violet-300/50',
     icon: 'busy',
   },
   CHECKSUM_FAILED: {
-    label: 'Installation Failed',
+    label: 'Runtime Failed',
     cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
@@ -168,7 +168,7 @@ const STATUS_BADGE: Record<FirstLaunchStatus, { label: string; cls: string; icon
     icon: 'ok',
   },
   FAILED: {
-    label: 'Gagal',
+    label: 'Runtime Failed',
     cls: 'bg-rose-500/22 text-rose-100 border-rose-400/45',
     icon: 'err',
   },
@@ -1083,7 +1083,18 @@ export function InitialSetupScreen({
   const effectiveStatus: FirstLaunchStatus = snapshot
     ? mapNativeStateToFirstLaunchStatus(snapshot.state, snapshot.verifiedComponentIds?.length ?? 0)
     : memory.status;
-  const statusMeta = STATUS_BADGE[effectiveStatus];
+  const hasVerifiedRemoteManifest = Boolean(remoteManifest && remoteManifest.components.length > 0);
+  const statusMeta =
+    hasVerifiedRemoteManifest &&
+    (effectiveStatus === 'NOT_INSTALLED' ||
+      effectiveStatus === 'DEVICE_SUPPORTED' ||
+      effectiveStatus === 'RUNTIME_MISSING')
+      ? {
+          label: 'Runtime Available',
+          cls: 'bg-sky-500/20 text-sky-100 border-sky-300/50 shadow-[0_0_16px_rgba(56,189,248,0.22)]',
+          icon: 'ok' as const,
+        }
+      : STATUS_BADGE[effectiveStatus];
   const progressPercent = snapshot
     ? Math.max(0, Math.min(100, Number(snapshot.progressPercent) || 0))
     : localProgressPercent;
@@ -1146,17 +1157,14 @@ export function InitialSetupScreen({
     if (busy) {
       const busyLabel =
         effectiveStatus === 'VERIFYING'
-          ? 'Verifying'
+          ? 'Runtime Verifying'
           : effectiveStatus === 'INSTALLING'
-            ? 'Installing'
-            : 'Downloading';
+            ? 'Runtime Installing'
+            : 'Runtime Downloading';
       return { label: busyLabel, cls: 'text-cyan-300', icon: 'busy' as const };
     }
     if (effectiveStatus === 'DEVICE_UNSUPPORTED') {
       return { label: 'Tidak Kompatibel', cls: 'text-rose-300', icon: 'err' as const };
-    }
-    if (effectiveStatus === 'RUNTIME_MISSING') {
-      return { label: 'Runtime Missing', cls: 'text-amber-300', icon: 'warn' as const };
     }
     if (
       effectiveStatus === 'FAILED' ||
@@ -1164,14 +1172,20 @@ export function InitialSetupScreen({
       effectiveStatus === 'CHECKSUM_FAILED' ||
       effectiveStatus === 'INSTALLATION_FAILED'
     ) {
-      return { label: 'Installation Failed', cls: 'text-rose-300', icon: 'err' as const };
+      return { label: 'Runtime Failed', cls: 'text-rose-300', icon: 'err' as const };
+    }
+    if (hasVerifiedRemoteManifest) {
+      return { label: 'Runtime Available', cls: 'text-sky-300', icon: 'ok' as const };
+    }
+    if (effectiveStatus === 'RUNTIME_MISSING') {
+      return { label: 'Runtime Missing', cls: 'text-amber-300', icon: 'warn' as const };
     }
     return {
       label: runtimeProfile.compatibilityKind === 'compatible' ? 'Siap Install' : 'Perlu Verifikasi',
       cls: runtimeProfile.compatibilityKind === 'compatible' ? 'text-violet-300' : 'text-amber-300',
       icon: runtimeProfile.compatibilityKind === 'compatible' ? ('ok' as const) : ('warn' as const),
     };
-  }, [effectiveStatus, busy, runtimeProfile.compatibilityKind]);
+  }, [effectiveStatus, busy, hasVerifiedRemoteManifest, runtimeProfile.compatibilityKind]);
 
   const deviceInfoItems = [
     {

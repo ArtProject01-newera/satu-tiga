@@ -258,3 +258,4 @@ jobs:
               exit 1
             fi
           done
+          echo "NOTE: Workflow ini hanya mengunggah artifact CI (native bridge + Box86). Untuk publikasi GitHub Release lengkap (Wine 32-bit + Box86 + Mesa Turnip ARMv7 + runtime-armv7.json + manifest-armv7.json), jalankan build-runtime.yml."

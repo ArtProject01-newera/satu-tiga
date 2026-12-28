@@ -6,8 +6,13 @@ on:
       - main
     paths:
       - "scripts/build_runtime_manifest.mjs"
+      - "public/runtime-*.json"
       - "src/utils/dualArchitectureEngine.ts"
       - "src/utils/dualArchitectureEngine.test.ts"
+      - "src/utils/autoApkDetection.ts"
+      - "src/utils/dynamicRuntimeManifest.ts"
+      - "src/utils/githubReleaseManifest.ts"
+      - "src/utils/windowsInstaller.ts"
       - "src/data/androidProject/stage18DualArchitectureEngine.ts"
       - ".github/workflows/**"
   workflow_dispatch:
@@ -45,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run lint
-          npx tsx --test src/utils/dualArchitectureEngine.test.ts src/utils/builtInRuntimeCatalog.test.ts src/utils/windowsInstaller.test.ts src/utils/dynamicRuntimeManifest.test.ts src/utils/runtimeInstallerEngine.test.ts src/utils/box64SmartValidator.test.ts src/utils/smartSetupAction.test.ts src/utils/armv7Runtime.test.ts
+          npx tsx --test src/utils/dualArchitectureEngine.test.ts src/utils/builtInRuntimeCatalog.test.ts src/utils/windowsInstaller.test.ts src/utils/dynamicRuntimeManifest.test.ts src/utils/githubReleaseManifest.test.ts src/utils/autoApkDetection.test.ts src/utils/runtimeInstallerEngine.test.ts src/utils/box64SmartValidator.test.ts src/utils/smartSetupAction.test.ts src/utils/armv7Runtime.test.ts
 
       - name: Validate manifest builder script, JSON manifests & anti-contamination checks
         shell: bash
@@ -73,7 +78,10 @@ jobs:
                   ids.add(cid)
                   assert c.get("architecture") == expected_abi, f"Cross-ABI component {cid} in {mf_path}"
                   if expected_abi == "armeabi-v7a":
-                      assert "box64" not in cid.lower(), f"Box64 leaked into {mf_path}"
+                      for bad in ("box64", "wine-arm64", "arm64", "x86_64"):
+                          assert bad not in cid.lower(), f"Non-ARMv7 token '{bad}' leaked into {mf_path}: {cid}"
+                      if cid == "box86-dynarec" and c.get("onlyWhenNeeded") is True:
+                          assert c.get("required") is False, f"Conditional box86-dynarec must not be required=true in {mf_path}"
                   sha = c.get("sha256")
                   if sha is not None:
                       assert re.fullmatch(r"[0-9a-fA-F]{64}", sha) and len(set(sha.lower())) > 1, f"Placeholder/bad sha256 in {mf_path}: {cid}"

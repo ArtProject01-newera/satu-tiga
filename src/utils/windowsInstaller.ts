@@ -75,10 +75,14 @@ export interface WindowsRuntimeAvailability {
   box64Ready: boolean;
   wine32Ready?: boolean;
   box86Ready?: boolean;
+  /** True on ARMv7 when Box86 is conditional (onlyWhenNeeded for x86 PE translation). */
+  box86Optional?: boolean;
   /** Real availability of Windows Installer (`msiexec`) inside the installed Wine runtime. */
   msiexecReady?: boolean;
   msiexecPath?: string | null;
   hostAbi?: string;
+  abiStatus?: 'DETECTED' | 'UNKNOWN';
+  appProcessIs64Bit?: boolean | null;
   mesaReady: boolean;
   exeLauncherEnabled: boolean;
   selectedGraphics: string | null;
@@ -794,17 +798,84 @@ export function probeWindowsRuntimeAvailability(): WindowsRuntimeAvailability {
   const missing = Array.isArray(snapshot.missingRequired) ? snapshot.missingRequired : [];
   const componentStates = snapshot.componentStates ?? {};
 
+  // Pull detailed ABI + process bitness from Native Bridge whenever snapshot ABI list is missing
+  // or to distinguish a 32-bit APK process running on ARM64 hardware.
+  let deviceReport: {
+    supportedAbis?: string[];
+    supported32BitAbis?: string[];
+    supported64BitAbis?: string[];
+    appProcessIs64Bit?: boolean;
+    nativeCompiledAbi?: string;
+    nativePointerSizeBytes?: number;
+    nativeRuntimeArch?: string;
+  } | null = null;
+  if (typeof bridge.getRuntimeDeviceReportJson === 'function') {
+    try {
+      const parsed = JSON.parse(bridge.getRuntimeDeviceReportJson());
+      if (parsed && typeof parsed === 'object') deviceReport = parsed;
+    } catch {
+      deviceReport = null;
+    }
+  }
+
+  const normalizeList = (arr: unknown): string[] =>
+    Array.isArray(arr)
+      ? Array.from(new Set(arr.map((v) => String(v ?? '').trim().toLowerCase()).filter(Boolean)))
+      : [];
+
+  const snapshotAbis = normalizeList(snapshot.detectedAbis);
+  const reportAbis = normalizeList(deviceReport?.supportedAbis);
+  const report32Abis = normalizeList(deviceReport?.supported32BitAbis);
+  const report64Abis = normalizeList(deviceReport?.supported64BitAbis);
+  const detectedAbis =
+    snapshotAbis.length > 0
+      ? snapshotAbis
+      : Array.from(new Set([...reportAbis, ...report64Abis, ...report32Abis]));
+
+  const compiledAbi = String(deviceReport?.nativeCompiledAbi ?? '').trim().toLowerCase();
+  const nativeArchHint = String(deviceReport?.nativeRuntimeArch ?? '').trim().toLowerCase();
+  const appProcessIs64Bit =
+    typeof deviceReport?.appProcessIs64Bit === 'boolean'
+      ? deviceReport.appProcessIs64Bit
+      : deviceReport?.nativePointerSizeBytes === 8
+        ? true
+        : deviceReport?.nativePointerSizeBytes === 4
+          ? false
+          : null;
+  const isProcess32Bit =
+    appProcessIs64Bit === false ||
+    compiledAbi === 'armeabi-v7a' ||
+    compiledAbi === 'armeabi' ||
+    deviceReport?.nativePointerSizeBytes === 4 ||
+    nativeArchHint === 'armeabi-v7a';
+  const hasArm64Support =
+    detectedAbis.includes('arm64-v8a') &&
+    (report64Abis.length === 0 || report64Abis.includes('arm64-v8a'));
+  const hasArmv7Support =
+    detectedAbis.includes('armeabi-v7a') ||
+    report32Abis.includes('armeabi-v7a') ||
+    detectedAbis.includes('armeabi');
+
+  let hostAbi: string | undefined;
+  if (isProcess32Bit && (hasArmv7Support || nativeArchHint === 'armeabi-v7a' || compiledAbi === 'armeabi-v7a')) {
+    hostAbi = 'armeabi-v7a';
+  } else if (hasArm64Support && !isProcess32Bit) {
+    hostAbi = 'arm64-v8a';
+  } else if (hasArmv7Support) {
+    hostAbi = 'armeabi-v7a';
+  } else if (detectedAbis.length > 0) {
+    hostAbi = detectedAbis[0];
+  } else {
+    hostAbi = undefined;
+  }
+  const abiStatus: 'DETECTED' | 'UNKNOWN' = hostAbi ? 'DETECTED' : 'UNKNOWN';
+
   const wineState = componentStates['wine-arm64'];
   const box64State = componentStates['box64-dynarec'];
   const wine32State = componentStates['wine-arm32'];
   const box86State = componentStates['box86-dynarec'];
-  const mesaState = componentStates['mesa-turnip'] ?? componentStates['mesa-turnip-adreno'];
-  const detectedAbis = Array.isArray(snapshot.detectedAbis) ? snapshot.detectedAbis : [];
-  const hostAbi = detectedAbis.includes('arm64-v8a')
-    ? 'arm64-v8a'
-    : detectedAbis.includes('armeabi-v7a')
-      ? 'armeabi-v7a'
-      : detectedAbis[0] || undefined;
+  const mesaArm64State = componentStates['mesa-turnip'] ?? componentStates['mesa-turnip-adreno'] ?? componentStates['mesa-fallback'];
+  const mesaArmv7State = componentStates['mesa-fallback-armv7'] ?? componentStates['mesa-turnip-armv7'];
 
   const wineReady =
     verified.has('wine-arm64') ||
@@ -819,29 +890,56 @@ export function probeWindowsRuntimeAvailability(): WindowsRuntimeAvailability {
     verified.has('box86-dynarec') ||
     (box86State?.status === 'INSTALLED' && box86State?.validationStatus === 'VALIDATED');
   const mesaReady =
-    verified.has('mesa-turnip') ||
-    verified.has('mesa-turnip-adreno') ||
-    (mesaState?.status === 'INSTALLED' && mesaState?.validationStatus === 'VALIDATED');
+    hostAbi === 'armeabi-v7a'
+      ? verified.has('mesa-fallback-armv7') ||
+        verified.has('mesa-turnip-armv7') ||
+        (mesaArmv7State?.status === 'INSTALLED' && mesaArmv7State?.validationStatus === 'VALIDATED')
+      : verified.has('mesa-turnip') ||
+        verified.has('mesa-turnip-adreno') ||
+        verified.has('mesa-fallback') ||
+        (mesaArm64State?.status === 'INSTALLED' && mesaArm64State?.validationStatus === 'VALIDATED');
+
   const exeLauncherEnabled =
-    Boolean(snapshot.exeLauncherEnabled) && (wineReady || (wine32Ready && box86Ready));
+    Boolean(snapshot.exeLauncherEnabled) &&
+    (hostAbi === 'armeabi-v7a'
+      ? wine32Ready && box86Ready
+      : hostAbi === 'arm64-v8a'
+        ? wineReady && box64Ready
+        : false);
 
   const reasons: string[] = [];
-  if (snapshot.deviceStatus === 'DEVICE_UNSUPPORTED' && !(wine32Ready && box86Ready)) {
-    reasons.push('Perangkat ini belum memiliki runtime ARM64 maupun Box86 + Wine 32-bit ARMv7 yang terverifikasi.');
-  }
-  if (hostAbi === 'armeabi-v7a') {
-    if (!wine32Ready) reasons.push('Komponen Wine 32-bit (wine-arm32) belum terpasang dan tervalidasi ELF32 EM_ARM.');
-    if (!box86Ready) reasons.push('Komponen Box86 (box86-dynarec) belum terpasang dan tervalidasi ELF32 EM_ARM.');
-  } else {
+  if (abiStatus === 'UNKNOWN') {
+    reasons.push(
+      'UNKNOWN: ABI perangkat & proses aplikasi belum terbaca dari snapshot maupun Android Native Bridge. Lakukan pemeriksaan ulang ABI sebelum memilih runtime.'
+    );
+  } else if (hostAbi === 'armeabi-v7a') {
+    if (snapshot.deviceStatus === 'DEVICE_UNSUPPORTED' && !wine32Ready) {
+      reasons.push('Perangkat ARMv7 terdeteksi namun runtime Wine 32-bit (ELF32 EM_ARM) belum terverifikasi.');
+    }
+    if (!wine32Ready) {
+      reasons.push('Komponen Wine 32-bit (wine-arm32) belum terpasang dan tervalidasi ELF32 EM_ARM.');
+    }
+    if (!box86Ready) {
+      reasons.push('Komponen Box86 (box86-dynarec, opsional untuk translasi x86) belum terpasang dan tervalidasi ELF32 EM_ARM.');
+    }
+    if (!mesaReady) {
+      reasons.push('Driver grafis Mesa fallback ARMv7 / Turnip ARMv7 belum tervalidasi.');
+    }
+  } else if (hostAbi === 'arm64-v8a') {
+    if (snapshot.deviceStatus === 'DEVICE_UNSUPPORTED') {
+      reasons.push('Perangkat ini belum memiliki runtime ARM64 yang terverifikasi.');
+    }
     if (!wineReady) {
       reasons.push('Komponen Wine ARM64 belum terpasang dan tervalidasi.');
     }
     if (!box64Ready) {
       reasons.push('Komponen Box64 Dynarec belum tervalidasi untuk menerjemahkan EXE/MSI x86_64.');
     }
-  }
-  if (!mesaReady) {
-    reasons.push('Driver grafis Mesa/Vulkan belum tervalidasi.');
+    if (!mesaReady) {
+      reasons.push('Driver grafis Mesa/Vulkan ARM64 belum tervalidasi.');
+    }
+  } else {
+    reasons.push(`ABI perangkat "${hostAbi}" tidak didukung untuk runtime Windows ARM64 maupun ARMv7.`);
   }
   if (missing.length > 0 && reasons.length === 0) {
     reasons.push(`Komponen wajib belum lengkap: ${missing.join(', ')}.`);
@@ -860,9 +958,12 @@ export function probeWindowsRuntimeAvailability(): WindowsRuntimeAvailability {
     box64Ready,
     wine32Ready,
     box86Ready,
+    box86Optional: hostAbi === 'armeabi-v7a',
     msiexecReady,
     msiexecPath,
     hostAbi,
+    abiStatus,
+    appProcessIs64Bit,
     mesaReady,
     exeLauncherEnabled,
     selectedGraphics: typeof snapshot.selectedGraphics === 'string' ? snapshot.selectedGraphics : null,
