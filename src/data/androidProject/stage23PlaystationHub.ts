@@ -4839,25 +4839,39 @@ build_ffmpeg_once() {
     return 1
   fi
 
+  local CFG_HELP=""
+  CFG_HELP="$("$FFMPEG_SRC/configure" --help 2>/dev/null || true)"
+
   local ARCH_FLAGS=()
   local EXTRA_CFLAGS=""
-  local EXTRA_ASFLAGS=""
   local EXTRA_LDFLAGS=""
 
   if [ "$ABI" = "arm64-v8a" ]; then
     ARCH_FLAGS=(--arch=aarch64 --cpu=armv8-a)
     EXTRA_CFLAGS="-O2 -fPIC -DPIC -DANDROID -D__ANDROID_API__=\${ANDROID_API} -fno-strict-aliasing -fstack-protector-strong"
-    EXTRA_ASFLAGS="-fPIC -DPIC"
     EXTRA_LDFLAGS="-Wl,-z,noexecstack -Wl,-z,max-page-size=16384"
   else
-    ARCH_FLAGS=(--arch=arm --cpu=armv7-a --enable-neon --disable-thumb)
+    ARCH_FLAGS=(--arch=arm --cpu=armv7-a)
+    if printf '%s\\n' "$CFG_HELP" | grep -qE -- "(^|[[:space:]])--(enable|disable)-neon\\b"; then
+      ARCH_FLAGS+=(--enable-neon)
+    fi
+    if printf '%s\\n' "$CFG_HELP" | grep -qE -- "(^|[[:space:]])--(enable|disable)-thumb\\b"; then
+      ARCH_FLAGS+=(--disable-thumb)
+    fi
     EXTRA_CFLAGS="-O2 -fPIC -DPIC -march=armv7-a -mfloat-abi=softfp -mfpu=neon -marm -DANDROID -D__ANDROID_API__=\${ANDROID_API} -D_FILE_OFFSET_BITS=64 -fno-strict-aliasing -fstack-protector-strong"
-    EXTRA_ASFLAGS="-fPIC -DPIC -march=armv7-a -mfloat-abi=softfp -mfpu=neon -marm"
     EXTRA_LDFLAGS="-Wl,-z,noexecstack -Wl,-z,max-page-size=4096"
   fi
 
-  local CFG_HELP=""
-  CFG_HELP="$("$FFMPEG_SRC/configure" --help 2>/dev/null || true)"
+  local OPTIONAL_TOOL_FLAGS=()
+  if printf '%s\\n' "$CFG_HELP" | grep -qE -- "(^|[[:space:]])--cxx="; then
+    OPTIONAL_TOOL_FLAGS+=("--cxx=$CXX_BIN")
+  fi
+  if printf '%s\\n' "$CFG_HELP" | grep -qE -- "(^|[[:space:]])--as="; then
+    OPTIONAL_TOOL_FLAGS+=("--as=$CC_BIN")
+  fi
+  if printf '%s\\n' "$CFG_HELP" | grep -qE -- "(^|[[:space:]])--ranlib="; then
+    OPTIONAL_TOOL_FLAGS+=("--ranlib=$LLVM_RANLIB")
+  fi
 
   local OPTIONAL_DISABLE_FLAGS=()
   for opt_flag in \\
@@ -4897,38 +4911,50 @@ build_ffmpeg_once() {
     [ -n "$line" ] && COMPONENT_FLAGS+=("$line")
   done < <(collect_ppsspp_ffmpeg_component_flags)
 
+  # Catatan kompatibilitas FFmpeg 3.0 (ppsspp-ffmpeg commit 82049cca):
+  # --extra-asflags TIDAK dikenali oleh configure versi ini.
+  # PIC pada object C dan assembly diaktifkan melalui --enable-pic + -fPIC -DPIC di --extra-cflags
+  # dan penggunaan compiler NDK Clang sebagai assembler (--as=$CC_BIN jika didukung).
+  local CONFIGURE_ARGS=(
+    --prefix="$PREFIX"
+    --enable-cross-compile
+    --target-os=android
+    --sysroot="$NDK_SYSROOT"
+    --cc="$CC_BIN"
+    --ld="$CC_BIN"
+    --ar="$LLVM_AR"
+    --nm="$LLVM_NM"
+    --strip="$LLVM_STRIP"
+    "\${OPTIONAL_TOOL_FLAGS[@]}"
+    --enable-pic
+    --enable-static
+    --disable-shared
+    --disable-programs
+    --disable-doc
+    --disable-debug
+    "\${OPTIONAL_DISABLE_FLAGS[@]}"
+    "\${ARCH_FLAGS[@]}"
+    "\${ASM_FLAGS[@]}"
+    "\${COMPONENT_FLAGS[@]}"
+    --extra-cflags="$EXTRA_CFLAGS"
+    --extra-ldflags="$EXTRA_LDFLAGS"
+    --extra-libs="-latomic -lm"
+  )
+
   echo "==> Configuring FFmpeg PIC ($ABI, mode=$ASM_MODE, NDK=$NDK_VERSION, API=$ANDROID_API)..."
-  (
-    cd "$FFMPEG_BUILD_DIR"
-    "$FFMPEG_SRC/configure" \\
-      --prefix="$PREFIX" \\
-      --enable-cross-compile \\
-      --target-os=android \\
-      --sysroot="$NDK_SYSROOT" \\
-      --cc="$CC_BIN" \\
-      --cxx="$CXX_BIN" \\
-      --ld="$CC_BIN" \\
-      --ar="$LLVM_AR" \\
-      --ranlib="$LLVM_RANLIB" \\
-      --nm="$LLVM_NM" \\
-      --strip="$LLVM_STRIP" \\
-      --enable-pic \\
-      --enable-static \\
-      --disable-shared \\
-      --disable-programs \\
-      --disable-doc \\
-      --disable-debug \\
-      "\${OPTIONAL_DISABLE_FLAGS[@]}" \\
-      "\${ARCH_FLAGS[@]}" \\
-      "\${ASM_FLAGS[@]}" \\
-      "\${COMPONENT_FLAGS[@]}" \\
-      --extra-cflags="$EXTRA_CFLAGS" \\
-      --extra-asflags="$EXTRA_ASFLAGS" \\
-      --extra-ldflags="$EXTRA_LDFLAGS" \\
-      --extra-libs="-latomic -lm"
-  ) >"$CFG_LOG" 2>&1 || {
+  {
+    echo "CONFIGURE_CMD: $FFMPEG_SRC/configure \${CONFIGURE_ARGS[*]}"
+    (cd "$FFMPEG_BUILD_DIR" && "$FFMPEG_SRC/configure" "\${CONFIGURE_ARGS[@]}")
+  } >"$CFG_LOG" 2>&1 || {
     echo "ERROR: FFmpeg configure gagal ($ABI, mode=$ASM_MODE). Tail log:" >&2
     tail -n 60 "$CFG_LOG" >&2
+    if [ -f "$FFMPEG_BUILD_DIR/ffbuild/config.log" ]; then
+      echo "--- ffbuild/config.log (tail) ---" >&2
+      tail -n 40 "$FFMPEG_BUILD_DIR/ffbuild/config.log" >&2
+    elif [ -f "$FFMPEG_BUILD_DIR/config.log" ]; then
+      echo "--- config.log (tail) ---" >&2
+      tail -n 40 "$FFMPEG_BUILD_DIR/config.log" >&2
+    fi
     return 1
   }
 
